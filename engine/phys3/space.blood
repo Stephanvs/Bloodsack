@@ -69,6 +69,8 @@ priv struct BodyData {
     priv grip: f32
     /// It is the stand-in of a character. Only `Space.walk` moves it.
     priv walked: bool
+    /// For a car, where its wheels begin in `Space.treads`.
+    priv treads: u32
     priv gen: u32
     /// The mark of the space when the body came. It tells ids of other spaces apart.
     priv owner: u32
@@ -258,6 +260,8 @@ pub struct Space {
     priv slept: Vec<u32> = []
     /// The bodies that the game sped up since the last step. See `look_after`.
     priv sped: Vec<u32> = []
+    /// Wheels that stand on something loose.
+    priv treads: Vec<Tread> = []
     /// How many neighbours the last step looked at to find new pairs.
     priv asked: u64 = 0
     /// Memory the solver uses again in every step. Empty between steps.
@@ -334,7 +338,7 @@ pub fn Space.add(mut s: Space, body: Body, at: Pose) -> BodyId {
         inertia: Sym3.ZERO, inv_inertia: Sym3.ZERO, round: true, cornered: false, slender: false, gravity: body.gravity, drag: body.drag
         spin_drag: body.spin_drag, given_mass: body.mass, tag: 0, off: !body.enabled, turns: !body.upright, bullet: body.bullet, sleeps: body.may_sleep, jointed: 0
         first: NONE, group: NONE, still: 0.0, still_at: Pose { pos, rotation }, reach: 0.0, thickness: 0.0, force: math.Vec3.ZERO, torque: math.Vec3.ZERO
-        moved: math.Vec3.ZERO, turned: math.Vec3.ZERO, fresh: true, sped: false, grip: 0.0, walked: false
+        moved: math.Vec3.ZERO, turned: math.Vec3.ZERO, fresh: true, sped: false, grip: 0.0, walked: false, treads: NONE
     }
     if index.to_u64() < s.bodies.len() { s.bodies[index.to_u64()] = data } else { s.bodies.push(data) }
     weigh(mut s, index)
@@ -463,7 +467,8 @@ priv fn weigh(mut s: Space, b: u32) {
         }
         i = c.next
     }
-    let center = if mass > 0.0 { sum.scale(1.0 / mass) } else { math.Vec3.ZERO }
+    // What nothing pushes turns about its own place, so a door hangs on the edge that the game puts there.
+    let center = if mass > 0.0 && body.kind == .Dynamic { sum.scale(1.0 / mass) } else { math.Vec3.ZERO }
     let inertia = Sym3.ZERO
     let reach: f32 = 0.0
     let thickness = std.f32.INFINITY
@@ -517,6 +522,14 @@ priv fn weigh_again(mut s: Space, b: u32, touches: bool = true) {
     let was = s.bodies[b.to_u64()]
     weigh(mut s, b)
     let now = s.bodies[b.to_u64()]
+    // Its joints stay where they are on it.
+    let moved = now.local_center.sub(was.local_center)
+    if now.jointed > 0 && moved != math.Vec3.ZERO {
+        for j in 0..s.joints.len() {
+            if s.joints[j].a == b { s.joints[j].pa = s.joints[j].pa.sub(moved) }
+            if s.joints[j].b == b { s.joints[j].pb = s.joints[j].pb.sub(moved) }
+        }
+    }
     // The velocity is that of the centre, and a new centre is another point of the same motion. But the velocity of a
     // body that is still being built, and of a kinematic one, is the word of the game.
     if now.kind == .Dynamic && !now.fresh {
@@ -545,6 +558,11 @@ pub fn Space.remove(mut s: Space, id: BodyId) {
     for j in 0..s.joints.len() {
         if s.joints[j].alive && (s.joints[j].a == b.to_u32() || s.joints[j].b == b.to_u32()) { drop_joint(mut s, j) }
     }
+    s.bodies[b].treads = NONE
+    if !s.treads.is_empty() {
+        s.treads.retain { t => t.car.to_u64() != b && t.below.to_u64() != b }
+        seat_treads(mut s)
+    }
     let i = s.bodies[b].first
     while i != NONE {
         let next = s.colliders[i.to_u64()].next
@@ -562,6 +580,7 @@ pub fn Space.detach(mut s: Space, id: ColliderId) {
     let .Some(c) = find_collider(s, id) else { return }
     let b = s.colliders[c].body
     wake_touching(mut s, b)
+    wake_above(mut s, b)
     wake_body(mut s, b)
     let next = s.colliders[c].next
     if s.bodies[b.to_u64()].first == c.to_u32() {
@@ -626,6 +645,7 @@ pub fn Space.change_collider(mut s: Space, id: ColliderId, c: Collider) {
     let was = s.colliders[i]
     let b = was.body
     wake_touching(mut s, b)
+    wake_above(mut s, b)
     wake_body(mut s, b)
     let solid = s.lib.solid(c.shape)
     let local = Pose { pos: c.at.pos, rotation: c.at.rotation.normalize_or_identity() }
@@ -722,6 +742,7 @@ pub fn Space.change(mut s: Space, id: BodyId, body: Body) {
         return
     }
     wake_touching(mut s, i.to_u32())
+    wake_above(mut s, i.to_u32())
     wake_body(mut s, i.to_u32())
     if s.bodies[i].kind != body.kind || s.bodies[i].off == body.enabled {
         // The kind says which tree its colliders are in, so they leave and come back.
@@ -738,20 +759,21 @@ pub fn Space.change(mut s: Space, id: BodyId, body: Body) {
     s.bodies[i].drag = body.drag
     s.bodies[i].spin_drag = body.spin_drag
     s.bodies[i].time = body.time
+    weigh_again(mut s, i.to_u32())
+    // It has a new centre when its kind is another, and the velocity that the game gives is the one of that.
     s.bodies[i].held_velocity = if still { math.Vec3.ZERO } else { body.velocity }
     s.bodies[i].held_spin = if still { math.Vec3.ZERO } else { body.spin }
     s.bodies[i].velocity = s.bodies[i].held_velocity.scale(body.time)
     hurry(mut s, i)
     s.bodies[i].spin = s.bodies[i].held_spin.scale(body.time)
     s.fastest = upper(s.fastest, size(s.bodies[i].velocity))
-    weigh_again(mut s, i.to_u32())
 }
 
 /// Where a body is. Reads with an id that names nobody answer zero, here and below, and `explain(id)`
 /// says why.
 pub fn Space.pose(s: Space, id: BodyId) -> Pose { if find_body(s, id) is .Some(i) { s.bodies[i].pose } else { Pose {} } }
 
-/// Where a body's centre of mass is.
+/// Where a body's centre of mass is. A kinematic or fixed body has its own place for it.
 pub fn Space.center(s: Space, id: BodyId) -> math.Vec3 { if find_body(s, id) is .Some(i) { s.bodies[i].center } else { math.Vec3.ZERO } }
 
 /// How fast a body's centre of mass moves, in its own time.
@@ -811,6 +833,7 @@ pub fn Space.teleport(mut s: Space, id: BodyId, to: Pose) {
     let .Some(i) = body_for(mut s, id, "teleport") else { return }
     if !sane(mut s, to.pos.is_finite() && to.rotation.is_finite(), id, "teleport", "place") { return }
     wake_touching(mut s, i.to_u32())
+    wake_above(mut s, i.to_u32())
     wake_body(mut s, i.to_u32())
     let pose = Pose { pos: to.pos, rotation: to.rotation.normalize_or_identity() }
     s.bodies[i].pose = pose

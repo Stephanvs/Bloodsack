@@ -139,8 +139,8 @@ Contacts that neither bounce nor lie between two balls go through a loop of thei
 - **Its feet hold and its sides do not.** The friction under the feet is that of the steepest slope that it can stand on. At its sides there is none, or it would hang on walls.
 - **Its speed is that of what carries it.** It is kept from step to step, and that is its momentum. Its own steps are not in it. The walk adds them afterwards. When it lands, the speed of the fall is in it, so a landing is a blow. In that one step it counts for no more than what it lands on, as if it bent its knees. As a stiff box it makes a crate of 6 kg hop by 10 cm.
 - **It counts for at most a hundred times the mass under its feet.** A cube of 0.1 kg is pressed 10 cm flat otherwise, and 1.3 cm with that. With a mass of 0 it presses on nothing, and is still carried.
-- **In the air it is a wall again, but not for what rises to its feet.** Otherwise somebody of 80 kg who hops on a ship of 20 tons that rises stops it dead. The walk lands on it.
-- **Only the walk moves it.** `kick`, `add_force` and `set_velocity` do nothing to a stand-in, on loose ground as on the floor. If they did, a blast would throw somebody off a crate and leave the one beside it standing. Two characters stop each other and do not push. A push would go through the feet of the other one into the sled that carries both, and drive it on for ever.
+- **In the air and on solid ground it is a wall, but not for what rises to its feet.** Otherwise somebody of 80 kg who hops on a ship of 20 tons that rises stops it dead, and so does somebody on a quay with a foot over the edge. The walk steps on it.
+- **Only the walk moves it, and what it touches.** `kick`, `add_force` and `set_velocity` do nothing to a stand-in, on loose ground as on the floor. If they did, a blast would throw somebody off a crate and leave the one beside it standing. Two characters stop each other and do not push. A push would go through the feet of the other one into the sled that carries both, and drive it on for ever.
 - **Whoever the game puts on other ground starts there afresh.** The speed of the old ground stays behind.
 
 | 80 kg | Before | Now | A box |
@@ -150,7 +150,26 @@ Contacts that neither bounce nor lie between two balls go through a loop of thei
 | Lift of 50,000 N under a ceiling | goes through them | stops | stops |
 | Stand on the edge between two crates | changes ground 88 times in 5 s | never | |
 
-A pile sleeps under a character who stands still, and wakes when the character leaves.
+A pile sleeps under a character who stands still, and wakes when the character leaves. Somebody who walks on something loose keeps it awake, with everything on it, as a box would that is pushed over it. Otherwise 80 kg could walk out to the end of a sleeping plank, and it would stay level in the air. It costs what those bodies cost: on a loose deck with 400 crates about 1.5 ms a step. A deck that shall sleep while people walk on it is fixed or kinematic.
+
+## Cars
+
+**A car on something loose presses with its weight and no more.** A wheel is a spring with a damper and a tyre. On a road all three are worked out once, before the step, because a road does not give way. What is loose does. A damper of 3,400 newtons for a metre a second, held still for a step, changes the speed of a cube of 6 kg by nine times what it should take away. So the cube was thrown off, and the next step threw it harder.
+
+- **On loose ground the solver has the wheels.** It works them out in each substep, together with the contacts and the joints (`treads.blood`). The spring counts as it will be at the end of the substep, so it stays calm however light the thing below is. The car and the thing get the same push, and what the wheel pushed with is remembered for the next step.
+- **On a road nothing changed,** not by a bit. A road is what is fixed or kinematic.
+- **The motor pushes until the wheel rolls as fast as it may.** A wheel speeds up at most five times as fast as it would speed up the car. So a loose board is thrown out from under it, and not shot away.
+- **A car sleeps together with what it stands on.** A wheel does not touch the road as a body does. So a car that sleeps looks in each step whether its road is still there and still at rest. And what changes a road wakes all that sleeps up to 1.5 m above it: when it is put elsewhere, loses a shape or comes loose.
+- **A wheel that is new on something light gets finer substeps,** until most of its push is there. In one pass it gains no more than something light can take up. On a row of loose boards of 5 kg each wheel is on a new one in every second step, and the car sank to its belly.
+- **The damper does not count rolling.** Where a wheel meets an edge, the ground faces it aslant, and part of the speed of the car goes into that slope. A damper that counts this throws the car up: at 30 m/s and a loose slab 8 cm thick by 35 cm, where the same step in a road does 13 cm. So it does not count. The next step finds the wheel higher up, and that lifts the car, as on a road.
+
+| Car of 1,200 kg | Before | Now |
+|---|---|---|
+| Stands on four cubes of 6 kg: a cube ends | 554 m away | 1 cm away |
+| Drives up two loose planks of 5 kg | they fly off with 500 m/s | they hold, and slip once at 2.4 m/s |
+| Drives over a bridge with planks of 5 kg: fastest plank, widest gap | 104 m/s, 1.3 m | 12 m/s, 9 cm |
+| Brakes on a loose plate of 10 kg on a slope of 14 degrees, way in 5 s | 2.61 m | stays |
+| Sleeps on a floor that is taken away | hangs in the air | falls |
 
 ## What has to hold whatever happens
 
@@ -167,6 +186,8 @@ A space remembers much from step to step: impulses, contacts, who sleeps. All of
 | Some rocks were not closed | One hull in 20,000 had a corner a metre outside one of its faces |
 | A contact was a plane also for what only flew past | A ball at 10 m/s, 5 mm beside an edge, stopped in mid air |
 | A body did not know what slept on it | `Space.pushes` of a plate was empty, and that of the crate on it was not |
+| Where joints are solved, a kinematic body stayed where the step began | What hung on a lift that rose at 4 m/s hung 7 cm below its hook |
+| Joints kept the old centre of mass after `attach` | A door with a new handle jumped off its hinge |
 
 - **A blow wakes in time.** What will be hit within a step wakes before the solver starts. It then meets its neighbours in the same step, and the blow goes on, also through joints. What is hit moves on together with what hit it, with the momentum that the two had and in the same direction. So the speed falls with the mass that moves, and each gap takes its time. In a row of crates a centimetre apart, one that comes with 3 m/s wakes the first three, and one with 12 m/s the first six. A bullet, a pebble and a football that hit a stack of four in a level of 256 crates wake 4, 4 and 8 of them. A blow is followed through at most eight bodies that were awake already. Something beyond the margin of 2 cm is not seen in that step, whether it sleeps or not.
 - **The exact distance has the last word.** When the cut of two faces leaves nothing, the distance by Gilbert, Johnson and Keerthi decides. Two shapes without a contact are further apart than the margin.
@@ -243,6 +264,7 @@ Other programs on the same processor can double these times.
 
 - **No EPA.** Every core is a point, a segment or a solid with flat faces. For those the separating axis test gives the exact depth, so a search with an expanding polytope would add nothing.
 - **Spin follows from angular momentum.** The solver holds each inertia tensor still for a step, at the rotation the body will have halfway through. After the step the spin is worked out again from the angular momentum. Gyroscopic motion comes out of that by itself, and a tumbling brick keeps its momentum.
+- **What the game moves turns about its own place.** A kinematic body has no use for a centre of mass. So a door has its hinge where its pose is, and its collider beside that. Whatever asks how fast such a thing goes, asks for the way of the collider, because the hinge stays where it is. Otherwise balls fly through a bat. When it comes loose, the velocity that the game gives is that of its centre of mass, as for any dynamic body.
 - **Triangles are solid from one side,** the side from which their corners run anticlockwise.
 - **Fast bodies are swept against the level and against kinematic bodies,** as seen from the thing in the way, so a door that comes toward them counts too. A body flagged `bullet` is also swept against other bodies. The sweep moves the body back to where it would touch, so it loses the rest of that step. Bodies that hang together are moved back together.
 - **A shape with corners turns by at most a quarter turn in a step,** 15 turns a second at 60 steps a second. A ball has no such limit.

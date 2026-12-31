@@ -179,7 +179,8 @@ pub fn walk(mut space: Space, mut owners: Owners, mut mover: sack.Store<Mover>, 
 pub enum Kind {
     /// Gravity, contacts, joints and its own velocity.
     Dynamic
-    /// Its own velocity only. It pushes dynamic bodies and nothing pushes it: a lift, a door.
+    /// Its own velocity only. It pushes dynamic bodies and nothing pushes it: a lift, a door. It turns about its
+    /// own place, wherever its colliders sit, so a door with its hinge there has a collider beside it.
     Kinematic
     /// Nothing: the level.
     Fixed
@@ -382,7 +383,8 @@ pub struct Car {
 pub fn Car.four(body: BodyId, half: math.Vec3, radius: f32 = 0.35) -> Car
 
 /// Lets the wheels carry, drive and steer the car in the next step. Call it once before each
-/// `space.step(dt)` with the same `dt`. A car that rests with its hands off falls asleep like any body.
+/// `space.step(dt)` with the same `dt`. A car that rests with its hands off falls asleep like any body. One body has one `Car`, with all
+/// of its wheels.
 pub fn Space.drive(mut s: Space, mut car: Car, dt: f32)
 ```
 
@@ -683,8 +685,9 @@ pub fn Field.from_heights(heights: [f32], across: u64, cell: f32) -> Option<Fiel
 /// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
 ///
 /// It stands upright and does not turn. What falls on it lands on it, sensors and rays notice it, and other
-/// movers walk into it. It pushes bodies with at most `strength`. What carries it takes it along, and nothing else moves it:
-/// `kick`, `add_force` and `set_velocity` do nothing to its `stand_in`. To throw somebody, as a blast does, set `velocity`.
+/// movers walk into it. It pushes bodies with at most `strength`. What carries it takes it along. On something loose a heavy thing
+/// that hits it also moves it, as it would a box. `kick`, `add_force` and `set_velocity` do nothing to its `stand_in`. To throw
+/// somebody, as a blast does, set `velocity`.
 @derive(Copy, sack.Component)
 pub struct Mover {
     /// A capsule or a ball.
@@ -719,7 +722,8 @@ pub struct Mover {
     /// Written by the walk: the body it stands on, which carries it along.
     pub stands_on: Option<BodyId> = Option.None
     /// Written by the walk: the body that others see in its place, while it is `solid`. It is kinematic, and dynamic while
-    /// the mover stands on something loose. Remove it from the space together with the mover. In a world that happens by itself.
+    /// the mover stands on something loose. Then its steps and landings are touches too, see `Space.touches`. Remove it from the space
+    /// together with the mover. In a world that happens by itself.
     pub stand_in: Option<BodyId> = Option.None
 }
 
@@ -863,7 +867,7 @@ pub struct Near {
     pub body: BodyId
     /// From the place to the surface of the body. 0 inside.
     pub distance: f32
-    /// Where the body's centre of mass is.
+    /// Where the body's centre of mass is. A kinematic or fixed body has its own place for it.
     pub center: math.Vec3
     /// The body's own number, see `Space.set_tag`.
     pub tag: u64
@@ -1078,7 +1082,7 @@ pub fn Space.change(mut s: Space, id: BodyId, body: Body)
 /// says why.
 pub fn Space.pose(s: Space, id: BodyId) -> Pose
 
-/// Where a body's centre of mass is.
+/// Where a body's centre of mass is. A kinematic or fixed body has its own place for it.
 pub fn Space.center(s: Space, id: BodyId) -> math.Vec3
 
 /// How fast a body's centre of mass moves, in its own time.

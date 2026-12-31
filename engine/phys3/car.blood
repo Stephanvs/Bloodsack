@@ -61,14 +61,15 @@ pub fn Car.four(body: BodyId, half: math.Vec3, radius: f32 = 0.35) -> Car {
 }
 
 /// Lets the wheels carry, drive and steer the car in the next step. Call it once before each
-/// `space.step(dt)` with the same `dt`. A car that rests with its hands off falls asleep like any body.
+/// `space.step(dt)` with the same `dt`. A car that rests with its hands off falls asleep like any body. One body has one `Car`, with all
+/// of its wheels.
 pub fn Space.drive(mut s: Space, mut car: Car, dt: f32) {
     let .Some(b) = body_for(mut s, car.body, "drive") else { return }
     if !(dt > 0.0) || car.wheels.is_empty() { return }
     let throttle = std.f32.clamp(car.throttle, -1.0, 1.0)
     let brake = std.f32.clamp(car.brake, 0.0, 1.0)
     if s.bodies[b].group != NONE {
-        if throttle == 0.0 { return }
+        if throttle == 0.0 && !lost_road(s, car) { return }
         wake_body(mut s, b.to_u32())
     }
     let body = s.bodies[b]
@@ -82,6 +83,7 @@ pub fn Space.drive(mut s: Space, mut car: Car, dt: f32) {
     let omega = std.f32.TAU * std.f32.clamp(car.feel.spring, 0.1, 0.2 / dt)
     let lock = std.f32.clamp(car.steer, -1.0, 1.0) * car.feel.steering / (1.0 + car.speed.abs() / 20.0)
     let filter = Filter { except: .Some(car.body) }
+    let (from, to) = lift_treads(mut s, b.to_u32())
     for i in 0..car.wheels.len() {
         let w = car.wheels[i]
         let top = body.pose.to_world(w.pos)
@@ -95,33 +97,74 @@ pub fn Space.drive(mut s: Space, mut car: Car, dt: f32) {
         if hit.normal.dot(up) < 0.3 { continue }
         car.wheels[i].ground = .Some(hit.body)
         car.wheels[i].drop = hit.distance
-        let other = s.velocity_at(hit.body, hit.point)
-        let here = body.velocity.add(body.spin.cross32(hit.point.sub(body.center))).sub(other)
-        let squeezed = w.travel - hit.distance
-        let load = upper(share * omega * (omega * squeezed - 2.0 * car.feel.damping * here.dot(up)), 0.0)
         // Along the road, as the wheel points.
         let heading = if w.steers { front.scale(std.f32.cos(lock)).sub(axes.x_axis.scale(std.f32.sin(lock))) } else { front }
         let ahead = unit_or(plus(heading, hit.normal, -heading.dot(hit.normal)), front)
         let side = ahead.cross32(hit.normal)
+        // Real cars lean on roll bars. Here the tyres push nearer to the height of the centre of mass.
+        let height = body.center.sub(hit.point).dot(up)
+        let lean = plus(hit.point, up, 0.7 * height)
+        let push = if w.drives && driven > 0.0 { throttle * car.feel.power * body.mass / driven } else { 0.0 }
+        let squeezed = w.travel - hit.distance
+        let here = body.velocity.add(body.spin.cross32(hit.point.sub(body.center))).sub(s.velocity_at(hit.body, hit.point))
+        if find_body(s, hit.body) is .Some(o) && s.bodies[o].kind == .Dynamic && s.bodies[o].inv_mass > 0.0 && body.inv_mass > 0.0 {
+            // What gives way is worked out with everything else, see `treads.blood`.
+            if s.bodies[o].group != NONE { wake_body(mut s, o.to_u32()) }
+            let was = NO_TREAD
+            for k in from..to { if s.treads[k].wheel == i.to_u32() && s.treads[k].below == o.to_u32() { was = s.treads[k] } }
+            car.wheels[i].slip = was.slip
+            // In one pass a wheel gains no more push than something light can take up. New on a board, it would sink to its belly before it
+            // is carried. So the two get finer substeps until most of the push is there.
+            if s.bodies[o].mass < LIGHT * share && was.load < 0.7 * share * omega * omega * squeezed * dt { s.strained.push((MOST_FINER, (b.to_u32(), o.to_u32()))) }
+            let arm = hit.point.sub(body.center)
+            if s.bodies[b].treads == NONE { s.bodies[b].treads = s.treads.len().to_u32() }
+            s.treads.push(Tread {
+                car: b.to_u32(), wheel: i.to_u32(), below: o.to_u32(), step: s.steps, normal: hit.normal, ahead, side
+                on_car: arm, on_below: hit.point.sub(s.bodies[o].center), lean: lean.sub(body.center)
+                pressed: squeezed, stiff: share * omega * omega, damp: 2.0 * car.feel.damping * share * omega
+                climb: lower(plus(here, up, -here.dot(up)).dot(hit.normal), 0.0), grip: car.feel.grip
+                push, rim: here.dot(ahead) + throttle * car.feel.power * SPINS * dt
+                brake: brake * car.feel.grip + if throttle == 0.0 { DRAG } else { 0.0 }, ..was
+            })
+            continue
+        }
+        let load = upper(share * omega * (omega * squeezed - 2.0 * car.feel.damping * here.dot(up)), 0.0)
         let most = car.feel.grip * load
         let rolls = here.dot(ahead)
-        let along = if w.drives && driven > 0.0 { throttle * car.feel.power * body.mass / driven } else { 0.0 }
+        let along = push
         // Brakes and the hands-off drag stop it and never push it backwards.
-        let stop = lower(brake * most + if throttle == 0.0 { 0.02 * load } else { 0.0 }, rolls.abs() * share / dt)
+        let stop = lower(brake * most + if throttle == 0.0 { DRAG * load } else { 0.0 }, rolls.abs() * share / dt)
         along -= if rolls > 0.0 { stop } else { -stop }
         let across = -here.dot(side) * share / dt
         let wanted = std.f32.hypot(along, across)
         let kept = if wanted > most { most / wanted } else { 1.0 }
         car.wheels[i].slip = if most > 0.0 { wanted / most } else { 0.0 }
         let force = ahead.scale(along * kept).add(side.scale(across * kept))
-        // Real cars lean on roll bars. Here the tyres push nearer to the height of the centre of mass.
-        let height = body.center.sub(hit.point).dot(up)
-        lean_on(mut s, b, force, plus(hit.point, up, 0.7 * height))
+        lean_on(mut s, b, force, lean)
         lean_on(mut s, b, hit.normal.scale(load), hit.point)
-        if find_body(s, hit.body) is .Some(o) && s.bodies[o].kind == .Dynamic {
-            s.add_force_at(hit.body, force.add(hit.normal.scale(load)).neg(), hit.point)
+    }
+}
+
+/// Below this share of what one wheel carries a thing is light for it.
+priv const LIGHT: f32 = 0.1
+/// How many times `Config.substeps` that takes, as far as `Config.most_substeps` allows it.
+priv const MOST_FINER: u32 = 4
+/// How much of its load a wheel holds with when nobody touches the throttle.
+priv const DRAG: f32 = 0.02
+/// A wheel on something loose speeds up at most this many times as fast as it would speed up the car. So a board that lies loose
+/// below it is thrown out, and not shot away.
+priv const SPINS: f32 = 5.0
+
+/// Whether something that the car stood on is gone or moves. A wheel does not touch the road as a body does, so nothing else
+/// would wake a car that sleeps there.
+priv fn lost_road(s: Space, car: Car) -> bool {
+    for w in car.wheels {
+        if w.ground is .Some(id) {
+            let .Some(i) = find_body(s, id) else { return true }
+            if s.bodies[i].off || drives(s.bodies[i]) { return true }
         }
     }
+    false
 }
 
 /// Pushes a body in the next step, and lets it go on to rest.

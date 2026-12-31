@@ -1,0 +1,231 @@
+/// Wheels that stand on something loose: a crate, a plank of a bridge, another car.
+///
+/// On a road a wheel is a push that `Space.drive` works out before the step, because a road does not give way. What is loose
+/// does, and it may be a hundred times as light as the car. The damper of such a wheel, held still for a step, would throw it away.
+/// So here the solver has the spring and the tyre, and works them out in each substep together with the contacts.
+namespace phys3
+
+/// A wheel and what it stands on.
+@derive(Copy)
+priv struct Tread {
+    priv car: u32
+    priv wheel: u32
+    priv below: u32
+    /// The step for which `drive` made it. A car that sleeps keeps older ones.
+    priv step: u64
+    /// Out of the ground, along the road as the wheel points, and across that.
+    priv normal: math.Vec3
+    priv ahead: math.Vec3
+    priv side: math.Vec3
+    /// Where the wheel touches, from the centre of mass of the car and of what is below, and where the tyre pushes the car.
+    priv on_car: math.Vec3
+    priv on_below: math.Vec3
+    priv lean: math.Vec3
+    /// How far the spring is pressed together, in metres, its newtons for a metre, and those of the damper for a metre a second.
+    priv pressed: f32
+    priv stiff: f32
+    priv damp: f32
+    /// How fast the wheel goes into the ground only because it rolls up an edge, as a number below 0. Its damper does not
+    /// count that, as on a road: the next step finds the wheel higher up. Where it rolls off an edge the ground falls away, and this is 0.
+    priv climb: f32
+    priv grip: f32
+    /// The push of the motor in newtons, below 0 backwards, and how fast the wheel may roll over the ground at the end of the step.
+    priv push: f32
+    priv rim: f32
+    /// How much of its load the brake holds with.
+    priv brake: f32
+    /// What the last step pushed with, as impulses: the spring, the motor, the brake, and the tyre sideways.
+    priv load: f32
+    priv drive: f32
+    priv stop: f32
+    priv across: f32
+    /// How much of its grip it needed.
+    priv slip: f32
+}
+
+priv const NO_TREAD: Tread = Tread {
+    car: 0, wheel: 0, below: 0, step: 0, normal: math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, ahead: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    side: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, on_car: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, on_below: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    lean: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pressed: 0.0, stiff: 0.0, damp: 0.0, climb: 0.0, grip: 0.0, push: 0.0, rim: 0.0, brake: 0.0
+    load: 0.0, drive: 0.0, stop: 0.0, across: 0.0, slip: 0.0
+}
+
+/// One direction in which a wheel pushes. The levers of both bodies in it, how each of them turns for a push of 1, and one over how
+/// much their speed against each other answers to that.
+@derive(Copy)
+priv struct Line {
+    priv d: math.Vec3
+    priv lever_a: math.Vec3
+    priv lever_b: math.Vec3
+    priv turn_a: math.Vec3
+    priv turn_b: math.Vec3
+    priv mass: f32
+}
+
+priv fn line_of(d: math.Vec3, ra: math.Vec3, rb: math.Vec3, ha: Heft, hb: Heft) -> Line {
+    let (lever_a, lever_b) = (ra.cross32(d), rb.cross32(d))
+    let (turn_a, turn_b) = (tensor_of(ha).apply(lever_a), tensor_of(hb).apply(lever_b))
+    Line { d, lever_a, lever_b, turn_a, turn_b, mass: 1.0 / (ha.inv_mass + hb.inv_mass + lever_a.dot(turn_a) + lever_b.dot(turn_b)) }
+}
+
+/// A `Tread` while it is solved. `a` is the place of what is below among the motions, and `b` that of the car.
+@derive(Copy)
+priv struct Rolling {
+    priv t: Tread
+    priv at: u32
+    priv a: u32
+    priv b: u32
+    /// One over the mass of each.
+    priv ma: f32
+    priv mb: f32
+    /// The seconds in a substep.
+    priv h: f32
+    priv up: Line
+    priv along: Line
+    priv across: Line
+}
+
+/// Forgets the wheels that nobody drove since the last step.
+priv fn drop_treads(mut s: Space) {
+    if s.treads.is_empty() { return }
+    let kept: u64 = 0
+    for i in 0..s.treads.len() {
+        let t = s.treads[i]
+        if t.step == s.steps || (t.step != GONE && s.bodies[t.car.to_u64()].group != NONE) {
+            s.treads[kept] = t
+            kept += 1
+        }
+    }
+    s.treads.truncate(kept)
+    seat_treads(mut s)
+}
+
+/// The step of a wheel that its car has made anew.
+priv const GONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Notes for each car where its wheels begin. They stand side by side.
+priv fn seat_treads(mut s: Space) {
+    for i in 0..s.treads.len() { if i == 0 || s.treads[i].car != s.treads[i - 1].car { s.bodies[s.treads[i].car.to_u64()].treads = i.to_u32() } }
+}
+
+/// Takes the wheels of car `b` off the list. They stay where they are until the step begins, and the answer is from where to where.
+priv fn lift_treads(mut s: Space, b: u32) -> (u64, u64) {
+    let from = s.bodies[b.to_u64()].treads.to_u64()
+    s.bodies[b.to_u64()].treads = NONE
+    let to = from
+    while to < s.treads.len() && s.treads[to].car == b {
+        s.treads[to].step = GONE
+        to += 1
+    }
+    (from, to)
+}
+
+/// Gives each wheel to the block that has both bodies, or to the seam.
+priv fn share_treads(s: Space, mut work: Work, first: u32) {
+    for b in 0..work.blocks { work.workers[b].wheels.clear() }
+    work.seam.wheels.clear()
+    for i in 0..s.treads.len() {
+        let (a, b) = (s.treads[i].below.to_u64(), s.treads[i].car.to_u64())
+        let (in_a, in_b) = (work.homes[a].block, work.homes[b].block)
+        if in_a == NONE || in_b == NONE { continue }
+        if in_a == in_b {
+            work.workers[in_a.to_u64()].wheels.push(i.to_u32())
+        } else {
+            tie(mut work, a, first)
+            tie(mut work, b, first)
+            work.seam.wheels.push(i.to_u32())
+        }
+    }
+}
+
+/// Makes the wheels of a block or of the seam ready, and starts what the bodies are owed. `part` is one over the number of
+/// substeps.
+priv fn ready_treads(s: Space, homes: Vec<Home>, mut work: Worker, part: f32) {
+    work.treads.clear()
+    for i in work.wheels {
+        let t = s.treads[i.to_u64()]
+        let (a, b) = (place_in(homes[t.below.to_u64()], work.seam), place_in(homes[t.car.to_u64()], work.seam))
+        work.hefts[a].held = true
+        work.hefts[b].held = true
+        t = Tread { load: t.load * part, drive: t.drive * part, stop: t.stop * part, across: t.across * part, slip: 0.0, ..t }
+        let (ha, hb) = (work.hefts[a], work.hefts[b])
+        let r = Rolling {
+            t, at: i, a: a.to_u32(), b: b.to_u32(), ma: ha.inv_mass, mb: hb.inv_mass, h: work.springs.h, up: line_of(t.normal, t.on_below, t.on_car, ha, hb)
+            along: line_of(t.ahead, t.on_below, t.lean, ha, hb), across: line_of(t.side, t.on_below, t.lean, ha, hb)
+        }
+        work.treads.push(r)
+        owe_tread(r, mut work.motions)
+    }
+}
+
+/// One pass over the wheels. Nothing in them works against overlap, so the pass that takes such speed back has nothing to do. It
+/// only notes what the bodies are owed. If the wheels between two blocks pushed there, the floor could not answer any more.
+priv fn solve_treads(mut work: Worker, lean: bool) {
+    for i in 0..work.treads.len() { if lean { solve_tread(mut work.treads[i], mut work.motions) } else { owe_tread(work.treads[i], mut work.motions) } }
+}
+
+/// First the tyre, with the grip that the load of the pass before gives it, and then the spring.
+priv fn solve_tread(mut r: Rolling, mut motions: Vec<Moving>) {
+    let (a, b) = (motion_of(motions[r.a.to_u64()]), motion_of(motions[r.b.to_u64()]))
+    let t = r.t
+    // The motor pushes until the wheel rolls as fast as it may, the brake until nothing moves.
+    let rolls = speed_on(r.along, a, b)
+    let most = t.push * r.h
+    let drive = std.f32.clamp(t.drive - (rolls - t.rim) * r.along.mass, lower(most, 0.0), upper(most, 0.0))
+    let stop = std.f32.clamp(t.stop - rolls * r.along.mass - (drive - t.drive), -t.brake * t.load, t.brake * t.load)
+    let across = t.across - speed_on(r.across, a, b) * r.across.mass
+    let (wanted, hold) = (std.f32.hypot(drive + stop, across), t.grip * t.load)
+    let kept = if wanted > hold { hold / wanted } else { 1.0 }
+    r.t.slip = if hold > 0.0 { wanted / hold } else { 0.0 }
+    r.t.drive = drive * kept
+    r.t.stop = stop * kept
+    r.t.across = across * kept
+    push_apart(mut a, mut b, r, r.along, r.t.drive - t.drive + r.t.stop - t.stop)
+    push_apart(mut a, mut b, r, r.across, r.t.across - t.across)
+    // The spring as it will be at the end of the substep, so that it stays calm however light the thing below is.
+    let gives = r.h * t.stiff + t.damp
+    let soft = 1.0 / (r.h * gives)
+    let went = r.up.d.dot(b.dx.sub(a.dx)) + r.up.lever_b.dot(b.da) - r.up.lever_a.dot(a.da)
+    let pressed = t.pressed - went
+    r.t.load = upper(t.load - (speed_on(r.up, a, b) - t.climb + soft * t.load - t.stiff * pressed / gives) / (1.0 / r.up.mass + soft), 0.0)
+    push_apart(mut a, mut b, r, r.up, r.t.load - t.load)
+    motions[r.a.to_u64()] = packed(a)
+    motions[r.b.to_u64()] = packed(b)
+}
+
+/// How fast `b` goes away from `a` along a line.
+@inline
+priv fn speed_on(x: Line, a: Motion, b: Motion) -> f32 { x.d.dot(b.v.sub(a.v)) + x.lever_b.dot(b.w) - x.lever_a.dot(a.w) }
+
+@inline
+priv fn push_apart(mut a: Motion, mut b: Motion, r: Rolling, x: Line, p: f32) {
+    a.v = plus(a.v, x.d, -p * r.ma)
+    a.w = plus(a.w, x.turn_a, -p)
+    b.v = plus(b.v, x.d, p * r.mb)
+    b.w = plus(b.w, x.turn_b, p)
+}
+
+/// Notes what the two bodies are owed at the start of the next substep.
+priv fn owe_tread(r: Rolling, mut motions: Vec<Moving>) {
+    let (a, b) = (motion_of(motions[r.a.to_u64()]), motion_of(motions[r.b.to_u64()]))
+    for x in [(r.up, r.t.load), (r.along, r.t.drive + r.t.stop), (r.across, r.t.across)] {
+        a.fv = plus(a.fv, x.0.d, -x.1 * r.ma)
+        a.fw = plus(a.fw, x.0.turn_a, -x.1)
+        b.fv = plus(b.fv, x.0.d, x.1 * r.mb)
+        b.fw = plus(b.fw, x.0.turn_b, x.1)
+    }
+    motions[r.a.to_u64()] = packed(a)
+    motions[r.b.to_u64()] = packed(b)
+}
+
+/// Keeps what the wheels pushed with, for the next step.
+priv fn store_treads(mut s: Space, work: Worker, substeps: f32) {
+    for r in work.treads {
+        let i = r.at.to_u64()
+        s.treads[i].load = r.t.load * substeps
+        s.treads[i].drive = r.t.drive * substeps
+        s.treads[i].stop = r.t.stop * substeps
+        s.treads[i].across = r.t.across * substeps
+        s.treads[i].slip = r.t.slip
+    }
+}
