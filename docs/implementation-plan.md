@@ -34,20 +34,28 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Worlds | Levels as text, tile maps, terrain, generated layouts, things that stream | Terrain and tiles that stream in pieces |
 | Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
-| Platforms | Windows | Linux, macOS, the web, consoles |
+| Platforms | Windows | Linux, macOS, the web, Xbox, PlayStation, Switch |
 
 ## What is built next
 
 The order can change. What a player or an author meets first comes first.
 
-Since 2026-12-31, 15:00, nothing new is begun. What was under way is finished or rests. This is the order in which it could go on:
+These are under way side by side since the evening of 2026-12-31:
 
-1. **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
-2. **Virtual geometry in the frame of a game,** with light, shadows, sky and smooth edges, and best without a word from the author.
-3. **A voice that reads the menus, and captions.**
-4. **Four newcomers write a game each with the guide alone.** The first four stopped 92 times. The places where they stop are the list of what to repair.
-5. **The card's own rays** under shadows, mirrors and path tracing.
-6. **Linux,** once a game can be made comfortably on Windows.
+1. **More platforms.** The aim is Windows, Linux, macOS, the web, and later Xbox, PlayStation and Switch. A window on Linux comes first, and macOS is prepared with it. An experiment finds out whether a game can draw through WebGPU, unchanged, with the graphics layer of [Bones](https://github.com/spacemandev-git/bones-games-engine), and run in a browser. Its answer decides how the web and macOS are done. Consoles need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
+2. **Checks on GitHub** for each push.
+3. **Heaps, stacks and crowds of ragdolls in 3D physics** as fast as those of the quickest engine we can compare with.
+4. **Water** and other liquids, with things that float.
+5. **Virtual geometry in the frame of a game,** with light, shadows, sky and smooth edges, and without a word from the author.
+6. **Smoke with real thickness, and shadows farther than 80 m.**
+7. **Paints for sprites, and light that bounces in 2D.**
+8. **A voice that reads the menus, and captions.**
+
+After them:
+
+- **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
+- **Four newcomers write a game each with the guide alone.** The first four stopped 92 times. The places where they stop are the list of what to repair.
+- **The card's own rays** under shadows, mirrors and path tracing.
 
 ## How the work runs
 
