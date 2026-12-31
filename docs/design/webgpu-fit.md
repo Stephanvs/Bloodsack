@@ -158,7 +158,7 @@ separate treatment. Native window and Linux pictures must be reported separately
 from these Windows offscreen results.
 
 
-The full generated WebGPU registry is 1,673,799 source bytes for 251 entry
+Before rebasing, the full generated WebGPU registry was 1,673,799 source bytes for 232 entry
 points across the workspace. Its keys total 3,799 UTF-8 bytes in ordinary
 shader sources. A release build of `first_light.cli.main`, which does not depend
 on wgpu, is 1,840,128 bytes both with those keys and with the key initializers
@@ -166,3 +166,6 @@ removed. Neither executable contains the WGSL `@binding(` marker. The measured
 executable size delta is 0 bytes; the generator's separate package keeps all
 WGSL bodies out of that game. The two builds used the same compiler, native
 shader bytes and options, with generated files restored afterwards.
+
+After rebasing onto the concurrent renderer additions, the registry has 1,725,837 source bytes for 236 entries. The initial seven-package translation table above records the experiment base, before those four new renderer entries.
+Current lookup-key text after the rebase totals 3,868 UTF-8 bytes. Entry counts exclude each registry function's unknown-name fallback.
