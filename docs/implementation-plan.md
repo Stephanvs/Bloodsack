@@ -34,7 +34,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Worlds | Levels as text, tile maps, terrain, generated layouts, things that stream | Terrain and tiles that stream in pieces |
 | Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
-| Platforms | Windows and Linux. In a browser the rules, input, sound and saves of a 2D game, with a stand-in for its pictures | Real pictures in a browser, macOS, Xbox, PlayStation, Switch |
+| Platforms | Windows and Linux. A 2D game in a browser with `sack build --web`, with the same pictures as on Windows to the last pixel. macOS links and starts | 3D in a browser, pictures on macOS, Xbox, PlayStation, Switch |
 
 ## What is built next
 
@@ -42,7 +42,7 @@ The order can change. What a player or an author meets first comes first.
 
 These are under way side by side since the evening of 2026-12-31:
 
-1. **More platforms.** The aim is Windows, Linux, macOS, the web, and later Xbox, PlayStation and Switch. Linux works, and macOS is being prepared. An experiment finds out whether a game can draw through WebGPU, unchanged, with the graphics layer of [Bones](https://github.com/spacemandev-git/bones-games-engine), and run in a browser. Its answer decides how the web and macOS are done. Consoles need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
+1. **More platforms.** The aim is Windows, Linux, macOS, the web, and later Xbox, PlayStation and Switch. Linux works, and macOS is being prepared. The experiment with WebGPU has its answer for 2D: a game draws through [wgpu](https://github.com/gfx-rs/wgpu-native) natively and through the browser's own WebGPU, unchanged, and [`design/webgpu-fit.md`](design/webgpu-fit.md) says how. 3D is next. Consoles need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 2. **Checks on GitHub** for each push. They run on Linux and are not green yet.
 3. **Heaps, stacks and crowds of ragdolls in 3D physics** as fast as those of the quickest engine we can compare with.
 4. **Water** and other liquids, with things that float.
