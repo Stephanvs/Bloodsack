@@ -110,15 +110,16 @@ The packages draw what they know, when somebody asks. `sack run --show nav,phys3
 | Name | What it shows |
 |---|---|
 | `camera` | Where the camera wants to look |
+| `fronts` | An arrow along `t.forward()` at everything with a transform: which way a walker, a car, a lamp or the ears face |
 | `lights` | Each lamp with its shape, in its colour, and a faint ring as wide as it shines |
 | `phys2`, `phys3` | Each shape, by colour: moves, sleeps, level, driven, sensor. Each point where two touch, with how hard they push. Each joint |
 | `nav` | The mesh, walls and links, the way that is left to each walker, where it would go if nobody stood there, obstacles, and who is lost |
-| `sound` | Each source with where it begins to fade and where nobody hears it any more, and the ears |
+| `sound` | Each source with where it begins to fade and where nobody hears it any more, the ears and where they look, and the cone of one that speaks in one direction |
 
 [This is `--show phys3`](../../docs/pictures/show-phys3.png), and [this is `--show nav`](../../docs/pictures/show-nav.png).
 
 - Nothing in a game can read a mark, and no snapshot, dump or recording has one. So a game that draws runs as one that does not.
-- `sack pack` and `sack profile` leave the code for it out. `sack pack` names each call that is left in the game. It may stay.
+- `sack pack` and `sack profile` leave the code for it out. `sack pack` tells you about each call that is left in the game, with its file and line. It only tells: the game is packed all the same, and the calls do nothing in it.
 - A game that moves in 2D and draws in 3D says in `draw` how its plane lies: `scene.plane = .Some(sack.Plane { right: math.Vec3.X, up: math.Vec3.NEG_Z })`.
 - A package of your own shows what it knows with a function: `@sack.Part(debug: draw_debug)` under `@derive(sack.Part)`.
 

@@ -53,6 +53,8 @@ nearly every system needs:
 - `t.look_at(goal)` turns a thing to a place. `t.rotation = t.rotation.mul(math.Quat.from_rotation_y(speed * time.dt))`
   turns it to its left, in radians a second.
 - `let .Some(hero) = transform.get(who) else { return }` looks at another entity. After it, `hero.pos` is its place.
+- `scene.line3(a, b)` draws a line in 3D, to see what your code thinks. `debug.line(a, b)` and `debug.arrow(a, b)` do it in
+  2D and in 3D, from any system that takes `mut debug: sack.Debug`. A packed game draws none of them.
 
 `+Y` is up. Things face along `+Z`: characters, walkers, cars, lamps, ears and voices. `t.forward()` says which way that is
 now, and `t.right()` is their right hand, `-X`.
@@ -61,7 +63,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 133 types and 344 functions, in the namespace `sack`.
+Every game has it. These are its 133 types and 345 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2177,6 +2179,10 @@ pub struct Eye3 {
 
 /// Everything one frame shows. Systems write it through the methods. A renderer, a test or a
 /// screenshot tool reads the fields.
+///
+/// To see what your code thinks, `scene.line3(a, b)` draws a line in 3D over everything. `debug.line(a, b)` does it in 2D and in
+/// 3D, from any system that takes `mut debug: sack.Debug`, and `Debug` has arrows, boxes, balls and words too. Neither is in a
+/// packed game.
 pub struct Scene {
     pub background: Color = Color.BLACK
     pub ui: Ui = Ui {}
@@ -2333,6 +2339,8 @@ pub const DEBUGS: bool = true // sack pack
 pub trait Placed {
     fn at(s: Self) -> math.Vec3
     fn turn(s: Self) -> math.Quat { math.Quat.IDENTITY }
+    /// The way it faces, 1 long. A place faces nowhere.
+    fn front(s: Self) -> math.Vec3 { math.Vec3.ZERO }
     /// Whether it is a place in the plane.
     fn flat(s: Self) -> bool
 }
@@ -2412,7 +2420,13 @@ pub fn Debug.sees<P: Placed>(d: Debug, at: P, radius: f32) -> bool
 /// Called by derived code.
 pub fn debug_part<P: Part>(p: P, name: str, mut d: Debug)
 
-/// The views that a game has, for `debug_views`: the engine's own, and one for each package that shows what it knows.
+/// The way that each thing with this transform faces: a walker, a car, a lamp, ears, or anything else.
+///
+/// Called by derived code.
+pub fn debug_fronts<T: Placed + Component + std.Storable>(s: Store<T>, mut d: Debug)
+
+/// The views that a game has, for `debug_views`: the engine's own, and one for each package that shows what it knows. A game
+/// with a transform has `fronts`.
 pub fn debug_names<G: World>(world: G) -> Vec<str>
 
 /// What the engine and the packages know, drawn over `scene`, the picture of the last frame. `views` are names from

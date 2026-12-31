@@ -380,6 +380,8 @@ nearly every system needs:
 - `t.look_at(goal)` turns a thing to a place. `t.rotation = t.rotation.mul(math.Quat.from_rotation_y(speed * time.dt))`
   turns it to its left, in radians a second.
 - `let .Some(hero) = transform.get(who) else { return }` looks at another entity. After it, `hero.pos` is its place.
+- `scene.line3(a, b)` draws a line in 3D, to see what your code thinks. `debug.line(a, b)` and `debug.arrow(a, b)` do it in
+  2D and in 3D, from any system that takes `mut debug: sack.Debug`. A packed game draws none of them.
 
 `+Y` is up. Things face along `+Z`: characters, walkers, cars, lamps, ears and voices. `t.forward()` says which way that is
 now, and `t.right()` is their right hand, `-X`.
