@@ -24,4 +24,4 @@ Compiled caches include the operating system, architecture, runner image, manife
 
 Only one Linux lane and one Windows lane save compiled state on main. They request a 1 GB prune before saving; the other lanes restore the shared state. This avoids one large cache per shard and reduces pressure on GitHub's 10 GB repository cache limit. SDL uses an exact source and runner-image key.
 
-The final `all checks` job requires every Linux, software graphics and Windows lane to succeed. A failure, timeout, cancellation or skipped prerequisite cannot produce a successful gate. Full verification remains pending until that job succeeds on GitHub.
+The final `all checks` job requires every Linux, software graphics and Windows lane to succeed. Its one-line summary gives each group's result and the remaining hardware gaps. A failure, timeout, cancellation or skipped prerequisite cannot produce a successful gate. Full verification remains pending until that job succeeds on GitHub.
