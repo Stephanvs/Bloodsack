@@ -1,0 +1,113 @@
+/// A band outside the game picture. The game still draws at its old size, with its old cameras and input coordinates.
+namespace platform
+
+priv struct CaptionRoom {
+    captions: sack.Captions = sack.Captions.new()
+    picture: Option<CaptionPicture> = .None
+    fit: Option<sack.CaptionFit> = .None
+    pointer: CaptionPointer = CaptionPointer {}
+}
+priv struct CaptionPointer { fit: Option<sack.CaptionFit> = .None }
+priv struct CaptionPicture { ui: gui.Ui, painter: screen.Painter, texture: gpu.Texture, device: u64 }
+
+priv const CAPTION_GAME: sack.Image = sack.Image { path: "sack/caption-picture" }
+
+/// A new device owns none of the old one's handles. Off returns every resource of the caption picture.
+priv fn prepare_captions(mut r: CaptionRoom, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32) needs { gpu.Driver } fails { gpu.Error } {
+    if !wishes.captions { clear_caption_picture(mut r, mut g); return }
+    if r.picture is .Some(p) && (p.device != g.id() || p.texture.width != target.width || p.texture.height != target.height) { clear_caption_picture(mut r, mut g) }
+    if r.picture is .None {
+        let texture = g.texture(gpu.TextureSpec { width: target.width, height: target.height, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+        r.picture = .Some(CaptionPicture { ui: gui.Ui.new(), painter: screen.Painter.new(), texture, device: g.id() })
+    }
+    r.fit = .Some(sack.caption_fit(math.Vec2.new(target.width.to_f32(), target.height.to_f32()), wishes, density))
+}
+
+priv fn clear_caption_picture(mut r: CaptionRoom, mut g: gpu.Gpu) needs { gpu.Driver } {
+    if std.mem.take(mut r.picture) is .Some(p) {
+        if p.device == g.id() { g.release_texture(p.texture) }
+        p.painter.close(mut g)
+    }
+    r.fit = .None
+}
+
+priv fn close_caption_room(move r: CaptionRoom, mut g: gpu.Gpu) needs { gpu.Driver } { clear_caption_picture(mut r, mut g) }
+
+/// `draw_canvas` always gets a texture of the original size. The second draw fits that complete texture above the captions.
+priv fn draw_with_captions(mut s: Session, scene: sack.Scene, mut c: gpu.Commands) needs { Plain, std.sys.Fs } fails { gpu.Error } {
+    prepare_captions(mut s.caption_room, mut s.gpu, s.canvas, scene.wishes, s.window_now.scale)?
+    let .Some(fit) = s.caption_room.fit else { return draw_canvas(mut s, scene, mut c)? }
+    let full = s.canvas
+    let game = if s.caption_room.picture is .Some(p) { p.texture } else { return }
+    s.canvas = game
+    let drawn = try draw_canvas(mut s, scene, mut c)
+    s.canvas = full
+    drawn?
+    let words = s.renderer.take_caption_words()
+    let lines = s.caption_room.captions.text(s.renderer.language, words, s.renderer.caption_ui)
+    if std.mem.take(mut s.caption_room.picture) is .Some(p) {
+        if !p.ui.texts.languages().contains(s.renderer.language) { let _ = p.ui.texts.add(s.renderer.language, "") }
+        let _ = p.ui.texts.use_language(s.renderer.language)
+        build_caption_picture(mut p.ui, fit, lines, s.window_now.scale)
+        p.painter.lend(p.ui)
+        let painted = try p.painter.draw(mut s.gpu, mut c, full, [screen.PaintedImage { texture: .Some(game), pixel_art: scene.pixel_art || s.renderer.pixel_art }], clear: .Some([0.0, 0.0, 0.0, 1.0]))
+        if !s.packed || s.how.problems { for line in p.ui.problems() { if !s.told.contains(line) { s.told.push(line.clone()); s.said.push(line.clone()) } } }
+        s.caption_room.picture = .Some(move p)
+        painted?
+    }
+}
+
+priv fn build_caption_picture(mut ui: gui.Ui, fit: sack.CaptionFit, lines: [str], density: f32) {
+    let size = gui.Screen { width: fit.band[2], height: fit.band[1] + fit.band[3], density }
+    let most = std.num.max(std.f32.floor((fit.band[3] - 16.0 * fit.unit) / fit.row), 1.0).to_u64()
+    let first = if lines.len() > most { lines.len() - most } else { 0 }
+    let _ = ui.frame<()>(size, [], 0.0) { mut v =>
+        v.col(w: .Fill, h: .Fill, bleed: true, gap: 0.0, pad: .Some(.All(0.0)), surface: .Color(sack.Color.BLACK)) { mut v =>
+            v.col(w: .Fill, h: .Px(fit.game[3] / fit.unit), align: .Center, gap: 0.0, pad: .Some(.All(0.0))) { mut v =>
+                v.image(CAPTION_GAME, .Px(fit.game[2] / fit.unit), .Fill)
+            }
+            v.col(w: .Fill, h: .Px(fit.band[3] / fit.unit), gap: 0.0, pad: .Some(.Sides(8.0, 8.0)), surface: .Color(sack.Color.BLACK)) { mut v =>
+                for line in lines[first..] {
+                    v.col(w: .Fill, h: .Px(fit.row / fit.unit), justify: .Center, gap: 0.0, pad: .Some(.All(0.0))) { mut v =>
+                        v.plain(line, size: fit.font / fit.unit, along: .Center, lines: 1, w: .Fill, color: .Some(sack.Color.WHITE))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Maps live input into the unchanged game coordinates. Recorded and scripted events are already in those coordinates.
+priv fn caption_input(mut pointer: CaptionPointer, fit: Option<sack.CaptionFit>, mouse: math.Vec2, events: Vec<sack.InputEvent>, captured: bool = false) -> Vec<sack.InputEvent> {
+    let out: Vec<sack.InputEvent> = []
+    let physical = mouse
+    let inside = if fit is .Some(f) { f.holds(physical) } else { true }
+    for e in events {
+        match e {
+            .Pointer(at) => {
+                physical = at
+                let point = if fit is .Some(f) { f.point(at) } else { at }
+                inside = if fit is .Some(f) { f.holds(at) } else { true }
+                out.push(.Pointer(point))
+                pointer.fit = fit
+            }
+            .Travel(by) => { out.push(.Travel(if fit is .Some(f) { by.scale(1.0 / f.scale) } else { by })); pointer.fit = fit }
+            .Touch { finger, phase, at } => {
+                let point = if fit is .Some(f) { f.point(at) } else { at }
+                if phase != .Began || fit is .None || fit is .Some(f) && f.holds(at) { out.push(.Touch { finger, phase, at: point }) }
+            }
+            .Down(b) | .Up(b) if b == .MouseLeft || b == .MouseMiddle || b == .MouseRight => {
+                // A still mouse never changes the prompts of a gamepad player. A real press needs its new place after a refit.
+                if e is .Down(_) && !inside && !captured { continue }
+                if pointer.fit != fit && !captured {
+                    out.push(.Pointer(if fit is .Some(f) { f.point(physical) } else { physical }))
+                    pointer.fit = fit
+                }
+                out.push(e.clone())
+            }
+            // Releases pass through even outside the picture, so nothing can stay held.
+            _ => out.push(e.clone())
+        }
+    }
+    out
+}

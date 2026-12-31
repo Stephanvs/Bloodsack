@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 143
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 51 types and 144
 functions of the package, in the namespace `sound`.
 
 | File | What it holds |
@@ -27,6 +27,7 @@ functions of the package, in the namespace `sound`.
 | `resample` | Changing the rate of a clip |
 | `measure` | Measuring sound |
 | `apart` | What of the mix is music, and what is speech, beside the whole |
+| `captions` | Descriptions travel with the named sound, and leave the mixer when its voice first plays |
 | `load` | Sounds that the mixer reads itself, by the path of their file |
 | `small` | Small sounds from a few numbers, as clips for a mixer |
 
@@ -430,7 +431,11 @@ pub fn Mixer.supply_failed(mut m: Mixer, w: Want, why: str)
 /// What went wrong so far, oldest first, at most 32 of them: each command that was refused, and each
 /// stream that failed. A game without mistakes has none, so a test can say
 /// `assert mixer.problems() == []`.
-pub fn Mixer.problems(m: Mixer) -> Vec<str>
+pub fn Mixer.problems(m: Mixer, how: ProblemHow = ProblemHow {}) -> Vec<str>
+
+/// Which optional checks to include in `Mixer.problems`. The usual checks stay as they were.
+@derive(Copy)
+pub struct ProblemHow { pub captions: bool = false }
 
 /// Forgets the problems, for a tool that has shown them.
 pub fn Mixer.clear_problems(mut m: Mixer)
@@ -1148,6 +1153,13 @@ pub struct Apart { pub all: Vec<f32>, pub music: Vec<f32>, pub speech: Vec<f32> 
 
 /// Finished sound with its music and its speech beside it. `Mixer.take` gives the whole alone.
 pub fn Mixer.take_apart(mut m: Mixer, frames: u64) -> Apart
+```
+
+## `captions.blood`: Descriptions travel with the named sound, and leave the mixer when its voice first plays
+
+```blood
+/// Captions made since the last call. `sound.mix` hands them to `cx.audio` by itself. A custom mixer does the same after rendering.
+pub fn Mixer.take_captions(mut m: Mixer) -> Vec<sack.SoundCaption>
 ```
 
 ## `load.blood`: Sounds that the mixer reads itself, by the path of their file

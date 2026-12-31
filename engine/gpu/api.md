@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 113
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 115
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -385,6 +385,12 @@ pub fn Gpu.release_compute(mut g: Gpu, x: ComputePipeline) needs { Driver }
 
 /// Frees a texture once the GPU is done with it.
 pub fn Gpu.release_texture(mut g: Gpu, x: Texture) needs { Driver }
+
+/// Frees a sampler once the GPU is done with it.
+pub fn Gpu.release_sampler(mut g: Gpu, x: Sampler) needs { Driver }
+
+/// Frees a drawing pipeline once the GPU is done with it.
+pub fn Gpu.release_pipeline(mut g: Gpu, x: Pipeline) needs { Driver }
 
 /// A matrix as the 16 floats a shader's `float4x4` uniform reads.
 pub fn matrix(m: math.Mat4) -> [f32; 16]

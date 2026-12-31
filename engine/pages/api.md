@@ -250,6 +250,8 @@ pub struct Settings {
     pub speech: f32 = 1.0
     /// The same sound on both sides, for somebody who hears with one ear.
     pub mono: bool = false
+    /// Sound descriptions beside the game picture.
+    pub captions: bool = false
     /// `cx.window.fullscreen`.
     pub full_screen: bool = false
     /// How large the letters are, up to 2. 1 is the size that the theme has.
@@ -331,6 +333,8 @@ pub enum Ask {
     Speech(f32)
     /// The same sound on both sides.
     Mono(bool)
+    /// Descriptions and directions for sounds, below the picture.
+    Captions(bool)
     FullScreen(bool)
     Letters(f32)
     Contrast(bool)

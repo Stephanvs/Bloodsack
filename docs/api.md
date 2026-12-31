@@ -73,7 +73,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 180 types and 486 functions, in the namespace `sack`.
+Every game has it. These are its 184 types and 498 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -117,6 +117,7 @@ Every game has it. These are its 180 types and 486 functions, in the namespace `
 | `aloud` | Menus that are read aloud, for somebody who cannot see them or cannot read them well |
 | `arriving` | How a loading page waits for the first picture of a game |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
+| `captions` | Words for sounds, beside the picture instead of over it |
 | `eyes` | Colours for people who do not see all of them |
 | `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
@@ -1531,6 +1532,8 @@ pub struct FrameOut {
     pub rumbles: Vec<Rumble>
     /// What the game wants to be read aloud: see `Reader`.
     pub spoken: Spoken = Spoken {}
+    /// Descriptions from mixers. Short sound cues carry theirs in `Sound.caption`.
+    pub captioned: Vec<SoundCaption> = []
     pub saves: Vec<SaveEntry>
     /// Files to read. Each answer goes into a later `FrameIn.files`.
     pub wants: Vec<FileWant>
@@ -2879,8 +2882,13 @@ pub fn draw_marks(marks: [DebugMark], mut scene: Scene)
 /// sound does not fit where an image goes.
 @derive(Eq, Show, Dump)
 pub struct Image { pub path: str }
+
 @derive(Eq, Show, Dump)
-pub struct Sound { pub path: str }
+pub struct Sound {
+    pub path: str
+    /// A short description, or a key in the menus' texts. Empty keeps the sound as it was. For sound captions, never dialogue that changes.
+    pub caption: str = ""
+}
 
 /// A glTF file, with its materials.
 @derive(Eq, Show, Dump)
@@ -3313,6 +3321,8 @@ pub fn Sim.tap<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
 
 /// Points at a place in the 2D world, as one sees it now: through `cx.camera`, or through a film that shows.
 pub fn Sim.point_at<G>(mut t: Sim<G>, world: math.Vec2)
+
+/// How many times this sound's path was played, with or without a caption.
 pub fn Sim.heard<G>(t: Sim<G>, sound: Sound) -> u64
 
 /// What went wrong so far, one line each with the package that says so: refused calls, stale ids, things that
@@ -3740,6 +3750,74 @@ pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool
 pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2)
 ```
 
+## `captions.blood`: Words for sounds, beside the picture instead of over it
+
+```blood
+/// Where a sound is, relative to whoever hears it. A flat pan has left, centre and right.
+@derive(Copy, Eq, Show, Saved)
+pub enum SoundSide { Center, Left, Right, Ahead, Behind, Above, Below }
+
+/// A sound of a mixer, for the host's captions. `cx.audio.play` already has this in its cue.
+@derive(Saved)
+pub struct SoundCaption {
+    /// A short line, or a key in the menus' texts.
+    pub text: str
+    pub side: SoundSide = .Center
+}
+
+/// Hands a mixer's description to the host without knowing whether the player wants captions. Empty descriptions cost nothing.
+pub fn Audio.caption(mut a: Audio, text: str, side: SoundSide = SoundSide.Center)
+
+/// The side of a sound that has only a stereo pan.
+pub fn caption_side(pan: f32) -> SoundSide
+
+/// Captions outside the game. Off keeps no lines, translates nothing and asks for no drawing.
+pub struct Captions {
+    // private state
+}
+
+/// A host's empty caption list, with no allocated room until a sound is named.
+pub fn Captions.new() -> Captions
+
+/// Updates the captions of a frame. The master and bus volumes do not remove them: somebody who muted the sound still needs them.
+pub fn Captions.hear(mut c: Captions, out: FrameOut, dt: f32)
+
+/// The text keys needed for the visible lines. Empty while off. A UI layer translates just these.
+pub fn Captions.keys(c: Captions) -> Vec<str>
+
+/// What is shown now, in the menus' language. `words` contains the keys that the UI translated, and a line with no key stays as written.
+pub fn Captions.text(c: Captions, language: str, words: [(str, str)] = [], wait_for_words: bool = false) -> Vec<str>
+
+/// The full game picture fitted above a caption band, in physical pixels. No pixel of the game is cropped or covered.
+@derive(Copy, Eq)
+pub struct CaptionFit {
+    pub game: [f32; 4]
+    pub band: [f32; 4]
+    pub font: f32
+    pub row: f32
+    pub unit: f32
+    pub scale: f32
+}
+
+/// Reserves up to three readable lines below the picture. A small display has fewer lines. The game keeps its original size and cameras.
+pub fn caption_fit(size: math.Vec2, wishes: Wishes, density: f32 = 1.0) -> CaptionFit
+
+/// Whether a physical pointer is inside the game picture. A press that begins in the band or a margin belongs to neither game nor menus.
+pub fn CaptionFit.holds(f: CaptionFit, at: math.Vec2) -> bool
+
+/// Maps into the game's coordinates, clamping outside positions to its nearest edge, as at the edge of a window. `holds` decides presses.
+pub fn CaptionFit.point(f: CaptionFit, at: math.Vec2) -> math.Vec2
+
+/// The translated captions currently shown by a silent test. Off is empty. This reads the host's output, not the game's settings.
+pub fn Sim.captions<G>(t: Sim<G>) -> Vec<str>
+
+/// Keys needed by a UI's text table in a headless test. Real hosts ask through their renderer instead.
+pub fn Ctx.caption_keys(cx: Ctx) -> Vec<str>
+
+/// What a declaration lacks for sound captions. Calling this is optional, so a game that names none keeps its usual checks.
+pub fn Sound.problems(s: Sound) -> Vec<str>
+```
+
 ## `eyes.blood`: Colours for people who do not see all of them
 
 ```blood
@@ -3986,6 +4064,9 @@ pub struct OnScreen {
     /// Somebody will ask. A UI looks at this first, because the answer costs time.
     pub wanted: bool = false
     pub widgets: Vec<Widget> = []
+    /// Translations used by the captions of a silent test.
+    pub caption_words: Vec<(str, str)> = []
+    pub caption_keys: Vec<str> = []
     /// The page that is open, for a game with pages.
     pub page: str = ""
     /// What the mouse has pressed in this frame.
@@ -4406,6 +4487,8 @@ pub struct Wishes {
     pub speech: f32 = 1.0
     /// The same on both sides, for somebody who hears with one ear.
     pub mono: bool = false
+    /// Short descriptions and directions for sounds, in a band below the full game picture.
+    pub captions: bool = false
     /// Whether the menus are read aloud, and how fast: 1 is as the voice speaks by itself. See `aloud.blood`.
     pub aloud: Aloud = Aloud.WithScreenReader
     pub pace: f32 = 1.0

@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 9
+Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 9
 functions of the package, in the namespace `screen`.
 
 | File | What it holds |
 |---|---|
 | `screen` | What a game lends, and the pass that draws it |
+| `painter` | The UI's painter outside a render plan |
 | `shaders` | `shaders` |
 
 ## `screen.blood`: What a game lends, and the pass that draws it
@@ -40,13 +41,30 @@ pub service Glass {
 
 /// `Screen` for a tool. A game has its own, and the two do not know each other.
 pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver }
+```
 
-/// Keeps the menu's letters and quads between frames. The GPU owns its resources; close the painter before the GPU.
+## `painter.blood`: The UI's painter outside a render plan
+
+```blood
+/// One texture in the order of `Painter.images`. An absent texture leaves its place empty.
+pub struct PaintedImage {
+    pub texture: Option<gpu.Texture> = .None
+    /// Picks one source pixel for each whole output pixel, without mixing its neighbours.
+    pub pixel_art: bool = false
+}
+
+/// How the target starts. By default the lent UI lies over its existing contents.
+pub struct PaintHow {
+    /// A clear colour in linear RGBA, when the UI is the whole picture rather than an overlay.
+    pub clear: Option<[f32; 4]> = .None
+}
+
+/// Keeps the UI's letters, quads and pipelines between frames. Call `close` before discarding one that has drawn.
 pub struct Painter {
     // private state
 }
 
-/// An empty painter. No GPU work is done until somebody lends a UI.
+/// An empty painter. No GPU work is done until a lent UI is drawn.
 pub fn Painter.new() -> Painter
 
 /// Lends one frame, including only the atlas rows that changed since the previous one.
@@ -55,11 +73,11 @@ pub fn Painter.lend(mut p: Painter, ui: gui.Ui)
 /// Image paths of the lent picture, in the order that `draw` takes their textures.
 pub fn Painter.images(p: Painter) -> Vec<str>
 
-/// Draws the lent UI over a target, preserving its contents. An absent image leaves its place empty.
-pub fn Painter.draw(mut p: Painter, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, images: Vec<Option<gpu.Texture>>) needs { gpu.Driver } fails { gpu.Error }
+/// Draws the lent UI once, in the target's format. Keeps its contents unless `clear` is given. Missing image textures leave empty places.
+pub fn Painter.draw(mut p: Painter, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, images: [PaintedImage] = [], how: PaintHow = PaintHow {}) needs { gpu.Driver } fails { gpu.Error }
 
-/// Releases its staging memory. The GPU owns the buffers, textures and pipeline.
-pub fn Painter.close(move p: Painter, g: gpu.Gpu) needs { gpu.Driver }
+/// Gives back this painter's textures, buffers, sampler, staging and every pipeline. A lost device has already given its own back.
+pub fn Painter.close(move p: Painter, mut g: gpu.Gpu) needs { gpu.Driver }
 ```
 
 ## `shaders.blood`: `shaders`

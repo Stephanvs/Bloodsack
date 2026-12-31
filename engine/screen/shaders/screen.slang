@@ -112,6 +112,11 @@ float4 picture(Out i, float2 pixel)
     uint slot = uint(i.how.y);
     float2 n = i.edge.xy;
     float2 step = i.part.zw * n / i.box.zw;     // texels for each pixel
+    if (i.how.z != 0) {
+        float2 at = floor(i.part.xy * n + (pixel - i.box.xy) * step);
+        float4 s = texel(slot, (clamp(at, 0, n - 1) + 0.5) / n);
+        return float4(s.rgb * s.a, s.a);
+    }
     uint2 taps = uint2(clamp(ceil(abs(step)), 1, 4));
     float4 sum = 0;
     for (uint y = 0; y < taps.y; y++) {

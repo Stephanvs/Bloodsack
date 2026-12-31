@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 183
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 184
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -910,6 +910,10 @@ pub struct Plan {
     pub reading: Option<sack.OnScreen> = .None
     /// The language of the menus. This needs no description of their widgets.
     pub language: str = "en"
+    /// A host asks the UI for just the text keys of visible captions. Off leaves both lists empty.
+    pub caption_keys: Vec<str> = []
+    pub caption_words: Vec<(str, str)> = []
+    pub caption_ui: bool = false
     /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
     pub space: bool = true
     /// The parts of a flat picture in which lamps or the dark change how things look, in pixels: left, top, width and height. One when
@@ -1063,6 +1067,10 @@ pub struct Renderer {
     pub read_aloud: bool = false
     /// The language of the menus, even while no voice reads them.
     pub language: str = "en"
+    /// Text keys of visible sound captions, for a UI layer to translate.
+    pub caption_keys: Vec<str> = []
+    /// A UI layer translates captions, so a new key waits one picture for its own language.
+    pub caption_ui: bool = false
     pub frame: Frame
     /// The name of a texture to show instead of the finished picture, such as `depth`. Empty shows the
     /// picture.
@@ -1183,6 +1191,9 @@ pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene
 
 /// The words collected in the last picture. A host asks only while `read_aloud` is true.
 pub fn Renderer.take_reading(mut r: Renderer) -> sack.OnScreen
+
+/// Caption texts translated by the UI in the last picture. Empty when nobody asked for them.
+pub fn Renderer.take_caption_words(mut r: Renderer) -> Vec<(str, str)>
 ```
 
 ## `shaders.blood`: `shaders`
