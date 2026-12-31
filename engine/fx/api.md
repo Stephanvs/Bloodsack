@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 153
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 155
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -749,7 +749,8 @@ pub fn ground(move shape: Ground, hit: Bounce = Bounce {}) -> Force
 
 /// Bounces off whatever the camera sees: walls, tables, people. Only a graphics card knows that, so
 /// an effect that the processor plays passes through. It is for looks, and gameplay must not count on
-/// it. It does nothing to an attached emitter.
+/// it. It does nothing to an attached emitter. With `scenery.Scenery` there is nothing else to write, and its package says what holds
+/// and what does not.
 pub fn scene(hit: Bounce = Bounce {}) -> Force
 
 /// The height of the ground over a square, in rows of samples.
@@ -874,7 +875,7 @@ pub fn Stage.hand_over(mut s: Stage)
 pub fn Stage.handed_over(s: Stage) -> view Orders
 
 /// A number that stands for all orders that were handed over so far, one after the other. Two stages with the same
-/// number have told a card the same.
+/// number have told a card the same orders. Whether they also have the same effects says `known`.
 pub fn Stage.story(s: Stage) -> u64
 
 /// `story` before the last `hand_over`. A card that has played up to there can go on with `handed_over`, and no other.
@@ -1164,6 +1165,10 @@ pub fn Sheet.new() -> Sheet
 /// Brings a sheet up to this moment. The effects themselves are copied only when the stage knows another number of
 /// them, or with `anew`, which is for a sheet that may be of another stage.
 pub fn Stage.write_sheet(s: Stage, mut out: Sheet, anew: bool = false)
+
+/// Whether a stage has the effects of this sheet, as the same ones and in the same order. It may have learned more since. Two versions of an
+/// effect can play the same orders, and only this tells them apart.
+pub fn Sheet.fits(s: Sheet, stage: Stage) -> bool
 ```
 
 ## `sight.blood`: What a camera sees of the effects: far ones count for less, and ones out of view sleep
@@ -1185,8 +1190,9 @@ pub struct Sight {
 /// typical speed.
 pub fn Flat.reach(f: Flat) -> f32
 
-/// Whether a particle of it bounces off what a camera saw: the force `scene`. Whoever plays it without knowing that can say so.
-pub fn Flat.meets_scene(f: Flat) -> bool
+/// Whether a particle of it bounces off what the cameras saw: the force `scene`. Whoever plays the effect then has to keep what they see.
+/// With `attached` it answers for the emitters whose particles stay with the effect. The force does nothing there.
+pub fn Flat.meets_scene(f: Flat, attached: bool = false) -> bool
 
 /// Whether it lies in the plane of a 2D game: `Effect.space` is `.Two`.
 pub fn Flat.is_flat(f: Flat) -> bool
@@ -1252,6 +1258,10 @@ pub fn Stage.new() -> Stage
 
 /// Learns an effect. Do it once, when the game starts.
 pub fn Stage.learn(mut s: Stage, e: Effect) -> Kind
+
+/// Stands for the first `count` effects that it has learned, whatever it has played. Another stage has the same when these are the same there,
+/// in the same order. 0 for more than it knows.
+pub fn Stage.known(s: Stage, count: u64) -> u64
 
 /// The effect with this name.
 pub fn Stage.find(s: Stage, name: str) -> Option<Kind>

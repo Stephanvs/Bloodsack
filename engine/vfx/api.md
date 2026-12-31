@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 20 types and 80
+Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 20 types and 82
 functions of the package, in the namespace `vfx`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `vfx`.
 | `vfx` | Effects on the graphics card |
 | `check` | Measures the card against the processor |
 | `fog` | Smoke in a fog grid: the volume particles of `engine/fx` as scattering, extinction and light for each cell of a grid in front of the camera |
+| `seen` | What the cameras saw of the scene in the last picture, for particles that bounce off it: the force `fx.scene` |
 | `shaders` | `shaders` |
 | `simulate` | Plays the orders of an `fx.Stage` in compute shaders |
 | `solid` | Particles that are solid models: `fx.Look.Model { model: 0 }` is the first mesh the game gives |
@@ -48,12 +49,23 @@ pub fn Vfx.open_for<S: fx.Playable>(mut g: gpu.Gpu, stage: S, how: Options = Opt
 pub fn Vfx.close(mut g: gpu.Gpu, move v: Vfx) needs { gpu.Driver }
 
 /// Plays the steps that the stage has taken since the last call. Call it once a frame, before
-/// drawing. `seen` is what the camera saw last, for effects that bounce off the scene.
-pub fn Vfx.play(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, mut stage: fx.Stage, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
+/// drawing. Particles that bounce off the scene go by the last call of `see`.
+pub fn Vfx.play(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, mut stage: fx.Stage) needs { gpu.Driver } fails { Trouble }
 
 /// `play` for orders that `fx.Stage.hand_over` set aside, so the stage itself stays as it is. Like `look`, it takes the
 /// stage or the `fx.Sheet` that the stage has written.
-pub fn Vfx.play_orders<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: S, move orders: fx.Orders, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
+pub fn Vfx.play_orders<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: S, move orders: fx.Orders) needs { gpu.Driver } fails { Trouble }
+
+/// Keeps what a camera sees, for particles that bounce off the scene: the force `fx.scene`. Call it in every picture when the solid things
+/// are drawn, and the next `play` goes by it. `depth` is theirs, larger for what is closer or the other way round, as `view` has it. With
+/// several cameras call it for each of them: `cards.see(mut gpu, mut c, view, depth, n: 1, of: 2)`. At most eight
+/// count.
+///
+/// One of them may look from straight above, with a `view` that is `flat`. It shows the roof over a camera that looks straight ahead. Its
+/// depth is then ordinary, 1 where there is nothing.
+///
+/// Without an effect that has this force it is not needed.
+pub fn Vfx.see(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, view: View, depth: gpu.Texture, place: Place = Place {}) needs { gpu.Driver } fails { Trouble }
 
 /// Gives the card the game's own pictures. `fx.Sprite.Image(0)` is the first of them. Colours are
 /// sRGB, and cover is not multiplied in.
@@ -224,6 +236,19 @@ pub struct Smoke {
 }
 ```
 
+## `seen.blood`: What the cameras saw of the scene in the last picture, for particles that bounce off it: the force `fx.scene`
+
+```blood
+/// One camera among several that look at the same effects.
+@derive(Copy)
+pub struct Place {
+    /// Which one it is, from 0. Keep it from picture to picture.
+    pub n: u32 = 0
+    /// How many there are.
+    pub of: u32 = 1
+}
+```
+
 ## `shaders.blood`: `shaders`
 
 ```blood
@@ -292,6 +317,9 @@ pub fn open_frame_cs() -> gpu.Shader
 
 /// `close_frame_cs` of `shaders/frame.slang`.
 pub fn close_frame_cs() -> gpu.Shader
+
+/// `keep_depth_fs` of `shaders/keep.slang`.
+pub fn keep_depth_fs() -> gpu.Shader
 
 /// `clear_lamps_cs` of `shaders/lamps.slang`.
 pub fn clear_lamps_cs() -> gpu.Shader
@@ -378,15 +406,6 @@ pub fn puff_light_fs() -> gpu.Shader
 ## `simulate.blood`: Plays the orders of an `fx.Stage` in compute shaders
 
 ```blood
-/// What was in front of the camera in the last frame, for particles that bounce off the scene.
-@derive(Copy)
-pub struct Seen {
-    pub depth: gpu.Texture
-    /// World to clip, with depth from 0 to 1 in either direction.
-    pub to_clip: math.Mat4
-    pub eye: math.Vec3
-}
-
 /// Why effects could not play on the card.
 @derive(Eq, Show)
 pub enum Trouble {

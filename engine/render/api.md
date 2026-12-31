@@ -913,6 +913,9 @@ pub struct Plan {
     pub jitter: math.Vec2 = math.Vec2.ZERO
     /// Added to the mip level of every texture of a model. Below 0 is sharper.
     pub mip_bias: f32 = 0.0
+    /// A layer wants to know what stands around the camera, also over it and behind it: the texture `above` then has the depth of that, as
+    /// seen from straight above, and `View.above` how it was drawn. Set it before you hand `list` on. Without it nobody draws that.
+    pub from_above: bool = false
     /// A later pass gathers several frames into one. Leaves far away are then drawn by chance, as often as they cover
     /// a pixel.
     pub gathers: bool = false
@@ -1297,9 +1300,17 @@ pub struct View {
     pub shadows: Shadows = Shadows {}
     /// One bit for each player who looks. What is `hidden_from` one of them its camera leaves out.
     pub hides: u32 = 0
-    /// The place of its camera in `World.looks`. The maps of its sun follow, one for each of `PARTS`.
+    /// The place of its camera in `World.looks`. The maps of its sun follow, one for each of `PARTS`, and then `above`.
     pub look: u32 = 0
+    /// World to the clip space of the texture `above`, when a layer has asked for it with `Plan.from_above`. Depth is ordinary: 0 at the top.
+    pub above: Option<math.Mat4> = .None
 }
+
+/// Texels along one side of the texture `above`.
+pub const ABOVE_SIDE: u32 = 512
+
+/// Half its side in metres, and how far it reaches over the camera and below it.
+pub const ABOVE_HALF: f32 = 24.0
 
 /// Light from very far away.
 @derive(Copy)
@@ -1463,6 +1474,8 @@ pub enum Canvas {
     View
     /// A layer of `shadow`, the maps of the sun for its view.
     Shadow
+    /// The texture `above`, what stands around a camera as seen from straight above.
+    Above
     /// A texture that a layer keeps by itself, such as the one with the shadow maps of lamps.
     Own(gpu.Texture)
 }

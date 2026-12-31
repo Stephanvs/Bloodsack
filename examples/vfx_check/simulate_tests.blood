@@ -270,7 +270,12 @@ test "particles bounce off what the camera saw, and fall past it where nobody lo
                 let c = device.commands()?
                 if frame == 0 { staging.image(device, depth, texels) }
                 staging.flush(device, mut c)
-                let played = try card.play(mut device, mut c, mut stage, .Some(vfx.Seen { depth, to_clip: view.to_clip, eye: view.eye }))
+                let played = try {
+                    // The first `play` empties the card, and with it what was seen.
+                    if frame == 0 { card.play(mut device, mut c, mut stage)? }
+                    card.see(mut device, mut c, view, depth)?
+                    card.play(mut device, mut c, mut stage)?
+                }
                 c.submit()?
                 if played is .Err(t) { fail t }
             }
@@ -284,6 +289,214 @@ test "particles bounce off what the camera saw, and fall past it where nobody lo
             vfx.Vfx.close(mut device, move card)
         }
         assert p.complaints() == []
+    }
+}
+
+/// A box that stands in a scene of these tests, by two of its corners.
+@derive(Copy)
+struct Block { low: math.Vec3, high: math.Vec3 }
+
+/// How far along a ray a box begins, or more than any distance. The ray need not have the length 1.
+priv fn Block.meets(b: Block, eye: math.Vec3, way: math.Vec3) -> f32 {
+    let (near, far): (f32, f32) = (0.0, 1.0e9)
+    for (e, w, lo, hi) in [(eye.x, way.x, b.low.x, b.high.x), (eye.y, way.y, b.low.y, b.high.y), (eye.z, way.z, b.low.z, b.high.z)] {
+        if w.abs() < 1.0e-6 {
+            if e < lo || e > hi { return 1.0e9 }
+            continue
+        }
+        let (a, c) = ((lo - e) / w, (hi - e) / w)
+        near = std.f32.max(near, std.f32.min(a, c))
+        far = std.f32.min(far, std.f32.max(a, c))
+    }
+    if near > far { 1.0e9 } else { near }
+}
+
+/// How far a view of `without_perspective` sees.
+const FLAT_REACH: f32 = 100.0
+
+/// A view of the middle of a scene without perspective. It has 40 metres on each side.
+priv fn without_perspective(toward: math.Vec3) -> vfx.View {
+    let ahead = toward.try_normalize() ?? math.Vec3.NEG_Y
+    let right = ahead.cross(math.Vec3.Z).try_normalize() ?? math.Vec3.X
+    let (up, eye) = (right.cross(ahead), ahead.scale(-50.0))
+    vfx.View {
+        to_clip: math.Mat4.orthographic_rh_zo(-20.0, 20.0, -20.0, 20.0, 0.0, FLAT_REACH).mul(math.Mat4.look_to_rh(eye, ahead, up)), eye, right, up, ahead
+        width: 512, height: 512, pixel: 40.0 / 512.0, flat: true
+    }
+}
+
+/// The depth that a camera sees of some boxes. With `vfx.View.looking` it is near over distance, and 0 where there is nothing. The
+/// other one has the distance over its reach, and 1 for nothing.
+priv fn depth_of(v: vfx.View, blocks: [Block]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((v.width * v.height * 4).to_u64())
+    for y in 0..v.height { for x in 0..v.width {
+        let (a, b) = ((x.to_f32() + 0.5 - v.width.to_f32() * 0.5) * v.pixel, (v.height.to_f32() * 0.5 - y.to_f32() - 0.5) * v.pixel)
+        let aside = v.right.scale(a).add(v.up.scale(b))
+        let (from_, way) = if v.flat { (v.eye.add(aside), v.ahead) } else { (v.eye, v.ahead.add(aside)) }
+        let nearest: f32 = 1.0e9
+        for k in blocks { nearest = std.f32.min(nearest, k.meets(from_, way)) }
+        let d: f32 = if v.flat { std.f32.min(nearest / FLAT_REACH, 1.0) } else if nearest >= 1.0e9 { 0.0 } else { 0.05 / nearest }
+        for k in 0..4u32 { out.push((d.to_bits() >> (k * 8) & 255).to_u8()) }
+    } }
+    out
+}
+
+/// Lets drops fall for a second from some places, before boxes that some cameras see, and gives the places where they are then, on both
+/// backends. Each place has 100 drops within half a metre. In the picture before some of the steps every camera is another one, `odd`.
+priv fn drops_after(blocks: [Block], eyes: [vfx.View], places: [math.Vec3], attached: bool = false, odd: Vec<(u64, vfx.View)> = []) -> [Vec<math.Vec3>; 2] needs { platform.Native } fails { platform.Error, gpu.Error, vfx.Trouble } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let out: [Vec<math.Vec3>; 2] = [[], []]
+    for (k, b) in [(0u64, platform.Backend.Direct3d12), (1, .Vulkan)] {
+        let device = platform.open_gpu(p, how(b))?
+        defer device.close()
+        let stage = fx.Stage.new()
+        let kind = stage.learn(fx.Effect { name: "drops", emitters: [fx.Emitter { bursts: [fx.burst(100)], life: fx.just(9.0), speed: fx.just(0.0), shape: .Disc { radius: 0.5, hollow: 0.0 }, attached, forces: [fx.gravity(9.8), fx.scene(bounce: 0.0)] }] })
+        let card = vfx.Vfx.open(mut device, mut stage, effects: 16)?
+        let staging = device.staging(4_000_000)?
+        let depths: Vec<gpu.Texture> = []
+        for v in eyes { depths.push(device.texture(gpu.TextureSpec { width: v.width, height: v.height, format: .R32Float })?) }
+        for at in places { stage.burst(kind, sack.Transform3 { pos: at }) }
+        for frame in 0..60u64 {
+            let eyes = eyes.to_vec()
+            for o in odd { if o.0 == frame { for i in 0..eyes.len() { eyes[i] = o.1 } } }
+            let c = device.commands()?
+            if frame == 0 { for i in 0..eyes.len() { staging.image(device, depths[i], depth_of(eyes[i], blocks)) } }
+            staging.flush(device, mut c)
+            // The first steps have a picture too, as in a game that goes on.
+            let played = try {
+                for i in 0..eyes.len() { card.see(mut device, mut c, eyes[i], depths[i], n: i.to_u32(), of: eyes.len().to_u32())? }
+                stage.step()
+                card.play(mut device, mut c, mut stage)?
+                // A new stage begins with an empty card, and has not seen anything.
+                if frame == 0 { for i in 0..eyes.len() { card.see(mut device, mut c, eyes[i], depths[i], n: i.to_u32(), of: eyes.len().to_u32())? } }
+            }
+            c.submit()?
+            played?
+        }
+        for h in card.read(device)? { out[k].push(h.pos) }
+        device.release_staging(move staging)
+        for t in depths { device.release_texture(t) }
+        vfx.Vfx.close(mut device, move card)
+        assert p.complaints() == []
+    }
+    out
+}
+
+const GROUND: Block = Block { low: math.Vec3 { x: -100.0, y: -1.0, z: -100.0 }, high: math.Vec3 { x: 100.0, y: 0.0, z: 100.0 } }
+
+/// How many lie at a height, give or take some centimetres, around a place.
+priv fn lying(all: Vec<math.Vec3>, at: math.Vec3, by: f32 = 0.05) -> u64 {
+    let n: u64 = 0
+    for q in all { if (q.x - at.x).abs() < 1.5 && (q.z - at.z).abs() < 1.5 && (q.y - at.y).abs() < by { n += 1 } }
+    n
+}
+
+/// A camera at the height of a person that looks over the ground.
+priv fn standing(x: f32, z: f32, way: f32) -> vfx.View { vfx.View.looking(v(x, 1.7, z), v(x, 1.7, z + way), 1.0, 640, 360) }
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "drops land on what a camera saw, also far away at a flat angle, and fall on where nobody looked" {
+    let far = [v(0.0, 3.0, -4.0), v(2.0, 3.0, -15.0), v(-3.0, 4.0, -30.0)]
+    let behind = v(0.0, 3.0, 6.0)
+    let found = provide { platform.Native } { drops_after([GROUND], [standing(0.0, 0.0, -1.0)], [far[0], far[1], far[2], behind])? }
+    for all in found {
+        assert all.len() == 400
+        // A pixel of the kept depth is 18 centimetres wide at 30 metres, and a flat floor is flat all the same.
+        for (i, by) in [(0u64, 0.01f32), (1, 0.01), (2, 0.02)] { assert lying(all, v(far[i].x, 0.0, far[i].z), by) == 100 }
+        assert lying(all, v(behind.x, 0.0, behind.z), 0.5) == 0
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a camera that jumps away or has no number for one picture does no harm to the drops, in the air or at rest" {
+    let good = standing(0.0, 0.0, -1.0)
+    let odd: Vec<(u64, vfx.View)> = []
+    for (i, x) in [(0u64, std.f32.NAN), (1, std.f32.INFINITY), (2, 1.0e30), (3, -1.0e30)] {
+        let bad = vfx.View { eye: v(x, x, x), ..standing(x, x, -1.0) }
+        // While they fall, and when they lie.
+        for first in [10u64, 52] { odd.push((first + i, bad)) }
+    }
+    for first in [16u64, 58] { odd.push((first, standing(500.0, 0.0, 1.0))) }
+    let found = provide { platform.Native } { drops_after([GROUND], [good], [v(0.0, 3.0, -4.0)], false, odd)? }
+    // In four pictures without a camera a drop sinks by some centimetres, and the next good one lifts it back.
+    for all in found { assert lying(all, v(0.0, 0.0, -4.0), 0.03) == 100 }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a drop hits a table and not the air beyond its end, and one in the cellar is not lifted through the floor" {
+    // From the height of a head the top is seen at a flat angle. When a drop right behind its end crosses the height of the top, the camera
+    // still sees the top before it.
+    let table = Block { low: v(-2.0, 0.9, -5.0), high: v(2.0, 1.0, -3.0) }
+    let (on, beyond, far, cellar) = (v(0.0, 2.5, -4.0), v(0.0, 3.4, -5.55), v(0.0, 2.5, -14.0), v(3.0, -0.1, -5.0))
+    let floor = Block { low: v(-100.0, -0.05, -100.0), high: v(100.0, 0.0, 100.0) }
+    let found = provide { platform.Native } { drops_after([floor, table], [standing(0.0, 0.0, -1.0)], [on, beyond, far, cellar])? }
+    for all in found {
+        let (table, air, ground, close): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for q in all {
+            if (q.y - 1.0).abs() < 0.05 { if q.z > -5.0 { table += 1 } else { air += 1 } }
+            if q.z < -13.0 && q.y.abs() < 0.06 { ground += 1 }
+            // The camera sees the floor right behind the table under its top. They are there just in time, if nothing stopped them on the way.
+            if q.z < -5.0 && q.z > -6.2 && q.y.abs() < 0.03 { close += 1 }
+        }
+        assert table == 100 && air == 0 && ground == 100 && close == 100
+        assert lying(all, v(cellar.x, 0.0, cellar.z), 0.5) == 0
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "it does not rain into a house, whether somebody sees the ceiling, the roof, or neither while another view does from above" {
+    let roof = Block { low: v(-4.0, 2.5, -4.0), high: v(4.0, 2.7, 4.0) }
+    let house = [GROUND, roof, Block { low: v(-4.0, 0.0, -4.0), high: v(4.0, 2.5, -3.8) }, Block { low: v(3.8, 0.0, -4.0), high: v(4.0, 2.5, 4.0) }]
+    // The first looks up at the ceiling and the second from outside at the roof. The third looks at a wall, with the rain over their head.
+    let ceiling = vfx.View.looking(v(0.0, 1.6, 0.0), v(0.0, 2.5, -1.0), 1.2, 640, 360)
+    let outside = vfx.View.looking(v(0.0, 6.0, 12.0), v(0.0, 2.7, 0.0), 1.0, 640, 360)
+    let wall = standing(0.0, 0.0, -1.0)
+    let cases: Vec<(Vec<vfx.View>, math.Vec3, f32, f32)> = [
+        ([ceiling], v(0.0, 4.5, -1.0), 2.55, 0.05), ([outside], v(0.0, 4.5, 0.0), 2.7, 0.01), ([outside, ceiling], v(0.0, 4.5, -1.0), 2.7, 0.01)
+        ([wall, without_perspective(v(0.0, -1.0, 0.0))], v(0.0, 4.5, 0.0), 2.7, 0.03), ([wall, without_perspective(v(0.9, -0.4, 0.1))], v(0.0, 4.5, 0.0), 2.7, 0.03)
+    ]
+    for (eyes, at, on, by) in cases {
+        let found = provide { platform.Native } { drops_after(house, eyes, [at])? }
+        for all in found { assert lying(all, v(at.x, on, at.z), by) == 100 }
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a drop that falls close behind the front edge of a step lands on the step" {
+    // The ray to a drop in the first half metre of a step goes in through its front. The nearest one is 15 centimetres behind the edge,
+    // which is a little more than what a pixel of the kept depth covers there.
+    let step = Block { low: v(-2.0, 0.0, -6.5), high: v(2.0, 0.6, -4.45) }
+    // From several heights, so that some are deep in it after the step of time in which they went through, and some are not.
+    let found = provide { platform.Native } { drops_after([GROUND, step], [standing(0.0, 0.0, -1.0)], [v(0.0, 3.0 + i.to_f32() * 0.022, -5.1) for i in 0..5u64])? }
+    for all in found { assert lying(all, v(0.0, 0.6, -5.1), 0.01) == 500 }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "with several cameras a drop lands on what any of them saw" {
+    let (a, b, nobody) = (v(0.0, 3.0, -6.0), v(0.0, 3.0, 26.0), v(0.0, 3.0, 10.0))
+    // They stand back to back, and the third one looks into the sky.
+    let up = vfx.View.looking(v(0.0, 1.7, 10.0), v(0.0, 60.0, 9.0), 1.0, 320, 180)
+    for eyes in [[standing(0.0, 0.0, -1.0), standing(0.0, 20.0, 1.0), up], [up, standing(0.0, 20.0, 1.0), standing(0.0, 0.0, -1.0)]] {
+        let found = provide { platform.Native } { drops_after([GROUND], eyes, [a, b, nobody])? }
+        for all in found {
+            assert lying(all, v(a.x, 0.0, a.z)) == 100 && lying(all, v(b.x, 0.0, b.z)) == 100
+            assert lying(all, v(nobody.x, 0.0, nobody.z), 0.5) == 0
+        }
+    }
+    // An emitter whose particles stay with it has no place of its own, so nothing holds them, and nothing throws them away. The camera
+    // sees a mat at the origin of the world, where they would all be for the shader.
+    let mat = Block { low: v(-1.0, 0.0, -1.0), high: v(1.0, 0.02, 1.0) }
+    let found = provide { platform.Native } { drops_after([GROUND, mat], [standing(0.0, 4.0, -1.0)], [a], true)? }
+    for all in found {
+        assert all.len() == 100
+        for q in all { assert q.is_finite() && q.y < 0.0 }
     }
 }
 

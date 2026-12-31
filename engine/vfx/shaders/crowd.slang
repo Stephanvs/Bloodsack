@@ -12,9 +12,17 @@ COMPUTE_WRITE(RWStructuredBuffer<Particle>, b, 3);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, trails, 4);
 COMPUTE_WRITE(RWStructuredBuffer<Event>, events, 5);
 
-// What the camera saw in the last frame, for forces that collide with the scene.
-struct Seen { float4x4 to_clip; float4x4 to_world; float4 eye; float4 size; };
-COMPUTE_UNIFORM(Seen, seen, 1);
+// What the cameras saw in the last picture, for forces that collide with the scene. `scene_depth` has a part for each of them.
+struct Sight
+{
+    float4x4 to_clip;
+    float4x4 to_world;
+    float4 eye;     // Where it stands. With 1 in the fourth it is the way toward a camera without perspective.
+    float4 size;    // A pixel as a share of the part, how many cameras there are, and the size of a pixel at a distance of 1.
+    float4 part;    // Where the part begins across and how wide it is, as shares of the texture, and the pixels of the picture it is from.
+};
+struct Sights { Sight of[8]; };
+COMPUTE_UNIFORM(Sights, seen, 1);
 
 uint head(uint word) { return orders[u.order + word]; }
 uint of_bed(uint bed, uint word) { return orders[bed + word]; }
@@ -295,39 +303,90 @@ void strike(inout Particle p, inout Strike s, float3 normal, float depth, float3
     s = now;
 }
 
-// The scene as the camera saw it, one step after the other. Only what was on the screen counts, and
-// something far behind the visible surface passes behind it.
-float3 seen_at(float2 uv)
+// The place on what camera `v` saw at the nearest pixel that was kept, or one far away where it saw nothing.
+float3 seen_at(uint v, float2 uv)
 {
-    float d = scene_depth.SampleLevel(uv, 0).r;
-    float4 p = mul(seen.to_world, float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1));
+    float2 pixel = seen.of[v].size.xy, from = seen.of[v].part.zw;
+    uv = clamp((floor(uv / pixel) + 0.5) * pixel, pixel * 0.5, 1 - pixel * 0.5);
+    float d = scene_depth.SampleLevel(float2(seen.of[v].part.x + uv.x * seen.of[v].part.y, uv.y), 0).r;
+    if (d <= 0 || d >= 1) return 1e8;
+    // `keep_depth_fs` took this pixel of the picture. With its own middle a flat floor is flat, however far away.
+    uv = (floor(uv * from - 0.25) + 0.5) / from;
+    float4 p = mul(seen.of[v].to_world, float4(uv.x * 2 - 1, 1 - uv.y * 2, d, 1));
     return p.xyz / p.w;
 }
 
-void hit_scene(inout Particle p, inout Strike s, float3 center_shift, float scale, float3 force, float bounce, float slides, bool kills)
+// Where camera `v` has a place in its picture. False when it is not there.
+bool in_picture(uint v, float3 at, out float2 uv)
 {
-    if (seen.size.z == 0) return;
-    float3 at = p.pos * scale + center_shift;
-    float4 clip = mul(seen.to_clip, float4(at, 1));
-    if (clip.w <= 0) return;
-    float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
-    if (any(uv < 0.002) || any(uv > 0.998)) return;
-    float3 surface = seen_at(uv);
-    float behind = length(at - seen.eye.xyz) - length(surface - seen.eye.xyz);
-    float thick = max(0.25, length(p.vel) * scale * STEP * 2);
-    if (behind <= 0 || behind > thick) return;
-    // The normal from the closer neighbour on each side, so an edge does not bend it.
-    float2 px = seen.size.xy;
-    float3 r = seen_at(uv + float2(px.x, 0)) - surface, l = surface - seen_at(uv - float2(px.x, 0));
-    float3 d = seen_at(uv + float2(0, px.y)) - surface, t = surface - seen_at(uv - float2(0, px.y));
+    float4 clip = mul(seen.of[v].to_clip, float4(at, 1));
+    uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    return clip.w > 0 && all(uv > 0.002) && all(uv < 0.998);
+}
+
+// The surface that camera `v` saw at a place of its picture, and the way that it faces, toward the camera. The closer neighbour on each
+// side decides, so an edge does not bend it.
+bool look(uint v, float2 uv, out float3 surface, out float3 n)
+{
+    float2 px = seen.of[v].size.xy;
+    surface = seen_at(v, uv);
+    n = 0;
+    if (surface.x >= 1e8) return false;
+    float3 r = seen_at(v, uv + float2(px.x, 0)) - surface, l = surface - seen_at(v, uv - float2(px.x, 0));
+    float3 d = seen_at(v, uv + float2(0, px.y)) - surface, t = surface - seen_at(v, uv - float2(0, px.y));
     float3 dx = dot(r, r) < dot(l, l) ? r : l, dy = dot(d, d) < dot(t, t) ? d : t;
-    float3 n = cross(dy, dx);
-    if (dot(n, n) < 1e-20) return;
-    n = normalize(n);
-    if (dot(n, seen.eye.xyz - surface) < 0) n = -n;
-    float depth = dot(surface - at, n);
-    if (depth <= 0) return;
-    strike(p, s, n, depth / scale, force, bounce, slides, kills);
+    n = cross(dy, dx);
+    float size = dot(n, n);
+    if (dot(dx, dx) > 1e10 || dot(dy, dy) > 1e10 || !(size > 1e-20)) return false;
+    n *= rsqrt(size);
+    // A camera without perspective has no place that counts, but a direction.
+    if (dot(n, seen.of[v].eye.xyz - surface * (1 - seen.of[v].eye.w)) < 0) n = -n;
+    return true;
+}
+
+// How far a particle went through a surface in this step, by how far behind it it was before and is now. 0 when it did not. A camera sees
+// one side, and what comes from behind was held by the other one: rain that falls out of a ceiling fell on the roof. It stays a little
+// behind what is seen, or it would be before it in the next step.
+float gone_through(float2 deep, float slack) { return max(deep.x <= slack ? deep.y : 2 * slack - deep.y, 0); }
+// The part of the step after which it did.
+float crossed_at(float2 deep, float slack)
+{
+    float over = deep.x <= slack ? max(-deep.x, 0) : max(deep.x - 2 * slack, 0);
+    return saturate(over / max(abs(deep.y - deep.x), 1e-6));
+}
+
+// What stands in the scene, as far as a camera saw it in the last picture. A particle hits what any of them saw it go through in this
+// step. One that was behind a surface all along stays there, and one that nobody sees falls on.
+void hit_scene(inout Particle p, inout Strike s, float scale, float3 force, float bounce, float slides, bool kills)
+{
+    uint views = uint(seen.of[0].size.z);
+    // An attached emitter has no scale here.
+    if (views == 0 || scale == 0) return;
+    float3 at = p.pos * scale, before = p.was * scale, normal = 0;
+    float depth = 0, first = 2;
+    for (uint v = 0; v < views; v++)
+    {
+        // What is not flat is known to about a pixel.
+        float slack = 0.02 + 0.5 * seen.of[v].size.w * lerp(length(at - seen.of[v].eye.xyz), 1, seen.of[v].eye.w);
+        // Before a drop that has just gone into a step stands the front of the step. Before the place where it came from is the top.
+        for (uint k = 0; k < 2; k++)
+        {
+            float2 uv, deep;
+            float3 surface, n;
+            if (!in_picture(v, k == 0 ? at : before, uv) || !look(v, uv, surface, n)) continue;
+            deep = float2(dot(surface - before, n), dot(surface - at, n));
+            // Asked this way round, a camera without a number holds nothing.
+            if (!(gone_through(deep, slack) > 0)) continue;
+            // Along a flat floor that surface is far from where the particle went through. So it looks again at that place.
+            if (!in_picture(v, lerp(before, at, crossed_at(deep, slack)), uv) || !look(v, uv, surface, n)) continue;
+            deep = float2(dot(surface - before, n), dot(surface - at, n));
+            float far = gone_through(deep, slack), when = crossed_at(deep, slack);
+            if (!(far > 0)) continue;
+            if (when < first) { first = when; depth = far; normal = deep.x <= slack ? n : -n; }
+            break;
+        }
+    }
+    if (first <= 1) strike(p, s, normal, depth / scale, force, bounce, slides, kills);
 }
 
 [shader("compute")]
@@ -410,7 +469,7 @@ void move_cs(uint3 id : SV_DispatchThreadID)
                     strike(p, s, normal, depth, force_sum, n1.x, n1.y, kills);
                 }
             }
-            else if (kind == SCENE) hit_scene(p, s, 0, bed_f(bed, 35), force_sum, n0.x, n0.y, kills);
+            else if (kind == SCENE) hit_scene(p, s, bed_f(bed, 35), force_sum, n0.x, n0.y, kills);
         }
     }
 

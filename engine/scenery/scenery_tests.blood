@@ -179,20 +179,24 @@ test "an effect that wants what is not there is named once, and the others are n
         let r = render.Renderer.open(mut g)?
         let t = g.texture(gpu.TextureSpec { width: 320, height: 180, uses: gpu.TextureUse { sampled: true, target: true } })?
         for k in 0..6 {
-            if k == 3 {
+            if k == 2 {
+                // This one gets what it wants.
                 let drops = s.learn(fx.Effect { name: "drops", emitters: [fx.Emitter { bursts: [fx.burst(30)], forces: [fx.gravity(9.8), fx.scene(bounce: 0.3)] }] })
                 s.burst(drops, sack.Transform3 {})
+            }
+            if k == 3 {
+                let _ = s.learn(fx.Effect { name: "halo", emitters: [fx.Emitter { rate: 9.0, attached: true, forces: [fx.scene(bounce: 0.3)] }] })
                 let _ = s.learn(fx.smoke_column())
             }
             s.step()
             s.hand_over()
             show(Shown { effects: .Some(s) })
-            assert drawn_for(mut g, mut r, t, 2) == ""
+            assert drawn_for(mut g, mut r, t, 2) == "" && r.plan().contains("scenery seen") == (k >= 2)
             let lines: u64 = 0
             for x in r.problems() { if x.contains("fx.scene") { lines += 1 } }
             assert lines == if k < 3 { 0 } else { 1 }
         }
-        assert r.problems().any({ x => x.contains("the effect `drops` has the force `fx.scene`") })
+        assert r.problems().any({ x => x.contains("the effect `halo` has the force `fx.scene` on an attached emitter") }) && !r.problems().any({ x => x.contains("drops") })
         assert r.problems().any({ x => x.contains("the effect `smoke_column` has the look `.Volume`") }) && !r.problems().any({ x => x.contains("campfire") })
         // Another world has nothing to do with it.
         r.clear_problems()
@@ -201,4 +205,94 @@ test "an effect that wants what is not there is named once, and the others are n
         assert drawn_for(mut g, mut r, t, 2) == "" && !r.problems().any({ x => x.contains("the effect `") })
         r.close(g)
     }
+}
+
+test "what the cameras saw is kept for any size and any number of views, by two renderers in turns, and a full card stays as full as it was" {
+    provide { gpu.Sim, render.Engine, Scenery } {
+        let g = gpu.Gpu.adopt(gpu.WEAK_CARD)
+        defer g.close()
+        let r = [render.Renderer.open(mut g)?, render.Renderer.open(mut g)?]
+        let s = fx.Stage.new()
+        let drops = s.learn(fx.Effect { name: "drops", emitters: [fx.Emitter { rate: 30.0, forces: [fx.gravity(9.8), fx.scene()] }] })
+        s.burst(drops, sack.Transform3 {})
+        s.move_to_card()
+        for k in 0..60u64 {
+            // Up and down, so that the kept depth has to grow again and again. All of them together would not fit.
+            let (width, height) = (1280 + (k * 37 % 60).to_u32() * 20, 720 + (k * 23 % 60).to_u32() * 11)
+            let t = g.texture(gpu.TextureSpec { width, height, uses: gpu.TextureUse { sampled: true, target: true } })?
+            s.step()
+            s.hand_over()
+            show(Shown { effects: .Some(s) })
+            let views = [1u32, 2, 4, 1][k % 4]
+            let scene = sack.Scene.new()
+            scene.model(sack.BOX, sack.Transform3 {})
+            if k == 20 { scene.eye.pos.x = std.f32.NAN }
+            if k == 21 { scene.exposure = 0.0 }
+            let c = g.commands()?
+            let made = try r[k % 2].draw_views(mut g, mut c, scene, t, [render.Viewer { eye: scene.eye, area: [i * (width / views), 0, width / views, height] } for i in 0..views])
+            let sent = try c.submit()
+            assert (if made is .Err(e) { "${e.what}: ${e.why}" } else if sent is .Err(e) { "${e.what}: ${e.why}" } else { "" }) == ""
+            assert r[k % 2].plan().contains(" scenery seen: ")
+            g.release_texture(t)
+        }
+        for x in move r { x.close(g) }
+    }
+}
+
+test "the depth that is kept for the particles gives its memory back when the number of cameras changes" {
+    provide { gpu.Sim } {
+        // It has 1 GB, and the kept depth takes up to 133 MB here.
+        let g = gpu.Gpu.adopt(gpu.WEAK_CARD)
+        defer g.close()
+        let s = fires()
+        let card = vfx.Vfx.open(mut g, mut s)?
+        let depth = g.texture(gpu.TextureSpec { width: 3840, height: 2160, format: .Depth32, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let view = vfx.View.looking(math.Vec3.ZERO, math.Vec3.X, 1.0, 3840, 2160)
+        for k in 0..60u32 {
+            let of = [1u32, 8, 2, 4][(k % 4).to_u64()]
+            let c = g.commands()?
+            c.render([], .Some(gpu.DepthTarget { texture: depth, clear: .Some(0.0), keep: true })).end()
+            let made = try { for n in 0..of { card.see(mut g, mut c, view, depth, n: n, of: of)? } }
+            let sent = try c.submit()
+            assert (if sent is .Err(e) { "${e.what}: ${e.why}" } else { "" }) == "" && made is .Ok(_)
+        }
+        vfx.Vfx.close(mut g, move card)
+    }
+}
+
+/// A stage with one ball after some steps. Its colour or its force does not change the orders.
+priv fn ball(tint: u32, holds: bool) -> fx.Stage {
+    let forces: Vec<fx.Force> = if holds { [fx.scene(bounce: 0.3)] } else { [fx.floor(bounce: 0.3)] }
+    let s = fx.Stage.new()
+    let kind = s.learn(fx.Effect { name: "ball", emitters: [fx.Emitter { rate: 60.0, life: fx.just(1.0), color: fx.gradient([(0.0, fx.hex(tint))]), forces }] })
+    s.burst(kind, sack.Transform3 {})
+    s.move_to_card()
+    for _ in 0..30 { s.step() }
+    s.hand_over()
+    s
+}
+
+test "two versions of an effect that play the same are two effects, and one learned in the middle of a game does not begin it anew" {
+    let s = State.new()
+    let versions = [ball(0xff0000, false), ball(0x0000ff, false), ball(0x0000ff, true)]
+    assert versions[0].story() == versions[1].story() && versions[1].story() == versions[2].story()
+    for turn in 0..6u64 {
+        let v = versions[turn % 3]
+        s.keep(v)
+        let orders = s.take_waiting(false)
+        assert orders.len() == 1 && orders[0].afresh && s.meets == (turn % 3 == 2)
+        assert fx.Playable.flat(s.sheet, fx.Kind { index: 0 }).words() == fx.Playable.flat(v, fx.Kind { index: 0 }).words()
+        // The same one again has nothing new to say.
+        s.keep(v)
+        assert s.take_waiting(false).is_empty()
+    }
+    let game = ball(0xff0000, false)
+    s.keep(game)
+    let _ = s.take_waiting(false)
+    let _ = game.learn(fx.sparks())
+    game.step()
+    game.hand_over()
+    s.keep(game)
+    let orders = s.take_waiting(false)
+    assert orders.len() == 1 && !orders[0].afresh && fx.Playable.learned(s.sheet) == 2
 }

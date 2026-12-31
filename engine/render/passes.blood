@@ -5,6 +5,7 @@
 /// | `energy` | `.Prepare`, once | `energy`: what a mirror returns under even light |
 /// | `environment` | `.Prepare`, when the sky changes | `environment`: light from the sky by direction and roughness |
 /// | `shadow` | `.Shadow` | `shadow`: four depth maps of the sun |
+/// | `above` | `.Shadow`, when `Plan.from_above` asks | `above`: what stands around the camera, as depth from straight above |
 /// | `given` | `.Opaque`, when a pass at `.Surface` made `depth` | lights what that pass drew |
 /// | `opaque` | `.Opaque` | `hdr`, `ambient`, `surface`, `albedo`, `motion`, `depth`, or draws over them |
 /// | `combine` | `.Combine` | adds `ambient` to `hdr` |
@@ -22,6 +23,7 @@ pub layer Standard: Passes needs { Passes, gpu.Driver } {
             plan.pass("energy", at: .Prepare, by: .Compute, key: 1, once: true, makes: [Make { name: "energy", size: .Fixed { width: 32, height: 32 } }])
             plan.pass("environment", at: .Prepare, by: .Compute, key: plan.sky_key, once: true, makes: [Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
             plan.pass("shadow", at: .Shadow, makes: [Make { name: "shadow", format: .Depth32, size: .Fixed { width: plan.map_side, height: plan.map_side }, shape: .Array, layers: PARTS.to_u32() }])
+            if plan.from_above { plan.pass("above", at: .Shadow, makes: [Make { name: "above", format: .Depth32, size: .Fixed { width: ABOVE_SIDE, height: ABOVE_SIDE } }]) }
             if plan.has("depth") {
                 plan.pass("given", at: .Opaque, reads: ["shadow", "environment", "energy", "depth", "surface", "albedo", "glow"], makes: [Make { name: "hdr" }, Make { name: "ambient" }])
                 plan.pass("opaque", at: .Opaque, reads: ["shadow", "environment", "energy"], writes: ["hdr", "ambient", "surface", "albedo", "motion", "depth"])
@@ -47,6 +49,7 @@ pub layer Standard: Passes needs { Passes, gpu.Driver } {
             "energy" => f.compute(mut g, mut c, .{}) { energy_cs() }?
             "environment" => f.compute(mut g, mut c, .{}) { environment_cs() }?
             "shadow" => shadow(mut g, mut c, mut f)?
+            "above" => above(mut g, mut c, mut f)?
             "given" => given(mut g, mut c, mut f)?
             "opaque" => opaque(mut g, mut c, mut f)?
             "combine" => f.cover(mut g, mut c, blend: .Add) { combine_fs() }?
@@ -91,36 +94,59 @@ priv fn bind_geometry(mut p: gpu.RenderPass, w: World, bends: bool) needs { gpu.
     p.vertex_buffers([w.instances, w.joints])
 }
 
+/// Draws into maps that hold depth alone, for things that stand still or bend, with holes or without.
+@derive(Copy)
+priv struct MapDrawing { plain: gpu.Pipeline, bent: gpu.Pipeline, cut: gpu.Pipeline, bent_cut: gpu.Pipeline }
+
+priv fn map_drawing(mut g: gpu.Gpu, mut f: Frame) -> MapDrawing needs { gpu.Driver } fails { gpu.Error } {
+    MapDrawing {
+        plain: f.pipeline(mut g, "shadow") { => shadow_spec(false, false) }?, bent: f.pipeline(mut g, "shadow, bent") { => shadow_spec(true, false) }?
+        cut: f.pipeline(mut g, "shadow, cut") { => shadow_spec(false, true) }?, bent_cut: f.pipeline(mut g, "shadow, bent and cut") { => shadow_spec(true, true) }?
+    }
+}
+
+/// Draws the depth of all that one look touches.
+priv fn MapDrawing.draw(x: MapDrawing, mut c: gpu.Commands, f: Frame, move pass: gpu.RenderPass, look: u64, to_clip: math.Mat4) needs { gpu.Driver } {
+    let p = move pass
+    c.vertex_uniform(1, gpu.matrix(to_clip))
+    let bound: Option<gpu.Pipeline> = .None
+    for d in f.world.drawn_by(look) {
+        let r = d.run
+        for k in d.first_piece..d.first_piece + d.pieces {
+            let q = f.world.pieces[k]
+            if q.see_through() { continue }
+            let want = if q.mode == 1 { if q.bends { x.bent_cut } else { x.cut } } else if q.bends { x.bent } else { x.plain }
+            if bound != .Some(want) {
+                p.bind(want)
+                bind_geometry(mut p, f.world, q.bends)
+                bound = .Some(want)
+            }
+            if q.mode == 1 {
+                c.fragment_uniform(0, q.cut_numbers())
+                p.textures([gpu.Sampled { texture: q.maps[0], sampler: f.tiled }])
+            }
+            p.draw_indexed(q.indices, instances: r.count, first_index: q.first_index, base_vertex: q.base_vertex, first_instance: r.first)
+        }
+    }
+    p.end()
+}
+
 priv fn shadow(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
-    let plain = f.pipeline(mut g, "shadow") { => shadow_spec(false, false) }?
-    let bent = f.pipeline(mut g, "shadow, bent") { => shadow_spec(true, false) }?
-    let cut = f.pipeline(mut g, "shadow, cut") { => shadow_spec(false, true) }?
-    let bent_cut = f.pipeline(mut g, "shadow, bent and cut") { => shadow_spec(true, true) }?
+    let x = map_drawing(mut g, mut f)?
     for i in 0..PARTS {
         let p = f.render(mut c, [], "shadow", clear_depth: 1.0, layer: i.to_u32())
-        c.vertex_uniform(1, gpu.matrix(f.view.shadows.to_clip[i]))
-        let bound: Option<gpu.Pipeline> = .None
-        for d in f.world.drawn_by(f.view.look.to_u64() + 1 + i) {
-            let r = d.run
-            for k in d.first_piece..d.first_piece + d.pieces {
-                let x = f.world.pieces[k]
-                if x.see_through() { continue }
-                let want = if x.mode == 1 { if x.bends { bent_cut } else { cut } } else if x.bends { bent } else { plain }
-                if bound != .Some(want) {
-                    p.bind(want)
-                    bind_geometry(mut p, f.world, x.bends)
-                    bound = .Some(want)
-                }
-                if x.mode == 1 {
-                    c.fragment_uniform(0, x.cut_numbers())
-                    p.textures([gpu.Sampled { texture: x.maps[0], sampler: f.tiled }])
-                }
-                p.draw_indexed(x.indices, instances: r.count, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: r.first)
-            }
-        }
-        p.end()
+        x.draw(mut c, f, move p, f.view.look.to_u64() + 1 + i, f.view.shadows.to_clip[i])
     }
     // The cut-out shader kept its own numbers in slot 0. The frame's go back.
+    c.fragment_uniform(0, f.view.numbers())
+}
+
+/// What stands around the camera, from straight above.
+priv fn above(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(to_clip) = f.view.above else { return }
+    let x = map_drawing(mut g, mut f)?
+    let p = f.render(mut c, [], "above", clear_depth: 1.0)
+    x.draw(mut c, f, move p, f.view.look.to_u64() + 1 + PARTS, to_clip)
     c.fragment_uniform(0, f.view.numbers())
 }
 

@@ -119,7 +119,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
 | `examples/whole_check/` | The picture with every layer that a game has, against the path tracer, in nine scenes. It prints where the picture is farthest off and which layer to look at. Run it before you hand over a change to a shader |
 | `examples/sum_check/` | One number for all that the renderer sends to the card, for eleven scenes with every layer. The same numbers before and after a change prove that it changes no picture. It needs no card |
-| `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
+| `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect, and [`sheets/porch.png`](examples/vfx_check/sheets/porch.png) rain and sparks that bounce off a house |
 | `examples/harbour/` | A harbour at night in 3D: models with shadows, lamps, music, sounds, actions and a save, all loaded from files |
 | `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |
 | `examples/saltglass_fight/`, `examples/saltglass_level/`, `examples/saltglass_play/` | Its damage module, its levels, and a program that lets a bot play it |

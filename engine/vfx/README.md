@@ -44,7 +44,7 @@ cards.look(mut gpu, mut c, sheet, view, light)?
 | Light in every pixel instead of once for each particle | `lit_by: .Pixel` in the style of `look` |
 | Particles that light the scene | `cards.lamps()` after `look` |
 | Smoke in a fog grid | `cards.smoke(mut gpu, mut c, vfx.FogGrid { .. })` for looks of `.Volume` |
-| Bouncing off what the camera sees | `fx.scene(bounce: 0.4)` as a force, and `seen` in `play` |
+| Bouncing off what the cameras see | `fx.scene(bounce: 0.4)` as a force, and `cards.see(mut gpu, mut c, view, depth)` in every picture when the solid things are drawn |
 | Pictures of the game's own | `cards.pictures(mut gpu, images)`, then `fx.Sprite.Image(0)` |
 | Solid particles | `cards.meshes(mut gpu, meshes)`, then `cards.draw_solids(..)` |
 | A 2D game | `vfx.View.of_2d(camera)`, and `layer` in the effect's parameters |
