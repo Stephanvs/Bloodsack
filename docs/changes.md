@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **`sack add` points to the public API.** Every package success message includes `engine/PACKAGE/api.md`, alongside its existing setup instructions.
 - **Direct tile maps need no plan-hook notes.** `sack check` suggests `worlds.build` when the game or its own packages reference `TilePlan` or `GroundPlan`. It suggests `show_problem` for those plans or the level-opening APIs. References confined to tests do not activate those notes.
 - **Pack notes label possible debug calls.** Blood can include other methods with the same name in its caller list, including GUI text. `sack pack` reports the fully qualified candidate at the containing definition instead of asserting that GUI text disappears from a packed game.
 - **A tile map draws itself:** `map.draw(mut cx.scene, cx.time.now)`. Atlas cells take their pixel sizes from the loaded image, and square, isometric and both hexagonal grids support placement, scale, cell flips, animation and layer settings. `Tile.casts` overrides `Layer.casts`; floors cast nothing by default. Only nearby chunks are visited. The native renderer, the shared browser renderer and `sack shot` share atlas resolution. **Snapshots containing tile sets or layers have a new shape.** A custom scene reader also handles `Look2.Sheet`, or resolves it through `Scene.resolve_sheets` after loading image sizes.
