@@ -476,6 +476,42 @@ and take the synchronous model-readback path used when a layer joins an existing
 renderer. The first-frame fixture does not establish that lifecycle or temporal
 history behavior.
 
+`light.keep_dynamic(how)` and `light.drop_dynamic(handle)` now use the same typed
+`render.LayerState` retention as menus. Hosts provide
+`render.Retained([("light.Dynamic", handle)])` around each `light.Dynamic(how)`
+scope. The options must match; closed, wrong-type and differently configured
+handles produce named renderer problems. A simulator regression preserves the
+lamp buffer and atlas identities and advances frame history from one through
+three over three separate scopes. This is a lifecycle test, not a browser
+picture or physical allocation measurement.
+
+Every Dynamic tier needs six writable textures in its depth pass. Choosing Low
+cannot fix an adapter limit of four. The renderer passes the actual limit to
+the plan; below six, Dynamic delegates to basic engine lighting and reports
+that bounced light and soft lamp shadows are off. A real WebGPU test forces
+the plan budget to four for three frames. It has no Dynamic passes and one
+deduplicated explanation. Its first exact evening picture differs from basic
+Direct3D 12 lighting by at most 2/255, with zero pixels over 6/255. The card used
+has a higher physical limit: this proves the fallback decision and picture,
+not execution on a physical four-texture adapter.
+
+For this retention and fallback change, Windows package-owned light and render
+tests pass 192/192 and the WebGPU checks pass 13/13. Four intentional faults
+are caught: recreate Dynamic state, ignore the invalid-handle/options guard,
+ignore the texture budget, and suppress the basic lamps during fallback. The
+last fault changes 94,038 pixels beyond tolerance, so the picture test detects
+the missing basic light. The original source is restored after every fault.
+Fresh 2D and 3D starter projects pass `blood check`; the fresh 3D project also
+passes after adding Dynamic to its actual desktop main.
+
+The browser worker found a further limit of native module validation: Dawn in
+Edge rejects derivatives under nonuniform control flow in the flat lit and
+mask shader variants. That worker owns the WGSL fix and browser picture proof.
+Browser shader/pipeline creation can report validation asynchronously, so a
+synchronous pipeline-return value alone does not establish successful browser
+preparation. These findings do not alter the native picture results above.
+Full CI and multi-frame Edge Dynamic pictures remain pending.
+
 
 The shared raw-shadow helpers also have two shader-test consumers in
 `far_check` and `light_check`. Their depth declarations and generated test

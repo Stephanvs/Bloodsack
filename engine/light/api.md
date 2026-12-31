@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 66
+Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 68
 functions of the package, in the namespace `light`.
 
 | File | What it holds |
@@ -77,13 +77,19 @@ pub struct State {
 
 pub fn State.new(how: Options) -> State
 
+/// Keeps dynamic light for a host whose provide scope ends between pictures. Use the same options in Dynamic.
+pub fn keep_dynamic(how: Options = Options {}) -> u64 fails { gpu.Error }
+
+/// Releases kept dynamic light after the GPU and all scopes that use it have closed.
+pub fn drop_dynamic(kept: u64)
+
 /// Light that follows whatever moves: every lamp of the scene with soft shadows, and light that bounces.
 /// Name it after `platform.Native`:
 ///
 /// ```
 /// provide { platform.Native, light.Dynamic(light.Options {}), platform.Desktop(options) } { sack.run<MyGame>()? }
 /// ```
-pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver }
+pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver, render.LayerState }
 ```
 
 ## `atlas.blood`: The shadow maps of lamps, side by side in one texture

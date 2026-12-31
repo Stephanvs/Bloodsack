@@ -948,6 +948,8 @@ pub struct Limits {
     pub why: str = ""
     /// How many samples a pixel the card has for edges, besides 1.
     pub samples: Vec<u32> = [2, 4, 8]
+    /// Writable storage textures that a shader stage may bind on this card.
+    pub storage_textures: u32 = 8
 }
 
 /// The light of a frame that comes from far away, and how far its camera opens. It is what the scene says. A layer that knows

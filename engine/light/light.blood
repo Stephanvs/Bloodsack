@@ -43,6 +43,10 @@ pub enum Layer {
 
 /// Everything the layer keeps between frames.
 pub struct State {
+    /// A host supplied a closed handle or the state of another layer.
+    priv lapsed: bool = false
+    /// The card cannot bind the depth pyramid, so the engine draws its own basic light.
+    priv basic: bool = false
     pub how: Options
     /// What lives on the GPU, and the device it belongs to.
     priv kit: Option<Kit> = .None
@@ -109,7 +113,21 @@ pub fn State.new(how: Options) -> State {
     State { how, atlas }
 }
 
-priv fn hold_state(how: Options) -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State.new(how)) }
+/// Keeps dynamic light for a host whose provide scope ends between pictures. Use the same options in Dynamic.
+pub fn keep_dynamic(how: Options = Options {}) -> u64 fails { gpu.Error } { render.keep(State.new(how))? }
+
+/// Releases kept dynamic light after the GPU and all scopes that use it have closed.
+pub fn drop_dynamic(kept: u64) { render.drop<State>(kept) }
+
+priv fn hold_state(how: Options) -> std.sync.Shared<std.sync.Mutex<State>> needs { render.LayerState } {
+    let kept = render.layer_handle("light.Dynamic")
+    let lapsed = !render.kept<State>(kept)
+    render.hold<State>(kept) { => State { lapsed, ..State.new(how) } }
+}
+
+priv fn same_options(a: Options, b: Options) -> bool {
+    a.tier == b.tier && a.every_lamp == b.every_lamp && a.rests == b.rests && a.bounce == b.bounce && a.ray_shadows == b.ray_shadows && a.show == b.show && a.radius.to_bits() == b.radius.to_bits()
+}
 priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
 
 /// Light that follows whatever moves: every lamp of the scene with soft shadows, and light that bounces.
@@ -118,11 +136,23 @@ priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync
 /// ```
 /// provide { platform.Native, light.Dynamic(light.Options {}), platform.Desktop(options) } { sack.run<MyGame>()? }
 /// ```
-pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver } {
+pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver, render.LayerState } {
     let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state(how);
     defer drop_state(move held);
 
     fn list(mut plan: render.Plan) {
+        let why = std.sync.Shared.with_mutex(held) { mut s =>
+            if s.lapsed { "light.Dynamic kept state was closed or belongs to another layer" }
+            else if !same_options(s.how, how) { "light.Dynamic kept state has different options. Keep it with the same options as the layer, or make a new handle" }
+            else { "" }
+        }
+        if !why.is_empty() { return plan.refuse(why) }
+        let enough = plan.limits.storage_textures >= 6
+        std.sync.Shared.with_mutex(held) { mut s => s.basic = !enough }
+        if !enough {
+            if plan.space && !plan.lit { plan.note("light.Dynamic needs six writable textures per shader stage, and this card allows ${plan.limits.storage_textures}. Basic lighting is used; bounced light and soft lamp shadows are off") }
+            return render.Passes.list(mut plan)
+        }
         plan.one_view("light.Dynamic")
         if plan.space && !plan.lit && large_enough(plan.width, plan.height) { add_passes(how, mut plan) }
         render.Passes.list(mut plan)
@@ -130,7 +160,10 @@ pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver
 
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
         match f.name {
-            "opaque" | "given" if large_enough(f.view.picture_width, f.view.picture_height) => without_lamps(mut g, mut c, mut f)?
+            "opaque" | "given" if large_enough(f.view.picture_width, f.view.picture_height) => {
+                let basic = std.sync.Shared.with_mutex(held) { mut s => s.basic }
+                if basic { render.Passes.run(mut g, mut c, mut f)? } else { without_lamps(mut g, mut c, mut f)? }
+            }
             "light lamps" => std.sync.Shared.with_mutex(held) { mut s => prepare_lamps(mut s, mut g, mut c, mut f)? }
             "light shadows" => std.sync.Shared.with_mutex(held) { mut s => draw_maps(mut s, mut g, mut c, mut f)? }
             "light glass" => std.sync.Shared.with_mutex(held) { mut s => draw_tints(mut s, mut g, mut c, mut f)? }
