@@ -10,7 +10,7 @@ sack check
 sack pack
 ```
 
-`new` copies the engine into the project, so the game builds the same next year. It finds the engine in the working folder or above it, above the program, or where `BLOODSACK` says. The project notes that place in the file `.sack`, so `sack add` finds it again. Git ignores the file. On another computer, set `BLOODSACK`. `BLOOD` names the compiler when it is not on the `PATH`.
+[The guide](../../docs/guide.md#from-nothing-to-a-running-game) says what is in a new game, in 2D and with `--3d`. `new` copies the engine into the project, so the game builds the same next year. It finds the engine in the working folder or above it, above the program, or where `BLOODSACK` says. The project notes that place in the file `.sack`, so `sack add` finds it again. Git ignores the file. On another computer, set `BLOODSACK`. `BLOOD` names the compiler when it is not on the `PATH`.
 
 `run` and `pack` work on Windows only so far, because a window does. `check`, `test`, `profile` and `design` work on Linux too.
 
@@ -30,7 +30,8 @@ sack: 2 things to correct
 
 - It asks the compiler who calls each system, so it does not matter behind which condition a call is.
 - The compiler proves for a test that plays the game that nothing in reach depends on anything but the input. That holds on every path, also on one that no test takes. A game without such a test gets the line to add.
-- A note is no failure. It lists the systems of a module that the game does not call, or a function of Blood's image decoder that nobody can prove.
+- A game that loads its own files uses Blood's image reader, and four functions of that are beyond the proof. Somebody has read them, and the check names them.
+- A note is no failure. It lists the systems of a module that the game does not call.
 - A note also says what `sack run --inspect` cannot change in the components of the game, and why: a choice with values of its own, a value that a type refuses, or a `save` that does not say where a field is. For that the check builds the game once more and plays a second of it. `--quick` leaves it out.
 - A game may be split into packages. Those that `workspace.blood` names, wherever they are, and that the game uses count as the game's own. A system that nobody calls is found in them too. Blood says which packages these are, so it does not matter how a manifest is written.
 - Each `sack.Image`, `sack.Sound` and `sack.Model` that the source names must be in the asset folder. No test finds a missing one, because a test without files has no asset folder.
@@ -52,7 +53,7 @@ On a small game it takes about a second when little has changed, and some second
         0.73     1 %                                                           the engine: input, spawns, kills, events and the camera
 ```
 
-- Somebody who tries every button plays 600 frames. `--frames 3000` and `--seed 7` change that, and `--replay run.txt` plays a recording instead.
+- Somebody who tries every button plays 600 frames. On a title page they press Play first. `--frames 3000` and `--seed 7` change that, and `--replay run.txt` plays a recording instead.
 - `sack run --profile` plays the game in a window, shows the last second over the picture, and prints the table at the end. F8 hides the numbers.
 - The table is about frames, so what `start` does is not in it.
 - What `heavy(mut w)` in `heavy_update` took has a row of its own, which says how many threads could work on it. The memory in the table is what the thread of the game asked for, and not the others.

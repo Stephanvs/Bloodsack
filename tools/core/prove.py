@@ -6,6 +6,7 @@ Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer
 - `sack check` must name every line in tools/core/impure that ends in `// leak` or `// forgotten`, and nothing
   else in those games.
 - A game from `sack new` must pass it. With a mistake planted, the check must fail and say what to do.
+- A game from `sack new --3d` must pass it too.
 - A game that is split into packages, one of them three folders deep, in a workspace with one more package that the game
   does not use, must pass, be profiled, and have its forgotten system and its clock named in the package where they are.
 - Four more ways to name a package, one package inside of the folder of another, one pattern for all of them, and every
@@ -19,7 +20,7 @@ Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer
 - `sack run --inspect` must make a copy that compiles, and in that copy, where the engine measures, the tests of
   `engine/inspect` must find out which system changed what.
 
-The seven parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
+The eight parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
 """
 import os
 import re
@@ -95,7 +96,7 @@ fn haunt(mut problems: sack.Problems) {
 }
 """
     for old, new in (("rng.range(-320.0, -200.0)", "rng.range(-320.0, -200.0) + (std.perf.now_ns() % 9).to_f32()"),
-                     ("        System_for_draw_score(w, mut cx)\n", "        System_for_haunt(w, mut cx)\n"), ("score.caught += 1\n", "score.caught += 2\n")):
+                     ("        System_for_draw_basket(w, mut cx)\n", "        System_for_haunt(w, mut cx)\n"), ("score.caught += 1\n", "score.caught += 2\n")):
         if old not in game:
             wrong.append(f"the new game has no `{old.strip()}` any more, so this script needs another place for its mistake")
         three = three.replace(old, new)
@@ -103,7 +104,7 @@ fn haunt(mut problems: sack.Problems) {
         ([], three, tests, [
             "tests failed. The lines above say which",
             "`stars.drop_stars` calls `std.perf.now_ns`, which reads a clock",
-            "Write `System_for_draw_score(w, mut cx)` in `draw`, or delete the system",
+            "Write `System_for_draw_basket(w, mut cx)` in `draw`, or delete the system",
             "ghosts: number 4 was refused",
             "sack: 3 things to correct"]),
         ([], game + "\nfn broken() -> u64 { true }\n", tests, ["game/game.blood:", "the compiler refuses the code above"]),
@@ -120,6 +121,23 @@ fn haunt(mut problems: sack.Problems) {
     if not wrong:
         print("prove: a new game passes `sack check`, and five mistakes in it are answered")
     return wrong
+
+
+def in_3d(program, tmp):
+    """The small game in 3D is in order from the first minute, and plays."""
+    os.makedirs(f"{tmp}/deep")
+    code, out = sack(program, f"{tmp}/deep", "new", "--3d", "stars")
+    folder = f"{tmp}/deep/stars"
+    if code != 0 or "sack.Transform3" not in read(f"{folder}/game/game.blood"):
+        return [f"`sack new --3d` must make a game in 3D. It ended with {code}:\n{out}"]
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: all is well" not in out or "note:" in out:
+        return [f"`sack check` must pass on a new game in 3D without a note. It ended with {code}:\n{out}"]
+    code, out = sack(program, folder, "profile", "--frames", "60")
+    if code != 0 or "stars.drop_stars in fixed_update" not in out:
+        return [f"`sack profile` must measure the new game in 3D. It ended with {code}:\n{out}"]
+    print("prove: a new game in 3D passes `sack check` and is measured")
+    return []
 
 
 PACKAGE = 'Package {\n    name: "NAME"\n    version: "0.1.0"\n    caps: []\n    deps: [DEPS]\n}\n'
@@ -169,13 +187,14 @@ def split_game(program, tmp):
     if code != 1 or "foes/foes.blood:7: `foes.chase` calls `std.perf.now_ns`, which reads a clock" not in out:
         wrong.append(f"`foes.chase` reads a clock, and `sack check` ended with {code} and said:\n{out}")
     write(f"{folder}/foes/foes.blood", FOES[: FOES.index("@derive(sack.Unbound)\npub fn never")])
-    # Its only test has the type on the left.
-    write(f"{folder}/game/game_tests.blood", 'namespace stars\n\ntest "it runs" {\n    let t: sack.Sim<World> = sack.headless()\n    t.step(3)\n    assert t.cx.time.tick == 3\n}\n')
+    # Its only test has the type on the left. The time of the game goes on when somebody presses Play. A test has no files, so a
+    # page before the title and one after it say so, and each of the three wants its Enter.
+    write(f"{folder}/game/game_tests.blood", 'namespace stars\n\ntest "it runs" {\n    let t: sack.Sim<World> = sack.headless()\n    t.step(5)\n    let before = t.cx.time.tick\n    for _ in 0..3 { t.tap(.Enter); t.step(9) }\n    assert t.cx.time.tick > before\n}\n')
     code, out = sack(program, folder, "check")
     if code != 0 or "ok: all is well" not in out or "ok: `World` depends on the seed" not in out:
         wrong.append(f"the split game is in order, and `sack check` ended with {code} and said:\n{out}")
     # `--quick` runs the tests that play the game, and one of them fails.
-    write(f"{folder}/game/game_tests.blood", 'namespace stars\n\ntest "it runs" {\n    let t: sack.Sim<World> = sack.headless()\n    t.step(3)\n    assert t.cx.time.tick == 4\n}\n')
+    write(f"{folder}/game/game_tests.blood", 'namespace stars\n\ntest "it runs" {\n    let t: sack.Sim<World> = sack.headless()\n    t.step(5)\n    let before = t.cx.time.tick\n    for _ in 0..3 { t.tap(.Enter); t.step(9) }\n    assert t.cx.time.tick == before\n}\n')
     code, out = sack(program, folder, "check", "--quick")
     if code != 1 or "1 test failed" not in out or "all is well" in out:
         wrong.append(f"a test that plays the game fails, and `sack check --quick` ended with {code} and said:\n{out}")
@@ -276,7 +295,7 @@ def manifests(program, tmp):
             wrong.append(f"a package that is named {way}: `sack check` must find its system that nobody calls, and nothing else. It ended with {code}:\n{out}")
         change(f"{folder}/game/game.blood", hook, f"{hook}        {name}.Unbound_for_idle(mut cx.run, mut cx.time)\n")
         code, out = sack(program, folder, "check", "--quick")
-        if code != 0 or "ok: a hook calls every system, 7 systems in all" not in out or "ok: all is well" not in out:
+        if code != 0 or "ok: a hook calls every system, 5 systems in all" not in out or "ok: all is well" not in out:
             wrong.append(f"a package that is named {way}: the game is in order, and `sack check` ended with {code}:\n{out}")
         code, out = sack(program, folder, "profile", "--frames", "30")
         if code != 0 or f"{name}.idle" not in out:
@@ -383,7 +402,7 @@ impl sack.Game for World {
         cx.audio.play(CLICK)
         World { store, picture }
     }
-    fn fixed_update(mut w: World, mut cx: sack.Ctx) { w.store.exchange(mut cx.files, mut cx.problems) }
+    fn update(mut w: World, mut cx: sack.Ctx) { w.store.exchange(mut cx.files, mut cx.problems) }
     fn draw(w: World, mut cx: sack.Ctx) {
         let .Some(texture) = w.store.get(w.picture) else { return }
         cx.scene.shape(sack.Shape2.rect(math.Vec2.ZERO, texture.mips[0].w.to_f32(), texture.mips[0].h.to_f32()))
@@ -407,8 +426,8 @@ def newcomer(program, tmp):
     run = subprocess.run([program, "new", "x"], cwd=f"{tmp}/first", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=bare)
     if run.returncode != 4 or "engine/sack/package.blood and package.lock" not in run.stdout:
         wrong.append(f"far from the repository `sack new` must say what it looked for. It ended with {run.returncode}:\n{run.stdout}")
-    # `assets` is in every project, and the manifest does not name it yet. `phys2` is in neither.
-    for package in ("assets", "phys2"):
+    # `render` is in every project, and the manifest does not name it. `phys2` is in neither.
+    for package in ("render", "phys2"):
         code, out = sack(program, folder, "add", package)
         if code != 0 or f"The first lines of engine/{package}/package.blood" not in out or f'Dep {{ name: "{package}" }}' not in read(f"{folder}/game/package.blood"):
             wrong.append(f"`sack add {package}` must name it in the manifest. It ended with {code}:\n{out}")
@@ -482,8 +501,8 @@ def profiler(program, tmp):
     calls = "        System_for_steer(mut w, mut cx)\n"
     game = before.replace(calls, calls + "".join(f"        System_for_{s}(mut w, mut cx)\n" for s in ("brood", "ponder", "hoard")) + "        System_for_scribble(w, mut cx)\n") + SLOW
     # A system may run before the first hook does.
-    begin = "        w.new_baskets.add(BasketKind {})\n"
-    game = game.replace(begin, begin + "        System_for_hoard(mut w, mut cx)\n")
+    begin = "    w.new_baskets.add(BasketKind {})\n"
+    game = game.replace(begin, begin + "    System_for_hoard(mut w, mut cx)\n")
     # The work that threads share has a row of its own.
     step = "    fn fixed_update(mut w: World, mut cx: sack.Ctx) {\n"
     game = game.replace(step, "    fn heavy_update(mut w: World, mut cx: sack.Ctx, heavy: (mut World) -> ()) { heavy(mut w) }\n" + step)
@@ -515,13 +534,14 @@ def profiler(program, tmp):
     ratio = systems["stars.ponder"][3] / systems["stars.brood"][3]
     if not 2.9 < ratio < 3.1:
         wrong.append(f"`ponder` does three times the work of `brood`, and the profiler says {ratio:.2f} times")
-    # The line of a hook has its systems in it. This game's hooks do nothing else, so the rest is the profiler's.
+    # The line of a hook has its systems in it. `update` also builds the pages. The other hooks of this game do nothing
+    # else, so the rest is the profiler's.
     own = {}
     for n in numbers:
         if n[0] == "system":
             own[n[2]] = own.get(n[2], 0) + (-int(n[7]) if n[1] else int(n[7]))
-    if len(own) != 4 or any(own.values()):
-        wrong.append(f"no hook of this game asks for memory outside of its systems, and the profiler counted {own}, so it counts its own")
+    if len(own) != 4 or any(n for hook, n in own.items() if hook != "update"):
+        wrong.append(f"only `update` of this game asks for memory outside of its systems, and the profiler counted {own}, so it counts its own")
     if sum(s[1] for s in systems.values()) > whole:
         wrong.append("the systems took more time than the whole frames")
     if read(f"{folder}/engine/sack/costs.blood") != costs or "= false // sack profile" not in costs:
@@ -583,8 +603,8 @@ def main():
         print(__doc__)
         sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
     program = os.path.abspath(sys.argv[1])
-    parts = [f for f in (planted, new_game, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(7) as pool:
+    parts = [f for f in (planted, new_game, in_3d, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(8) as pool:
         wrong = [w for part in pool.map(lambda f: f(program, tmp), parts) for w in part]
     for w in wrong:
         print(f"prove: {w}")

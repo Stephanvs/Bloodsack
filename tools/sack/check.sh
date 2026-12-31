@@ -1,7 +1,7 @@
 #!/bin/sh
 # Usage: sh tools/sack/check.sh
 #
-# Makes a game in an empty folder and runs every command on it with the real compiler. It takes a few
+# Makes a game in an empty folder, plays it through, and runs every command on it with the real compiler. It takes ten
 # minutes, because `pack` builds for release. Needs `blood` on PATH and works on Windows only, like `pack`.
 # KEEP_PICTURES names a folder for the pictures it compares.
 set -eu
@@ -23,6 +23,63 @@ expect() {
 	echo "check: $(basename "$1") $2 ends with $want"
 }
 
+wrong() { echo "check: $*"; exit 1; }
+
+# Plays the game in this folder: NAME, the page that must be open at the end, and the lines of a recording.
+stage() {
+	printf "sack recording 1\nseed 1\n$3" > "$1.txt"
+	./build/through.exe --offscreen --replay "$1.txt" --dump "$1.json" --saves "$saves" || wrong "the run \`$1\` of a new game failed"
+	grep -q "\"page\":\"$2\"" "$1.json" || { grep -o '"page":"[A-Za-z]*"' "$1.json"; echo "check: the run \`$1\` of a new game must end on the page $2"; exit 1; }
+}
+
+# A number in what a run left behind: how many steps or frames it had, or a part of the score.
+number() { grep -o "\"$2\":[0-9]*" "$1.json" | head -1 | cut -d: -f2; }
+
+# Builds the new game NAME in this folder once, because `sack run` asks the compiler each time.
+ready() {
+	mkdir runs
+	saves=runs/saves.json
+	blood build "$1.main" --dev -o build/through.exe > /dev/null
+	cp engine/platform/vendor/sdl3/bin/SDL3.dll build/
+	begin='step 5\ntap Enter\nstep 60\n'
+	lost="${begin}down A\nstep 1500\nup A\nstep 1\n"
+}
+
+# Plays, loses, begins again and catches the first star, with the lines of a recording that lead to it.
+plays() {
+	stage runs/play Play "$begin"
+	stage runs/end End "$lost"
+	[ "$(number runs/end missed)" -eq 3 ] || wrong "the end comes with $(number runs/end missed) stars that fell past"
+	stage runs/again Play "${lost}tap Enter\nstep 30\n"
+	[ "$(number runs/again missed)" -eq 0 ] || wrong "Again does not begin anew"
+	stage runs/caught Play "$begin$1"
+	[ "$(number runs/caught best)" -gt 0 ] && grep -q best "$saves" || wrong "a star was caught, and no best score is saved"
+}
+
+# Goes through every page with the keyboard, as somebody does who has the game for the first time.
+through() {
+	stage runs/title Title 'step 9\n'
+	stage runs/settings Settings 'step 5\ntap ArrowDown\nstep 2\ntap Enter\nstep 9\n'
+	stage runs/closed Title 'step 5\ntap ArrowDown\nstep 2\ntap Enter\nstep 9\ntap Escape\nstep 9\n'
+	stage runs/quit Title 'step 5\ntap ArrowDown\nstep 2\ntap ArrowDown\nstep 2\ntap Enter\nstep 90\n'
+	[ "$(number runs/quit frame)" -lt 30 ] || wrong "Quit on the title does not end the game"
+	if [ -e "$saves" ]; then cat "$saves"; wrong "nobody has played, and something is saved"; fi
+	stage runs/pause Pause "${begin}tap Escape\nstep 9\n"
+	stage runs/wait Pause "${begin}tap Escape\nstep 99\n"
+	[ "$(number runs/pause tick)" -eq "$(number runs/wait tick)" ] || wrong "the time goes on in a pause"
+	stage runs/back Play "${begin}tap Escape\nstep 99\ntap Escape\nstep 30\n"
+	[ "$(number runs/back tick)" -gt "$(number runs/wait tick)" ] || wrong "the time stands still after a pause"
+	plays "$1"
+	# Who leaves in the middle of a game keeps what was saved before.
+	cp "$saves" runs/before.json
+	leave='tap Escape\nstep 5\ntap ArrowUp\nstep 2\ntap Enter\nstep 9\n'
+	stage runs/left Title "$begin$leave"
+	stage runs/gone Title "$begin${leave}tap ArrowUp\nstep 2\ntap Enter\nstep 90\n"
+	[ "$(number runs/gone frame)" -lt 130 ] || wrong "Quit after a game does not end the program"
+	cmp "$saves" runs/before.json || wrong "Quit in the middle of a game changes what is saved"
+	echo "check: a new game leads through all of its pages, and Quit saves nothing"
+}
+
 cd "$root"
 blood build sack_tool.main -o "$tmp/sack.exe" > /dev/null
 BLOODSACK=$(cygpath -m "$root" 2>/dev/null || echo "$root")
@@ -32,6 +89,7 @@ sack="$tmp/sack.exe"
 expect 3 "$sack" run
 expect 2 "$sack" dance
 expect 2 "$sack" new My-Game
+expect 2 "$sack" new stars --4d
 expect 0 "$sack" new stars
 expect 3 "$sack" new stars
 cd stars
@@ -41,12 +99,16 @@ cmp first.json second.json
 expect 0 "$sack" check
 expect 2 "$sack" check --fast
 expect 3 "$sack" check nowhere
+ready stars
+through 'down D\nstep 47\nup D\nstep 200\n'
 # A recording is one file for every use: the switches, and the package `replay` in a test.
 expect 0 "$sack" run --frames 90 --offscreen --seed 4 --record run.txt --dump recorded.json
 expect 0 "$sack" run --offscreen --replay run.txt --dump replayed.json
 cmp recorded.json replayed.json
 head -1 run.txt | grep -q "^sack recording 1$"
 expect 1 "$sack" run --offscreen --replay none.txt
+# The time of a new game stands still behind its title, and play.txt presses Play. The tool writes that run down too.
+expect 0 "$sack" run --offscreen --replay play.txt --record run.txt --dump played.json
 expect 0 "$sack" run --frames 5 --offscreen --keep moments
 test -d moments
 expect 0 "$sack" add replay
@@ -58,10 +120,14 @@ grep -q 'Dep { name: "replay" }' game/package.blood
 "#
 
 test "a recording of the tool opens in the package replay" {
-    let p: replay.Playback<World> = replay.open(sack.Recording.parse(RUN)?)?
+    // It says which files came, and what was in them.
+    let files: Map<str, Vec<u8>> = Map.new()
+    provide { std.sys.Host } { for f in [STAR.path, CATCH.path] { files.insert(f.clone(), std.sys.Fs.read("assets/$f")?) } }
+    let p: replay.Playback<World> = replay.open(sack.Recording.parse(RUN)?, files)?
     p.seek_frame(90)
+    let far = p.cx.time.tick
     p.seek_frame(30)
-    assert p.cx.time.tick == 30 && p.len() == 90
+    assert far == p.cx.time.tick + 60 && p.world.front.playing() && p.len() == 135
 }
 END
 } > game/run_tests.blood
@@ -111,6 +177,16 @@ said 0 "a packed game runs"
 expect 0 "$tmp/friend/stars/stars.exe" --frames 30 --offscreen --problems
 said 1 "a packed game is asked"
 
+# One in 3D. It has the same pages, so only the game itself is played. tools/core/prove.py runs `sack check` on it.
+cd "$tmp"
+expect 0 "$sack" new --3d comets
+cd comets
+ready comets
+plays 'down A\ndown W\nstep 5\nup A\nup W\nstep 200\n'
+expect 0 "$sack" run --offscreen --debug --replay play.txt --png comets.png
+if [ -n "${KEEP_PICTURES:-}" ]; then cp comets.png "$KEEP_PICTURES/"; fi
+echo "check: a new game in 3D is played, lost, begun again and saved"
+
 # A new game shows a model from its asset folder, a lamp and a shadow. It is drawn three times: whole,
 # without the sun that casts the shadow, and without the file of the model. All three must differ.
 cd "$tmp"
@@ -133,13 +209,13 @@ fn draw_yard(mut scene: sack.Scene, score: Score) {
 END
 sed -i.old 's/^        System_for_draw_basket(w, mut cx)$/        System_for_draw_yard(w, mut cx)/' game/game.blood
 rm game/game.blood.old
-expect 0 "$sack" run --offscreen --debug --frames 3 --png whole.png
+expect 0 "$sack" run --offscreen --debug --replay play.txt --png whole.png
 grep -q "sack: " "$tmp/out.txt" && { cat "$tmp/out.txt"; echo "check: the game complains about a file"; exit 1; }
 sed -i.old 's/score.caught == 0/score.caught == 1/' game/yard.blood
 rm game/yard.blood.old
-expect 0 "$sack" run --offscreen --debug --frames 3 --png dark.png
+expect 0 "$sack" run --offscreen --debug --replay play.txt --png dark.png
 rm assets/models/boat.glb
-expect 0 "$sack" run --offscreen --debug --frames 3 --png empty.png
+expect 0 "$sack" run --offscreen --debug --replay play.txt --png empty.png
 grep -q "there is no .models/boat.glb. in the asset folder" "$tmp/out.txt"
 for pair in "whole dark" "dark empty"; do
 	set -- $pair
@@ -148,7 +224,7 @@ done
 if [ -n "${KEEP_PICTURES:-}" ]; then cp whole.png dark.png empty.png "$KEEP_PICTURES/"; fi
 echo "check: a new game shows a model, a lamp and a shadow"
 # A picture for each second of the game. A run that is played again gives the same names and the same pictures.
-expect 0 "$sack" run --offscreen --frames 130 --record tour.txt --png tour.png --png-every 1
+expect 0 "$sack" run --offscreen --replay play.txt --record tour.txt --png tour.png --png-every 1
 mkdir first
 mv tour-0001s.png tour-0002s.png first/
 expect 0 "$sack" run --offscreen --replay tour.txt --png tour.png --png-every 1
@@ -160,8 +236,8 @@ if [ -e tour-0003s.png ]; then echo "check: a run of two seconds has a picture f
 expect 2 "$sack" run --offscreen --frames 3 --png-every 1
 grep -qF 'needs `--png FILE` beside it' "$tmp/out.txt"
 echo "check: a run saves a picture for each second, the same ones each time"
-# `sack add gui` writes the packages into the manifest, and a new game gets a button in the three places that it
-# names. The pointer on it changes the picture, and a click and Enter both press it.
+# `sack add gui` writes the packages into the manifest, and a new game gets a button in the two places that it
+# names. The pointer on it changes the picture, and a click presses it.
 cd "$tmp"
 expect 0 "$sack" new buttons
 cd buttons
@@ -170,22 +246,22 @@ test -f engine/screen/package.blood
 for part in 'Dep { name: "gui" }' 'Dep { name: "screen" }'; do
 	[ "$(grep -cF "$part" game/package.blood)" = 1 ] || { echo "check: \`sack add gui\` does not write $part into the manifest once"; exit 1; }
 done
-for part in 'pub ui: gui.Ui = gui.Ui.new()' 'w.ui.show(mut cx)' 'platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }'; do
+for part in 'enum Ask { Gift }' 'w.front.show<Ask>(mut cx, look)' 'pub ui: gui.Ui = gui.Ui.new()' 'w.ui.show(mut cx)' 'platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }'; do
 	grep -qF "$part" "$tmp/out.txt" || { echo "check: \`sack add gui\` does not say $part"; exit 1; }
 done
 sed -i.old \
-	-e 's/^    pub score: Score = Score {}$/&\n    pub ui: gui.Ui = gui.Ui.new()/' \
-	-e 's/^    fn update(mut w: World, mut cx: sack.Ctx) { System_for_menu(w, mut cx) }$/    fn update(mut w: World, mut cx: sack.Ctx) {\n        let asked = w.ui.show(mut cx) { mut v =>\n            v.row { mut v =>\n                v.image(sack.Image { path: "gift.png" }, .Px(48.0), .Px(48.0))\n                v.button("A gift", Ask.Gift)\n            }\n        }\n        for a in asked { match a { .Gift => w.score.caught += 100 } }\n    }/' \
-	-e 's/^    provide { platform.Native } { platform.play<World>("buttons") }$/    provide { platform.Native, screen.Screen } {\n        platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }\n    }/' \
+	-e 's|^    let _ = w.front.show<()>(mut cx, look) { mut v => \(v.text(.*)\) }$|    let asked = w.front.show<Ask>(mut cx, look) { mut v =>\n        \1\n        v.row(at: .Center) { mut v =>\n            v.image(sack.Image { path: "gift.png" }, .Px(48.0), .Px(48.0))\n            v.button("A gift", Ask.Gift)\n        }\n    }\n    for a in asked { match a { .Gift => w.score.caught += 100 } }|' \
 	game/game.blood
 rm game/game.blood.old
 echo 'enum Ask { Gift }' >> game/game.blood
 cp assets/star.png assets/gift.png
-printf 'sack recording 1\nseed 1\npointer 9 9\nstep 30\n' > away.txt
+# Each run presses Play first, like play.txt.
+begin='sack recording 1\nseed 1\nstep 5\ntap Enter\nstep 5\n'
+printf "${begin}pointer 9 9\nstep 30\n" > away.txt
 cp away.txt again.txt
-printf 'sack recording 1\nseed 1\npointer 670 360\nstep 30\n' > over.txt
-printf 'sack recording 1\nseed 1\npointer 670 360\nstep 9\ntap MouseLeft\nstep 21\n' > click.txt
-printf 'sack recording 1\nseed 1\nstep 9\ntap Enter\nstep 21\n' > enter.txt
+printf "${begin}pointer 670 360\nstep 30\n" > over.txt
+printf "${begin}pointer 670 360\nstep 9\ntap MouseLeft\nstep 21\n" > click.txt
+printf "${begin}step 9\ntap Tab\nstep 3\ntap Enter\nstep 21\n" > enter.txt
 for run in away again over click enter; do
 	expect 0 "$sack" run --offscreen --debug --replay $run.txt --dump $run.json --png $run.png
 	grep -q "sack: " "$tmp/out.txt" && { cat "$tmp/out.txt"; exit 1; }

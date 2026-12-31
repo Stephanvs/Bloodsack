@@ -1739,8 +1739,8 @@ pub struct Trial {
 /// A failing `assert` shows the first 200 characters, which are enough for the first line.
 /// `blood test --show-output` prints them all.
 ///
-/// It plays the same input twice, and once more from a snapshot in the middle. Now and then the window loses
-/// the focus for a few frames. It reports when
+/// It plays the same input twice, and once more from a snapshot in the middle. On a title page it presses Enter first,
+/// and in any other pause it tries what ends one. Now and then the window loses the focus for a few frames. It reports when
 ///
 /// - two runs with the same seed and input differ, with the place in the state
 /// - the run from the snapshot does not go on like the first, or a field cannot be saved
@@ -1773,8 +1773,8 @@ pub struct Visitor {
 /// A visitor whose choices follow from the seed.
 pub fn Visitor.seeded(seed: u64) -> Visitor
 
-/// What a player might do in one frame. After a while in a pause they press again what began it, because most
-/// games end one like that, and a paused game shows few mistakes.
+/// What a player might do in one frame. After a while in a pause they press again what began it, and then what else ends
+/// one, because a paused game shows few mistakes.
 pub fn Visitor.input(mut v: Visitor, paused: bool) -> Vec<InputEvent>
 ```
 

@@ -15,7 +15,11 @@ blood run sack_tool.main -- run
 blood run sack_tool.main -- check
 ```
 
-That is a small game with a picture, a sound, a pause and tests, and with a copy of the engine and of this guide beside it. `run` opens it in a window, on Windows. `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
+That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window, on Windows. `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
+
+**Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../engine/pages/package.blood) says how to change them.
+
+**The time of the game stands still on every page.** So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game.
 
 | When | What to type |
 |---|---|
@@ -1240,9 +1244,9 @@ sack check
 
 ```
 ok: everything compiles
-ok: 3 tests pass
-ok: `World` depends on the seed, the saves and the input alone
-ok: a hook calls every system, 6 systems in all
+ok: 4 tests pass
+ok: `World` depends on the seed, the saves and the input alone. The compiler proves that, except for `image.image_try_write_out_u8`, `image.png_decode_frame_into`, `image.png.inflate_rows_into`, `image.tiff_check_chain`, which come with Blood. Somebody has read them
+ok: a hook calls every system, 4 systems in all
 ok: 2 files that the source names are in the asset folder
 ok: all is well
 ```
@@ -1250,10 +1254,10 @@ ok: all is well
 | Line | What it means |
 |---|---|
 | `everything compiles` | `blood check` passes, also for what no test reaches |
-| `3 tests pass` | `blood test` ran them, with `sack.try_game` among them. `sack check --quick` runs only those that play the game |
+| `4 tests pass` | `blood test` ran them, with `sack.try_game` among them. `sack check --quick` runs only those that play the game |
 | `a hook calls every system` | No function with `@derive(System)` is forgotten. For a module that the game names in its `package.blood`, a note lists the systems that it does not call |
 | `2 files that the source names ..` | Every picture, sound and model that the game names lies in `assets`. No test finds a missing one, because a test without files has no asset folder |
 | `note: in ..` | What the inspector cannot change in a component, and why. That is no mistake |
-| `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one |
+| `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one. It names what it cannot prove and a person has read, as here for a game that loads pictures itself |
 
 It ends with 0 when all is well, and with 1 when there is something to correct. Each complaint says where it is and what to do.
