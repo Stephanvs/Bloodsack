@@ -71,8 +71,6 @@ pub struct Owners {
     // private state
 }
 
-/// Everything this module stores. A game puts one in its world.
-@derive(sack.Part)
 pub struct Part {
     pub body: sack.Store<Body> = sack.Store.new()
     pub collider: sack.Store<Collider> = sack.Store.new()

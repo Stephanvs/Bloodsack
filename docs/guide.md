@@ -1134,6 +1134,7 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | What is in the world now? | `sack.brief(t.world)`, one line for each entity, without default values |
 | Are two runs equal? | `a.dump() == b.dump()` |
 | Why does this thing not do what I think? | `sack run --inspect`, and a click on it. The panel shows its values, which system changed them in the last step, which ran and left them alone, and which did not run |
+| Where does my code think that something is? | `scene.line3(a, b)` in a system that draws in 3D, or `debug.arrow(t.pos, f.goal)` in any system that takes `mut debug: sack.Debug`, in 2D and in 3D. `sack run --show nav,phys3` draws what these packages know. A packed game has nothing of it |
 | Which system takes how long, and how much memory? | `sack profile` plays the game without a window, with random input, and prints a table. `sack profile --replay run.txt` plays a recording. `sack run --profile` shows the costliest systems over the game, and F8 hides them |
 | Did I forget to call a system? | `sack check` |
 

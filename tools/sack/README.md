@@ -79,6 +79,7 @@ What the engine and the packages said about the entity stands above that. When i
 | F2 | Stops the game at the end of its next step, and lets it go on |
 | F3 | Runs one step |
 | F4 | Goes back a second, and with Shift one step. The inspector remembers the last half minute |
+| F5 | Shows what the packages know, and hides it: see below |
 
 - Who changed what is known while the game stands still.
 - While it stands still, a number, a text, a vector or a choice can be changed. The change comes with the next step, like a key.
@@ -89,6 +90,37 @@ What the engine and the packages said about the entity stands above that. When i
 - A click finds what is drawn there, in 2D and in 3D, and a second click the thing behind it. The game says nothing about whose a draw is, and need not. The inspector draws the picture again from copies in which some entities are missing, and sees with which one the thing is gone. A floor is nobody's. Something without a look or a place is in the list of all things.
 - `sack run FOLDER --inspect` looks into another package of the workspace, such as `examples/harbour`.
 - Like the profiler it runs a copy of the project, in `build/.inspect`. No other build has anything of it.
+
+## Where does the engine think that something is?
+
+In a 3D game `scene.line3(a, b)` draws a line, in any system that draws. Everything else is in `debug`, for any system in 2D and in 3D. It takes `mut debug: sack.Debug`, and a hook has `cx.debug`:
+
+```blood
+debug.arrow(t.pos, f.goal)
+debug.circle(t.pos, f.sight, color: sack.Color.RED)
+debug.text("${f.left} left", t.pos, seconds: 2.0)
+// The front of a thing in 3D.
+debug.arrow(t.pos, t.pos.add(t.forward()))
+```
+
+There are `line`, `arrow`, `box`, `circle`, `ball` and `text`. A place is a `math.Vec2`, a `math.Vec3` or a transform, so the same call works in 2D and in 3D. A mark shows until its hook runs again, or as many seconds as you say.
+
+The packages draw what they know, when somebody asks. `sack run --show nav,phys3` asks for two of them, `--show all` for each one, and F5 hides them and shows them again. In `sack run --inspect` the tab `Show` has a switch for each, which also works while the game stands still.
+
+| Name | What it shows |
+|---|---|
+| `camera` | Where the camera wants to look |
+| `lights` | Each lamp with its shape, in its colour, and a faint ring as wide as it shines |
+| `phys2`, `phys3` | Each shape, by colour: moves, sleeps, level, driven, sensor. Each point where two touch, with how hard they push. Each joint |
+| `nav` | The mesh, walls and links, the way that is left to each walker, where it would go if nobody stood there, obstacles, and who is lost |
+| `sound` | Each source with where it begins to fade and where nobody hears it any more, and the ears |
+
+[This is `--show phys3`](../../docs/pictures/show-phys3.png), and [this is `--show nav`](../../docs/pictures/show-nav.png).
+
+- Nothing in a game can read a mark, and no snapshot, dump or recording has one. So a game that draws runs as one that does not.
+- `sack pack` and `sack profile` leave the code for it out. `sack pack` names each call that is left in the game. It may stay.
+- A game that moves in 2D and draws in 3D says in `draw` how its plane lies: `scene.plane = .Some(sack.Plane { right: math.Vec3.X, up: math.Vec3.NEG_Z })`.
+- A package of your own shows what it knows with a function: `@sack.Part(debug: draw_debug)` under `@derive(sack.Part)`.
 
 ## Packages and recordings
 

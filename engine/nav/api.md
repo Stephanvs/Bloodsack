@@ -173,8 +173,6 @@ pub struct Traffic {
     // private state
 }
 
-/// Everything this package stores. A game puts one in its world.
-@derive(sack.Part)
 pub struct Part {
     pub walker: sack.Store<Walker> = sack.Store.new()
     pub brain: sack.Store<Brain> = sack.Store.new()

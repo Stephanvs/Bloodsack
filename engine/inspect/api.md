@@ -61,6 +61,8 @@ pub enum Ask {
     /// Begins to change a value: the number of the component times `ROWS`, and the number of its field.
     Change(u64)
     Draft(str), Set, Leave
+    /// Shows or hides what one package knows, by its place in `Board.views`, or all that was shown last.
+    View(u64), Views
 }
 
 /// More fields than any component has.
@@ -131,6 +133,9 @@ pub struct Board {
     pub all: u64 = 0
     pub search: str = ""
     pub problems: Vec<str> = []
+    /// What can be drawn over the picture, and what of it is.
+    pub views: Vec<str> = []
+    pub shown: Vec<str> = []
     /// The value that is being changed, as `Ask.Change` names it, what was typed, and what is wrong with that.
     pub change: Option<u64> = .None
     pub draft: str = ""
@@ -179,6 +184,8 @@ pub fn Past.frame_before<G>(p: Past<G>, tick: u64, steps: u64) -> u64
 pub struct Return {
     /// Its picture.
     pub scene: sack.Scene
+    /// What its systems drew for debugging.
+    pub marks: Vec<sack.DebugMark>
     /// What the frames after it brought, which are forgotten now.
     pub forgotten: Vec<sack.FrameIn>
 }
@@ -248,7 +255,7 @@ pub fn near(scene: sack.Scene, places: Vec<Place>, at: math.Vec2) -> Vec<sack.Id
 pub fn frame_of(scene: sack.Scene, sizes: screen.Sizes, draws: Vec<u64>, place: Option<Place>) -> Option<(math.Vec2, math.Vec2)>
 
 /// Where a thing is in the picture, in pixels. `.None` when it is behind the eye, and for a place in the plane when the
-/// picture is in 3D: only the game knows how it puts the one into the other.
+/// picture is in 3D and the game does not say with `Scene.plane` how the one lies in the other.
 pub fn on_screen(scene: sack.Scene, p: Place) -> Option<math.Vec2>
 ```
 
@@ -273,7 +280,7 @@ pub struct How {
 pub struct Inspector {
     pub ui: gui.Ui
     pub board: Board = Board {}
-    /// The panel is on the picture. While it is not, the game gets everything but F1 to F4.
+    /// The panel is on the picture. While it is not, the game gets everything but F1 to F5.
     pub open: bool = true
     /// How large what is drawn is, as far as the renderer has said.
     pub sizes: screen.Sizes = screen.Sizes {}
@@ -281,7 +288,7 @@ pub struct Inspector {
 }
 
 /// For a game with this design. `layout` is the `sack.layout` of its world, and `types` its `sack.types_of`.
-pub fn Inspector.new(design: sack.Design, layout: sack.Layout, types: sack.Types) -> Inspector
+pub fn Inspector.new(design: sack.Design, layout: sack.Layout, types: sack.Types, views: Vec<str> = []) -> Inspector
 
 /// Whether the game runs in this frame.
 pub fn Inspector.runs(i: Inspector) -> bool
@@ -321,6 +328,8 @@ pub struct Session<G> {
     pub inspector: Inspector
     /// The picture of the game, without the frame around the chosen thing.
     pub scene: sack.Scene = sack.Scene.new()
+    /// What its systems drew for debugging in the last frame that ran. It stays while the game stands still.
+    pub marks: Vec<sack.DebugMark> = []
     /// What has to be written, with the paths. A `#` in one is for a number that no file there has yet.
     pub files: Vec<(str, str)> = []
     // private state

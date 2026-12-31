@@ -988,8 +988,6 @@ pub struct Block {
     pub frames: u64 = 0
 }
 
-/// Everything this module stores. A game puts one in its world.
-@derive(sack.Part)
 pub struct Part {
     pub source: sack.Store<Source> = sack.Store.new()
     pub ears: sack.Store<Ears> = sack.Store.new()

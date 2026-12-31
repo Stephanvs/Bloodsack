@@ -464,6 +464,12 @@ fn hoard(mut score: Score) {
     for i in 0..1000u64 { all.push([i, i]) }
     if all.len() == 7 { score.best += 1 }
 }
+
+@derive(System)
+fn scribble(mut debug: sack.Debug, score: Score) {
+    debug.text("caught ${score.caught}", math.Vec2.ZERO, seconds: 1.0)
+    debug.circle(math.Vec2.ZERO, 5.0)
+}
 """
 
 
@@ -474,7 +480,7 @@ def profiler(program, tmp):
     folder = f"{tmp}/profiled/stars"
     before = read(f"{folder}/game/game.blood")
     calls = "        System_for_steer(mut w, mut cx)\n"
-    game = before.replace(calls, calls + "".join(f"        System_for_{s}(mut w, mut cx)\n" for s in ("brood", "ponder", "hoard"))) + SLOW
+    game = before.replace(calls, calls + "".join(f"        System_for_{s}(mut w, mut cx)\n" for s in ("brood", "ponder", "hoard")) + "        System_for_scribble(w, mut cx)\n") + SLOW
     # A system may run before the first hook does.
     begin = "        w.new_baskets.add(BasketKind {})\n"
     game = game.replace(begin, begin + "        System_for_hoard(mut w, mut cx)\n")
@@ -520,15 +526,20 @@ def profiler(program, tmp):
         wrong.append("the systems took more time than the whole frames")
     if read(f"{folder}/engine/sack/costs.blood") != costs or "= false // sack profile" not in costs:
         wrong.append("`sack profile` changed the engine of the project")
-    # The same program without the clock.
+    # The same program without the clock. This one draws for debugging, and the other has no code for that.
     write(f"{folder}/build/.profile/engine/sack/costs.blood", costs)
+    write(f"{folder}/build/.profile/engine/sack/debug.blood", read(f"{folder}/engine/sack/debug.blood"))
     build = subprocess.run(["blood", "build", "sack_probe.main", "--release", "-o", "../plain.exe"], cwd=f"{folder}/build/.profile",
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     plain = [f"{folder}/build/plain.exe", *run, "--random"]
     if build.returncode != 0 or subprocess.run([*plain, "--dump", "plain.json"], cwd=folder).returncode != 0:
         return wrong + [f"the program without the clock does not run:\n{build.stdout}"]
     if read(f"{folder}/measured.json") != read(f"{folder}/plain.json") or len(read(f"{folder}/plain.json")) < 200:
-        wrong.append("a run with the profiler must end in the same state as one without")
+        wrong.append("a run with the profiler and without debug drawing must end in the same state as one the other way round")
+    for name, there in (("stars-profile.exe" if os.name == "nt" else "stars-profile", False), ("plain.exe", True)):
+        with open(f"{folder}/build/{name}", "rb") as f:
+            if (b"debug marks at once" in f.read()) != there:
+                wrong.append(f"build/{name} must {'have' if there else 'not have'} code that draws for debugging")
     told = subprocess.run([*plain, "--profile", "x.txt"], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     if told.returncode != 1 or "`sack profile` makes one that does" not in told.stdout:
         wrong.append(f"a program without the clock must refuse `--profile`, and said:\n{told.stdout}")

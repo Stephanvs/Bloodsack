@@ -314,6 +314,9 @@ pub struct DesktopOptions {
     /// Shows what the systems cost over the picture, and writes the numbers of the whole run to this file, for
     /// `profile.parse`. F8 hides them. The build has to measure, and `sack run --profile` makes one that does.
     pub profile: str = ""
+    /// The packages that draw what they know over the picture, by the names of `sack.debug_names`, or `all`. F5 hides
+    /// that and shows it again. What the game draws with `cx.debug` always shows. A packed game draws neither.
+    pub show: Vec<str> = []
     /// With `debug` on, the first thing the validation layer reports ends the run.
     pub gpu: GpuOptions = GpuOptions {}
     pub after_loss: AfterLoss = AfterLoss {}

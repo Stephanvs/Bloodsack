@@ -47,6 +47,8 @@ FILES = {
         ("actions", "Named actions that the player can rebind"),
         ("scene", "The picture and the UI"),
         ("lights", "Lights by name, and the camera that adapts to them"),
+        ("debug", "Drawing for debugging, from any system"),
+        ("debug_draw", "How that comes into the picture"),
         ("devices", "Assets, sound, saves, window, and camera"),
         ("files", "Files read while the game runs"),
         ("sim", "Headless runs"),

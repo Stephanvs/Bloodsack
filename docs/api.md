@@ -60,7 +60,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 124 types and 321 functions, in the namespace `sack`.
+Every game has it. These are its 131 types and 338 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -91,6 +91,8 @@ Every game has it. These are its 124 types and 321 functions, in the namespace `
 | `actions` | Named actions that the player can rebind |
 | `scene` | The picture and the UI |
 | `lights` | Lights by name, and the camera that adapts to them |
+| `debug` | Drawing for debugging, from any system |
+| `debug_draw` | How that comes into the picture |
 | `devices` | Assets, sound, saves, window, and camera |
 | `files` | Files read while the game runs |
 | `sim` | Headless runs |
@@ -134,7 +136,14 @@ pub trait Entity {
 /// A world tells a part from a resource by its stores, queues, events and states. A part that has none
 /// of them must be named `Part`, and the derive refuses another name.
 @deriver(sack.derive_part, outputs: ["default", "fn {T}_resources_need_derive_sack_Dump"])
-pub trait Part {}
+pub trait Part {
+    /// Whether the part shows something for debugging: see `debug`.
+    fn shows() -> bool { false }
+    /// Draws what the package knows, for somebody who asks. The derive writes it for a part that names a function:
+    /// `@sack.Part(debug: draw_debug)` under `@derive(sack.Part)`.
+    fn debug(p: Self, mut d: Debug) {}
+}
+
 pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 pub fn derive_entity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
@@ -182,6 +191,9 @@ pub trait World {
     fn edit(mut w: Self, mut x: EditJob)
     /// Lists the component types, the kinds, the events and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
+    /// Lets each part draw what it knows, when somebody asks for it: see `sack.debug_views`. A world that is written by hand
+    /// passes it on to the world that it holds.
+    fn debug(w: Self, mut d: Debug)
     /// What the world refused so far: see `Entities.problems`.
     fn problems(w: Self) -> Vec<str> { [] }
     /// A copy of the whole world, for `sack.restore`.
@@ -1203,6 +1215,8 @@ pub struct Ctx {
     pub kills: Kills = Kills {}
     /// Where a package says what it refused, so that the host can print it.
     pub problems: Problems = Problems {}
+    /// Where any system draws lines and words into the world, to see what it does. No game depends on it.
+    pub debug: Debug = Debug {}
     /// The picture of this frame. Systems in `draw` fill it.
     pub scene: Scene = Scene {}
     /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
@@ -1246,6 +1260,8 @@ pub struct FrameIn {
     pub edits: Vec<Edit> = []
     /// Shows the last fixed step as it is, instead of blending towards it. Headless runs set it.
     pub exact: bool = false
+    /// The packages that show what they know: see `sack.debug_views`. The game hears nothing of it.
+    pub show: Vec<str> = []
 }
 
 /// What one frame asks of the outside world.
@@ -1261,6 +1277,9 @@ pub struct FrameOut {
     pub snapshot: Option<str>
     /// What went wrong for the first time in this frame.
     pub problems: Vec<Problem> = []
+    /// What the systems have drawn with `cx.debug`, and what the packages show for `FrameIn.show`. `sack.draw_marks` puts
+    /// them into the picture.
+    pub marks: Vec<DebugMark> = []
     /// What each system took, in a build that measures. `sack.run_with` fills it in.
     pub costs: Vec<Cost> = []
     /// Whether fixed steps can run: the game is neither paused nor away.
@@ -2175,6 +2194,8 @@ pub struct Scene {
     pub cards: Vec<Card> = []
     pub bands: Vec<BandPoint> = []
     pub puffs: Vec<Puff> = []
+    /// How the plane of a game that moves in 2D lies in a 3D picture, for tools. Nothing is drawn differently.
+    pub plane: Option<Plane> = .None
     // private state
 }
 
@@ -2294,6 +2315,139 @@ pub fn Scene.exposed(s: Scene) -> f32
 
 /// How bright a colour is to the eye, from 0 to 1 for the colours of a screen.
 pub fn Color.brightness(c: Color) -> f32
+```
+
+## `debug.blood`: Drawing for debugging, from any system
+
+```blood
+/// Whether this build draws for debugging. `sack pack` builds the game from a copy in which this is false, and then
+/// the calls do nothing.
+pub const DEBUGS: bool = true // sack pack
+
+/// What says where something is: a place in 2D or in 3D, or a transform, which is also turned.
+pub trait Placed {
+    fn at(s: Self) -> math.Vec3
+    fn turn(s: Self) -> math.Quat { math.Quat.IDENTITY }
+    /// Whether it is a place in the plane.
+    fn flat(s: Self) -> bool
+}
+
+/// How a mark looks, and how long it stays.
+@derive(Copy)
+pub struct DebugStyle {
+    pub color: Color = Color { r: 1.0, g: 0.85, b: 0.25, a: 1.0 }
+    /// How long it stays, by the clock of the game. 0 is until the hook that draws it runs again.
+    pub seconds: f32 = 0.0
+}
+
+/// What a mark is.
+pub enum DebugKind {
+    Line { to: math.Vec3 }
+    Arrow { to: math.Vec3 }
+    /// `size` is the whole size.
+    Box { size: math.Vec3, turn: math.Quat }
+    /// Flat, around the direction `up`.
+    Circle { radius: f32, up: math.Vec3 }
+    Ball { radius: f32 }
+    Text { text: str }
+}
+
+/// Something that was drawn for debugging. A game cannot get at these. A host gets them in `FrameOut.marks`, and a test
+/// with `t.marks()`.
+pub struct DebugMark {
+    pub kind: DebugKind
+    pub at: math.Vec3
+    /// A place in the plane. `at.z` is 0 then.
+    pub flat: bool
+    pub color: Color
+    // private state
+}
+
+/// Where systems draw for debugging. It is `cx.debug`.
+pub struct Debug {
+    // private state
+}
+
+/// A line between two places.
+pub fn Debug.line<P: Placed>(mut d: Debug, from: P, to: P, how: DebugStyle = DebugStyle {})
+
+/// An arrow from one place to another.
+pub fn Debug.arrow<P: Placed>(mut d: Debug, from: P, to: P, how: DebugStyle = DebugStyle {})
+
+/// A box around a place. `size` is its whole size, as wide as `phys3.Shape.box` takes it: a `math.Vec2` in 2D and a
+/// `math.Vec3` in 3D. At a transform it is turned like the transform.
+pub fn Debug.box<P: Placed, S: Placed>(mut d: Debug, at: P, size: S, how: DebugStyle = DebugStyle {})
+
+/// A circle around a place. In 3D it lies on the ground, and at a transform it lies in the transform's own `x` and `z`.
+pub fn Debug.circle<P: Placed>(mut d: Debug, at: P, radius: f32, how: DebugStyle = DebugStyle {})
+
+/// A ball around a place. In 2D it is a circle.
+pub fn Debug.ball<P: Placed>(mut d: Debug, at: P, radius: f32, how: DebugStyle = DebugStyle {})
+
+/// Words at a place, always as large on the screen: `debug.text("${h.left}", t.pos)`.
+pub fn Debug.text<P: Placed>(mut d: Debug, text: str, at: P, how: DebugStyle = DebugStyle {})
+
+/// How a line in the picture looks.
+@derive(Copy)
+pub struct LineStyle { pub color: Color = Color { r: 1.0, g: 0.85, b: 0.25, a: 1.0 } }
+
+/// A line in the 3D world, to see what your code thinks: `scene.line3(eye, goal)`. **A packed game does not draw it.** It lies
+/// over the whole picture, nothing hides it, and it is there for this one picture.
+///
+/// `cx.debug` draws more than lines, in 2D and in 3D, from every hook and for as long as you want: see `Debug`. What a player
+/// is to see, such as a beam, is a model, a shape or a band.
+pub fn Scene.line3(mut s: Scene, from_: math.Vec3, to: math.Vec3, how: LineStyle = LineStyle {})
+
+/// Whether anybody sees something of this size here. A package asks before it draws thousands of things. It is always
+/// true in a system of a game, which cannot learn from it what is in the picture.
+pub fn Debug.sees<P: Placed>(d: Debug, at: P, radius: f32) -> bool
+
+/// The part of a package, and what it is called, when the package has something to show.
+///
+/// Called by derived code.
+pub fn debug_part<P: Part>(p: P, name: str, mut d: Debug)
+
+/// The views that a game has, for `debug_views`: the engine's own, and one for each package that shows what it knows.
+pub fn debug_names<G: World>(world: G) -> Vec<str>
+
+/// What the engine and the packages know, drawn over `scene`, the picture of the last frame. `views` are names from
+/// `debug_names`, and `all` is all of them. It reads the game and changes nothing in it.
+pub fn debug_views<G: World>(world: G, cx: Ctx, scene: Scene, views: Vec<str>) -> Vec<DebugMark>
+```
+
+## `debug_draw.blood`: How that comes into the picture
+
+```blood
+/// How the plane of a game lies in space. A game that moves in 2D and draws in 3D says so in `draw`:
+///
+/// `scene.plane = .Some(sack.Plane { right: math.Vec3.X, up: math.Vec3.NEG_Z })`
+///
+/// The picture does not change. It tells tools where a place in the plane is, such as `cx.debug` and the inspector.
+/// It also works the other way round, for a game that moves on the ground of a 3D space and draws it from above.
+@derive(Copy, Eq)
+pub struct Plane {
+    /// Where the middle of the plane is.
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    /// Where one unit to the right in the plane leads.
+    pub right: math.Vec3 = math.Vec3.X
+    /// Where one unit up in the plane leads.
+    pub up: math.Vec3 = math.Vec3.Z
+}
+
+/// Where a place in the plane is in space.
+pub fn Plane.lift(p: Plane, at: math.Vec2) -> math.Vec3
+
+/// The place in the plane that a point in space is above or below.
+pub fn Plane.lay(p: Plane, at: math.Vec3) -> math.Vec2
+
+/// The three directions of the eye: ahead, to the right and up.
+pub fn Eye3.axes(e: Eye3) -> (math.Vec3, math.Vec3, math.Vec3)
+
+/// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye.
+pub fn Scene.pixel_of(s: Scene, at: math.Vec3) -> Option<math.Vec2>
+
+/// Draws marks over a picture. `platform` calls it with `FrameOut.marks`.
+pub fn draw_marks(marks: [DebugMark], mut scene: Scene)
 ```
 
 ## `devices.blood`: Assets, sound, saves, window, and camera
@@ -2610,6 +2764,9 @@ pub fn Sim.heard<G>(t: Sim<G>, sound: Sound) -> u64
 /// What went wrong so far, one line each with the package that says so: refused calls, stale ids, things that
 /// lack what they need. A good game has none.
 pub fn Sim.problems<G>(t: Sim<G>) -> Vec<str>
+
+/// What the systems have drawn with `cx.debug` and what still shows, in the order they drew it.
+pub fn Sim.marks<G>(t: Sim<G>) -> Vec<DebugMark>
 
 /// `problems` as one text, for a test: a failing `assert` shows text, and shows nothing of a list.
 ///

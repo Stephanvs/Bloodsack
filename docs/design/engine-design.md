@@ -992,7 +992,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 80 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 94 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1053,6 +1053,22 @@ Option D is built. At first the engine worked out from the types where a field l
 **A recording and a person at the same time.** With `--inspect --replay` the game gets the frames of the recording and nothing else, and the live input works the inspector. The recording waits while the game stands still, and it goes on where the run is, so going back needs nothing more. At first the host put the recorded events in the place of the live ones. The inspector then took every recorded click for one of its own, and the run ended elsewhere.
 
 **The word of the inspector is tested by chance.** In `engine/inspect/chance_tests.blood` somebody does everything that one can do with it, for 10,000 frames, with a host that is not kind. The game keeps a diary of which system changed what. The rules are few: the recording is the run to the last byte, a recording ends as it does without the inspector, the systems that the panel names are those in the diary, and what the host said once is not lost. The test found three faults that two readers had missed, one of them in a repair of what they had found.
+
+**Drawing what the engine thinks.** `debug.arrow(t.pos, f.goal)` in any system draws over the picture, in 2D and in 3D. Before, only `nav` had a drawing of its own, each game had to put it on the screen itself, and in 3D there was not even a line.
+
+| Design | For | Against |
+|---|---|---|
+| A. Lines in `cx.scene` | Nothing new | Only in `draw`, and a picture is what a test compares and a player sees |
+| B. A resource of the game | The game decides | Every game wires it, and it is in the dump and in the snapshot |
+| C. `cx.debug`, which everybody can write to and nobody can read, as `cx.problems` | One call from any hook, module and package. No game can depend on it | A line in `Ctx`, and code that a packed game must not have |
+
+[`show-phys3.png`](../pictures/show-phys3.png) and [`show-nav.png`](../pictures/show-nav.png) are from the graphics card: `phys3_check.shown.main -- --show phys3` and `nav_check.yard.main -- --show nav`.
+
+Option C is built. That nobody reads it is the compiler's word: the fields are private to the engine, and `engine/refusals/debug_is_read.blood` tries it. A mark without `seconds` stays until its hook runs again. So a slow step is seen on a fast screen, it stays while the game is paused, and a step that a network runs twice draws once. `DEBUGS` is a constant of the engine, and `sack pack` builds from a copy in which it is false. The compiler then drops every body, and `sack pack` names the calls that are left.
+
+**The shortest call is in the scene.** What newcomers type first in 3D is `scene.line3(a, b)`, so that exists. It is no option A: when `draw` returns, the engine takes the lines out of the picture and puts them to the other marks. So a test that compares pictures sees none, the inspector shows them while the game stands still, and `sack pack` names the call.
+
+**A package shows what it knows when somebody asks**, and only then does it cost anything. The part names a function, `@sack.Part(debug: draw_debug)`, which gets the part to read. So a view cannot change the game, and works on a world that stands still. `Debug.sees` tells a package what is in the picture, so that a level of 100,000 triangles draws the near ones. A system of a game gets no answer from it, because what is seen must not decide what happens.
 
 **Filters on joins are not built.** The wish was `sack.both3(mut drive, mut shooter, transform, with: awake, without: stunned)`. A filter that is left out would still have a type parameter, and Blood cannot infer one that nothing mentions, so every join would need a second name. `if !awake.has(e) { return }` says the same in one line.
 
@@ -1392,7 +1408,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,550 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,583 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1410,17 +1426,19 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Kills, events and states change nothing the design tool prints for Swarm | The same command at commit `97584e7` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 | A declared output that a derive leaves out | A probe with `outputs: ["default", "impl sack.Dump for {T}"]` on `sack.Part` | Refused: "missing declared @deriver output" |
 | A kill in `draw` | An engine test with a hook that adds to `cx.kills` in `draw` | Nothing dies, and `Kills.problems` names the entity and the hooks that may kill |
-| The example games depend on their input only, and hooks call all their systems | `sack check --quick examples/*` | 37 of 41 games are pure. The harbour and the three games of `asset_check` cannot be proven, because Blood's image decoder looks at the capacity of its buffer. Hooks reach all 168 systems of 23 packages |
+| The example games depend on their input only, and hooks call all their systems | `sack check --quick examples/*` | 40 of 44 games are pure. The harbour and the three games of `asset_check` cannot be proven, because Blood's image decoder looks at the capacity of its buffer. Hooks reach all 177 systems of 25 packages |
 | The check finds what it should | `python3 tools/core/prove.py SACK` | Six games that leak and two forgotten systems are named at their marked lines, and nothing else is. A new game passes, and five mistakes in it are answered. A game that is split into packages is checked as a whole |
 | The first steps of a newcomer work | `python3 tools/core/prove.py SACK newcomer` | `sack new` in the root of the repository, `sack add`, a game that loads its assets itself, a missing file, and `sack design` and `sack run` without a window |
 | The profiler blames the right system | `python3 tools/core/prove.py SACK` | Two planted systems lead the table. Three times the work reads as 2.9 to 3.1 times, 1,001 requests for memory count as 1,001, and the state at the end is the same byte for byte |
 | The inspector blames the right system, and changes nothing | `python3 tools/core/prove.py SACK` | In a build that measures, the tests of `engine/inspect` find each change of a frame and its system. 24 sessions and 16 recordings by chance keep all rules |
-| Those tests notice a broken inspector | `python3 tools/core/mutations.py` | 32 planted faults, among them every one that a review found, are noticed |
+| Drawing for debugging changes nothing, and is gone from a packed game | `engine/sack/debug_tests.blood`, `marked_tests.blood`, and `prove.py` | A game that draws ends in the same dump as its twin that does not. 3,600 frames by chance have exactly the marks that they should. A program built for measuring has none of the code |
+| The views show what the physics answers | `debug_tests.blood` in `engine/phys2` and `engine/phys3` | In four piles by chance each body is drawn once. At each point that `Space.pushes` names stands an arrow, awake and asleep, and nowhere else |
+| Those tests notice a broken inspector | `python3 tools/core/mutations.py` | 46 planted faults, among them every one that a review found, are noticed |
 | A game that nobody profiles pays nothing for it | `steady.main` built for release with the engine before and after, compared with `objdump` and `tools/core/cycles.py` | The program has 0.3 % more instructions and none of them in a system. A step took 385 microseconds before and 379 after, which is noise |
-| Every example game can be started | `python3 tools/core/starts.py` | 41 games in 23 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
+| Every example game can be started | `python3 tools/core/starts.py` | 44 games in 25 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 13 programs pass with 24 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 80 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 94 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 
