@@ -22,3 +22,18 @@ Put shaders that only tests use in a file named `*_tests.slang`. They go to `sha
 ## Metal preparation
 
 `python3 tools/shaders/metal.py PACKAGE...` optionally emits Slang Metal source into `.scratch/metal`. `--write` updates the generated Blood files before a Mac build, preserving their DXIL, SPIR-V and WGSL. It uses SDL's Metal resource order and keeps each translation refusal in `msl_why`. Normal generation removes these additions, so rerun the step afterwards. No generated Metal data is committed. This path has never run on a Mac; [the preparation page](../../docs/macos.md) lists its limits.
+## WebGPU
+
+The tool also asks Slang for WGSL and embeds it in `gpu.Shader.wgsl`. That is a
+separate invocation with `SACK_WGSL` defined: a combined sampler occupies two
+bindings, unlike Vulkan's combined-image-sampler descriptor. Resource slot `n`
+uses binding `2*n`, and its sampler uses `2*n+1`. Uniform bindings retain their
+slot number. Graphics stages keep groups 0/1 for vertex resources/uniforms and
+2/3 for fragment resources/uniforms. Compute uses groups 0/1/2 for read/write/
+uniform resources.
+
+WGSL always uses the software ray path. If Slang refuses a WGSL translation,
+`wgsl` is empty and `wgsl_why` contains its diagnostic; the existing DXIL and
+SPIR-V remain available. A successful translation still needs validation by a
+WebGPU implementation: storage image formats, shader buffer layout and enabled
+device limits must agree with the resources of the pass.
