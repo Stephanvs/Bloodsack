@@ -41,7 +41,10 @@ def install(root):
     executable = destination / "bin/slangc"
     if not executable.exists():
         executable = destination / "slangc"
-    reported = subprocess.check_output([str(executable), "-version"], text=True).strip()
+    # slangc writes its version to the error stream.
+    reported = subprocess.check_output(
+        [str(executable), "-version"], text=True, stderr=subprocess.STDOUT
+    ).strip()
     if not re.search(rf"\b{re.escape(VERSION)}\b", reported):
         raise SystemExit(f"unexpected Slang version: {reported}")
     print(f"Verified {NAME}: {actual}\n{reported}", flush=True)
