@@ -1,3 +1,4 @@
+#include "depth.slangh"
 // Lights the surfaces that a pass at `.Surface` has drawn. They look like models from here on.
 #include "lighting.slangh"
 
@@ -7,7 +8,7 @@ FRAGMENT_SAMPLED(Sampler2DArrayShadow, shadow, 0);
 FRAGMENT_SAMPLED(Sampler2D, environment, 1);
 FRAGMENT_SAMPLED(Sampler2D, energy, 2);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 3);
-FRAGMENT_SAMPLED(Sampler2D, depth, 4);
+FRAGMENT_SAMPLED(DEPTH_MAP, depth, 4);
 FRAGMENT_SAMPLED(Sampler2D, surface, 5);
 FRAGMENT_SAMPLED(Sampler2D, albedo, 6);
 FRAGMENT_SAMPLED(Sampler2D, glow, 7);
@@ -21,7 +22,7 @@ Out given_fs(Cover i)
     Out o;
     o.hdr = float4(0, 0, 0, 1);
     o.ambient = float4(0, 0, 0, 1);
-    float d = depth.SampleLevel(i.uv, 0).r;
+    float d = DEPTH_LEVEL(depth, i.uv, 0).r;
     if (d <= 0) return o;
     float4 g = surface.SampleLevel(i.uv, 0);
     float4 a = albedo.SampleLevel(i.uv, 0);

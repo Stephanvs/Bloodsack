@@ -1,3 +1,4 @@
+#include "depth.slangh"
 // Balls and boxes of fog, thinner toward their rim. What stands in one covers the fog behind it.
 #include "pass.slangh"
 #include "veil.slangh"
@@ -50,7 +51,7 @@ struct Far
 
 FRAGMENT_FRAME;
 FRAGMENT_UNIFORM(Far, far, 1);
-FRAGMENT_SAMPLED(Sampler2D, depth, 0);
+FRAGMENT_SAMPLED(DEPTH_MAP, depth, 0);
 FRAGMENT_SAMPLED(Sampler3D, air, 1);
 
 static const uint STEPS = 16;
@@ -70,7 +71,7 @@ float4 puff_fs(PuffOut i) : SV_Target
     float3 a = (-1 - at) / dir, b = (1 - at) / dir;
     float3 enter = min(a, b), leave = max(a, b);
     float2 uv = i.pos.xy * frame.size.zw;
-    float3 solid = world_at(frame, uv, max(depth.SampleLevel(uv, 0).r, 1e-7)) - frame.eye.xyz;
+    float3 solid = world_at(frame, uv, max(DEPTH_LEVEL(depth, uv, 0).r, 1e-7)) - frame.eye.xyz;
     float from_ = max(max(enter.x, max(enter.y, enter.z)), 0);
     float to = min(min(leave.x, min(leave.y, leave.z)), dot(solid, way));
     if (to <= from_) discard;

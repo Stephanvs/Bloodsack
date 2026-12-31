@@ -14,7 +14,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "engine" / "wgpu"
-PACKAGES = ("render", "lens", "light", "air", "vfx", "light2", "gpu")
+PACKAGES = ("render", "lens", "light", "air", "vfx", "light2", "gpu", "liquid")
 
 
 def main():

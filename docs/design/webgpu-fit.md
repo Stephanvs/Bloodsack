@@ -428,6 +428,8 @@ working-effect claim.
 |---|---|---|
 | Swarm and 2D gallery | Yes | Windows against Direct3D 12, Linux against SDL Vulkan; window resize too |
 | Solid 3D gallery, engine passes | Yes | Windows and Linux comparisons and window resize above |
+| Smoke crossing a wall and foreground box, engine puffs | Yes for the exercised pipelines | Windows exact first frame at time 0 and 480x270; zero pixels over 6/255, maximum difference 1 against Direct3D 12 |
+| A pool over submerged models, including its depth colour copy | Thirteen liquid entries are included in the expanded audit | Windows exact first frame at time 0 and 480x270; zero pixels over 6/255, maximum difference 1 against Direct3D 12 |
 | Dynamic light at Low tier with default film, solid and evening galleries | Yes for the exercised pipelines | Windows, first exact frame at time 0 and 480x270; zero pixels over 6/255, maximum differences 1 and 2 against Direct3D 12 |
 | Other light tiers, frames with history, panes and ray-shadow cases | Yes in the module audit | Not yet |
 | Other lens choices: mirrors, focus, motion blur and streaks | Yes in the module audit | Not yet |
@@ -480,3 +482,42 @@ The shared raw-shadow helpers also have two shader-test consumers in
 shaders were updated together. The ten native payload strings in those
 fixtures are unchanged too, for 356 unchanged strings across the six engine
 packages and these two consumers. Shader freshness passes for the workspace.
+
+
+## Remaining depth readers, checked at their callers
+
+This audit starts from 909fcd92469e34f0b6f2a3e8f127a476dc3cba30c28b6ffa57d6878150325fef.
+A name containing depth does not establish a texture's physical format.
+
+| Reader | What its caller binds | Decision |
+|---|---|---|
+| render `given_fs` | `Frame.surfaces` binds `f.whole("depth")`, the depth attachment | Use a WGSL depth texture. The module is validated; a custom surface picture is not yet a separate proof. |
+| render `puff_fs` | `Frame.through` binds `f.sampled("depth")`, the depth attachment | Use a WGSL depth texture. The smoke-wall picture proves this path. |
+| liquid `liquid_depth_cs` | `liquid behind` binds `f.sampled("depth")` and writes `liquid depth` | Use a WGSL depth input and a write-only R32Float output. The pool picture proves the copy. |
+| liquid `liquid_fs` | `Picture.paint` binds the R32Float `liquid depth` colour copy | Keep a regular float sampler. It samples between texels, so the current WebGPU path requests optional float32 filtering. A backend without that feature needs manual interpolation or another proven copy format. |
+| VFX `crowd` simulation | `Sim.play` binds `Eyes.depth`, the half-size R32Float colour copy, or an R32Float fallback | Keep the regular float sampler. Full GPU VFX is still native only because of the recorded arithmetic and atomic gaps. |
+| VFX `quads` drawing | `Painter.quads_into` binds the caller's optional `Behind.depth`, or its R32Float fallback | Mixed inputs need a typed variant or an explicit colour copy for WebGPU. This remains in the blocked native-only VFX path; changing every depth-named sampler to a depth texture would break the fallback. |
+| VFX `keep_depth_fs` | `Eyes.see` takes the caller's scene depth and writes the R32Float copy | This is the attachment reader in that VFX chain. It still needs a portable attachment/colour input policy when the complete VFX path is ported. |
+
+The pool and smoke fixtures also compare with their empty counterparts and must
+change more than 100 pixels, so agreement cannot be explained by an absent pool
+or absent smoke. The two changed engine shader packages preserve all 96 of
+their native payload strings against this audit base. Smoke and pool use the
+same 1-in-1000 pixels over 6/255 tolerance as the other picture checks.
+
+
+With liquid added, the requested module audit now has 187 entries: 169 translate
+and pass native module/compute-layout validation, and 168 pass with WebGPU
+default limits and the same available optional features. All thirteen liquid
+entries pass both profiles. The only limit failure remains `light.depth_cs`.
+The two new negative controls restore a filtered float input for `puff_fs` and
+`liquid_depth_cs`; both fail on their actual depth binding. Original registries
+are restored after each case. The API generator writes no changes for the new
+example fixture functions.
+
+
+On the smoke/pool handover source, all 156 package-owned render and liquid tests
+pass on Windows. All twelve WebGPU tests pass, including the previous 2D,
+solids, exact lit scenes, format fallback and hidden resize checks. Shader
+freshness passes. Full CI remains pending; the old-base far/light shadow
+integration command was stopped before the base move and has no claimed result.
