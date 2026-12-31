@@ -17,15 +17,18 @@ RELEASES = {
     "0.0.27": {
         "Linux": ("linux-x86_64.tar.gz", "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"),
         "Windows": ("windows-x86_64.zip", "38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051"),
+        "Darwin": ("macos-arm64.tar.gz", "cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a"),
     }
 }
 
 
 def install(root):
     version = re.search(r'^\s*toolchain: "([^"]+)"$', (root / "workspace.blood").read_text(), re.M).group(1)
-    if platform.machine().lower() not in ("amd64", "x86_64"):
-        raise SystemExit("CI only installs the verified x86_64 releases")
-    suffix, expected = RELEASES[version][platform.system()]
+    system, machine = platform.system(), platform.machine().lower()
+    architectures = ("arm64", "aarch64") if system == "Darwin" else ("amd64", "x86_64")
+    if system not in RELEASES[version] or machine not in architectures:
+        raise SystemExit(f"CI has no verified Blood release for {system}/{machine}")
+    suffix, expected = RELEASES[version][system]
     name = f"blood-{version}-{suffix}"
     downloads = root / ".ci-cache" / "downloads"
     downloads.mkdir(parents=True, exist_ok=True)
