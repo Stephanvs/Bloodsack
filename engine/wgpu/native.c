@@ -877,6 +877,9 @@ static int groups(Recording *r) {
         WGPUBindGroupLayout layout = r->compute ? wgpuComputePipelineGetBindGroupLayout(p->compute, g)
                                                 : wgpuRenderPipelineGetBindGroupLayout(p->render, g);
         WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        char label[256];
+        snprintf(label, sizeof label, "%s group %d", p->vs->entry, g);
+        d.label = text(label);
         d.layout = layout;
         d.entryCount = n;
         d.entries = entries;

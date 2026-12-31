@@ -11,6 +11,11 @@ static uint32_t ready_card(void) {
     if (cards[id].state != 1)
         fprintf(stderr, "open: %s\n", cards[id].error);
     assert(cards[id].state == 1);
+    WGPUAdapterInfo adapter = WGPU_ADAPTER_INFO_INIT;
+    assert(wgpuAdapterGetInfo(cards[id].adapter, &adapter) == WGPUStatus_Success);
+    printf("INFO adapter: %.*s, backend=%u type=%u\n", (int)adapter.device.length, adapter.device.data,
+           (unsigned)adapter.backendType, (unsigned)adapter.adapterType);
+    wgpuAdapterInfoFreeMembers(adapter);
     return id;
 }
 

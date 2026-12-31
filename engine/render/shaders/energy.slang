@@ -1,8 +1,9 @@
 // The energy table: what a mirror returns under even light, by view angle and roughness. The integral is
 // `measure_energy` of `tools/reference/material.blood`.
 #include "pass.slangh"
+#include "output.slangh"
 
-COMPUTE_WRITE(RWTexture2D<float4>, energy, 0);
+COMPUTE_OUTPUT_2D(float4, energy, 0, "rgba16f");
 
 float3 facet(float3 view, float alpha, float a, float b)
 {
@@ -46,5 +47,5 @@ void energy_cs(uint3 id : SV_DispatchThreadID)
             sum += share * float2(1 - w, w);
         }
     }
-    energy[id.xy] = float4(sum / whole, 0, 1);
+    COMPUTE_STORE(energy, id.xy, float4(sum / whole, 0, 1));
 }

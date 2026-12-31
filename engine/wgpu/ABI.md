@@ -38,7 +38,8 @@ Read-only textures map to textureLoad bindings, not WebGPU storage images.
 `submit(device,words,bytes)` consumes a complete command list and returns a
 completion ticket. Every command starts with opcode,argument count. The byte
 arena contains snapshots at distinct offsets, including uniform updates aligned
-to 256 bytes. Uploads happen at their recorded places, using encoder copies:
+to 256 bytes. Uniform snapshots include zeroed trailing padding through their
+last alignment block; their binding byte count includes that padding. Uploads happen at their recorded places, using encoder copies:
 queue writes issued before the submission would reorder an upload made after
 an earlier draw. Do not retain pointers into wasm memory.
 

@@ -3,12 +3,14 @@
 The engine's GPU contract through wgpu-native, with the same flat host ABI for
 a browser. The loaded Swarm sprites and the gallery's 2D sheet, shapes, text,
 layers and four blend modes have matched Direct3D 12 byte for byte at 480x270.
-3D remains experimental: the renderer's formatless writable images need a
-write-only WGSL representation with their actual format.
+The simple 3D gallery matches within the existing tolerance on Windows and
+Linux lavapipe. Windows also presents both real scenes through a hidden window.
+Advanced 3D effects and Linux window surfaces remain experimental.
 
 Run `python engine/wgpu/fetch.py` before a native build. It verifies the pinned
 release checksum and writes only this package's ignored `vendor/wgpu` folder.
 A build without a dependency on this package does not fetch or link it.
+Linux links the pinned static archive, with no runtime loader configuration.
 The notices for distribution are in the root `THIRD_PARTY.md`.
 
 A game adds this dependency:

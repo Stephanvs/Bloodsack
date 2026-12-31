@@ -32,7 +32,13 @@ def main():
             parts = Path(item.filename).parts
             if not parts or parts[0] not in ("include", "lib") or ".." in parts or item.is_dir():
                 continue
-            path = target.joinpath(*parts)
+            # A distinct archive name makes -l select static linking even when the release also has a .so.
+            if args.platform == "linux" and parts == ("lib", "libwgpu_native.a"):
+                path = target / "lib" / "libbloodsack_wgpu.a"
+            elif args.platform == "linux" and parts[0] == "lib":
+                continue
+            else:
+                path = target.joinpath(*parts)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(source.read(item))
     print(f"wgpu-native {VERSION}: {args.platform}, SHA-256 verified")

@@ -1,8 +1,20 @@
-/// Pictures of the WebGPU backend against those of Direct3D 12, on the same card.
+/// WebGPU pictures against Direct3D 12 on Windows or SDL Vulkan on Linux, on the same adapter.
 namespace wgpu_check
 
-priv fn capture(p: platform.Platform, scene: sack.Scene, pictures: Vec<platform.Picture>, webgpu: bool) -> image.Image needs { platform.Plain, wgpu.Host } fails { platform.Error, gpu.Error } {
-    let g = if webgpu { wgpu.open()? } else { platform.open_gpu(p, backend: .Direct3d12)? }
+priv fn reference_name() -> str { if std.os.windows() { "direct3d12" } else { "sdl-vulkan" } }
+
+priv fn start_platform() -> platform.Platform needs { platform.Plain, std.sys.Stdio } fails { platform.Error } {
+    platform.start(video: true) catch { platform.Error { what, why } => {
+        std.sys.Stdio.eprintln("start platform: $what: $why")
+        fail platform.Error { what, why }
+    } }
+}
+
+priv fn capture(p: platform.Platform, scene: sack.Scene, pictures: Vec<platform.Picture>, webgpu: bool) -> image.Image needs { platform.Plain, wgpu.Host, std.sys.Stdio } fails { platform.Error, gpu.Error } {
+    let g = if webgpu { wgpu.open()? } else { platform.open_gpu(p, backend: if std.os.windows() { .Direct3d12 } else { .Vulkan }) catch { platform.Error { what, why } => {
+        std.sys.Stdio.eprintln("reference GPU: $what: $why")
+        fail platform.Error { what, why }
+    } } }
     defer g.close()
     let r = render.Renderer.open(mut g)?
     defer r.close(g)
@@ -11,13 +23,13 @@ priv fn capture(p: platform.Platform, scene: sack.Scene, pictures: Vec<platform.
 }
 
 @timeout(ms: 120000)
-test "loaded Swarm and gallery scenes match Direct3D12 within the existing tolerance" {
+test "loaded Swarm and gallery scenes match the native GPU reference within the existing tolerance" {
     let t = sack.headless<swarm.Swarm>()
     t.hold(.D)
     t.hold(.MouseLeft)
     t.step(30)
     provide { platform.Plain, wgpu.Backend, std.sys.Host } {
-        let p = platform.start(video: true)?
+        let p = start_platform()?
         defer platform.stop(move p)
         let pictures = first_light.r#swarm.pictures()
         pictures.push(platform.Picture { path: gallery.SHEET.path.clone(), image: gallery.sheet() })
@@ -37,7 +49,7 @@ test "loaded Swarm and gallery scenes match Direct3D12 within the existing toler
             let want = capture(p, scenes[i], pictures, false)?
             let got = capture(p, scenes[i], pictures, true)?
             let diff = image.diff(want, got, image.DiffOptions.within(6))?
-            std.sys.Fs.write(".scratch/wgpu/${names[i]}-direct3d12.png", image.png_encode(want)?)?
+            std.sys.Fs.write(".scratch/wgpu/${names[i]}-${reference_name()}.png", image.png_encode(want)?)?
             std.sys.Fs.write(".scratch/wgpu/${names[i]}-webgpu.png", image.png_encode(got)?)?
             std.sys.Stdio.write_out("${names[i]}: ${diff.mismatched} pixels over6, max ${diff.max_delta}\n")?
             assert diff.mismatched * 1000 <= 480 * 270
@@ -46,5 +58,77 @@ test "loaded Swarm and gallery scenes match Direct3D12 within the existing toler
                 assert image.diff(got, missing, image.DiffOptions.within(6))?.mismatched > 50
             }
         }
+    }
+}
+
+@timeout(ms: 120000)
+test "the simple 3D gallery scene matches the native GPU reference" {
+    provide { platform.Plain, wgpu.Backend, std.sys.Host } {
+        let p = start_platform()?
+        defer platform.stop(move p)
+        let scene = gallery.solids()
+        let want = capture(p, scene, [], false)?
+        let got = capture(p, scene, [], true) catch { gpu.Error { what, why } => {
+            std.sys.Stdio.eprintln("WebGPU 3D: $what: $why")
+            fail gpu.Error { what, why }
+        }, _ => ? }
+        let diff = image.diff(want, got, image.DiffOptions.within(6))?
+        std.sys.Fs.make_dir_all(".scratch/wgpu")?
+        std.sys.Fs.write(".scratch/wgpu/solids-${reference_name()}.png", image.png_encode(want)?)?
+        std.sys.Fs.write(".scratch/wgpu/solids-webgpu.png", image.png_encode(got)?)?
+        std.sys.Stdio.write_out("solids: ${diff.mismatched} pixels over6, max ${diff.max_delta}\n")?
+        assert diff.mismatched * 1000 <= 480 * 270
+    }
+}
+
+
+@target(os: "windows")
+@timeout(ms: 120000)
+test "a hidden native window presents Swarm and a solid 3D scene" {
+    let t = sack.headless<swarm.Swarm>()
+    t.step(30)
+    provide { platform.Plain, wgpu.Backend, std.sys.Host } {
+        try {
+            let p = start_platform()?
+            defer platform.stop(move p)
+            let w = platform.Window.open(p, "Bloodsack WebGPU check", 480, 270, hidden: true)?
+            defer w.close()
+            assert w.hidden()
+            let g = platform.open_gpu(p, backend: .WebGpu)?
+            defer g.close()
+            let surface = platform.attach(g, w)?
+            defer platform.detach(g, w)
+            let r = render.Renderer.open(mut g)?
+            defer r.close(g)
+            let pictures = first_light.r#swarm.pictures()
+            for x in pictures { r.add_image(mut g, x.path, x.image.w, x.image.h, x.image.pixels)? }
+            let target_image = g.texture(gpu.TextureSpec { width: 480, height: 270, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+            defer g.release_texture(target_image)
+            for scene in [t.scene.clone(), gallery.solids()] {
+                let c = g.commands()?
+                let picture = c.next_picture(surface)
+                let drawn = try {
+                    r.draw(mut g, mut c, scene, target_image)?
+                    if picture is .Some(target) { c.blit(target_image, target) }
+                }
+                let sent = try c.submit()
+                drawn?
+                sent?
+                assert picture.is_some()
+                let got = image.Image { w: 480, h: 270, pixels: g.read_texture(target_image)? }
+                let want = capture(p, scene, pictures, false)?
+                let diff = image.diff(want, got, image.DiffOptions.within(6))?
+                assert diff.mismatched * 1000 <= 480 * 270
+                std.sys.Stdio.write_out("window picture: ${diff.mismatched} pixels over6, max ${diff.max_delta}\n")?
+            }
+            g.wait()
+            let info: [u32; 10] = [0; 10]
+            assert wgpu.Host.info(g.id().to_u32(), mut info) == 1 && info[9] == 0
+            assert !g.lost() && p.complaints().is_empty()
+            std.sys.Stdio.write_out("hidden window: Swarm and solids presented, no WebGPU or SDL errors\n")?
+        } catch { gpu.Error { what, why } => {
+            std.sys.Stdio.eprintln("hidden WebGPU: $what: $why")
+            fail gpu.Error { what, why }
+        }, _ => ? }
     }
 }

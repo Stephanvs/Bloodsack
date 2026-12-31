@@ -22,6 +22,6 @@ if windows:
         "ws2_32", "bcrypt", "d3dcompiler", "opengl32", "gdi32", "user32", "ole32",
         "oleaut32", "propsys", "runtimeobject", "userenv", "ntdll", "advapi32", "shell32")]
 else:
-    command += [str(vendor / "lib" / "libwgpu_native.a"), "-ldl", "-lpthread", "-lm"]
+    command += [str(vendor / "lib" / "libbloodsack_wgpu.a"), "-ldl", "-lpthread", "-lm"]
 subprocess.run(command, cwd=root, check=True)
 subprocess.run([str(exe), *sys.argv[1:]], cwd=root, check=True)

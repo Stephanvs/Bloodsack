@@ -1,8 +1,9 @@
 // Light from the sky, gathered once for every direction and roughness.
 #include "sky.slangh"
+#include "output.slangh"
 
 COMPUTE_FRAME;
-COMPUTE_WRITE(RWTexture2D<float4>, environment, 0);
+COMPUTE_OUTPUT_2D(float4, environment, 0, "rgba16f");
 
 float2 spread(uint i, uint n) { return float2((i + 0.5) / n, float(reversebits(i)) * 2.3283064365386963e-10); }
 
@@ -52,5 +53,5 @@ void environment_cs(uint3 id : SV_DispatchThreadID)
     // Endless light would spread through everything that adds it up, so it ends where a 16-bit float does. What is no number is none.
     float3 light = sum / max(weight, 0.0001);
     // The share of it that gets to where the camera is.
-    environment[id.xy] = float4(min(select((asuint(light) & 0x7FFFFFFF) > 0x7F800000, 0, light), 65504) * frame.sky_side.w, 1);
+    COMPUTE_STORE(environment, id.xy, float4(min(select((asuint(light) & 0x7FFFFFFF) > 0x7F800000, 0, light), 65504) * frame.sky_side.w, 1));
 }
