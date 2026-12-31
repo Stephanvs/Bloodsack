@@ -1,0 +1,221 @@
+/// The desktop's menu voice. The Windows implementation writes only into memory in `engine/voice/windows.blood`.
+namespace platform
+
+/// Named calls of the voice package. There are no addresses, library names or file names in this interface.
+pub shareable extern service VoiceCalls {
+    @target(os: "windows")
+    fn open() -> bool = "voice_open";
+    @target(os: "windows")
+    fn close() = "voice_close";
+    @target(os: "windows")
+    fn speaks(language: [u8]) -> bool = "voice_speaks";
+    @target(os: "windows")
+    fn say(text: [u8], language: [u8], pace: f32, mut samples: [i16]) -> i32 = "voice_say";
+    @target(os: "windows")
+    fn stop() = "voice_stop";
+    @target(os: "windows")
+    fn pace(speed: f32) -> i32 = "voice_pace";
+    @target(os: "windows")
+    fn screen_reader() -> bool = "voice_screen_reader";
+}
+
+priv struct Sentence { text: str, language: str, pace: f32, number: u64 }
+priv enum Answer { Language(bool), Samples { number: u64, samples: Vec<f32> } }
+priv linear struct VoiceWork { asks: std.sync.Channel<Sentence>, answers: std.sync.Sink<Answer>, language: str }
+priv linear struct VoiceThread { asks: std.sync.Sink<Sentence>, answers: std.sync.Channel<Answer>, thread: std.sys.Thread<()> }
+
+/// Nothing is opened or allocated here. Only a player who asks for a voice gets a thread.
+priv linear struct ReadingVoice {
+    worker: Option<VoiceThread> = .None
+    reader: sack.Reader = sack.Reader.new()
+    language: str = ""
+    available: Option<bool> = .None
+    screen_reader: bool = false
+    focused: bool = false
+    checked: bool = false
+    player: Mouth = Mouth {}
+}
+
+/// Samples and sentences that have not been heard. A new line drops both, including replies of the old line.
+priv struct Mouth {
+    number: u64 = 0
+    sentences: Vec<str> = []
+    samples: Vec<f32> = []
+    at: u64 = 0
+    waiting: bool = false
+    duck: f32 = 1.0
+}
+
+fn ReadingVoice.prepare(mut v: ReadingVoice, w: sack.Wishes, language: str, focused: bool, enabled: bool) -> bool needs { VoiceCalls, std.sys.Threads } {
+    if std.os.target() is .Windows {
+        if enabled && (!v.checked || focused && !v.focused) {
+            v.screen_reader = VoiceCalls.screen_reader()
+            v.checked = true
+        }
+    }
+    v.focused = focused
+    let on = enabled && focused && (w.aloud == .Always || w.aloud == .WithScreenReader && v.screen_reader)
+    if !on {
+        Mouth.stop(mut v.player)
+        close_worker(mut v.worker)
+        v.available = .None
+        return false
+    }
+    if v.language != language {
+        v.language = language.clone()
+        v.available = .None
+        Mouth.stop(mut v.player)
+        close_worker(mut v.worker)
+    }
+    if std.os.target() is .Windows {
+        if v.worker is .None && v.available is .None {
+            close_voice_worker(std.mem.replace(mut v.worker, start_voice(language)))
+            if v.worker is .None { v.available = .Some(false) }
+        }
+    } else { v.available = .Some(false) }
+    if v.worker is .Some(worker) {
+        while worker.answers.try_recv() is .Ok(answer) {
+            match move answer {
+                .Language(ok) => v.available = .Some(ok)
+                .Samples { number, samples } => {
+                    if number == v.player.number {
+                        v.player.samples = move samples
+                        v.player.at = 0
+                        v.player.waiting = false
+                    }
+                }
+            }
+        }
+    }
+    if v.available == .Some(false) { close_worker(mut v.worker) }
+    v.available == .Some(true)
+}
+
+priv fn start_voice(language: str) -> Option<VoiceThread> needs { VoiceCalls, std.sys.Threads } {
+    let asks: std.sync.Channel<Sentence> = std.sync.Channel.new(0)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    let to = asks.sink()
+    let back = answers.sink()
+    let work = VoiceWork { asks: move asks, answers: move back, language: language.clone() }
+    let made = std.sys.Thread.spawn(move work, std.sys.Thread.Options { name: .Some("sack voice") }) { move w => read_words(move w) }
+    match move made {
+        .Ok(thread) => .Some(VoiceThread { asks: move to, answers: move answers, thread: move thread })
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            drop_voice_work(move arg)
+            std.sync.Sink.release(move to)
+            std.sync.Channel.release(move answers)
+            .None
+        }
+    }
+}
+
+priv fn drop_voice_work(move w: VoiceWork) {
+    let VoiceWork { asks, answers, .. } = move w
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn read_words(move w: VoiceWork) needs { VoiceCalls } {
+    if std.os.target() is .Windows {
+        let opened = VoiceCalls.open()
+        let ok = opened && VoiceCalls.speaks(std.bytes.of_str(w.language))
+        let _ = w.answers.try_send(.Language(ok))
+        if ok {
+            while (try w.asks.recv()) is .Ok(s) {
+                // One short sentence at a time, never an XML command and never a file. Nothing reaches a sound device here.
+                let samples: Vec<i16> = Vec.filled(48000 * 40, 0)
+                let count = VoiceCalls.say(std.bytes.of_str(s.text), std.bytes.of_str(s.language), s.pace, mut samples)
+                let out: Vec<f32> = []
+                if count > 0 {
+                    let end = std.num.min(count.to_u64(), samples.len())
+                    let first: u64 = 0
+                    while first < end && samples[first].to_i32().abs() < 24 { first += 1 }
+                    for i in first..end { out.push(samples[i].to_f32() / 32768.0) }
+                }
+                let _ = w.answers.try_send(.Samples { number: s.number, samples: move out })
+            }
+        }
+        VoiceCalls.stop()
+        if opened { VoiceCalls.close() }
+    }
+    drop_voice_work(move w)
+}
+
+priv fn close_worker(mut worker: Option<VoiceThread>) { close_voice_worker(std.mem.take(mut worker)) }
+
+priv fn close_voice_worker(move worker: Option<VoiceThread>) {
+    match move worker {
+        .Some(w) => {
+            let VoiceThread { asks, answers, thread } = move w
+            std.sync.Sink.close(asks)
+            std.sync.Sink.release(move asks)
+            std.sys.Thread.join(move thread)
+            std.sync.Channel.release(move answers)
+        }
+        .None => {}
+    }
+}
+
+priv fn close_reading_voice(move v: ReadingVoice) {
+    let ReadingVoice { worker, .. } = move v
+    close_voice_worker(move worker)
+}
+
+fn Mouth.stop(mut m: Mouth) {
+    m.number += 1
+    m.samples.clear()
+    m.sentences.clear()
+    m.at = 0
+    m.waiting = false
+}
+
+fn Mouth.busy(m: Mouth) -> bool { m.waiting || m.at < m.samples.len() || !m.sentences.is_empty() }
+
+fn ReadingVoice.hear(mut v: ReadingVoice, said: sack.Spoken, shown: sack.OnScreen, now: sack.Listening, pace: f32) {
+    let does = v.reader.hear(said, shown, sack.Listening { busy: Mouth.busy(v.player), ..now })
+    if does.stop { Mouth.stop(mut v.player) }
+    if does.begin is .Some(text) {
+        Mouth.stop(mut v.player)
+        v.player.sentences = sentences(text)
+    }
+    if v.worker is .Some(w) && !v.player.waiting && v.player.at >= v.player.samples.len() && !v.player.sentences.is_empty() {
+        let text = v.player.sentences[0].clone()
+        let _ = try v.player.sentences.remove(0)
+        v.player.waiting = w.asks.try_send(Sentence { text, language: v.language.clone(), pace, number: v.player.number }) is .Ok(_)
+    }
+}
+
+/// Sentences no longer than 400 characters. A pause never splits a UTF-8 character.
+priv fn sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        std.text.push_char(mut line, c)
+        count += 1
+        if c == 46 || c == 33 || c == 63 || count >= 400 && c == 32 {
+            if !line.trim().is_empty() { out.push(line.trim()) }
+            line = ""
+            count = 0
+        }
+    }
+    if !line.trim().is_empty() { out.push(line.trim()) }
+    out
+}
+
+/// Adds the reading voice after the game's buses. A short ramp makes the game quieter without clicks.
+fn Mouth.mix(mut m: Mouth, h: sack.HeardAs, mut out: Vec<f32>) {
+    if !Mouth.busy(m) && m.duck == 1.0 { return }
+    let frames = out.len() / 2
+    for i in 0..frames {
+        let talking = m.at < m.samples.len()
+        let target = if talking { 0.3f32 } else { 1.0 }
+        m.duck += std.num.clamp(target - m.duck, -1.0 / 480.0, 1.0 / 480.0)
+        let word = if talking { m.samples[m.at] * h.speech_at((i + 1).to_f32() / frames.to_f32()) } else { 0.0 }
+        if talking { m.at += 1 }
+        out[2 * i] = out[2 * i] * m.duck + word
+        out[2 * i + 1] = out[2 * i + 1] * m.duck + word
+    }
+}
+

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 177
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 179
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -876,6 +876,10 @@ pub fn Outside.adapt(mut o: Outside, lux: f32)
 
 /// The passes of one frame. A layer of `render.Passes` adds to it in `list`.
 pub struct Plan {
+    /// A host asks for the words of the menus only while a voice listens. A UI layer fills them in once, for the whole window.
+    pub reading: Option<sack.OnScreen> = .None
+    /// The language of the menus. This needs no description of their widgets.
+    pub language: str = "en"
     /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
     pub space: bool = true
     /// The parts of a flat picture in which lamps or the dark change how things look, in pixels: left, top, width and height. One when
@@ -942,6 +946,9 @@ pub struct Plan {
     notes: Vec<str> = []
     // private state
 }
+
+/// An empty plan, for a test of a layer. The renderer fills its own for each view.
+pub fn Plan.new() -> Plan
 
 /// Stops the frame with a reason, for a layer that lacks what it needs. `draw` fails with the first one.
 pub fn Plan.refuse(mut p: Plan, why: str)
@@ -1017,6 +1024,10 @@ pub fn Order.slots(o: Order) -> Vec<u64>
 /// r.draw(mut g, mut c, scene, picture)?
 /// ```
 pub struct Renderer {
+    /// Collects the words of the menus for a host's voice. Off asks no UI to describe itself.
+    pub read_aloud: bool = false
+    /// The language of the menus, even while no voice reads them.
+    pub language: str = "en"
     pub frame: Frame
     /// The name of a texture to show instead of the finished picture, such as `depth`. Empty shows the
     /// picture.
@@ -1134,6 +1145,9 @@ pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, pict
 /// one list, so handing it over hardly counts. It is a single run: take several, and the lower quartile of them when
 /// other programs use the card, because they can only make a run longer. With `viewers` it is a frame with several views.
 pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 4, viewers: Vec<Viewer> = []) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error }
+
+/// The words collected in the last picture. A host asks only while `read_aloud` is true.
+pub fn Renderer.take_reading(mut r: Renderer) -> sack.OnScreen
 ```
 
 ## `shaders.blood`: `shaders`

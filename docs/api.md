@@ -44,6 +44,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`sound`](../engine/sound/package.blood) | Bloodsack's sound | [list](../engine/sound/api.md) |
 | [`vfx`](../engine/vfx/package.blood) | Plays and draws the effects of `engine/fx` on the graphics card | [list](../engine/vfx/api.md) |
 | [`vgeo`](../engine/vgeo/package.blood) | Virtualized geometry on the GPU: scenes of hundreds of millions of triangles, drawn with as much detail as the screen can show | [list](../engine/vgeo/api.md) |
+| [`voice`](../engine/voice/package.blood) | The voice of Windows, for `engine/platform`: it reads a text into samples and plays nothing | [list](../engine/voice/api.md) |
 | [`vorbis`](../engine/vorbis/package.blood) | Decodes OGG Vorbis files in plain Blood | [list](../engine/vorbis/api.md) |
 | [`vulkan`](../engine/vulkan/package.blood) | The engine's own Vulkan backend for `engine/gpu` | [list](../engine/vulkan/api.md) |
 | [`web`](../engine/web/package.blood) | A browser host | [list](../engine/web/api.md) |
@@ -70,7 +71,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 172 types and 478 functions, in the namespace `sack`.
+Every game has it. These are its 180 types and 486 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -111,6 +112,7 @@ Every game has it. These are its 172 types and 478 functions, in the namespace `
 | `host` | The platform boundary |
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
+| `aloud` | Menus that are read aloud, for somebody who cannot see them or cannot read them well |
 | `arriving` | How a loading page waits for the first picture of a game |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `eyes` | Colours for people who do not see all of them |
@@ -1463,6 +1465,8 @@ pub struct Ctx {
     pub on_screen: OnScreen = OnScreen {}
     /// Goes in with `cx.wish`, and comes out as `cx.scene.wishes` in `draw`.
     pub wished: Wished = Wished {}
+    /// What is read aloud for a player who wants that: `cx.speech.say("Ten seconds left")`. See `aloud.blood`.
+    pub speech: Speech = Speech {}
     /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
     pub spare: Spare = Spare {}
     /// What the engine needs for the pictures between two steps.
@@ -1523,6 +1527,8 @@ pub struct FrameOut {
     pub music: Vec<f32> = []
     pub speech: Vec<f32> = []
     pub rumbles: Vec<Rumble>
+    /// What the game wants to be read aloud: see `Reader`.
+    pub spoken: Spoken = Spoken {}
     pub saves: Vec<SaveEntry>
     /// Files to read. Each answer goes into a later `FrameIn.files`.
     pub wants: Vec<FileWant>
@@ -3245,6 +3251,9 @@ pub struct Sim<G> {
     pub rumbles: Vec<Rumble>
     /// The asset folder. A test may change it between steps.
     pub files: Map<str, Vec<u8>>
+    /// The voice of this test: whether a screen reader runs, and the languages that it speaks. Empty is all of them.
+    pub screen_reader: bool = false
+    pub tongues: Vec<str> = []
     // private state
 }
 
@@ -3263,6 +3272,10 @@ pub fn Sim.frame<G: Game + World>(mut t: Sim<G>, elapsed_ns: u64)
 
 /// The player closes the window: one last frame, in which `cx.window.is_closing()` says yes.
 pub fn Sim.close<G: Game + World>(mut t: Sim<G>)
+
+/// What was read aloud since the last call, for a player who wants that: `t.cx.wish(sack.Wishes { aloud: .Always })`. A line that was
+/// cut off before its end has ` (cut off)` behind it.
+pub fn Sim.said<G>(mut t: Sim<G>) -> Vec<str>
 
 /// Runs a recording to its end. The answer can be stepped further. `files` stands in for the asset
 /// folder. A recording of a real run also says when each file arrived, and what was in it.
@@ -3541,6 +3554,98 @@ pub const Color.YELLOW: Color = Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 }
 pub const Color.GREEN: Color = Color { r: 0.25, g: 0.75, b: 0.3, a: 1.0 }
 pub const Color.BLUE: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }
 pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color
+```
+
+## `aloud.blood`: Menus that are read aloud, for somebody who cannot see them or cannot read them well
+
+```blood
+/// When the menus are read aloud.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Aloud {
+    /// While the computer says that a screen reader runs.
+    WithScreenReader
+    Always
+    Never
+}
+
+/// The slowest and the fastest voice that a player can ask for.
+pub const SLOWEST_VOICE: f32 = 0.5
+pub const FASTEST_VOICE: f32 = 3.0
+
+/// Sentences of the voice itself, in the language of the menus. `engine/pages` says them.
+@derive(Eq)
+pub struct Phrases {
+    /// What is read first of all once the voice is on: how to turn it off again.
+    pub opening: str = ""
+    /// How a line begins that is for one of several players.
+    pub player: str = "Player {n}"
+}
+
+/// `cx.speech`: what the game wants to be read aloud. See the top of this file.
+pub struct Speech {
+    // private state
+}
+
+/// For whom a line is.
+@derive(Copy)
+pub struct SayHow { pub player: Option<Player> = .None }
+
+/// Lets a line be read when the voice has nothing better to do. Without a player who wants that, nothing happens. Say it once, at the
+/// moment when it becomes true, and not in each frame.
+pub fn Speech.say(mut s: Speech, text: str, how: SayHow = SayHow {})
+
+/// Reads all that is on the screen, with the texts that changed by themselves. The pages have a key for it.
+pub fn Speech.read_again(mut s: Speech)
+
+/// Says how the menus speak. The pages do it. Calling it with the same phrases in each frame costs nothing.
+pub fn Speech.use_phrases(mut s: Speech, p: Phrases)
+
+/// What a frame gives a host to read aloud.
+pub struct Spoken {
+    pub lines: Vec<str> = []
+    pub again: bool = false
+    /// They are here when they are new.
+    pub phrases: Option<Phrases> = .None
+}
+
+/// What a host knows when it asks a `Reader` what to do.
+@derive(Copy)
+pub struct Listening {
+    /// The player wants it, and there is a voice for the language.
+    pub on: bool = true
+    /// Seconds since the last frame.
+    pub dt: f32 = 0.0
+    /// The voice still reads the last line.
+    pub busy: bool = false
+    /// The game itself speaks, on `sound.Bus.SPEECH`.
+    pub game_speaks: bool = false
+    /// The window does not have the focus.
+    pub away: bool = false
+}
+
+/// What the voice does now.
+@derive(Eq, Show)
+pub struct Reads {
+    /// Cut off what is being read.
+    pub stop: bool = false
+    pub begin: Option<str> = .None
+}
+
+/// Decides what is read aloud, by what two frames show. A host keeps one, calls `hear` once for each frame, and lets its voice do what the
+/// answer says.
+pub struct Reader {
+    // private state
+}
+
+/// For a host that begins.
+pub fn Reader.new() -> Reader
+
+/// The language in which it reads: that of the menus, such as `nl` or `pt-PT`.
+pub fn Reader.language(r: Reader) -> str
+
+/// One frame: what the game said, what is on the screen, and how things stand. Call it also while nobody listens, with an empty
+/// `OnScreen`, or the phrases are lost.
+pub fn Reader.hear(mut r: Reader, said: Spoken, shown: OnScreen, now: Listening) -> Reads
 ```
 
 ## `arriving.blood`: How a loading page waits for the first picture of a game
@@ -3845,6 +3950,15 @@ pub struct Widget {
     /// Its middle, in pixels.
     pub at: math.Vec2 = math.Vec2.ZERO
     pub reach: Reach = Reach.Here
+    /// For a voice that reads it: `slider`, `70%`, `2 of 6` and an explanation, in the language in use. See `aloud.blood`.
+    pub role: str = ""
+    pub said: str = ""
+    pub place: str = ""
+    pub hint: str = ""
+    /// The title of a page or of a dialog.
+    pub heading: bool = false
+    /// It stays the same from frame to frame, and is 0 for a text.
+    pub id: u64 = 0
 }
 
 /// Whether a click gets there.
@@ -3872,6 +3986,10 @@ pub struct OnScreen {
     pub clicked: Vec<str> = []
     /// There is a long list, which builds only the rows near what is in sight.
     pub lists: bool = false
+    /// Another number for each dialog, and 0 for the main screen.
+    pub layer: u64 = 0
+    /// The language of its texts, such as `nl`. Empty for a UI without languages.
+    pub language: str = ""
 }
 
 /// Which one of several with the same label.
@@ -4282,6 +4400,9 @@ pub struct Wishes {
     pub speech: f32 = 1.0
     /// The same on both sides, for somebody who hears with one ear.
     pub mono: bool = false
+    /// Whether the menus are read aloud, and how fast: 1 is as the voice speaks by itself. See `aloud.blood`.
+    pub aloud: Aloud = Aloud.WithScreenReader
+    pub pace: f32 = 1.0
 }
 
 /// What the player wishes now. Nobody can look into it: it comes out as `cx.scene.wishes`, in `draw`.
@@ -4330,4 +4451,7 @@ pub fn HeardAs.effects_at(h: HeardAs, k: f32) -> f32
 
 /// The last step before the device, for everything together: how loud it is, and on which side.
 pub fn HeardAs.finish(h: HeardAs, mut samples: [f32])
+
+/// How loud the host's reading voice is during this frame. It follows the speech volume before `finish` applies master and mono.
+pub fn HeardAs.speech_at(h: HeardAs, k: f32) -> f32
 ```

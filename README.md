@@ -76,6 +76,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/inspect/`](engine/inspect/package.blood) ([list](engine/inspect/api.md)) | Looks into a running game, for `sack run --inspect`: a thing with its values and the systems that change it, stop, step and going back. [`inspect.png`](docs/pictures/inspect.png) shows it. Namespace `inspect` |
 | [`engine/gui/`](engine/gui/package.blood) ([list](engine/gui/api.md)) | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
 | [`engine/pages/`](engine/pages/package.blood) ([list](engine/pages/api.md)) | The pages around a game: loading, title, pause, settings and the end, with their words in 12 languages. Namespace `pages` |
+| [`engine/voice/`](engine/voice/package.blood) ([list](engine/voice/api.md)) | The Windows menu voice, which writes samples into memory and never opens a sound device |
 | [`engine/screen/`](engine/screen/package.blood) ([list](engine/screen/api.md)) | Draws the menus of `gui` over the game, with one layer in `main` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `engine/render-refusals/` | The same for code that uses the GPU contract and the renderer, checked by `engine/render-refusals.sh` |

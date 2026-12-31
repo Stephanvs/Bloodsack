@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 157
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 159
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -393,6 +393,9 @@ pub fn Texts.use_language(mut t: Texts, code: str) -> bool
 /// The code of the language in use, or `en` when there are no texts.
 pub fn Texts.language(t: Texts) -> str
 
+/// The place of the language in use in `languages`.
+pub fn Texts.number(t: Texts) -> u64
+
 /// The codes of all languages, in the order they were added.
 pub fn Texts.languages(t: Texts) -> Vec<str>
 
@@ -729,6 +732,10 @@ pub struct Reading {
 /// Every widget and every text of the top layer, in reading order, and then the toasts. A platform hands this to the
 /// system's screen reader.
 pub fn Ui.read(u: Ui) -> Vec<Reading>
+
+/// Adds what is on the screen to what a host reads aloud: see `sack.Reader`. `screen.show` calls it while somebody listens. A test needs
+/// nothing for it, because `ui.show` does the same there.
+pub fn Ui.describe(u: Ui, mut s: sack.OnScreen)
 
 /// The top layer as text, one widget a line, for a log or a stored test. An open dialog is the top layer, and
 /// its title has a line of its own:

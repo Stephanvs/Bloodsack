@@ -1744,3 +1744,11 @@ ok: all is well
 | `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one. It names what it cannot prove and a person has read, as here for a game that loads pictures itself |
 
 It ends with 0 when all is well, and with 1 when there is something to correct. Each complaint says where it is and what to do.
+
+## Menus that are read aloud
+
+The pages can read themselves aloud with the voice of Windows. The player's settings have `Read aloud` and its speed. F6 turns it on and reads the screen again; holding F6 for a second turns it off. A running screen reader turns it on by default. A host without a voice stays silent.
+
+A number that changes by itself says nothing. At the moment that matters, write `cx.speech.say("Ten seconds left")`. For one of several players, add `player: p`. A silent test turns it on with `t.cx.wish(sack.Wishes { aloud: .Always })` and reads the lines with `t.said()`. The settings and the voice never change a fixed step or a recording.
+
+The owner can listen with `blood run aloud.main`. It reads a page, moves the focus three times and shows a toast. This command makes sound and is for the owner to run.

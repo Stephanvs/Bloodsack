@@ -168,6 +168,8 @@ priv linear struct Session {
     watch: Lookout
     voices: Vec<Voice>
     feeder: Feeder
+    reading_voice: ReadingVoice
+    frame_ns: u64 = sack.TICK_NS
     heard_as: sack.HeardAs
     /// Files for the next frame.
     files: Vec<sack.File>
@@ -323,7 +325,7 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
     std.sync.Shared.new_mutex(Session {
         platform: move p, early: move early, window: move window, gpu: move g, speaker: move speaker, pretend, reader: move reader, model_reader: move model_reader, level_reader: move level_reader, bare: [], refining: false, how: how.clone()
         surface, canvas, renderer: move renderer, devices: Devices.new()
-        images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], watch: Lookout { on: how.watch }, voices: [], feeder, heard_as: sack.HeardAs.new(), files: [], pads: [], turn: Turn {}, saves, saves_path
+        images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], watch: Lookout { on: how.watch }, voices: [], feeder, heard_as: sack.HeardAs.new(), reading_voice: ReadingVoice {}, files: [], pads: [], turn: Turn {}, saves, saves_path
         script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
         pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], costs: profile.Profile.new(), costs_shown: true, views_shown: true, shots: if how.png == "" { Shots {} } else { Shots.each(how.png_every) }, frame: 0, first: 1, awaits: sack.Awaits.Nobody, awaited: sack.Awaited.new(), losses: [], shown: true, told: [], said
         packed: std.sys.Fs.exists("${p.home()}SDL3-LICENSE.txt") ?? false
@@ -332,8 +334,9 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
 
 priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs { Plain } {
     std.sync.Shared.release_mutex_with(move held) { move s =>
-        let Session { platform, early, window, gpu, surface, speaker, reader, model_reader, level_reader, renderer, .. } = move s
+        let Session { platform, early, window, gpu, surface, speaker, reader, model_reader, level_reader, renderer, reading_voice, .. } = move s
         // The thread finishes what it has to write before it stops.
+        close_reading_voice(move reading_voice)
         close_reader(move reader)
         close_reader(move model_reader)
         close_reader(move level_reader)
@@ -448,6 +451,11 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
     if !s.how.show.is_empty() {
         if out.events.contains(.Down(.F5)) { s.views_shown = !s.views_shown }
         out.show = if s.views_shown { s.how.show.clone() } else { [] }
+    }
+    s.frame_ns = out.elapsed_ns
+    for e in out.events {
+        if e is .FocusLost { s.window_now.focused = false }
+        if e is .FocusGained { s.window_now.focused = true }
     }
     s.given_ns = s.platform.now_ns()
     out
@@ -592,7 +600,7 @@ priv fn missing_picture() -> image.Image {
     image.Image { w: 32, h: 32, pixels }
 }
 
-priv fn show_frame(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.sys.Stdio } fails { Error } {
+priv fn show_frame(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Error } {
     show(mut s, out) catch { gpu.Error { what, why } => fail Error { what, why }, e => fail e }
 }
 
@@ -613,7 +621,7 @@ priv fn late_jobs(waited: Vec<str>, took_ns: u64, mut told: Vec<str>) -> Vec<str
 priv const LATE_NS: u64 = 33_000_000
 
 /// Draws the picture, plays the sound, shakes the pads and hands the reader its errands.
-priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.sys.Stdio } fails { Error, gpu.Error } {
+priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Error, gpu.Error } {
     if s.how.problems || !s.packed { for p in out.problems { std.sys.Stdio.eprintln("$p") } }
     if s.how.apart || !(s.script is .Some(r) && r.own_files) { for want in out.wants { send_errand(mut s.reader, .Bytes(want.clone())) } }
     s.awaits = out.awaits
@@ -627,7 +635,8 @@ priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.
         s.costs.add(out.costs, s.platform.now_ns() - s.given_ns)
         s.costs.saw(out.things)
     }
-    sound(mut s, out)
+    let reads = ReadingVoice.prepare(mut s.reading_voice, out.scene.wishes, s.renderer.language, s.window_now.focused, !s.how.hidden && !s.how.silent && s.speaker is .Some(_))
+    s.renderer.read_aloud = reads
     for r in out.rumbles {
         let ms = (std.num.clamp(r.seconds, 0.0, 10.0) * 1000.0).to_u32()
         if r.pad == 0 { for id in s.pads { let _ = s.platform.rumble(id, r.low, r.high, ms) } }
@@ -646,6 +655,8 @@ priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.
         scene.ui.text("Player ${s.turn.who} has the keyboard and the mouse", at: .BottomRight)
         try draw_picture(mut s, scene)
     } else { try draw_picture(mut s, out.scene) }
+    ReadingVoice.hear(mut s.reading_voice, out.spoken, s.renderer.take_reading(), sack.Listening { on: reads && s.renderer.language == s.reading_voice.language, dt: s.frame_ns.to_f32() / 1e9, game_speaks: out.speech.any({ x => x.abs() > 0.001 }), away: !s.window_now.focused }, out.scene.wishes.pace)
+    sound(mut s, out)
     if drawn is .Err(e) {
         if !s.gpu.lost() { fail e.clone() }
         // After the last frame nobody needs another card.
@@ -772,7 +783,10 @@ priv fn sound(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs } {
         s.pretend = .Some(p)
     }
     let block = s.feeder.feed(s.heard_as.hear(out), queued, out.running)
-    mix_voices(s.clips, mut s.voices, s.heard_as, mut block)
+    mix_game_voices(s.clips, mut s.voices, s.heard_as, mut block)
+    Mouth.mix(mut s.reading_voice.player, s.heard_as, mut block)
+    s.heard_as.finish(mut block)
+    for x in mut block { x = std.num.clamp(x, -1.0, 1.0) }
     // A device that fails in the middle of a game is silent, and the game goes on.
     if s.speaker is .Some(open) { let _ = try open.push(block) }
     if s.pretend is .Some(p) { s.pretend = .Some(Pretend { pushed: p.pushed + block.len() / 2, ..p }) }

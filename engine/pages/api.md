@@ -169,10 +169,12 @@ pub struct Look {
     /// true only after `Start again`, which always asks first, with the words of `lost`. Save the game yourself, with `cx.save.write`
     /// or `cx.save.keep_run`, and read it in `start`.
     pub keeps: bool = false
-    /// The player can choose other buttons for these in the settings. `pause` and `full_screen` come with them.
+    /// The player can choose other buttons for these in the settings. `pause`, `full_screen` and `read_aloud` come with them.
     pub actions: Vec<sack.Action> = []
     pub pause: sack.Action = sack.Action { name: "pause", buttons: [.Escape, .PadStart] }
     pub full_screen: sack.Action = sack.Action { name: "full_screen", buttons: [.F11] }
+    /// Turns the voice on that reads the menus aloud, and reads all that is on the screen again. Held for a second it turns it off.
+    pub read_aloud: sack.Action = sack.Action { name: "read_aloud", buttons: [.F6] }
     /// How far the files are: `pages.progress(w.store)`. What the game reads itself with `cx.files.read` counts without a word.
     pub loading: Loading = Loading {}
     /// How many can play at one computer, up to 8. With more than 1, each presses a button on a page after the title, and
@@ -254,6 +256,9 @@ pub struct Settings {
     pub letters: f32 = 1.0
     pub contrast: bool = false
     pub less_motion: bool = false
+    /// When the menus are read aloud, and how fast.
+    pub aloud: sack.Aloud = sack.Aloud.WithScreenReader
+    pub pace: f32 = 1.0
     /// The code of the language, or empty for the one that the game begins with.
     pub language: str = ""
 }
@@ -330,6 +335,9 @@ pub enum Ask {
     Letters(f32)
     Contrast(bool)
     LessMotion(bool)
+    /// When the menus are read aloud, and how fast.
+    Aloud(sack.Aloud)
+    Pace(f32)
     /// The place of the language in `ui.texts.languages()`.
     Language(u64)
 }

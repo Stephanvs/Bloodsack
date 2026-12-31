@@ -1,0 +1,13 @@
+# Reading menus aloud
+
+The host reads what `gui` already builds. Game code cannot read the player's wish, screen reader state or available voices. The optional fields of `render.Plan` ask for descriptions; no function was added to `sack.Host`. A host that knows none of this keeps working and stays silent.
+
+Windows calls live in `engine/voice/windows.blood`. Its named interface accepts text, language, speed and caller-owned sample space. Text is plain text, never XML or a file name. Every `Speak` is preceded by a successful memory stream binding. There is no default-device output path. `engine/platform` owns a thread only while somebody wants a voice, sends one sentence at a time, drops stale replies after a stop, trims leading silence and mixes the samples after the game's buses. Master volume and mono apply last. Narrator's `RunningState` is read at startup and when focus returns; nothing starts or changes Narrator.
+
+Page and dialog openings interrupt. Focus and value changes interrupt. Toasts and game announcements wait behind the current sentence and behind game speech for at most five seconds. At most three wait. A changing score says nothing unless asked to read again. F6 turns reading on and reads again; holding it for a second turns it off. A missing language voice never falls back to another language. The settings explain how the player can add one.
+
+The tests inspect `t.said()` and memory samples. Policy cases cover pages, ten rows of focus, toasts during speech, changing scores, missing voices, two players, interrupted windows, persisted settings and unchanged game dumps. Separate tests check the description gate, sample volumes, mono, cancellation, sentence boundaries, ducking and the Windows memory stream. Deliberately removing a role, bypassing speech volume and describing an off UI each caused an assertion failure.
+
+Nine alternating pairs of 4,000 menu frames, with one warmup each, compared the base `ef1ed50cd1a7b4887757f1ad8031dcdeaac70bffb2dff39d791804300e699cc1` with this change on Linux. No window, device or widget description was requested. The medians were 7.36 and 6.86 microseconds a frame; individual samples ranged from 4.97 to 10.87 and from 5.40 to 8.35 microseconds. There is no measurable cost in that run. `examples/aloud/off_cost.blood` holds the frame-counting command used in both trees.
+
+The owner still needs to listen on Windows, with Narrator already running and without it. `blood run aloud.main` is that trial and intentionally makes sound. It has not been run by an agent. The Linux desktop link must also be checked with the Linux host change. Full verification belongs to CI.
