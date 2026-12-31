@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **`liquid` adds pools, continuous pours and floating bodies.** Gameplay uses repeatable calm CPU volumes and buoyancy; the GPU supplies waves and wakes, which never decide a fixed step. Its rendering layer shares the frame's light, shadows, fog, glass ordering and antialiasing. A game without pools gets the same passes and picture.
 - **A texture blit or mip generation preserves shader uniforms on SDL backends.** SDL's internal pipelines could overwrite fragment slot 0 set before the copy, so the next draw used different camera or material data on Direct3D 12. The command list keeps that slot in reusable storage and restores it after those operations.
 - **A job that is sent with `saved: false` always comes back.** On a computer with up to four threads one could vanish when it had waited for a free thread until it was due. Nobody was told. The hook does such a job itself now.
 - **The browser host plays unchanged Swarm game code through the engine's 2D renderer.** `sack build examples/swarm --web` makes a static web folder and generates its exports in a copied workspace. Sprites, shapes, world text and HUD use `render.Flat`, the shared `wgpu.Driver` and Slang/WGSL. Keyboard, mouse, touch and gamepad arrive through usual input; saves use browser storage and audio starts after a press. The stand-in painter is gone. Loaded Swarm and gallery pictures agree exactly with Direct3D 12. See [the build and proof](../tools/web/README.md).

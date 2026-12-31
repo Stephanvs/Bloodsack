@@ -1,0 +1,176 @@
+/// Liquid as a module of a game. No capability and no GPU is used here.
+namespace liquid
+
+/// What a floating entity feels during this step, in newtons. Hand each force to its body's `add_force_at`.
+@derive(Copy, sack.Dump)
+pub struct EntityPush { pub entity: sack.Id, pub force: math.Vec3, pub at: math.Vec3 }
+
+/// The forces of the last fixed step. A paused or invalid step clears them.
+@derive(sack.Dump)
+pub struct Pushes { pub list: Vec<EntityPush> = [] }
+
+@derive(Copy, sack.Dump)
+struct HeldPool { entity: sack.Id, volume: Volume }
+@derive(Copy, sack.Dump)
+struct InFlight { into: sack.Id, drop: Drop }
+@derive(Copy, sack.Dump)
+struct Inlet { entity: sack.Id, since: f32 }
+@derive(Copy, sack.Dump)
+struct Arrival { into: sack.Id, at: math.Vec3, amount: f32 }
+@derive(Copy, sack.Dump)
+struct Ripple { into: sack.Id, at: math.Vec3, velocity: math.Vec3, radius: f32 }
+@derive(sack.Dump)
+struct Tick { number: u64, seconds: f32, arrivals: Vec<Arrival> = [], ripples: Vec<Ripple> = [] }
+
+/// CPU volumes, portions in flight, and orders for a future picture. A snapshot retains all of them.
+@derive(sack.Dump)
+pub struct Water {
+    priv pools: Vec<HeldPool> = []
+    priv flying: Vec<InFlight> = []
+    priv history: Vec<Tick> = []
+    priv ticks: u64 = 0
+    priv noted: Vec<str> = []
+    priv blocked: Vec<sack.Id> = []
+    priv inlets: Vec<Inlet> = []
+    priv seconds: f32 = 0.0
+}
+
+/// Put `pub liquid: liquid.Part = liquid.Part {}` in a world.
+@derive(sack.Part)
+pub struct Part {
+    pub pool: sack.Store<Pool> = sack.Store.new()
+    pub pour: sack.Store<Pour> = sack.Store.new()
+    pub floating: sack.Store<Float> = sack.Store.new()
+    pub water: Water = Water {}
+    pub pushes: Pushes = Pushes {}
+}
+
+/// Calm height at a world point, for rules such as swimming and drowning. It never consults the card.
+pub fn Part.height(p: Part, at: math.Vec3) -> Option<f32> {
+    for row in p.water.pools { if row.volume.height(at) is .Some(h) { return .Some(h) } }
+    .None
+}
+
+/// The authoritative volume of one pool, after the first step that saw its entity.
+pub fn Part.volume(p: Part, entity: sack.Id) -> Option<Volume> {
+    for row in p.water.pools { if row.entity == entity { return .Some(row.volume) } }
+    .None
+}
+
+/// Unsupported descriptions and missing components. A repeated mistake is listed once.
+pub fn Part.problems(p: Part) -> Vec<str> { p.water.noted.clone() }
+
+/// Forgets earlier diagnostics. Existing mistakes will be reported by the next step again.
+pub fn Part.clear_problems(mut p: Part) { p.water.noted.clear() }
+
+fn Water.note(mut w: Water, line: str) { if !w.noted.contains(line) { w.noted.push(line.clone()) } }
+
+/// Takes one fixed step. Read `pushes` before the rigid bodies step. Mass and velocities of `Float`
+/// must be the body's current ones, as `soft.Obstacle` requires for bodies that it can push.
+pub fn step(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    simulate(mut p.water, mut p.pushes, p.pool, p.pour, p.floating, transform, cx.time.dt)
+    cx.problems.pass_on("liquid", p.problems())
+}
+
+/// The step without a context, for headless tests and applications with their own fixed loop.
+pub fn simulate(mut w: Water, mut pushes: Pushes, pool: sack.Store<Pool>, pour: sack.Store<Pour>, floating: sack.Store<Float>, transform: sack.Store<sack.Transform3>, seconds: f32) {
+    pushes.list.clear()
+    if !(seconds >= 0.0 && seconds <= 1.0 / 30.0 && seconds.is_finite()) {
+        return w.note("a liquid step is 0..1/30 seconds; use seconds rather than milliseconds")
+    }
+    let before = std.mem.take(mut w.pools)
+    w.blocked.retain { e => pool.has(e) }
+    for entity in pool.entities() {
+        let .Some(p) = pool.get(entity) else { continue }
+        if w.blocked.contains(entity) { w.note("pool $entity must be removed for one step before it can move or change size"); continue }
+        let .Some(t) = transform.get(entity) else { w.note("pool $entity needs a sack.Transform3 at the middle of its floor"); continue }
+        let problems = p.problems()
+        if !problems.is_empty() { for line in problems { w.note("pool $entity: $line") }; continue }
+        if !t.pos.is_finite() || t.rotation != math.Quat.IDENTITY || t.scale != 1.0 {
+            w.note("pool $entity needs an upright unscaled transform; caves, overturning and rotated pools need a full 3D solver")
+            continue
+        }
+        if w.pools.len() >= 16 { w.note("at most 16 liquid pools may exist at once"); continue }
+        let .Some(v) = Volume.of(p, t.pos) else { continue }
+        let supported = true
+        for old in before {
+            if old.entity != entity { continue }
+            if p.size != old.volume.pool.size || p.cell != old.volume.pool.cell {
+                w.note("pool $entity changed size or cells; remove it for one step before making a new pool")
+                supported = false
+                w.blocked.push(entity)
+                break
+            }
+            if old.volume.floor != t.pos { w.note("pool $entity moved; this first solver needs a pool that stays in place"); supported = false; w.blocked.push(entity); break }
+            v.held = old.volume.held
+        }
+        if !supported { continue }
+        let overlaps = false
+        for old in w.pools {
+            let a = old.volume
+            if (a.floor.x - t.pos.x).abs() < (a.pool.size.x + p.size.x) * 0.5 && (a.floor.z - t.pos.z).abs() < (a.pool.size.z + p.size.z) * 0.5 { overlaps = true }
+        }
+        if overlaps { w.note("pool $entity overlaps another pool in XZ; layers and mixing are unsupported"); continue }
+        w.pools.push(HeldPool { entity, volume: v })
+    }
+    if seconds == 0.0 { return }
+    w.ticks += 1
+    w.seconds += seconds
+    w.inlets.retain { i => pour.has(i.entity) }
+    let tick = Tick { number: w.ticks, seconds }
+    let sources: u64 = 0
+    for entity in pour.entities() {
+        let .Some(source) = pour.get(entity) else { continue }
+        let .Some(t) = transform.get(entity) else { w.note("pour $entity needs a sack.Transform3 at its mouth"); continue }
+        if sources >= 8 { w.note("at most 8 liquid pours may run in one step"); continue }
+        sources += 1
+        if pool_index(w, source.into) is .None { w.note("pour $entity names no supported pool"); continue }
+        if !pour_ok(source) || !t.pos.is_finite() {
+            w.note("pour $entity needs rate 0..1 cubic metres per second, radius (0, 1] metres, and finite place and velocity")
+            continue
+        }
+        if source.rate == 0.0 { w.inlets.retain { i => i.entity != entity }; continue }
+        if !w.inlets.any({ i => i.entity == entity }) { w.inlets.push(Inlet { entity, since: w.seconds - seconds }) }
+        if w.flying.len() >= 1024 { w.note("1024 liquid portions are in flight; shorten pours or their fall"); continue }
+        w.flying.push(InFlight { into: source.into, drop: Drop { pos: t.pos, velocity: source.velocity, volume: source.rate * seconds } })
+    }
+    let flying: Vec<InFlight> = []
+    for packet in w.flying {
+        let .Some(i) = pool_index(w, packet.into) else { continue }
+        let drop = packet.drop
+        let _ = drop.fall(seconds)
+        let volume = w.pools[i].volume
+        if drop.pos.y <= volume.level() && drop.velocity.y <= 0.0 {
+            if volume.covers(drop.pos) {
+                let kept = w.pools[i].volume.add(drop.volume)
+                if kept > 0.0 { tick.arrivals.push(Arrival { into: packet.into, at: drop.pos, amount: kept }) }
+                if kept < drop.volume { w.note("pool ${packet.into} is full; overflowing liquid is discarded") }
+            }
+        } else if drop.pos.y >= volume.floor.y - 100.0 && drop.pos.y <= volume.floor.y + 100.0 {
+            flying.push(InFlight { into: packet.into, drop })
+        }
+    }
+    w.flying = move flying
+    if floating.len() > 16 { w.note("waves are held near the calm surface for at most 16 floating bodies; use a separate pool for further bodies") }
+    for entity in floating.entities() {
+        let .Some(f) = floating.get(entity) else { continue }
+        let .Some(t) = transform.get(entity) else { w.note("floating body $entity needs a sack.Transform3"); continue }
+        if !float_ok(f) { w.note("floating body $entity needs positive finite sizes and mass, finite velocities, and nonnegative drag"); continue }
+        if t.scale != 1.0 || !t.rotation.is_finite() { w.note("floating body $entity needs a finite rotation and scale 1; put its whole size in Float.size"); continue }
+        for row in w.pools {
+            for lift in row.volume.lifts(f, t.pos, t.rotation, seconds) { pushes.list.push(EntityPush { entity, force: lift.impulse.scale(1.0 / seconds), at: lift.at }) }
+            if row.volume.covers(t.pos) && (t.pos.y - row.volume.level()).abs() < f.size.length() * 0.6 && f.velocity.length() > 0.1 {
+                tick.ripples.push(Ripple { into: row.entity, at: t.pos, velocity: f.velocity, radius: f.size.length() * 0.6 })
+            }
+        }
+    }
+    w.history.push(move tick)
+    if w.history.len() > 600 { let _ = try w.history.remove(0) }
+}
+
+fn pour_ok(s: Pour) -> bool { s.rate >= 0.0 && s.rate <= 1.0 && s.rate.is_finite() && s.radius > 0.0 && s.radius <= 1.0 && s.radius.is_finite() && s.velocity.is_finite() }
+
+fn pool_index(w: Water, entity: sack.Id) -> Option<u64> {
+    for i in 0..w.pools.len() { if w.pools[i].entity == entity { return .Some(i) } }
+    .None
+}

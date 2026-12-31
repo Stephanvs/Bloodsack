@@ -1,0 +1,96 @@
+namespace liquid_check
+
+/// Runs the known-answer checks on Direct3D 12 or the engine's own Vulkan backend.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { platform.Native, vulkan.Backend, gpu.Checked } {
+        try {
+            let args = std.os.args()
+            if args.len() >= 3 && args[0] == "compare" {
+                let a = image.decode(std.sys.Fs.read(args[1])?, image.Caps.default())?
+                let b = image.decode(std.sys.Fs.read(args[2])?, image.Caps.default())?
+                let report = image.diff(a, b, image.DiffOptions.within(6))?
+                std.sys.Stdio.write_out("pixels ${report.total_pixels()}, over6 ${report.mismatched}, max ${report.max_delta}\n")?
+                return if report.mismatched * 1000 <= report.total_pixels() { 0 } else { 1 }
+            }
+            let backend = if args.contains("vulkan") { platform.Backend.NativeVulkan } else { platform.Backend.Direct3d12 }
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?
+            defer g.close()
+            if args.contains("scene") {
+                let kind = if args.contains("honey") { liquid.Matter.honey() } else if args.contains("mud") { liquid.Matter.mud() } else if args.contains("lava") { liquid.Matter.lava() } else { liquid.Matter.water() }
+                let path = if args.len() > 1 { args[1].clone() } else { ".scratch/liquid.png" }
+                provide { air.Outdoors(air.Options {}), liquid.Show } { picture(mut g, path, kind)? }
+                return 0
+            }
+            if args.contains("empty") {
+                empty(mut g)?
+                return 0
+            }
+            if args.contains("speed") {
+                provide { air.Outdoors(air.Options {}), liquid.Show } { speed(mut g)? }
+                return 0
+            }
+            let proof = liquid.quality(mut g)?
+            std.sys.Stdio.write_out("cells ${proof.cells}, height ${proof.height_error} m, volume ${proof.volume_error}, rest ${proof.rest_exact}, fall ${proof.fall_error} m\n")?
+            for why in proof.problems() { std.sys.Stdio.eprintln(why) }
+            if proof.problems().is_empty() { 0 } else { 1 }
+        } catch {
+            platform.Error { what, why } | gpu.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { std.sys.Stdio.eprintln("could not encode the liquid picture"); 1 }
+        }
+    }
+}
+
+fn add_glass(mut r: render.Renderer, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    r.add_model(mut g, "liquid/glass", render.Model.box(math.Vec3.new(1.0, 1.4, 0.06), render.Material { color: sack.Color.rgb(0.55, 0.8, 0.7), roughness: 0.05, cover: .Glass { clear: 0.92 } }))?
+}
+
+fn picture(mut g: gpu.Gpu, path: str, matter: liquid.Matter) needs { gpu.Driver, render.Passes, liquid.Shelf, std.sys.Fs } fails { gpu.Error, std.sys.IoError, image.Error } {
+    let r = render.Renderer.open(mut g)?
+    add_glass(mut r, mut g)?
+    r.exact = true
+    let target = g.texture(gpu.TextureSpec { width: 960, height: 640, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let w = pond(matter)
+    let cx = sack.Ctx {}
+    cx.time.dt = sack.TICK
+    for frame in 0..180 {
+        cx.time.tick = frame
+        step_pond(mut w, mut cx)
+        liquid.show(w.liquid, w.transform)
+        r.time = frame.to_f32() * sack.TICK
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, scene(w), target)
+        let sent = try c.submit()
+        drawn?
+        sent?
+    }
+    let pixels = g.read_texture(target)?
+    let png = image.png_encode(image.Image { w: 960, h: 640, pixels })?
+    std.sys.Fs.write(path, png)?
+    r.close(g)
+    g.release_texture(target)
+}
+
+fn empty(mut g: gpu.Gpu) needs { gpu.Driver, render.Passes, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+    let r = render.Renderer.open(mut g)?
+    r.exact = true
+    let s = sack.Scene.new()
+    s.adapts = false
+    s.model(sack.BOX, sack.Transform3 {})
+    let before = r.snapshot(mut g, s, 240, 160)?
+    let plan = r.plan()
+    r.close(g)
+    let other = render.Renderer.open(mut g)?
+    other.exact = true
+    provide { liquid.Show } {
+        let p = liquid.Part {}
+        let t: sack.Store<sack.Transform3> = sack.Store.new()
+        liquid.show(p, t)
+        let after = other.snapshot(mut g, s, 240, 160)?
+        if after != before || other.plan() != plan { fail gpu.Error { what: "compare empty liquid", why: "the standard passes or picture changed" } }
+    }
+    other.close(g)
+    std.sys.Stdio.write_out("empty liquid: identical passes and all 38400 pixels\n")?
+}

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 179
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 181
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -722,6 +722,24 @@ pub layer Standard: Passes needs { Passes, gpu.Driver }
 
 /// The pipelines for see-through models under the light of this shader, for `GlassLight`.
 pub fn Frame.glass_pipelines(mut f: Frame, mut g: gpu.Gpu, name: str, light: () -> gpu.Shader) -> Vec<gpu.Pipeline> needs { gpu.Driver } fails { gpu.Error }
+
+/// A part of the sorted see-through draws. The far edge is excluded and the near edge included, so
+/// adjacent ranges draw each model once. Puffs precede all ranges, and cards follow all ranges.
+@derive(Copy)
+pub struct ThroughRange {
+    pub far: f32 = std.f32.INFINITY
+    pub near: f32 = no_near_edge()
+    pub puffs: bool = true
+    pub cards: bool = true
+}
+
+/// Whether a model centre belongs to this range. The full range includes every finite distance.
+pub fn ThroughRange.contains(r: ThroughRange, distance: f32) -> bool
+
+/// Draws a range of the engine's sorted glass, faded models, puffs and cards. A rendering layer may
+/// interleave surfaces of its own by drawing disjoint ranges from far to near. The default is the
+/// engine's complete see-through pass. This does not start or change any other pass.
+pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: ThroughRange = ThroughRange {}) needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `plan.blood`: The plan of a frame: which passes run, in which order, and what each one reads and writes

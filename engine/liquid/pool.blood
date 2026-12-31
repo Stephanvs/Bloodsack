@@ -1,0 +1,125 @@
+/// Calm volumes and buoyancy that gameplay may ask about.
+namespace liquid
+
+/// A closed upright pool. Its transform is the middle of its floor; its size is the whole box.
+/// `depth` is read when it is made. Pours subsequently change its retained volume.
+@derive(Copy, Eq, sack.Component)
+pub struct Pool {
+    pub size: math.Vec3 = math.Vec3.new(4.0, 2.0, 4.0)
+    pub depth: f32 = 0.6
+    /// Approximate metres per visual cell. The actual field fits the pool's sides.
+    pub cell: f32 = 0.1
+    pub matter: Matter = Matter.water()
+}
+
+/// A stream into one pool. It falls from the entity's transform. A stream outside that pool is lost.
+/// One deterministic portion is born in each fixed step. Its flight, arrival and volume are CPU state.
+@derive(Copy, sack.Component)
+pub struct Pour {
+    pub into: sack.Id
+    /// Cubic metres per second, at most 1.
+    pub rate: f32 = 0.01
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// Visual radius at its mouth, in metres. Thick materials draw a continuous tube.
+    pub radius: f32 = 0.04
+}
+
+/// A closed box whose displacement lifts a rigid body. Give its current mass and velocities before
+/// `liquid.step`, then hand `Part.pushes` to that body's `add_force_at` before its physics steps.
+/// Eight vertical sample prisms approximate the box when it is tilted. It does not change the pool's
+/// calm height. The visual waves fade to within 2 cm of that height around this box.
+@derive(Copy, sack.Component)
+pub struct Float {
+    pub size: math.Vec3 = math.Vec3.ONE
+    pub mass: f32 = 500.0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    /// Per second, of the submerged share. Bounded so drag cannot reverse the point's motion.
+    pub drag: f32 = 3.0
+}
+
+/// A calm pool at a place, without a world. Same inputs give the same buoyancy and surface height.
+@derive(Copy, sack.Dump)
+pub struct Volume {
+    pub pool: Pool
+    pub floor: math.Vec3
+    priv held: f32
+}
+
+/// Makes a volume after checking its dimensions and matter.
+pub fn Volume.of(pool: Pool, floor: math.Vec3 = math.Vec3.ZERO) -> Option<Volume> {
+    if !pool.problems().is_empty() || !floor.is_finite() { return .None }
+    .Some(Volume { pool, floor, held: pool.size.x * pool.size.z * pool.depth })
+}
+
+/// Unsupported or invalid descriptions, before any resource is allocated.
+pub fn Pool.problems(p: Pool) -> Vec<str> {
+    let out = p.matter.problems()
+    if !p.size.is_finite() || p.size.x < 0.04 || p.size.z < 0.04 || p.size.y <= 0.0 || p.size.x > 100.0 || p.size.y > 100.0 || p.size.z > 100.0 { out.push("a pool needs finite whole sizes between 0.04 and 100 metres in X and Z, and (0, 100] in Y") }
+    if !(p.depth >= 0.0 && p.depth <= p.size.y && p.depth.is_finite()) { out.push("depth must be between the floor and the top of the pool") }
+    if !(p.cell >= 0.01 && p.cell <= 10.0 && p.cell.is_finite()) { out.push("cell must be 0.01..10 metres") }
+    if p.cell > 0.0 && (p.size.x / p.cell > 512.0 || p.size.z / p.cell > 512.0) { out.push("a visual pool has at most 512 cells on a side; use larger cells") }
+    out
+}
+
+/// Cubic metres retained in the pool. Displacement of bodies does not change it.
+pub fn Volume.retained(v: Volume) -> f32 { v.held }
+
+/// Height of the calm surface in world metres, even while the GPU picture has ripples.
+pub fn Volume.level(v: Volume) -> f32 { v.floor.y + v.held / (v.pool.size.x * v.pool.size.z) }
+
+/// Calm height here, or `None` outside the pool's XZ rectangle or when it is empty.
+pub fn Volume.height(v: Volume, at: math.Vec3) -> Option<f32> {
+    if !at.is_finite() || v.held <= 0.0 || !v.covers(at) { return .None }
+    .Some(v.level())
+}
+
+fn Volume.covers(v: Volume, at: math.Vec3) -> bool {
+    (at.x - v.floor.x).abs() <= v.pool.size.x * 0.5 && (at.z - v.floor.z).abs() <= v.pool.size.z * 0.5
+}
+
+/// Adds volume and returns what fit. An invalid amount changes nothing. The caller decides what
+/// overflowing liquid means to the game; this model has no pool-to-pool mixing.
+pub fn Volume.add(mut v: Volume, cubic_metres: f32) -> f32 {
+    if !(cubic_metres >= 0.0 && cubic_metres.is_finite()) { return 0.0 }
+    let room = std.f32.max(0.0, v.pool.size.x * v.pool.size.y * v.pool.size.z - v.held)
+    let kept = std.f32.min(room, cubic_metres)
+    v.held += kept
+    kept
+}
+
+/// An impulse at a world point, for `kick_at` of the body's own physics.
+@derive(Copy, sack.Dump)
+pub struct Lift { pub impulse: math.Vec3, pub at: math.Vec3 }
+
+/// Archimedes lift and bounded drag for eight samples of a box. Rotation moves the sample centres;
+/// each sample keeps half of the box's vertical size. This is an approximation when tilted.
+/// Zero gravity gives no lift; gravity must point down the upright pool.
+pub fn Volume.lifts(v: Volume, f: Float, at: math.Vec3, rotation: math.Quat, seconds: f32, gravity: f32 = 9.81) -> Vec<Lift> {
+    let out: Vec<Lift> = []
+    if !float_ok(f) || !at.is_finite() || !rotation.is_finite() || !(seconds >= 0.0 && seconds <= 1.0 / 30.0 && gravity >= 0.0 && gravity.is_finite()) { return out }
+    let slice = f.size.y * 0.5
+    let cell_volume = f.size.x * f.size.y * f.size.z / 8.0
+    for z in [-0.25f32, 0.25] {
+        for y in [-0.25f32, 0.25] {
+            for x in [-0.25f32, 0.25] {
+                let offset = rotation.mul_vec3(math.Vec3.new(f.size.x * x, f.size.y * y, f.size.z * z))
+                let point = at.add(offset)
+                if !v.covers(point) { continue }
+                let bottom = std.f32.max(point.y - slice * 0.5, v.floor.y)
+                let top = std.f32.min(point.y + slice * 0.5, v.level())
+                let wet = std.f32.clamp((top - bottom) / slice, 0.0, 1.0)
+                if wet == 0.0 { continue }
+                let velocity = f.velocity.add(f.spin.cross(offset))
+                let drag = std.f32.min(1.0, f.drag * wet * seconds) * f.mass / 8.0
+                let force = math.Vec3.new(0.0, v.pool.matter.density * gravity * cell_volume * wet * seconds, 0.0)
+                out.push(Lift { impulse: force.sub(velocity.scale(drag)), at: point })
+            }
+        }
+    }
+    out
+}
+
+fn float_ok(f: Float) -> bool {
+    positive3(f.size) && f.size.x > 0.0 && f.size.y > 0.0 && f.size.z > 0.0 && f.size.x <= 100.0 && f.size.y <= 100.0 && f.size.z <= 100.0 && f.mass > 0.0 && f.mass.is_finite() && f.velocity.is_finite() && f.spin.is_finite() && f.drag >= 0.0 && f.drag.is_finite()
+}

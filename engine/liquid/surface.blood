@@ -1,0 +1,131 @@
+/// A conservative height field. This processor reference is also useful for headless solver tests.
+/// The shader has the same four passes: flow, outgoing limit, shared-face limit, and height.
+namespace liquid
+
+/// A surface on the processor, independent of any GPU surface. Heights are metres above a flat floor.
+/// It is a shallow-water approximation: one height per cell, closed walls, no overturning or layers.
+@derive(sack.Dump)
+pub struct Surface {
+    pub across: u32
+    pub along: u32
+    pub cell: f32
+    priv h: Vec<f32>
+    priv x: Vec<f32>
+    priv z: Vec<f32>
+    priv limits: Vec<f32>
+    priv next: Vec<f32>
+}
+
+/// Makes a level surface. Refuses unreasonable dimensions before allocating any memory.
+pub fn Surface.level(across: u32, along: u32, cell: f32, height: f32) -> Option<Surface> {
+    if across < 2 || along < 2 || across > 512 || along > 512 { return .None }
+    if !(cell >= 0.01 && cell <= 10.0 && height >= 0.0 && height <= 100.0 && cell.is_finite() && height.is_finite()) { return .None }
+    let n = across.to_u64() * along.to_u64()
+    .Some(Surface { across, along, cell, h: Vec.filled(n, height), x: Vec.filled(n, 0.0), z: Vec.filled(n, 0.0), limits: Vec.filled(n, 1.0), next: Vec.filled(n, 0.0) })
+}
+
+/// The height of every cell, row by row along X, with rows along Z.
+pub fn Surface.heights(s: Surface) -> [f32] from { s } { s.h.view_of() }
+
+/// Cubic metres inside the closed field. Uses a wide sum so a test measures the solver, not the sum.
+pub fn Surface.volume(s: Surface) -> f64 {
+    let total: f64 = 0.0
+    for h in s.h { total += h.to_f64() }
+    total * s.cell.to_f64() * s.cell.to_f64()
+}
+
+/// Adds cubic metres at one cell. Returns false without changing anything for a bad cell or amount.
+pub fn Surface.pour(mut s: Surface, x: u32, z: u32, volume: f32) -> bool {
+    if x >= s.across || z >= s.along || !(volume >= 0.0 && volume.is_finite()) { return false }
+    let i = (z * s.across + x).to_u64()
+    let h = s.h[i] + volume / (s.cell * s.cell)
+    if !h.is_finite() || h > 100.0 { return false }
+    s.h[i] = h
+    true
+}
+
+/// A visual wake for the CPU reference. Only face velocities change, so no water is created.
+pub fn Surface.wake(mut s: Surface, x: u32, z: u32, velocity: math.Vec3, radius: f32) -> bool {
+    if x >= s.across || z >= s.along || !velocity.is_finite() || !(radius > 0.0 && radius.is_finite()) { return false }
+    for row in 0..s.along {
+        for col in 0..s.across {
+            let dx = (col.to_i64() - x.to_i64()).to_f32() * s.cell
+            let dz = (row.to_i64() - z.to_i64()).to_f32() * s.cell
+            let distance = (dx * dx + dz * dz).sqrt()
+            let weight = std.f32.clamp(1.0 - distance / std.f32.max(radius, s.cell), 0.0, 1.0)
+            let radial = if distance > 0.0 { std.f32.min(2.0, std.f32.max(0.0, -velocity.y)) * 0.025 / distance } else { 0.0 }
+            let i = (row * s.across + col).to_u64()
+            s.x[i] += (velocity.x * 0.04 + dx * radial) * weight * s.h[i]
+            s.z[i] += (velocity.z * 0.04 + dz * radial) * weight * s.h[i]
+        }
+    }
+    true
+}
+
+/// Advances by up to 1/30 second. The caller chooses fixed inputs; no clocks or threads are read.
+/// Four substeps and an outgoing limiter keep a dry cell from giving away water it does not have.
+pub fn Surface.step(mut s: Surface, seconds: f32, matter: Matter = Matter.water()) -> bool {
+    if !(seconds >= 0.0 && seconds <= 1.0 / 30.0 && seconds.is_finite()) || !matter.problems().is_empty() { return false }
+    if seconds == 0.0 { return true }
+    for _ in 0..4 { s.advance(seconds * 0.25, matter) }
+    true
+}
+
+fn Surface.advance(mut s: Surface, dt: f32, m: Matter) {
+    let damp = 1.0 / (1.0 + 80.0 * m.viscosity * dt)
+    let yield = m.yield_stress / (m.density * 9.81)
+    for row in 0..s.along {
+        for col in 0..s.across {
+            let i = (row * s.across + col).to_u64()
+            s.x[i] = if col + 1 < s.across { flow(s.x[i], s.h[i], s.h[i + 1], dt / s.cell, damp, yield) } else { 0.0 }
+            s.z[i] = if row + 1 < s.along { flow(s.z[i], s.h[i], s.h[i + s.across.to_u64()], dt / s.cell, damp, yield) } else { 0.0 }
+        }
+    }
+    for row in 0..s.along {
+        for col in 0..s.across {
+            let i = (row * s.across + col).to_u64()
+            let left = if col > 0 { s.x[i - 1] } else { 0.0 }
+            let back = if row > 0 { s.z[i - s.across.to_u64()] } else { 0.0 }
+            let out = std.f32.max(s.x[i], 0.0) + std.f32.max(s.z[i], 0.0) + std.f32.max(-left, 0.0) + std.f32.max(-back, 0.0)
+            s.limits[i] = if out > 0.0 { std.f32.min(1.0, s.h[i] * s.cell / (dt * out)) } else { 1.0 }
+        }
+    }
+    for row in 0..s.along {
+        for col in 0..s.across {
+            let i = (row * s.across + col).to_u64()
+            if col + 1 < s.across { s.x[i] *= if s.x[i] >= 0.0 { s.limits[i] } else { s.limits[i + 1] } }
+            if row + 1 < s.along { s.z[i] *= if s.z[i] >= 0.0 { s.limits[i] } else { s.limits[i + s.across.to_u64()] } }
+        }
+    }
+    for row in 0..s.along {
+        for col in 0..s.across {
+            let i = (row * s.across + col).to_u64()
+            let left = if col > 0 { s.x[i - 1] } else { 0.0 }
+            let back = if row > 0 { s.z[i - s.across.to_u64()] } else { 0.0 }
+            s.next[i] = std.f32.max(0.0, s.h[i] + dt / s.cell * (left - s.x[i] + back - s.z[i]))
+        }
+    }
+    std.mem.swap(mut s.h, mut s.next)
+}
+
+fn flow(old: f32, a: f32, b: f32, dt_cell: f32, damp: f32, yield: f32) -> f32 {
+    let head = a - b
+    let push = if head.abs() > yield { head - if head > 0.0 { yield } else { -yield } } else { 0.0 }
+    (old + 9.81 * 0.5 * (a + b) * push * dt_cell) * damp
+}
+
+/// A falling portion of a pour, before it meets the surface. Its volume never changes in flight.
+@derive(Copy, sack.Dump)
+pub struct Drop {
+    pub pos: math.Vec3
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub volume: f32
+}
+
+/// Exact constant-acceleration flight over a fixed interval. Returns false for bad units or values.
+pub fn Drop.fall(mut d: Drop, seconds: f32) -> bool {
+    if !(seconds >= 0.0 && seconds <= 1.0 / 30.0 && seconds.is_finite()) || !d.pos.is_finite() || !d.velocity.is_finite() || !(d.volume >= 0.0 && d.volume.is_finite()) { return false }
+    d.pos = d.pos.add(d.velocity.scale(seconds)).add(math.Vec3.new(0.0, -4.905 * seconds * seconds, 0.0))
+    d.velocity.y -= 9.81 * seconds
+    true
+}

@@ -32,7 +32,15 @@ check_case() {
 	case="$here/refusals/$name.blood"
 	want=$(sed -n '1s|^// expect: ||p' "$case")
 	caps=$(sed -n '2s|^// caps: ||p' "$case")
+	extras=$(sed -n 's|^// engine: ||p' "$case")
 	printf 'Package {\n    name: "refusal"\n    caps: %s\n    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]\n}\n' "${caps:-[]}" > "$ws/case/package.blood"
+	# A case of an optional package lists its local, capability-free dependencies on one line.
+	for extra in $extras; do
+		case "$extra" in *[!a-z0-9_]*) echo "refusals: invalid engine package $extra"; return ;; esac
+		mkdir -p "$ws/extra/$extra"
+		cp -r "$here/$extra/." "$ws/extra/$extra/"
+		sed -i "s/deps: \[/deps: [Dep { name: \"$extra\" }, /" "$ws/case/package.blood"
+	done
 	cp "$case" "$ws/case/case.blood"
 	# A case may bring a second package, `far`, in a file beside it.
 	if [ -e "$here/refusals/$name.far" ]; then
@@ -60,7 +68,7 @@ run_lane() {
 	printf 'Package {\n    name: "far"\n    caps: []\n    deps: [Dep { name: "sack" }]\n}\n' > "$ws/far/package.blood"
 	cp -r "$here/sack" "$ws/engine"
 	cp "$root/package.lock" "$ws/"
-	printf 'Workspace {\n    toolchain: "%s"\n    members: ["engine", "case", "far"]\n}\n' "$pin" > "$ws/workspace.blood"
+	printf 'Workspace {\n    toolchain: "%s"\n    members: ["engine", "case", "far", "extra/*"]\n}\n' "$pin" > "$ws/workspace.blood"
 	at=0
 	for name in "$@"; do
 		if [ $((at % jobs)) -eq "$lane" ]; then

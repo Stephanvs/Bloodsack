@@ -1,0 +1,98 @@
+/// The visual height field on the card. It never writes to the game world.
+namespace liquid
+
+/// A GPU surface. Use it in rendering code, never to decide a fixed step. There is deliberately no public
+/// download of its heights. Tests of the solver live in this package and may inspect its private buffer.
+pub struct Card {
+    priv across: u32
+    priv along: u32
+    priv cell: f32
+    priv state: gpu.Buffer
+    priv work: gpu.Buffer
+    priv limit: gpu.Buffer
+    priv clipped: gpu.Buffer
+    priv flow: gpu.ComputePipeline
+    priv limiting: gpu.ComputePipeline
+    priv clip: gpu.ComputePipeline
+    priv height: gpu.ComputePipeline
+    priv pour: gpu.ComputePipeline
+    priv wake: gpu.ComputePipeline
+}
+
+/// Makes a card from the reference surface. GPU resources belong to `g`; `close` frees its buffers early.
+pub fn Card.open(mut g: gpu.Gpu, initial: Surface) -> Card needs { gpu.Driver } fails { gpu.Error } {
+    let bytes = initial.across * initial.along * 16
+    let b = Card {
+        across: initial.across, along: initial.along, cell: initial.cell
+        state: g.buffer(bytes, compute_read: true, compute_write: true, storage: true)?
+        work: g.buffer(bytes, compute_read: true, compute_write: true)?
+        limit: g.buffer(bytes, compute_read: true, compute_write: true)?
+        clipped: g.buffer(bytes, compute_read: true, compute_write: true)?
+        flow: g.compute(liquid_flow_cs())?, limiting: g.compute(liquid_limit_cs())?
+        clip: g.compute(liquid_clip_cs())?, height: g.compute(liquid_height_cs())?, pour: g.compute(liquid_pour_cs())?, wake: g.compute(liquid_wake_cs())?
+    }
+    let words: Vec<f32> = []
+    for i in 0..initial.h.len() {
+        words.push(initial.h[i])
+        words.push(initial.x[i])
+        words.push(initial.z[i])
+        words.push(0.0)
+    }
+    let staging = g.staging(bytes)?
+    defer g.release_staging(move staging)
+    staging.f32s(g, b.state, 0, words)
+    let c = g.commands()?
+    staging.flush(g, mut c)
+    c.submit()?
+    b
+}
+
+/// Advances the picture by the same four substeps as `Surface.step`. A bad input records a useful error.
+pub fn Card.step(b: Card, mut c: gpu.Commands, seconds: f32, matter: Matter = Matter.water()) needs { gpu.Driver } {
+    if !(seconds >= 0.0 && seconds <= 1.0 / 30.0 && seconds.is_finite()) || !matter.problems().is_empty() {
+        return c.refuse(gpu.Error { what: "step liquid", why: "use 0..1/30 seconds and valid matter" })
+    }
+    if seconds == 0.0 { return }
+    let dt = seconds * 0.25
+    c.compute_uniform(0, [b.across, b.along, b.cell.to_bits(), dt.to_bits(), (1.0 / (1.0 + 80.0 * matter.viscosity * dt)).to_bits(), (matter.yield_stress / (matter.density * 9.81)).to_bits(), 0, 0])
+    for _ in 0..4 {
+        b.dispatch(mut c, b.flow, [b.state], b.work)
+        b.dispatch(mut c, b.limiting, [b.work], b.limit)
+        b.dispatch(mut c, b.clip, [b.work, b.limit], b.clipped)
+        b.dispatch(mut c, b.height, [b.clipped], b.state)
+    }
+}
+
+/// Adds volume to the visual field. This does not change any calm surface or volume used by the game.
+pub fn Card.pour(b: Card, mut c: gpu.Commands, x: u32, z: u32, volume: f32) needs { gpu.Driver } {
+    if x >= b.across || z >= b.along || !(volume >= 0.0 && volume.is_finite()) {
+        return c.refuse(gpu.Error { what: "pour liquid", why: "use an existing cell and a finite nonnegative volume" })
+    }
+    c.compute_uniform(0, [b.across, b.along, b.cell.to_bits(), 0, 0, 0, z * b.across + x, volume.to_bits()])
+    b.dispatch(mut c, b.pour, [b.state], b.work)
+    c.copy_buffer(b.work, b.state, b.state.bytes)
+}
+
+/// A visual splash or wake. It changes face velocities, never the field's volume or gameplay forces.
+pub fn Card.wake(b: Card, mut c: gpu.Commands, x: u32, z: u32, velocity: math.Vec3, radius: f32) needs { gpu.Driver } {
+    if x >= b.across || z >= b.along || !velocity.is_finite() || !(radius > 0.0 && radius.is_finite()) {
+        return c.refuse(gpu.Error { what: "splash liquid", why: "use an existing cell, finite velocity and a positive finite radius" })
+    }
+    c.compute_uniform(0, [b.across, b.along, b.cell.to_bits(), radius.to_bits(), velocity.x.to_bits(), velocity.y.to_bits(), velocity.z.to_bits(), z * b.across + x])
+    b.dispatch(mut c, b.wake, [b.state], b.work)
+    c.copy_buffer(b.work, b.state, b.state.bytes)
+}
+
+fn Card.dispatch(b: Card, mut c: gpu.Commands, shader: gpu.ComputePipeline, inputs: [gpu.Buffer], output: gpu.Buffer) needs { gpu.Driver } {
+    let p = c.compute([], [output])
+    p.bind(shader)
+    p.buffers(inputs)
+    p.dispatch((b.across * b.along + 63) / 64)
+    p.end()
+}
+
+/// Gives back this surface's buffers and compute pipelines once submitted work no longer needs them.
+pub fn Card.close(move b: Card, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for x in [b.state, b.work, b.limit, b.clipped] { g.release_buffer(x) }
+    for x in [b.flow, b.limiting, b.clip, b.height, b.pour, b.wake] { g.release_compute(x) }
+}

@@ -1,0 +1,69 @@
+/// Repeated costs. Run under the swarm card wrapper when other workers share the GPU.
+namespace liquid_check
+
+fn median(move xs: Vec<f32>) -> f32 {
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    xs[xs.len() / 2]
+}
+
+fn batch(card: liquid.Card, mut g: gpu.Gpu, steps: u64) -> (f32, f32) needs { gpu.Driver } fails { gpu.Error } {
+    let c = g.commands()?
+    let begin = g.now_ns()
+    for _ in 0..steps { card.step(mut c, sack.TICK) }
+    let recorded = g.now_ns()
+    c.submit_and_wait(g)?
+    let end = g.now_ns()
+    ((recorded - begin).to_f32() * 0.000001, (end - recorded).to_f32() * 0.000001)
+}
+
+/// Three runs of the example at 960 by 640, with 60 warm frames. Each simulation sample uses five
+/// alternating pairs of an empty submission and 64 steps, after 20 warm steps. Submission-and-wait
+/// time minus the empty list is reported separately from recording time; it is not a GPU timestamp.
+pub fn speed(mut g: gpu.Gpu) needs { gpu.Driver, render.Passes, liquid.Shelf, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+    let r = render.Renderer.open(mut g)?
+    add_glass(mut r, mut g)?
+    r.exact = true
+    let target = g.texture(gpu.TextureSpec { width: 960, height: 640, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let w = pond()
+    let cx = sack.Ctx {}
+    cx.time.dt = sack.TICK
+    for frame in 0..60 {
+        cx.time.tick = frame
+        step_pond(mut w, mut cx)
+        liquid.show(w.liquid, w.transform)
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, scene(w), target)
+        let sent = try c.submit()
+        drawn?
+        sent?
+    }
+    g.wait()
+    let .Some(initial) = liquid.Surface.level(40, 40, 0.1, 0.8) else { return }
+    let card = liquid.Card.open(mut g, initial)?
+    let _ = batch(card, mut g, 20)?
+    std.sys.Stdio.write_out("card ${g.caps().card}; 960x640; 40x40 cells; 4 substeps; 1 pool, pour and crate\n")?
+    for run in 0..3 {
+        let record: Vec<f32> = []
+        let submitted: Vec<f32> = []
+        for pair in 0..5 {
+            let (empty, work) = if pair % 2 == 0 { (batch(card, mut g, 0)?, batch(card, mut g, 64)?) } else {
+                let work = batch(card, mut g, 64)?
+                (batch(card, mut g, 0)?, work)
+            }
+            record.push(std.f32.max(0.0, work.0 - empty.0) / 64.0)
+            submitted.push(std.f32.max(0.0, work.1 - empty.1) / 64.0)
+        }
+        let copy = w.clone()
+        // Include eviction of retained visual orders, not just the first seconds of a fresh pool.
+        for _ in 0..720 { step_pond(mut copy, mut cx) }
+        let begin = g.now_ns()
+        for _ in 0..240 { step_pond(mut copy, mut cx) }
+        let fixed = (g.now_ns() - begin).to_f32() * 0.000001 / 240.0
+        liquid.show(w.liquid, w.transform)
+        let render = r.measure_frame(mut g, scene(w), target, 8)?
+        std.sys.Stdio.write_out("run $run: fixed $fixed ms, sim record ${median(move record)} ms, sim submit ${median(move submitted)} ms, frame $render ms\n")?
+    }
+    card.close(mut g)
+    r.close(g)
+    g.release_texture(target)
+}

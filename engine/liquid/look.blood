@@ -1,0 +1,224 @@
+/// Lending the CPU story to a renderer, without putting GPU results into the world.
+namespace liquid
+
+@derive(Copy)
+struct Stream { into: sack.Id, pos: math.Vec3, velocity: math.Vec3, radius: f32, age: f32 }
+@derive(Copy)
+struct Still { pos: math.Vec3, size: math.Vec3 }
+struct PoolCard { entity: sack.Id, card: Card, floor: math.Vec3, size: math.Vec3, cell: f32 }
+struct Picture {
+    pools: Vec<HeldPool> = []
+    streams: Vec<Stream> = []
+    still: Vec<Still> = []
+    pending: Vec<Tick> = []
+    last: u64 = 0
+    again: bool = true
+    device: u64 = 0
+    cards: Vec<PoolCard> = []
+}
+
+/// A game lends its liquids once per picture. `liquid.Show` provides this service, so forgetting that
+/// layer in `main` is a compile-time error.
+pub service Shelf { fn lend(p: Part, transform: sack.Store<sack.Transform3>) }
+
+/// Lends the pool descriptions and fixed-step orders. Call with `platform.play_with`, under
+/// `provide { platform.Native, liquid.Show }`. The renderer simulates once and draws once per view.
+pub fn show(p: Part, transform: sack.Store<sack.Transform3>) needs { Shelf } { Shelf.lend(p, transform) }
+
+fn end_loan(move l: render.Loan<bool>) { l.close() }
+fn end_picture(move h: std.sync.Shared<std.sync.Mutex<Picture>>) { std.sync.Shared.release_mutex(move h) }
+
+fn Picture.keep(mut s: Picture, p: Part, transform: sack.Store<sack.Transform3>) {
+    if p.water.ticks < s.last || (!p.water.history.is_empty() && p.water.history[0].number > s.last + 1) { s.again = true }
+    s.pools = p.water.pools.clone()
+    for tick in p.water.history { if tick.number > s.last { s.pending.push(tick.clone()) } }
+    s.last = p.water.ticks
+    s.streams.clear()
+    for e in p.pour.entities() {
+        let .Some(pour) = p.pour.get(e) else { continue }
+        let .Some(t) = transform.get(e) else { continue }
+        if pour.rate > 0.0 && pour_ok(pour) && t.pos.is_finite() && s.pools.any({ pool => pool.entity == pour.into }) && s.streams.len() < 8 {
+            let age: f32 = 0.0
+            for inlet in p.water.inlets { if inlet.entity == e { age = p.water.seconds - inlet.since } }
+            s.streams.push(Stream { into: pour.into, pos: t.pos, velocity: pour.velocity, radius: pour.radius, age })
+        }
+    }
+    s.still.clear()
+    sack.read2(p.floating, transform) { _, f, t => if float_ok(f) && s.still.len() < 16 { s.still.push(Still { pos: t.pos, size: f.size.scale(t.scale) }) } }
+}
+
+/// Adds liquids to the engine frame. No pools means the standard plan and no GPU resources.
+/// Glass and pool surfaces share the engine's sorting by centre distance. Intersecting see-through
+/// surfaces have the same ordering limitation as intersecting glass models.
+pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
+    let lent: render.Loan<bool> = render.Loan.new();
+    defer end_loan(move lent);
+    let held: std.sync.Shared<std.sync.Mutex<Picture>> = std.sync.Shared.new_mutex(Picture {});
+    defer end_picture(move held);
+
+    fn lend(p: Part, transform: sack.Store<sack.Transform3>) {
+        std.sync.Shared.with_mutex(held) { mut s => s.keep(p, transform) }
+        lent.lend(!p.water.pools.is_empty())
+    }
+
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        if plan.is_first() && !lent.open() { return plan.refuse(render.not_lent("liquid.Show", "liquid.show(w.liquid, w.transform)")) }
+        if !plan.space || !(lent.with { active => active } ?? false) { return }
+        plan.pass("liquid steps", at: .Prepare, by: .Compute, once: true)
+        plan.pass("liquid shadows", at: .Shadow, writes: ["shadow"])
+        plan.pass("liquid behind", at: .Behind, by: .Both, reads: ["hdr", "depth"], makes: [render.Make { name: "liquid behind" }, render.Make { name: "liquid depth", format: .R32Float }])
+        for pass in mut plan.passes { if pass.name == "through" { pass.reads.push("liquid behind"); pass.reads.push("liquid depth") } }
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if !f.name.starts_with("liquid ") && (f.name != "through" || !(lent.with { active => active } ?? false)) { return render.Passes.run(mut g, mut c, mut f)? }
+        if f.name == "liquid behind" {
+            c.blit(f.texture("hdr"), f.texture("liquid behind"))
+            let shader = f.compute_pipeline(mut g, "liquid depth") { => liquid_depth_cs() }?
+            let depth = f.texture("liquid depth")
+            let source = f.sampled("depth")
+            let copy = c.compute([gpu.TextureWrite { texture: depth }], [])
+            copy.bind(shader)
+            copy.textures([source])
+            copy.dispatch((depth.width + 7) / 8, (depth.height + 7) / 8)
+            copy.end()
+            return
+        }
+        let s = std.sync.Shared.with_mutex(held) { mut s => std.mem.replace(mut s, Picture {}) }
+        let done = try {
+            if f.name == "liquid steps" { s.advance(mut g, mut c)? }
+            else if f.name == "liquid shadows" { s.shadows(mut g, mut c, mut f)? }
+            else { s.draw(mut g, mut c, mut f)? }
+        }
+        std.sync.Shared.with_mutex(held) { mut old => old = move s }
+        // The low-level solver uses compute slot 0 for its own setup.
+        c.compute_floats(0, f.view.numbers())
+        done?
+    }
+}
+
+fn Picture.advance(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if s.device != g.id() { s.cards.clear(); s.device = g.id(); s.again = true }
+    let cards: Vec<PoolCard> = []
+    for old in move std.mem.take(mut s.cards) {
+        if !s.again && s.pools.any({ p => p.entity == old.entity && p.volume.floor == old.floor && p.volume.pool.size == old.size && p.volume.pool.cell == old.cell }) { cards.push(move old) }
+        else { old.card.close(mut g) }
+    }
+    s.cards = move cards
+    for p in s.pools {
+        let existing = card_index(s, p.entity)
+        if existing is .None {
+            let nx = std.num.clamp((p.volume.pool.size.x / p.volume.pool.cell).ceil().to_u32(), 2, 512)
+            let nz = std.num.clamp((p.volume.pool.size.z / p.volume.pool.cell).ceil().to_u32(), 2, 512)
+            let .Some(initial) = Surface.level(nx, nz, p.volume.pool.size.x / nx.to_f32(), p.volume.level() - p.volume.floor.y) else { continue }
+            s.cards.push(PoolCard { entity: p.entity, card: Card.open(mut g, initial)?, floor: p.volume.floor, size: p.volume.pool.size, cell: p.volume.pool.cell })
+            // This surface already contains every arrival through this fixed tick.
+            continue
+        }
+        let .Some(index) = existing else { continue }
+        let card = s.cards[index].card
+        for tick in s.pending {
+            for a in tick.arrivals {
+                if a.into != p.entity { continue }
+                let uv = a.at.sub(p.volume.floor)
+                let x = std.f32.clamp((uv.x / p.volume.pool.size.x + 0.5) * card.across.to_f32(), 0.0, (card.across - 1).to_f32()).to_u32()
+                let z = std.f32.clamp((uv.z / p.volume.pool.size.z + 0.5) * card.along.to_f32(), 0.0, (card.along - 1).to_f32()).to_u32()
+                card.pour(mut c, x, z, a.amount)
+            }
+            for a in tick.ripples {
+                if a.into != p.entity { continue }
+                let uv = a.at.sub(p.volume.floor)
+                let x = std.f32.clamp((uv.x / p.volume.pool.size.x + 0.5) * card.across.to_f32(), 0.0, (card.across - 1).to_f32()).to_u32()
+                let z = std.f32.clamp((uv.z / p.volume.pool.size.z + 0.5) * card.along.to_f32(), 0.0, (card.along - 1).to_f32()).to_u32()
+                card.wake(mut c, x, z, a.velocity, a.radius)
+            }
+            card.step(mut c, tick.seconds, p.volume.pool.matter)
+        }
+    }
+    s.pending.clear()
+    s.again = false
+}
+
+fn card_index(s: Picture, entity: sack.Id) -> Option<u64> {
+    for i in 0..s.cards.len() { if s.cards[i].entity == entity { return .Some(i) } }
+    .None
+}
+
+fn Picture.numbers(s: Picture, p: HeldPool, card: Card, stream: Option<Stream> = .None) -> Vec<f32> {
+    let v = p.volume
+    let m = v.pool.matter
+    let n: Vec<f32> = [v.floor.x, v.floor.y, v.floor.z, v.level(), v.pool.size.x, v.pool.size.z, card.across.to_f32(), card.along.to_f32(), m.color.x, m.color.y, m.color.z, m.roughness, m.absorb.x, m.absorb.y, m.absorb.z, m.ior, m.glow.x, m.glow.y, m.glow.z, if m.opaque { 1.0 } else { 0.0 }]
+    if stream is .Some(j) {
+        for x in [j.pos.x, j.pos.y, j.pos.z, j.radius, j.velocity.x, j.velocity.y, j.velocity.z, j.age] { n.push(x) }
+    } else { for _ in 0..8 { n.push(0.0) } }
+    for i in 0..16 {
+        if i < s.still.len() {
+            let b = s.still[i]
+            let radius = b.size.length() * 0.7
+            for x in [b.pos.x, b.pos.z, radius, radius] { n.push(x) }
+        } else { for _ in 0..4 { n.push(0.0) } }
+    }
+    n
+}
+
+fn Picture.draw(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let forward = math.Vec3.new(-f.view.to_view.x_axis.z, -f.view.to_view.y_axis.z, -f.view.to_view.z_axis.z)
+    let order: Vec<(f32, u64)> = []
+    for i in 0..s.pools.len() {
+        let v = s.pools[i].volume
+        order.push((math.Vec3.new(v.floor.x, v.level(), v.floor.z).sub(f.view.eye).dot(forward), i))
+    }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let far = std.f32.INFINITY
+    let first = true
+    for (distance, index) in order {
+        f.through(mut g, mut c, render.ThroughRange { far, near: distance, puffs: first, cards: false })?
+        c.blit(f.texture("hdr"), f.texture("liquid behind"))
+        s.paint(mut g, mut c, mut f, s.pools[index], false)?
+        far = distance
+        first = false
+    }
+    f.through(mut g, mut c, render.ThroughRange { far, puffs: first })?
+}
+
+fn Picture.paint(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, pool: HeldPool, shadow: bool, layer: u32 = 0) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(index) = card_index(s, pool.entity) else { return }
+    let card = s.cards[index].card
+    if shadow && !pool.volume.pool.matter.opaque { return }
+    let pipeline = f.pipeline(mut g, if shadow { "liquid shadow" } else { "liquid surface" }) { =>
+        gpu.GraphicsSpec { vertex: if shadow { liquid_shadow_vs() } else { liquid_vs() }, fragment: if shadow { gpu.depth_fs() } else { liquid_fs() }, outputs: if shadow { [] } else { [gpu.Output { format: .Rgba16Float }] }, depth: .Some(gpu.DepthTest { pass: if shadow { .LessEqual } else { .GreaterEqual }, write: shadow }), cull: .None }
+    }?
+    let stream_pipeline = f.pipeline(mut g, if shadow { "liquid stream shadow" } else { "liquid stream" }) { =>
+        gpu.GraphicsSpec { vertex: if shadow { liquid_stream_shadow_vs() } else { liquid_stream_vs() }, fragment: if shadow { gpu.depth_fs() } else { liquid_fs() }, outputs: if shadow { [] } else { [gpu.Output { format: .Rgba16Float }] }, depth: .Some(gpu.DepthTest { pass: if shadow { .LessEqual } else { .GreaterEqual }, write: shadow }), cull: .None }
+    }?
+    let numbers = s.numbers(pool, card)
+    c.vertex_uniform(1, numbers)
+    if !shadow { c.fragment_uniform(1, f.shadow_numbers()); c.fragment_uniform(2, numbers) }
+    let textures: Vec<gpu.Sampled> = []
+    if !shadow { textures = [gpu.Sampled { texture: f.texture("shadow"), sampler: f.compare }, f.sampled("environment"), f.sampled("energy"), f.sampled("liquid behind"), f.sampled("liquid depth"), f.veil()] }
+    let names: Vec<str> = if shadow { [] } else { ["hdr"] }
+    let pass = f.render(mut c, names, if shadow { "shadow" } else { "depth" }, layer: layer)
+    pass.bind(pipeline)
+    pass.vertex_buffers([card.state])
+    if !shadow { pass.textures(textures); pass.buffers([f.world.lights]) }
+    pass.draw((card.across - 1) * (card.along - 1) * 6)
+    for stream in s.streams {
+        if stream.into != pool.entity { continue }
+        let numbers = s.numbers(pool, card, .Some(stream))
+        c.vertex_uniform(1, numbers)
+        if !shadow { c.fragment_uniform(2, numbers) }
+        pass.bind(stream_pipeline)
+        pass.vertex_buffers([card.state])
+        if !shadow { pass.textures(textures); pass.buffers([f.world.lights]) }
+        pass.draw(24 * 12 * 6)
+    }
+    pass.end()
+}
+
+fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    for layer in 0..4 {
+        c.vertex_uniform(2, gpu.matrix(f.view.shadows.to_clip[layer]))
+        for pool in s.pools { s.paint(mut g, mut c, mut f, pool, true, layer.to_u32())? }
+    }
+}

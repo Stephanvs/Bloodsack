@@ -50,6 +50,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/nav/`](engine/nav/package.blood) ([list](engine/nav/api.md)) | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
 | [`engine/phys3/`](engine/phys3/package.blood) ([list](engine/phys3/api.md)) | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
 | [`engine/soft/`](engine/soft/package.blood) ([list](engine/soft/api.md)) | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
+| [`engine/liquid/`](engine/liquid/package.blood) ([list](engine/liquid/api.md)) | Pools, continuous pours and floating bodies. Repeatable CPU volumes and buoyancy, visual GPU waves. Namespace `liquid` |
 | [`engine/gpu/`](engine/gpu/package.blood) ([list](engine/gpu/api.md)) | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
 | [`engine/rays/`](engine/rays/package.blood) ([list](engine/rays/api.md)) | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
 | [`engine/paths/`](engine/paths/package.blood) ([list](engine/paths/api.md)) | Path traced pictures while a game stands still, switched on with one line. Namespace `paths` |
@@ -110,6 +111,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
 | `examples/wgpu_check/` | Holds the WebGPU backend to Direct3D 12 with scenes of the other examples |
 | `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
+| `examples/liquid_check/` | A pool, a pour and a floating crate. Compares solver answers and backend pictures, and measures their cost. [`pictures/pool.png`](examples/liquid_check/pictures/pool.png) shows it |
 | `examples/gallery/`, `examples/gallery_cli/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
 | `examples/gpu_check/` | What every backend of `engine/gpu` must do on a real card: draw, count, copy and read back |
 | `examples/first_light/`, `examples/first_light_cli/` | A small program that draws with the GPU, and Swarm in a window |
