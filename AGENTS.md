@@ -12,6 +12,9 @@ The engine's core is in `engine/sack`, and every other folder under `engine/` is
 
 ## Checks
 
-- Run `blood check` and `blood test` after every edit to Blood source, from inside the workspace you edited. The root workspace holds the engine, the examples, and the tools. Each sketch under `docs/design/sketches/` is its own workspace.
-- Run `sh docs/design/verify.sh` from the repository root after you change the engine's public API, a design document, or a sketch. It checks that the lists of public types and functions match every package and that code quoted through include markers still matches its source. It runs every test in the root workspace and in each sketch. It checks that the compiler still refuses every case under `engine/refusals/` and every fixture under `docs/design/sketches/refusals/`. Run it with `--write` to regenerate the lists and the quoted code, or `python3 docs/api.py` for the lists alone.
+- During normal development, review the changed source and diff. Add or update tests alongside the code. Skip routine builds, `blood check`, `blood test`, and full verification after edits and before handoff.
+- Use Mini for CPU-intensive work. Distribute independent jobs across Mini and the workstation when useful. High CPU usage is expected and is fine on its own. Avoid duplicating the same work across machines.
+- If a specific failure or implementation question requires execution, batch edits first and run only the smallest relevant check, test, or build. Reuse existing build data. Do not repeat unchanged checks. Follow explicit user requests for additional verification.
+- Reserve full verification for CI. Run `sh docs/design/verify.sh` once from the repository root in CI. It already checks and tests the root and sketch workspaces, validates generated documentation, and checks compiler refusals. Report verification as pending until a CI result is available.
+- Regenerate affected documentation only when needed. Use a dedicated generator where available. Treat `verify.sh --write` as a full verification run.
 - Add a case under `engine/refusals/` when the engine relies on the compiler refusing something. Its first line is `// expect: TEXT`.
