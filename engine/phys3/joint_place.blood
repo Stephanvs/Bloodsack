@@ -1,0 +1,211 @@
+/// Places eight soft joints at once. Angles alone return to scalar lanes for atan2.
+namespace phys3
+
+@derive(Copy)
+priv struct EightQuat {
+    priv x: [f32; 8] = NO_LANES
+    priv y: [f32; 8] = NO_LANES
+    priv z: [f32; 8] = NO_LANES
+    priv w: [f32; 8] = [1.0; 8]
+}
+
+@inline(always)
+priv fn put4(mut out: EightQuat, i: u64, q: math.Quat) {
+    out.x[i] = q.x
+    out.y[i] = q.y
+    out.z[i] = q.z
+    out.w[i] = q.w
+}
+
+@inline(always)
+priv fn wide4(q: EightQuat) -> WideQuat { WideQuat { x: wide1(q.x), y: wide1(q.y), z: wide1(q.z), w: wide1(q.w) } }
+
+// Placement keeps the scalar order of rounding. The solve's fused operations need not have that order.
+@inline(always)
+priv fn joint_dot(a: Wide3, b: Wide3) -> simd<f32, 8> { (a.x * b.x + a.y * b.y) + a.z * b.z }
+
+@inline(always)
+priv fn joint_cross(a: Wide3, b: Wide3) -> Wide3 {
+    Wide3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline(always)
+priv fn joint_apply(m: Wide6, v: Wide3) -> Wide3 {
+    Wide3 {
+        x: (m.xx * v.x + m.xy * v.y) + m.xz * v.z
+        y: (m.xy * v.x + m.yy * v.y) + m.yz * v.z
+        z: (m.xz * v.x + m.yz * v.y) + m.zz * v.z
+    }
+}
+
+@inline(always)
+priv fn joint_mul(a: WideQuat, b: WideQuat) -> WideQuat {
+    WideQuat {
+        x: ((a.w * b.x + a.x * b.w) + a.y * b.z) - a.z * b.y
+        y: ((a.w * b.y - a.x * b.z) + a.y * b.w) + a.z * b.x
+        z: ((a.w * b.z + a.x * b.y) - a.y * b.x) + a.z * b.w
+        w: ((a.w * b.w - a.x * b.x) - a.y * b.y) - a.z * b.z
+    }
+}
+
+/// `spin_by` with its scalar product order too.
+priv fn joint_spun(q: WideQuat, v: Wide3) -> WideQuat {
+    let one = all8(1.0)
+    let half2 = joint_dot(v, v) * all8(0.25)
+    let c = one - half2 * (all8(0.5) - half2 * (all8(0.041666668) - half2 * all8(0.0013888889)))
+    let s = all8(0.5) * (one - half2 * (all8(0.16666667) - half2 * (all8(0.008333334) - half2 * all8(0.0001984127))))
+    let wild = (half2 >= all8(0.01)).bitmask()
+    if wild != 0 {
+        let (cs, ss, squares) = (tight1(c), tight1(s), tight1(half2))
+        for i in 0..8 {
+            if wild & (1u32 << i.to_u32()) == 0 { continue }
+            let half = std.f32.sqrt(squares[i])
+            let (sn, cn) = std.f32.sin_cos(half)
+            cs[i] = cn
+            ss[i] = 0.5 * sn / half
+        }
+        c = wide1(cs)
+        s = wide1(ss)
+    }
+    let r = joint_mul(WideQuat { x: v.x * s, y: v.y * s, z: v.z * s, w: c }, q)
+    let k = one / std.simd.f32x8.sqrt(((r.x * r.x + r.y * r.y) + r.z * r.z) + r.w * r.w)
+    WideQuat { x: r.x * k, y: r.y * k, z: r.z * k, w: r.w * k }
+}
+
+@inline(always)
+priv fn rotated3(q: WideQuat, v: Wide3) -> Wide3 {
+    let u = Wide3 { x: q.x, y: q.y, z: q.z }
+    let t = scale3(joint_cross(u, v), all8(2.0))
+    add3(add3(v, scale3(t, q.w)), joint_cross(u, t))
+}
+
+@inline(always)
+priv fn add6(a: Wide6, b: Wide6) -> Wide6 {
+    Wide6 { xx: a.xx + b.xx, yy: a.yy + b.yy, zz: a.zz + b.zz, xy: a.xy + b.xy, xz: a.xz + b.xz, yz: a.yz + b.yz }
+}
+
+@inline(always)
+priv fn choose6(m: simd<bool, 8>, a: Wide6, b: Wide6) -> Wide6 {
+    Wide6 { xx: choose(m, a.xx, b.xx), yy: choose(m, a.yy, b.yy), zz: choose(m, a.zz, b.zz), xy: choose(m, a.xy, b.xy), xz: choose(m, a.xz, b.xz), yz: choose(m, a.yz, b.yz) }
+}
+
+/// `Sym3.inverse`, including its zero answer for a singular matrix.
+@inline
+priv fn inverse6(m: Wide6) -> Wide6 {
+    let cxx = m.yy * m.zz - m.yz * m.yz
+    let cxy = m.xz * m.yz - m.xy * m.zz
+    let cxz = m.xy * m.yz - m.xz * m.yy
+    let det = (m.xx * cxx + m.xy * cxy) + m.xz * cxz
+    let valid = (det > all8(1.0e-30)) | (det < all8(-1.0e-30))
+    let k = choose(valid, all8(1.0) / choose(valid, det, all8(1.0)), all8(0.0))
+    Wide6 {
+        xx: cxx * k, yy: (m.xx * m.zz - m.xz * m.xz) * k, zz: (m.xx * m.yy - m.xy * m.xy) * k
+        xy: cxy * k, xz: cxz * k, yz: (m.xy * m.xz - m.xx * m.yz) * k
+    }
+}
+
+/// How an impulse at each arm changes the speed of its point, as in `arm_answer`.
+@inline
+priv fn arm_answer6(m: Wide6, r: Wide3) -> Wide6 {
+    let zero = all8(0.0)
+    let c0 = joint_apply(m, Wide3 { x: zero, y: r.z, z: -r.y })
+    let c1 = joint_apply(m, Wide3 { x: -r.z, y: zero, z: r.x })
+    let c2 = joint_apply(m, Wide3 { x: r.y, y: -r.x, z: zero })
+    Wide6 {
+        xx: r.z * c0.y - r.y * c0.z, yy: r.x * c1.z - r.z * c1.x, zz: r.y * c2.x - r.x * c2.y
+        xy: r.z * c1.y - r.y * c1.z, xz: r.z * c2.y - r.y * c2.z, yz: r.x * c2.z - r.z * c2.x
+    }
+}
+
+@inline
+priv fn unit3(v: Wide3, fallback: Wide3) -> Wide3 {
+    let n2 = joint_dot(v, v)
+    let valid = n2 > all8(1.0e-24)
+    choose3(valid, scale3(v, all8(1.0) / std.simd.f32x8.sqrt(choose(valid, n2, all8(1.0)))), fallback)
+}
+
+/// Geometry stays valid while only speeds change, including the next warm pass after relaxation.
+priv fn place_joint_lanes(s: Space, work: Worker, mut r: JointLanes) {
+    let (body_a, body_b, frame_a, frame_b) = (EightQuat {}, EightQuat {}, EightQuat {}, EightQuat {})
+    let (pa, pb, between) = (NO_EIGHT3, NO_EIGHT3, NO_EIGHT3)
+    r.limits = 0
+    let cones: u32 = 0
+    for i in 0..r.used {
+        let j = s.joints[r.joints[i].to_u64()]
+        let (a, b) = (s.bodies[j.a.to_u64()], s.bodies[j.b.to_u64()])
+        put4(mut body_a, i, a.pose.rotation)
+        put4(mut body_b, i, b.pose.rotation)
+        put4(mut frame_a, i, j.qa)
+        put4(mut frame_b, i, j.qb)
+        put3(mut pa, i, j.pa)
+        put3(mut pb, i, j.pb)
+        put3(mut between, i, b.center.sub(a.center))
+        if j.limited { r.limits |= 1u32 << i.to_u32() }
+        if j.kind == .Cone { cones |= 1u32 << i.to_u32() }
+        r.friction[i] = j.friction
+        put3(mut r.line, i, j.line)
+        put3(mut r.turn, i, j.turn)
+        put3(mut r.rub, i, j.rub)
+        r.low[i] = j.low
+        r.high[i] = j.high
+        r.cone[i] = j.cone
+        r.drive[i] = j.drive
+    }
+    let (ma, mb) = (gathered(work.motions, r.a), gathered(work.motions, r.b))
+    let (ia, mass_a, _) = tensors(work.hefts, r.a)
+    let (ib, mass_b, _) = tensors(work.hefts, r.b)
+    let both = add6(ia, ib)
+    let (qa, qb) = (joint_spun(wide4(body_a), ma.da), joint_spun(wide4(body_b), mb.da))
+    let (ra, rb) = (rotated3(qa, wide3(pa)), rotated3(qb, wide3(pb)))
+    let (fa, fb) = (joint_mul(qa, wide4(frame_a)), joint_mul(qb, wide4(frame_b)))
+    let (zero, one) = (all8(0.0), all8(1.0))
+    let x = Wide3 { x: one, y: zero, z: zero }
+    let (u, v) = (rotated3(fa, x), rotated3(fb, x))
+    let axis = choose3(lanes_of(cones), unit3(add3(u, v), u), u)
+    r.ma = tight1(mass_a)
+    r.mb = tight1(mass_b)
+    r.ia = tight6(ia)
+    r.ib = tight6(ib)
+    r.rub_mass = tight6(choose6(lanes_of(r.hinges), wide6(NO_EIGHT6), inverse6(both)))
+    let sum = mass_a + mass_b
+    let diagonal = Wide6 { xx: sum, yy: sum, zz: sum, xy: zero, xz: zero, yz: zero }
+    r.point_mass = tight6(inverse6(add6(add6(diagonal, arm_answer6(ia, ra)), arm_answer6(ib, rb))))
+    r.ra = tight3(ra)
+    r.rb = tight3(rb)
+    r.d = tight3(add3(add3(wide3(between), sub3(mb.dx, ma.dx)), sub3(rb, ra)))
+    r.u = tight3(u)
+    r.axis = tight3(axis)
+    r.axis_mass = tight1(joint_dot(axis, joint_apply(both, axis)))
+    let c = joint_cross(u, v)
+    let length = std.simd.f32x8.sqrt(joint_dot(c, c))
+    let cone = lanes_of(cones) & (length > all8(1.0e-5))
+    r.cones = cone.bitmask()
+    let cone_axis = scale3(c, choose(cone, -one / greater(length, all8(1.0e-30)), zero))
+    r.cone_axis = tight3(cone_axis)
+    r.cone_mass = tight1(choose(cone, joint_dot(cone_axis, joint_apply(both, cone_axis)), zero))
+    let relative = joint_mul(WideQuat { x: -fa.x, y: -fa.y, z: -fa.z, w: fa.w }, fb)
+    let (rx, rw, lengths, dots) = (tight1(relative.x), tight1(relative.w), tight1(length), tight1(joint_dot(u, v)))
+    for i in 0..r.used {
+        let j = s.joints[r.joints[i].to_u64()]
+        if j.limited {
+            let angle = 2.0 * std.f32.atan2(rx[i], rw[i])
+            if angle > std.f32.PI { angle -= std.f32.TAU } else if angle < -std.f32.PI { angle += std.f32.TAU }
+            r.low_room[i] = angle - j.lo
+            r.high_room[i] = j.hi - angle
+        }
+        r.cone_room[i] = if r.cones & (1u32 << i.to_u32()) != 0 { j.swing - std.f32.atan2(lengths[i], dots[i]) } else { 0.0 }
+    }
+    if r.hinges != 0 {
+        let small = std.simd.f32x8.abs(u.x) < all8(0.57735)
+        let raw = Wide3 { x: choose(small, zero, u.y), y: choose(small, u.z, -u.x), z: choose(small, -u.y, zero) }
+        let t1 = scale3(raw, one / std.simd.f32x8.sqrt(joint_dot(raw, raw)))
+        let t2 = joint_cross(u, t1)
+        let (k1, k2) = (joint_apply(both, t1), joint_apply(both, t2))
+        r.t1 = tight3(t1)
+        r.t2 = tight3(t2)
+        r.hinge_error = tight3(c)
+        r.k11 = tight1(joint_dot(t1, k1))
+        r.k12 = tight1(joint_dot(t1, k2))
+        r.k22 = tight1(joint_dot(t2, k2))
+    }
+}

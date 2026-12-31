@@ -283,7 +283,7 @@ A step of 5,000 boxes goes through about 10 MB of data. The arithmetic is quick.
 - **Eight at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD. So is what each body needs before the solver and after it.
 - **Eight edge arcs.** A hull keeps the directions and neighbouring normals of eight edges together. The separating axis test rejects their arcs on the unit sphere together, then measures the survivors in their original order. Contact points and their identities stay the same. The table follows from the hull and is rebuilt when a saved hull is read.
 - **A plane that proves separation.** Before hulls go through the full separating axis test, GJK looks for a support plane further away than the margin. It stops as soon as one proves that, without finishing the closest points. Other hulls still get the full test. Queries that ask for closest points still get the exact answer.
-- **Eight soft joints.** Crowd joints have colours in which no two share a body, then lanes of eight within each colour. Their geometry and inverse masses are prepared before the first warm pass and again after the bodies move, and reused while only speeds change. Relaxation prepares the pose of the following warm pass too, so that pass reuses it. A new step discards this cache. This later reuse keeps every bit, including impulses; a reference test forces the old preparation and compares four substeps. Exact trees keep their solver and its order. Loops stay on the scalar path, as does a joint for which all 64 colours are used. The order and rounding of the crowd change with the lanes, so its recorded runs can end differently.
+- **Eight soft joints.** Crowd joints have colours in which no two share a body, then lanes of eight within each colour. Their geometry and inverse masses are prepared before the first warm pass and again after the bodies move, and reused while only speeds change. Placement also works in eight lanes: rotations, arms, tensor inverses and hinge frames, with scalar angle functions. It keeps the scalar order of products and sums; the fused operations of the solve would round differently. Relaxation prepares the pose of the following warm pass too, so that pass reuses it. A new step discards this cache. This later reuse keeps every bit, including impulses; a reference test forces the old preparation and compares four substeps. Exact trees keep their solver and its order. Loops stay on the scalar path, as does a joint for which all 64 colours are used. The order and rounding of the crowd change with the lane solve, so its recorded runs can end differently.
 - **Only sweep what can stop a body.** Without a kinematic body, only a bullet has anything to hit in the tree of moving bodies. The others skip that search. Fixed ground is still swept, and joined bodies still stop together.
 - **One plane, two numbers.** All points of a contact patch lie across its normal. The arm of a point is the arm of the middle and two lengths along the tangents, for both bodies. A push then takes two multiplications where it took twelve.
 - **Blocks.** Bodies are split by place into blocks of at most 320, which can be solved on different threads. Contacts between blocks and all joints wait for a sequential part, the seam. The split depends only on the bodies, so one thread and many give the same bits.
@@ -314,6 +314,19 @@ per step to five. In five alternating runs of 240 steps on the same server and o
 quintile of step medians falls from 2.001 to 1.829 ms; Bones takes 0.640 ms. The heap's final positions,
 joint gaps, overlap and energy stay the same. Exact joints, movement and the remaining contact work
 still put this workload at 2.86 times Bones.
+
+Making placement eight-wide gives another gain. Five interleaved old, new and Bones runs of 240
+steps, one thread, lower quintiles of run medians:
+
+| Ragdolls | Scalar placement, ms | Eight-wide placement, ms | Bones, ms |
+|---|---|---|---|
+| 60 | 1.886 | 1.772 | 0.661 |
+| 160 | 3.610 | 3.177 | 1.361 |
+
+These are gains of 6 and 12 percent. The reference checks arms, frames, inverse masses and angles
+exactly against scalar formulas, including large rotations and groups of one, three and eight.
+The final height, drift, joint gaps, overlap and energy summaries match the preceding version in
+both workloads. That version is `83239c82bb4ffd6ee21c1b99c2b857e48499f531ac1841f79a9c4d8da9eae2aa`.
 
 ## Choices that follow
 
