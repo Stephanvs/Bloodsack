@@ -7,6 +7,10 @@
 
 <p align="center">An easy way to write 2D and 3D games in Blood.</p>
 
+[![Engine checks](https://github.com/Stephanvs/Bloodsack/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/Stephanvs/Bloodsack/actions/workflows/checks.yml)
+
+Checks cover Linux tests, generated docs and compiler refusals, SDL and WebGPU with software Vulkan, and Windows tests without a card or window; Direct3D pictures, physical device loss and RTX baselines remain outside CI.
+
 Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org). Games are Blood source and assets, with no editor.
 
 [Public website](https://bloodsack.pages.dev/)
