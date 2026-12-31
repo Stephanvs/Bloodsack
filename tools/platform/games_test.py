@@ -1,11 +1,13 @@
 """The image comparison must refuse a broken render as well as accept the same picture."""
 import struct
 import tempfile
+import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 import zlib
 
-from games import compare, png
+from games import capture, compare, png
 
 
 def write_png(path, pixels, filter_kind=0):
@@ -22,6 +24,21 @@ def write_png(path, pixels, filter_kind=0):
 
 
 class Pictures(unittest.TestCase):
+    def test_one_failed_capture_keeps_later_games_and_a_result_for_each(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def game(output, name, *_):
+                if name == 'swarm':
+                    raise ValueError('injected pipeline failure')
+                return {'size': [320, 180], 'fixed_steps': 3}
+            with patch('games.capture_game', side_effect=game) as run:
+                with self.assertRaisesRegex(ValueError, 'every game was attempted'):
+                    capture(Path(folder))
+            self.assertEqual([call.args[1] for call in run.call_args_list], ['swarm', 'harbour', 'cube'])
+            results = json.loads((Path(folder) / 'results.json').read_text())
+            self.assertEqual(results['swarm']['status'], 'failed')
+            self.assertEqual(results['harbour']['status'], 'passed')
+            self.assertEqual(results['cube']['status'], 'passed')
+
     def test_equal_pixels_survive_every_png_filter(self):
         with tempfile.TemporaryDirectory() as folder:
             reference = Path(folder) / "reference.png"
@@ -49,6 +66,13 @@ class Pictures(unittest.TestCase):
             data[29] ^= 1
             path.write_bytes(data)
             with self.assertRaisesRegex(ValueError, "damaged"):
+                png(path)
+
+    def test_a_truncated_png_has_a_reportable_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'truncated.png'
+            path.write_bytes(b'\x89PNG\r\n\x1a\n\0')
+            with self.assertRaisesRegex(ValueError, 'damaged PNG'):
                 png(path)
 
 

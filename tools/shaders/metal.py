@@ -129,7 +129,7 @@ def main():
     (args.out / 'results.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
     for result in results:
         print(json.dumps(result))
-    print(f"Metal source: {sum(r['metal_bytes'] for r in results) / 1e6:.3f} MB; committed generated data: 0 MB; never run on a Mac")
+    print(f"Metal source: {sum(r['metal_bytes'] for r in results) / 1e6:.3f} MB; committed generated data: 0 MB; Apple Metal compilation and rendering are separate checks")
 
 
 if __name__ == '__main__':

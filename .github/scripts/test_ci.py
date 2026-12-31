@@ -21,6 +21,7 @@ def module(name, path):
 
 coverage = module("coverage", "docs/design/test_coverage.py")
 installer = module("installer", ".github/scripts/install_blood.py")
+slang = module("slang_installer", ".github/scripts/install_slang.py")
 
 
 class GateTests(unittest.TestCase):
@@ -105,6 +106,18 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "no verified Blood release for Darwin/x86_64"):
                     installer.install(root)
                 download.assert_not_called()
+
+    def test_corrupted_cached_slang_is_not_extracted_or_executed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            downloads = root / ".ci-cache/downloads"
+            downloads.mkdir(parents=True)
+            (downloads / slang.NAME).write_bytes(b"not the official archive")
+            with patch.object(slang.platform, "system", return_value="Darwin"), patch.object(slang.platform, "machine", return_value="arm64"), patch.object(slang.subprocess, "check_output") as execute, patch.object(slang.tarfile, "open") as extract:
+                with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                    slang.install(root)
+                extract.assert_not_called()
+                execute.assert_not_called()
 
 
 if __name__ == "__main__":

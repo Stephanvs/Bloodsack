@@ -1,4 +1,4 @@
-"""Capture the same three games on Windows and Linux, then compare their read-back pictures.
+"""Capture the same three games on desktop systems, then compare their read-back pictures.
 
 python tools/platform/games.py OUTPUT [--against WINDOWS_OUTPUT] [--window]
 Needs the pinned Blood on PATH; Linux also needs build-sdl.sh first. No image library is needed.
@@ -22,6 +22,13 @@ GAMES = (
 
 
 def png(path):
+    try:
+        return png_pixels(path)
+    except (struct.error, zlib.error) as error:
+        raise ValueError(f"{path}: damaged PNG: {error}") from error
+
+
+def png_pixels(path):
     """Read an RGB/RGBA, non-interlaced, eight-bit PNG, checking its checksums and row filters."""
     data = Path(path).read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
@@ -119,6 +126,21 @@ def compare(actual, reference):
     return result
 
 
+def capture_game(output, name, entry, extra, env):
+    exe = output / (name + (".exe" if os.name == "nt" else ""))
+    picture = output / f"{name}.png"
+    picture.unlink(missing_ok=True)
+    subprocess.run(["blood", "build", entry, "-o", str(exe)], cwd=ROOT, check=True, env=env)
+    if name == "cube" and sys.platform != "darwin":
+        extra = [*extra, "--backend", "vulkan"]
+    words = [str(exe), "--offscreen", "--frames", "3", "--png", str(picture), *extra]
+    subprocess.run(words, cwd=ROOT, check=True, env=env, timeout=60)
+    width, height, rgb = png(picture)
+    if max(rgb) - min(rgb) < 16 or len(set(zip(rgb[0::3], rgb[1::3], rgb[2::3]))) < 8:
+        raise ValueError(f"{name}: the picture has no scene")
+    return {"size": [width, height], "fixed_steps": 3}
+
+
 def capture(output, against=None, window=False):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -126,22 +148,22 @@ def capture(output, against=None, window=False):
     if sys.platform.startswith("linux"):
         env["SDL_VIDEODRIVER"] = "offscreen"
     results = {}
+    failed = []
     for name, entry, extra in GAMES:
-        exe = output / (name + (".exe" if os.name == "nt" else ""))
-        subprocess.run(["blood", "build", entry, "-o", str(exe)], cwd=ROOT, check=True, env=env)
-        picture = output / f"{name}.png"
-        if name == "cube" and sys.platform != "darwin":
-            extra = [*extra, "--backend", "vulkan"]
-        words = [str(exe), "--offscreen", "--frames", "3", "--png", str(picture), *extra]
-        subprocess.run(words, cwd=ROOT, check=True, env=env, timeout=60)
-        width, height, rgb = png(picture)
-        if max(rgb) - min(rgb) < 16 or len(set(zip(rgb[0::3], rgb[1::3], rgb[2::3]))) < 8:
-            raise ValueError(f"{name}: the picture has no scene")
-        results[name] = {"size": [width, height], "fixed_steps": 3}
-        print(f"PASS {name}: {width}x{height}, 3 fixed steps", flush=True)
-        if against:
-            results[name]["comparison"] = compare(picture, against / f"{name}.png")
-            print(f"PASS {name} compared: {json.dumps(results[name]['comparison'])}", flush=True)
+        result = {"entry": entry, "backend": env["SDL_GPU_DRIVER"], "commit": env.get("GITHUB_SHA", "")}
+        try:
+            result.update(capture_game(output, name, entry, extra, env))
+            result["status"] = "passed"
+            print(f"PASS {name}: {result['size']}, 3 fixed steps", flush=True)
+            if against:
+                result["comparison"] = compare(output / f"{name}.png", against / f"{name}.png")
+                print(f"PASS {name} compared: {json.dumps(result['comparison'])}", flush=True)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            result.update(status="failed", error=str(error))
+            failed.append(name)
+            print(f"FAIL {name}: {error}", file=sys.stderr, flush=True)
+        results[name] = result
+        (output / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     if window:
         # A visible run must be explicitly requested. Use the actual display driver, never force one.
         env.pop("SDL_VIDEODRIVER", None)
@@ -150,7 +172,8 @@ def capture(output, against=None, window=False):
         subprocess.run([str(cube), "--frames", "2", "--size", "320x180", *extra],
                        cwd=ROOT, check=True, env=env, timeout=20)
         print("PASS desktop presentation: 320x180, 2 frames", flush=True)
-    (output / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    if failed:
+        raise ValueError(f"captures failed: {', '.join(failed)}; every game was attempted")
 
 
 def main():
