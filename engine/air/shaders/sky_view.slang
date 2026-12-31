@@ -1,6 +1,6 @@
 // The whole sky as the eye sees it, with the lit ground below the horizon.
 #include "air.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, through, 0);
 COMPUTE_SAMPLED(Sampler2D, again, 1);
 COMPUTE_SAMPLED(Sampler2D, shade, 2);

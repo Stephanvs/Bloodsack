@@ -1,6 +1,6 @@
 // The share of light that gets through the air from outside, for every height and direction.
 #include "air.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, image, 0);
 
 [shader("compute")]

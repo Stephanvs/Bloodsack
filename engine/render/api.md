@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 42 types and 136
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 46 types and 142
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -116,6 +116,8 @@ pub fn Renderer.arriving(r: Renderer) -> u64
 ```blood
 /// One frame of effects. What covers is drawn from far to near, and what only adds light comes last.
 pub struct Cards {
+    /// How many of them have a number that is none. They are not drawn.
+    broken: u32 = 0
     // private state
 }
 
@@ -125,11 +127,16 @@ pub fn Cards.close(move x: Cards, g: gpu.Gpu) needs { gpu.Driver }
 /// How many triangles' corners the bands have, for a pass that draws them itself.
 pub fn Cards.band_corners(x: Cards) -> u32
 
-/// How many balls of fog there are.
+/// How many balls of fog the pass `through` draws. They come first in `puff_buffer`.
 pub fn Cards.puff_count(x: Cards) -> u32
 
-/// 32 bytes a ball: its middle and radius, then its light and density.
+/// 64 bytes a ball: its middle and how far it goes from there, its light and density, half its sides and how soft it is, and its turn.
 pub fn Cards.puff_buffer(x: Cards) -> gpu.Buffer
+
+/// The balls of fog within `reach` metres of `eye`, for a layer that shows them another way and sets `World.far_fog` to the same
+/// reach. Sixteen numbers each, as in `puff_buffer`. Over the last fifth of the way they get thinner, and the pass `through` draws
+/// what is missing there and all of those that are farther.
+pub fn Cards.near_puffs(mut x: Cards, eye: math.Vec3, reach: f32) -> Vec<f32>
 ```
 
 ## `flat.blood`: 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added
@@ -351,6 +358,9 @@ pub fn Frame.compute(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: Com
 
 /// The numbers of the sun's shadow maps, for a shader that includes `shadow.slangh`.
 pub fn Frame.shadow_numbers(f: Frame) -> Vec<f32>
+
+/// The air before see-through things, to bind where a shader calls `veil_before`. It is there in every frame.
+pub fn Frame.veil(f: Frame) -> gpu.Sampled
 ```
 
 ## `lamps.blood`: Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles
@@ -367,13 +377,22 @@ pub struct LampLists {
     pub steps: gpu.Buffer
 }
 
+/// The shadow maps of lamps, for passes that light the air: fog, smoke. `shaders/lamp_maps.slangh` reads them. A layer that
+/// draws such maps names them in `World.lamp_maps` in every frame, before `.Ambient`.
+@derive(Copy)
+pub struct LampMaps {
+    /// Two rows for each lamp with a map.
+    pub cubes: gpu.Buffer
+    pub atlas: gpu.Texture
+}
+
 /// How a layer lights see-through models in the place of the renderer. It names this in `World.glass_light` in every
 /// frame, before `through` runs. Its shader sets `MAPS` and includes `shaders/model.slangh`, which holds the first eight
-/// textures and the materials.
+/// textures and the materials. The last texture is the air before the glass, `World.veil`: see `veil.slangh`.
 pub struct GlassLight {
     /// From `Frame.glass_pipelines`.
     pub pipelines: Vec<gpu.Pipeline>
-    /// Textures 8 and up.
+    /// Textures 8 and up, without the air, which `through` adds.
     pub maps: Vec<gpu.Sampled>
     /// Buffers, behind the materials.
     pub buffers: Vec<gpu.Buffer>
@@ -568,6 +587,9 @@ pub enum At {
     Combine
     /// Fog and clouds, over everything solid.
     Air
+    /// All that stands behind see-through things is finished: what is solid, the sky, haze and fog. A pass that needs a copy of
+    /// that takes it here, whatever order the layers are named in.
+    Behind
     /// See-through things and particles.
     Through
     /// Work on the whole of `hdr`: antialiasing, bloom, lens effects.
@@ -656,6 +678,35 @@ pub struct Limits {
     pub samples: Vec<u32> = [2, 4, 8]
 }
 
+/// The light of a frame that comes from far away, and how far its camera opens. It is what the scene says. A layer that knows
+/// the sky better changes it in `list`, and everything that asks for the sun or the sky then gets that one.
+@derive(Copy)
+pub struct Outside {
+    pub sun: Option<Sun> = .None
+    /// Its `light` is worked out already, and never `sack.FROM_SUN`.
+    pub sky: sack.Sky = sack.Sky { light: 0.7 }
+    /// What light is multiplied by once the camera has adapted.
+    pub exposure: f32 = 1.0
+    /// For `Outside.adapt`: what lamps send to the place that the camera looks at, in lux, and the scene's `exposure` and
+    /// `adapts`.
+    pub lamps: f32 = 0.0
+    pub gain: f32 = 1.0
+    pub adapts: bool = true
+    /// How fast the camera adapts. With 2.5 it is there within about a second. A layer whose light changes by itself within
+    /// seconds, as in a time lapse, asks for more.
+    pub pace: f32 = 2.5
+    /// Where the camera stands, and where it looks.
+    pub eye: sack.Eye3 = sack.Eye3 {}
+    /// The scene's `now`: simulated seconds, which stand still in a pause. `Plan.time` goes on.
+    pub now: f64 = 0.0
+}
+
+/// What a scene says about it.
+pub fn Outside.of(scene: sack.Scene) -> Outside
+
+/// Lets the camera adapt to this much light from the sun and the sky together, in lux, besides that of the lamps.
+pub fn Outside.adapt(mut o: Outside, lux: f32)
+
 /// The passes of one frame. A layer of `render.Passes` adds to it in `list`.
 pub struct Plan {
     /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
@@ -665,8 +716,20 @@ pub struct Plan {
     pub height: u32 = 720
     /// Differs whenever the light of the sky or the ground does. Passes that make tables of it use it as `key`.
     pub sky_key: u64 = 1
+    /// The sun, the sky and the exposure. See `Outside`.
+    pub outside: Outside = Outside {}
+    /// A layer shows the fog of the sky. When none does, the scene's fog is a line in `Renderer.problems`.
+    pub shows_fog: bool = false
     /// Counts up by one each frame.
     pub frame: u32 = 1
+    /// Seconds since the start, as `Renderer.time` has them.
+    pub time: f32 = 0.0
+    /// `World.number` of the renderer that draws this. A layer that keeps something from frame to frame keeps it for each of them,
+    /// because several renderers may take turns, as for a split screen.
+    pub world: u64 = 0
+    /// Nothing of the last frame may be kept: this is the first one, or the camera has jumped. A layer that knows of a jump of its
+    /// own, such as a sky from noon to midnight, sets it in `list`.
+    pub cut: bool = false
     /// Draws the scene at this share of the picture's width and height, from 0.1 to 4. A pass that scales it to the
     /// picture sets it in `list`.
     pub scale: f32 = 1.0
@@ -878,6 +941,9 @@ pub fn flat_fs() -> gpu.Shader
 /// `given_fs` of `shaders/given.slang`.
 pub fn given_fs() -> gpu.Shader
 
+/// `glass_fs` of `shaders/glass.slang`.
+pub fn glass_fs() -> gpu.Shader
+
 /// `puff_vs` of `shaders/puff.slang`.
 pub fn puff_vs() -> gpu.Shader
 
@@ -914,8 +980,8 @@ pub fn whole_cut_fs() -> gpu.Shader
 /// `veil_fs` of `shaders/solid_light.slang`.
 pub fn veil_fs() -> gpu.Shader
 
-/// `glass_fs` of `shaders/solid_light.slang`.
-pub fn glass_fs() -> gpu.Shader
+/// `whole_fs` of `shaders/solid_light.slang`.
+pub fn whole_fs() -> gpu.Shader
 
 /// `tone_fs` of `shaders/tone.slang`.
 pub fn tone_fs() -> gpu.Shader
@@ -995,7 +1061,22 @@ pub struct Sun {
     /// Linear, on a surface that faces it.
     pub light: math.Vec3
     pub shadow: bool = true
+    /// Fog that thins out upward and takes a part of it on the way to things.
+    pub fog: SunFog = SunFog {}
 }
+
+/// What fog leaves of the sun: `exp(-depth * exp(-(y - base) / height))` at the height `y`. `sun_left` in `pass.slangh` is the same.
+@derive(Copy)
+pub struct SunFog {
+    /// The optical depth of the fog between the sun and its base, along the way of the light. 0 is no fog.
+    pub depth: f32 = 0.0
+    pub base: f32 = 0.0
+    /// The height over which it thins out by a factor of e.
+    pub height: f32 = 1.0
+}
+
+/// The share of the sun's light that gets down to a height.
+pub fn SunFog.left(f: SunFog, y: f32) -> f32
 
 /// A perspective view whose depth is `near / distance`: 1 at the near plane, and 0 infinitely far away.
 pub fn perspective(fov: f32, aspect: f32, near: f32) -> math.Mat4
@@ -1016,6 +1097,8 @@ pub struct Moment {
     pub picture_height: u32 = 0
     pub mip_bias: f32 = 0.0
     pub gathers: bool = false
+    /// What the layers made of the light from far away. Without it the scene says.
+    pub outside: Option<Outside> = .None
 }
 
 /// The numbers of `Frame` in `pass.slangh`, in its order.
@@ -1105,6 +1188,15 @@ pub fn Piece.see_through(x: Piece) -> bool
 @derive(Copy)
 pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
 
+/// How fog is lit that lies farther away than a layer shows it.
+@derive(Copy)
+pub struct FarFog {
+    /// The mean light from all sides, in candela for each square metre.
+    pub around: math.Vec3
+    /// How many metres from the camera the layer goes.
+    pub reach: f32
+}
+
 /// What the GPU knows of the scene. Later passes read the buffers.
 pub struct World {
     /// 32 bytes a vertex: position, texture place, folded normal, tangent.
@@ -1130,6 +1222,16 @@ pub struct World {
     /// The light that smooth surfaces mirror in `ambient`, before the surface takes its share, when a layer has put something else
     /// there than the whole sky. Whoever shows real mirror images takes this out, and no more.
     pub in_mirrors: Option<gpu.Texture> = .None
+    /// Shadow maps of lamps, when a layer has some.
+    pub lamp_maps: Option<LampMaps> = .None
+    /// Haze and fog before the camera, for see-through things. A layer fills it at `.Air`, and `veil.slangh` reads it.
+    pub veil: Option<gpu.Texture> = .None
+    /// Set by a layer that draws the balls of fog near the camera itself: see `Cards.near_puffs`.
+    pub far_fog: Option<FarFog> = .None
+    /// The mean light at points in the air before the camera, when a layer works it out. Whoever wants it says so at `.Prepare`,
+    /// and reads it at `.Air` with `around_before` of `veil.slangh`.
+    pub around: Option<gpu.Texture> = .None
+    pub wants_around: bool = false
     /// No other world of this device has the same. A layer that keeps something about the models looks at it, because a
     /// second renderer counts its models from the start again.
     pub number: u64

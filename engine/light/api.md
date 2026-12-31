@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 60
+Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 61
 functions of the package, in the namespace `light`.
 
 | File | What it holds |
@@ -313,6 +313,9 @@ pub fn Watch.look(mut w: Watch, instances: [u32], balls: Vec<math.Vec4>, frame: 
 ```blood
 /// `added_cs` of `shaders/added.slang`.
 pub fn added_cs() -> gpu.Shader
+
+/// `air_around_cs` of `shaders/air_around.slang`.
+pub fn air_around_cs() -> gpu.Shader
 
 /// `around_fs` of `shaders/around.slang`.
 pub fn around_fs() -> gpu.Shader

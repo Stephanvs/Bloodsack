@@ -1,6 +1,6 @@
 // The share of the sun's light that gets through the clouds, for places on the plane y = 0.
 #include "cloud_shapes.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler3D, shape, 0);
 COMPUTE_SAMPLED(Sampler3D, detail, 1);
 COMPUTE_SAMPLED(Sampler3D, weather, 2);

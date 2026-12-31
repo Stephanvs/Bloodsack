@@ -78,6 +78,9 @@ pub struct Behind {
     /// The depth of the scene. Particles fade where they meet it, and hide behind it. Without it they
     /// are in front of everything.
     pub depth: Option<gpu.Texture> = .None
+    /// Haze and fog before the camera, as `render.World.veil` has them: a volume that `veil.slangh` reads. Without it the air is
+    /// clear.
+    pub air: Option<gpu.Texture> = .None
 }
 
 /// Draws the effects over a picture of the scene, in linear light.

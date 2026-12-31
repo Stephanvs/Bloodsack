@@ -49,5 +49,6 @@ void environment_cs(uint3 id : SV_DispatchThreadID)
             weight += nl;
         }
     }
-    environment[id.xy] = float4(sum / max(weight, 0.0001), 1);
+    // The share of it that gets to where the camera is.
+    environment[id.xy] = float4(sum / max(weight, 0.0001) * frame.sky_side.w, 1);
 }

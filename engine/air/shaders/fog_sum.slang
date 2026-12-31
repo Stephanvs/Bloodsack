@@ -1,6 +1,6 @@
 // Adds the cells of the fog grid up from the eye: light so far, and the share of light left.
 #include "air.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler3D, cells, 0);
 COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, sum, 0);
 

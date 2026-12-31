@@ -40,6 +40,11 @@ pub struct Tables {
     pub soft: Vec<math.Vec3>
     /// Light scattered twice or more, for a sun of strength 1, by row from the ground up.
     pub again: Vec<math.Vec3>
+    /// From where the light comes that is scattered for the second time, six numbers for each of these: see `Sides`.
+    sides: Vec<[math.Vec3; 6]>
+    /// The next round of `again`, and how many rounds are done.
+    priv fresh: Vec<math.Vec3>
+    priv rounds: u64
 }
 
 /// One light far away: the sun or the moon.
@@ -67,8 +72,46 @@ pub fn Tables.new(planet: Planet, detail: Detail = Detail {}) -> Tables {
     t
 }
 
+/// How often the light that has bounced is gathered again from the table. The first guess is a series, which takes each bounce
+/// to see the same light at the same place. That is nearly right by day. At dusk the air above is still bright and the air
+/// below is not, and two rounds take the error of the darkest horizon from a third to a fifth.
+const ROUNDS: u64 = 2
+
+/// The mean light at a height that air and ground have scattered at least twice before, from the table itself.
+priv fn Tables.gather_again(t: Tables, altitude: f32, sun: f32) -> math.Vec3 {
+    let p = t.planet
+    let at = math.Vec3.new(0.0, altitude, 0.0)
+    let toward = math.Vec3.new(std.f32.sqrt(std.f32.max(1.0 - sun * sun, 0.0)), sun, 0.0)
+    let onward = p.onward()
+    let sum = math.Vec3.ZERO
+    let n = t.detail.directions
+    for k in 0..n {
+        let dir = spread(k, n)
+        let .Some(range) = p.inside(at, dir) else { continue }
+        let length = range.1 - range.0
+        let through = math.Vec3.ONE
+        for i in 0..AGAIN_STEPS {
+            let (a, b) = (square(i.to_f32() / AGAIN_STEPS.to_f32()), square((i + 1).to_f32() / AGAIN_STEPS.to_f32()))
+            let step = length * (b - a)
+            let q = at.add(dir.scale(range.0 + length * (a + b) * 0.5))
+            let h = p.altitude(q)
+            let m = p.medium(h)
+            let scatter = m.gas.add(m.dust.scale(1.0 - onward))
+            let out = m.out.sub(m.dust.scale(onward))
+            let kept = fade(out.scale(step))
+            sum = sum.add(through.mul(scatter).mul(t.scattered_again(h, p.up(q).dot(toward))).mul(math.Vec3.ONE.sub(kept).div(out.max(math.Vec3.splat(1.0e-12)))))
+            through = through.mul(kept)
+        }
+        if p.ground_hit(at, dir) is .Some(g) {
+            let q = at.add(dir.scale(g))
+            sum = sum.add(through.mul(t.scattered_again(0.0, p.up(q).dot(toward))).mul(p.ground))
+        }
+    }
+    sum.scale(1.0 / n.to_f32())
+}
+
 /// Empty tables to build a little at a time with `go_on`.
-pub fn Tables.start(planet: Planet, detail: Detail = Detail {}) -> Tables { Tables { planet, detail, through: [], soft: [], again: [] } }
+pub fn Tables.start(planet: Planet, detail: Detail = Detail {}) -> Tables { Tables { planet, detail, through: [], soft: [], again: [], sides: [], fresh: [], rounds: 0 } }
 
 /// Builds the next row, and says whether the tables are complete. They can be used only then.
 pub fn Tables.go_on(mut t: Tables) -> bool {
@@ -88,15 +131,30 @@ pub fn Tables.go_on(mut t: Tables) -> bool {
     let y = (t.again.len() / w.to_u64()).to_u32()
     if y < h {
         for x in 0..w {
-            let side = x.to_f32() / (w - 1).to_f32() * 2.0 - 1.0
-            let sun = side * side.abs()
-            // Never quite on the ground, where half of all rays would have no length.
-            let altitude = std.f32.max(square(y.to_f32() / (h - 1).to_f32()) * planet.height, 10.0)
-            let light = t.bounce(altitude, sun)
+            let (altitude, sun) = t.place_of(x, y)
+            let (light, sides) = t.bounce(altitude, sun)
             t.again.push(light)
+            t.sides.push(sides)
         }
+        return false
     }
-    y + 1 >= h
+    // Everything after the second bounce comes from the table of the round before.
+    let y = (t.fresh.len() / w.to_u64()).to_u32()
+    for x in 0..w {
+        let (altitude, sun) = t.place_of(x, y)
+        t.fresh.push(t.sides[(y * w + x).to_u64()][5].add(t.gather_again(altitude, sun)))
+    }
+    if y + 1 < h { return false }
+    t.again = std.mem.take(mut t.fresh)
+    t.rounds += 1
+    t.rounds >= ROUNDS
+}
+
+/// The height and the sun that a texel of `again` stands for.
+priv fn Tables.place_of(t: Tables, x: u32, y: u32) -> (f32, f32) {
+    let side = x.to_f32() / (t.detail.again[0] - 1).to_f32() * 2.0 - 1.0
+    // Never quite on the ground, where half of all rays would have no length.
+    (std.f32.max(square(y.to_f32() / (t.detail.again[1] - 1).to_f32()) * t.planet.height, 10.0), side * side.abs())
 }
 
 /// The table place of a height and the cosine of the angle from straight up. The mapping is
@@ -203,19 +261,21 @@ fn blend(table: Vec<math.Vec3>, size: [u32; 2], u: f32, v: f32) -> math.Vec3 {
 
 /// What light scattered twice or more adds at a height. It assumes that light which has bounced
 /// twice comes evenly from everywhere. Hillaire's sum of a geometric series gives all later bounces.
-priv fn Tables.bounce(t: Tables, altitude: f32, sun: f32) -> math.Vec3 {
+priv fn Tables.bounce(t: Tables, altitude: f32, sun: f32) -> (math.Vec3, [math.Vec3; 6]) {
     let p = t.planet
     let at = math.Vec3.new(0.0, altitude, 0.0)
     let toward = math.Vec3.new(std.f32.sqrt(std.f32.max(1.0 - sun * sun, 0.0)), sun, 0.0)
     let onward = p.onward()
     let first = math.Vec3.ZERO
     let passed_on = math.Vec3.ZERO
+    let sides = [math.Vec3.ZERO; 6]
     let n = t.detail.directions
     for k in 0..n {
         let dir = spread(k, n)
         let .Some(range) = p.inside(at, dir) else { continue }
         let length = range.1 - range.0
         let through = math.Vec3.ONE
+        let from_here = math.Vec3.ZERO
         for i in 0..AGAIN_STEPS {
             let (a, b) = (square(i.to_f32() / AGAIN_STEPS.to_f32()), square((i + 1).to_f32() / AGAIN_STEPS.to_f32()))
             let step = length * (b - a)
@@ -227,7 +287,7 @@ priv fn Tables.bounce(t: Tables, altitude: f32, sun: f32) -> math.Vec3 {
             let light = scatter.mul(t.arriving(t.soft, h, p.up(q).dot(toward), 0.004675)).scale(0.07957747)
             let kept = fade(out.scale(step))
             let part = math.Vec3.ONE.sub(kept).div(out.max(math.Vec3.splat(1.0e-12)))
-            first = first.add(through.mul(light).mul(part))
+            from_here = from_here.add(through.mul(light).mul(part))
             passed_on = passed_on.add(through.mul(scatter).mul(part))
             through = through.mul(kept)
         }
@@ -235,11 +295,45 @@ priv fn Tables.bounce(t: Tables, altitude: f32, sun: f32) -> math.Vec3 {
             let q = at.add(dir.scale(g))
             let up = p.up(q).dot(toward)
             let lit = t.arriving(t.soft, 0.0, up, 0.004675).scale(std.f32.max(up, 0.0) * 0.31830989)
-            first = first.add(through.mul(lit).mul(p.ground))
+            from_here = from_here.add(through.mul(lit).mul(p.ground))
         }
+        first = first.add(from_here)
+        for (k, w) in [(0u64, dir.y), (1, dir.x), (2, dir.y * dir.y), (3, dir.y * dir.x), (4, dir.x * dir.x), (5, 1.0)] { sides[k] = sides[k].add(from_here.scale(w)) }
     }
     let each = 1.0 / n.to_f32()
-    first.scale(each).div(math.Vec3.ONE.sub(passed_on.scale(each)))
+    for k in 0..6u64 { sides[k] = sides[k].scale(each) }
+    (first.scale(each).div(math.Vec3.ONE.sub(passed_on.scale(each))), sides)
+}
+
+/// How much more or less light is scattered for the second time into a direction than into all of them alike.
+///
+/// Dust scatters mostly forward, so in the evening, when the light comes from a bright band above the horizon, a look
+/// toward that band sees more of it. The light from all around is kept as its mean, its mean times the direction, and
+/// its mean times the direction twice: the first three bands of spherical harmonics. A phase function weakens each band
+/// by a number of its own. For Henyey and Greenstein's it is `g` to the power of the band, and for gas 0 and a tenth.
+priv fn Tables.sided(t: Tables, altitude: f32, up: f32, m: Medium, along: f32, toward: f32) -> math.Vec3 {
+    let side = std.f32.copysign(std.f32.sqrt(up.abs()), up)
+    let (u, v) = (side * 0.5 + 0.5, std.f32.sqrt(std.f32.clamp(altitude / t.planet.height, 0.0, 1.0)))
+    let (w, h) = (t.detail.again[0].to_u64(), t.detail.again[1].to_u64())
+    let (x, y) = (std.f32.clamp(u, 0.0, 1.0) * (w - 1).to_f32(), v * (h - 1).to_f32())
+    let (i, j) = (std.num.min(x.to_u64(), w - 2), std.num.min(y.to_u64(), h - 2))
+    let (a, b) = (x - i.to_f32(), y - j.to_f32())
+    let s = [math.Vec3.ZERO; 6]
+    for k in 0..6u64 { s[k] = t.sides[j * w + i][k].lerp(t.sides[j * w + i + 1][k], a).lerp(t.sides[(j + 1) * w + i][k].lerp(t.sides[(j + 1) * w + i + 1][k], a), b) }
+    let (one, two) = t.planet.bands()
+    let first = s[0].scale(along).add(s[1].scale(toward)).scale(3.0)
+    // The three squares of a direction add up to 1, which gives the axis across.
+    let across = s[5].sub(s[2]).sub(s[4]).scale(1.0 - along * along - toward * toward)
+    let twice = s[2].scale(along * along).add(s[3].scale(2.0 * along * toward)).add(s[4].scale(toward * toward)).add(across).scale(1.5).sub(s[5].scale(0.5)).scale(5.0)
+    let dust = m.dust.scale(1.0 - t.planet.onward())
+    dust.mul(first).scale(one).add(dust.scale(two).add(m.gas.scale(0.1)).mul(twice))
+}
+
+/// How much of the first and of the second band is left after dust has scattered it, without the share that counts as going
+/// straight on.
+fn Planet.bands(p: Planet) -> (f32, f32) {
+    let (g, on) = (p.dust_forward, p.onward())
+    ((g - on) / (1.0 - on), (g * g - on) / (1.0 - on))
 }
 
 /// Direction `k` of `n` that cover the sphere evenly, on a Fibonacci spiral.
@@ -295,7 +389,12 @@ pub fn Tables.look(t: Tables, eye: math.Vec3, dir: math.Vec3, lights: [FarLight]
             let blurred = dust_phase(c, p.blurred())
             let once = m.gas.scale(gas_phase(c)).add(m.dust.scale(blurred)).mul(t.arriving(t.soft, h, u, 0.004675))
             if !how.even { sharp = sharp.add(l.lux.mul(m.dust).mul(t.from_space(h, u)).scale(dust_phase(c, p.dust_forward) - blurred)) }
-            source = source.add(l.lux.mul(once.add(scatter.mul(t.scattered_again(h, u)))))
+            // The part of the ray's direction that points to the light's side of the sky.
+            let along = dir.dot(up)
+            let level = l.toward.sub(up.scale(u))
+            let toward = if level.length_sq() > 1.0e-9 { dir.dot(level.normalize_or_zero()) } else { 0.0 }
+            let more = t.sided(h, u, m, along, toward)
+            source = source.add(l.lux.mul(once.add(scatter.mul(t.scattered_again(h, u)).add(more).max(math.Vec3.ZERO))))
         }
         let kept = fade(out.scale(step))
         sum = sum.add(soft.mul(source).mul(math.Vec3.ONE.sub(kept)).div(out.max(math.Vec3.splat(1.0e-12))))
@@ -314,3 +413,6 @@ pub fn Tables.look(t: Tables, eye: math.Vec3, dir: math.Vec3, lights: [FarLight]
     }
     Seen { light: sum, through }
 }
+
+/// One of the six numbers of `sides`, from 0, for every texel.
+pub fn Tables.sides_of(t: Tables, k: u64) -> Vec<math.Vec3> { [x[k] for x in t.sides] }

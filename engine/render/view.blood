@@ -54,6 +54,24 @@ pub struct Sun {
     /// Linear, on a surface that faces it.
     pub light: math.Vec3
     pub shadow: bool = true
+    /// Fog that thins out upward and takes a part of it on the way to things.
+    pub fog: SunFog = SunFog {}
+}
+
+/// What fog leaves of the sun: `exp(-depth * exp(-(y - base) / height))` at the height `y`. `sun_left` in `pass.slangh` is the same.
+@derive(Copy)
+pub struct SunFog {
+    /// The optical depth of the fog between the sun and its base, along the way of the light. 0 is no fog.
+    pub depth: f32 = 0.0
+    pub base: f32 = 0.0
+    /// The height over which it thins out by a factor of e.
+    pub height: f32 = 1.0
+}
+
+/// The share of the sun's light that gets down to a height.
+pub fn SunFog.left(f: SunFog, y: f32) -> f32 {
+    let over = (y - f.base) / f.height
+    std.f32.exp(-f.depth * if over < 0.0 { 1.0 - over } else { std.f32.exp(-over) })
 }
 
 /// A perspective view whose depth is `near / distance`: 1 at the near plane, and 0 infinitely far away.
@@ -81,25 +99,42 @@ pub fn View.of(scene: sack.Scene, width: u32, height: u32, last: View, now: Mome
     shifted.z_axis.y += now.jitter.y * 2.0
     let to_clip = shifted.mul(to_view)
     let to_clip_now = plain.mul(to_view)
-    let goal = scene.exposed()
-    let steady = last.frame > 0 && last.picture_width == wide && last.picture_height == high && !now.cut
+    let outside = now.outside ?? Outside.of(scene)
+    // After a camera that was nowhere, as when a game divides by zero, there is no way back to what it saw.
+    let steady = last.frame > 0 && last.picture_width == wide && last.picture_height == high && !now.cut && last.to_clip_now.is_finite()
+    // A division by zero in a game must not take the picture away, neither in its own frame nor in all that follow.
+    let before = if last.frame > 0 && last.exposure.is_finite() { last.exposure } else { 0.0 }
+    let goal = if outside.exposure.is_finite() { outside.exposure } else if before > 0.0 { before } else { 1.0 }
     View {
         to_clip, to_clip_now, to_clip_last: if steady { last.to_clip_now } else { to_clip_now }
         from_clip: to_clip.try_inverse() ?? math.Mat4.IDENTITY, to_view
         eye: e.pos, eye_last: if steady { last.eye } else { e.pos }, fov, width, height, picture_width: wide, picture_height: high
         jitter: now.jitter, gathers: now.gathers, mip_bias: now.mip_bias
         time: now.time, dt: now.time - last.time
-        sun: sun_of(scene), sky: sack.Sky { light: scene.sky_light(), ..scene.sky }, glow: scene.exposure, adapts: scene.adapts
-        exposure: if steady && scene.adapts { toward_goal(last.exposure, goal, now.time - last.time) } else { goal }, exposure_last: if steady { last.exposure } else { goal }
+        sun: outside.sun, sky: drawable(outside.sky), glow: if scene.exposure.is_finite() { scene.exposure } else { 1.0 }, adapts: scene.adapts
+        exposure: if steady && scene.adapts { toward_goal(before, goal, (now.time - last.time) * outside.pace) } else { goal }, exposure_last: if steady { before } else { goal }
         frame: last.frame + 1, steady, lights: 0
     }
 }
 
-/// The camera follows the light within about a second, so a fire that is lit does not darken the room at once. Where
-/// no time passes, as in a tool that draws one still after another, it is there already.
-priv fn toward_goal(last: f32, goal: f32, seconds: f32) -> f32 {
-    if last <= 0.0 || goal <= 0.0 || seconds <= 0.0 { return goal }
-    last * std.f32.pow(goal / last, 1.0 - std.f32.exp(-2.5 * seconds))
+/// The sky with numbers that a shader can take. One that is none counts as the default.
+priv fn drawable(sky: sack.Sky) -> sack.Sky {
+    let usual = sack.Sky {}
+    sack.Sky {
+        top: shown_color(sky.top, usual.top), side: shown_color(sky.side, usual.side), ground: shown_color(sky.ground, usual.ground)
+        light: if sky.light.is_finite() { std.f32.clamp(sky.light, 0.0, 1.0e9) } else { 0.0 }, open: if sky.open.is_finite() { std.f32.clamp(sky.open, 0.0, 1.0) } else { usual.open }, ..sky
+    }
+}
+
+priv fn shown_color(c: sack.Color, usual: sack.Color) -> sack.Color { sack.Color { r: shown(c.r, usual.r), g: shown(c.g, usual.g), b: shown(c.b, usual.b), a: c.a } }
+priv fn shown(x: f32, usual: f32) -> f32 { if x.is_finite() { std.f32.clamp(x, 0.0, 1000.0) } else { usual } }
+
+/// The camera follows the light within about a second, so a fire that is lit does not darken the room at once. `passed` is
+/// the seconds times `Outside.pace`. Where no time passes, as in a tool that draws one still after another, it is there already.
+priv fn toward_goal(last: f32, goal: f32, passed: f32) -> f32 {
+    if last <= 0.0 || goal <= 0.0 || passed <= 0.0 { return goal }
+    let there = last * std.f32.pow(goal / last, 1.0 - std.f32.exp(-passed))
+    if there.is_finite() { there } else { goal }
 }
 
 /// What a frame knows besides its scene.
@@ -115,19 +150,23 @@ pub struct Moment {
     pub picture_height: u32 = 0
     pub mip_bias: f32 = 0.0
     pub gathers: bool = false
+    /// What the layers made of the light from far away. Without it the scene says.
+    pub outside: Option<Outside> = .None
 }
 
 /// The brightest sun. It gets the shadow maps.
-priv fn sun_of(scene: sack.Scene) -> Option<Sun> {
+fn sun_of(scene: sack.Scene) -> Option<Sun> {
     let .Some(i) = sun_index(scene) else { return .None }
     let l = scene.lights[i]
-    .Some(Sun { toward: l.toward.try_normalize() ?? math.Vec3.NEG_Y, light: light_of(l.light) })
+    let light = light_of(l.light)
+    if !light.is_finite() { return .None }
+    .Some(Sun { toward: l.toward.try_normalize() ?? math.Vec3.NEG_Y, light })
 }
 
 priv fn sun_index(scene: sack.Scene) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..scene.lights.len() {
-        if scene.lights[i].light.form != .Sun || scene.lights[i].light.intensity <= 0.0 { continue }
+        if scene.lights[i].light.form != .Sun || !(scene.lights[i].light.intensity > 0.0 && scene.lights[i].light.intensity.is_finite()) { continue }
         if best is .Some(k) && scene.lights[k].light.intensity >= scene.lights[i].light.intensity { continue }
         best = .Some(i)
     }
@@ -155,13 +194,13 @@ priv fn View.ground_light(v: View) -> math.Vec3 {
 fn View.sky_key(v: View) -> u64 {
     let g = v.ground_light()
     let h: u64 = 14695981039346656037
-    for x in [v.sky.top.r, v.sky.top.g, v.sky.top.b, v.sky.side.r, v.sky.side.g, v.sky.side.b, g.x, g.y, g.z, v.sky.light] { h = (h ^ x.to_bits().to_u64()) * 1099511628211 }
+    for x in [v.sky.top.r, v.sky.top.g, v.sky.top.b, v.sky.side.r, v.sky.side.g, v.sky.side.b, g.x, g.y, g.z, v.sky.light, v.sky.open] { h = (h ^ x.to_bits().to_u64()) * 1099511628211 }
     h | 1
 }
 
 /// The numbers of `Frame` in `pass.slangh`, in its order.
 pub fn View.numbers(v: View) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(124)
+    let out: Vec<f32> = Vec.with_capacity(128)
     for m in [v.to_clip, v.to_clip_now, v.to_clip_last, v.from_clip, v.to_view] { push_matrix(mut out, m) }
     push4(mut out, v.eye, v.time)
     push4(mut out, v.eye_last, v.dt)
@@ -171,10 +210,11 @@ pub fn View.numbers(v: View) -> Vec<f32> {
     push4(mut out, sun.toward, if v.sun is .Some(_) { 1.0 } else { 0.0 })
     push4(mut out, sun.light, if sun.shadow { 1.0 } else { 0.0 })
     push4(mut out, sky_color(v.sky.top, v.sky.light), v.glow)
-    push4(mut out, sky_color(v.sky.side, v.sky.light), 0.0)
+    push4(mut out, sky_color(v.sky.side, v.sky.light), std.num.clamp(v.sky.open, 0.0, 1.0))
     push4(mut out, v.ground_light(), 0.0)
     for x in [v.exposure, v.exposure_last, v.frame.to_f32(), if v.steady { 1.0 } else { 0.0 }] { out.push(x) }
     for x in [v.lights.to_f32(), v.mip_bias, v.picture_width.to_f32(), v.picture_height.to_f32()] { out.push(x) }
+    for x in [sun.fog.depth, sun.fog.base, 1.0 / std.num.max(sun.fog.height, 0.001), 0.0] { out.push(x) }
     out
 }
 

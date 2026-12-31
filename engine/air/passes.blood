@@ -2,14 +2,17 @@
 /// a render graph can call them one by one. `Air` in `sky.blood` calls them all in order.
 namespace air
 
-/// Every pipeline and sampler of the package. One serves any number of views.
+/// Every pipeline and sampler of the package. One serves any number of views, and the device keeps it until it is closed.
+@derive(Copy)
 pub struct Passes {
     priv through: gpu.ComputePipeline
     priv again: gpu.ComputePipeline
+    priv gather: gpu.ComputePipeline
     priv view: gpu.ComputePipeline
     priv haze: gpu.ComputePipeline
     priv lists: gpu.ComputePipeline
     priv light: gpu.ComputePipeline
+    priv listed: gpu.ComputePipeline
     priv sum: gpu.ComputePipeline
     priv shape: gpu.ComputePipeline
     priv detail: gpu.ComputePipeline
@@ -18,6 +21,7 @@ pub struct Passes {
     priv keep: gpu.ComputePipeline
     priv shade: gpu.ComputePipeline
     priv compose: gpu.Pipeline
+    priv veil: gpu.ComputePipeline
     /// Blends between texels and holds the edge.
     pub smooth: gpu.Sampler
     /// Takes the nearest texel.
@@ -29,12 +33,12 @@ pub struct Passes {
 /// Builds the pipelines. `format` is the picture that `compose` draws into, in linear light.
 pub fn Passes.open(mut g: gpu.Gpu, format: gpu.Format = gpu.Format.Rgba16Float) -> Passes needs { gpu.Driver } fails { gpu.Error } {
     Passes {
-        through: g.compute(through_cs())?, again: g.compute(again_cs())?, view: g.compute(sky_view_cs())?, haze: g.compute(haze_cs())?
-        lists: g.compute(fog_lists_cs())?, light: g.compute(fog_light_cs())?, sum: g.compute(fog_sum_cs())?
+        through: g.compute(through_cs())?, again: g.compute(again_cs())?, gather: g.compute(gather_cs())?, view: g.compute(sky_view_cs())?, haze: g.compute(haze_cs())?
+        lists: g.compute(fog_lists_cs())?, light: g.compute(fog_light_cs())?, listed: g.compute(fog_listed_cs())?, sum: g.compute(fog_sum_cs())?
         shape: g.compute(cloud_shape_cs())?, detail: g.compute(cloud_detail_cs())?, weather: g.compute(cloud_weather_cs())?
         trace: g.compute(cloud_trace_cs())?, keep: g.compute(cloud_keep_cs())?, shade: g.compute(cloud_shadow_cs())?
         compose: g.pipeline(gpu.GraphicsSpec { vertex: compose_vs(), fragment: compose_fs(), outputs: [gpu.Output { format }] })?
-        smooth: g.sampler()?, nearest: g.sampler(smooth: false)?, wrap: g.sampler(repeat: true)?
+        veil: g.compute(veil_cs())?, smooth: g.sampler()?, nearest: g.sampler(smooth: false)?, wrap: g.sampler(repeat: true)?
     }
 }
 
@@ -43,8 +47,9 @@ pub fn Passes.open(mut g: gpu.Gpu, format: gpu.Format = gpu.Format.Rgba16Float) 
 pub struct SkyTables {
     /// 256 by 64: what gets through from space.
     pub through: gpu.Texture
-    /// 32 by 32: light scattered more than once.
+    /// 224 by 32: light scattered more than once, and from where it comes. The second is the round before.
     pub again: gpu.Texture
+    pub again_before: gpu.Texture
     /// 256 by 256: the sky around the eye.
     pub view: gpu.Texture
     /// 64 by 64 by 48: the light of the haze, and what gets through it.
@@ -81,44 +86,54 @@ pub struct CloudTextures {
 
 fn both() -> gpu.TextureUse { gpu.TextureUse { sampled: true, compute_write: true } }
 
-fn flat(mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
-    g.texture(gpu.TextureSpec { width, height, format, uses: both() })?
+/// A picture that passes read and write.
+fn sheet(size: [u32; 2], format: gpu.Format) -> gpu.TextureSpec { gpu.TextureSpec { width: size[0], height: size[1], format, uses: both() } }
+
+/// The cells of the fog.
+fn cells(size: [u32; 3]) -> gpu.TextureSpec { gpu.TextureSpec { width: size[0], height: size[1], layers: size[2], shape: .Volume, format: .Rgba16Float, uses: both() } }
+
+fn Room.texture(mut r: Room, mut g: gpu.Gpu, name: str, spec: gpu.TextureSpec) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let t = g.texture(spec)?
+    r.textures.push(t)
+    g.name_texture(t, "air $name")
+    t
 }
 
-fn volume(mut g: gpu.Gpu, size: [u32; 3], format: gpu.Format) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
-    g.texture(gpu.TextureSpec { width: size[0], height: size[1], layers: size[2], shape: .Volume, format, uses: both() })?
+fn Room.buffer(mut r: Room, mut g: gpu.Gpu, bytes: u32, uses: gpu.BufferUse) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    let b = g.buffer(bytes, uses)?
+    r.buffers.push(b)
+    b
 }
 
 /// Room for the tables of one view.
-pub fn SkyTables.open(mut g: gpu.Gpu) -> SkyTables needs { gpu.Driver } fails { gpu.Error } {
-    let f = gpu.Format.Rgba16Float
+fn SkyTables.open(mut g: gpu.Gpu, mut r: Room) -> SkyTables needs { gpu.Driver } fails { gpu.Error } {
+    let again = sheet([224, 32], .Rgba16Float)
     SkyTables {
-        through: flat(mut g, 256, 64, f)?, again: flat(mut g, 32, 32, f)?, view: flat(mut g, 256, 256, f)?
-        haze: volume(mut g, [64, 64, 48], f)?, haze_through: volume(mut g, [64, 64, 48], f)?
+        through: r.texture(mut g, "through", sheet([256, 64], .Rgba16Float))?, again: r.texture(mut g, "again", again)?, again_before: r.texture(mut g, "again before", again)?
+        view: r.texture(mut g, "view", sheet([256, 256], .Rgba16Float))?, haze: r.texture(mut g, "haze", cells([64, 64, 48]))?, haze_through: r.texture(mut g, "haze through", cells([64, 64, 48]))?
     }
 }
 
 /// Room for the fog of a picture of this size.
-pub fn FogGrid.open(mut g: gpu.Gpu, width: u32, height: u32) -> FogGrid needs { gpu.Driver } fails { gpu.Error } {
-    let size = sizes(width, height).fog
-    let f = gpu.Format.Rgba16Float
+fn FogGrid.open(mut g: gpu.Gpu, mut r: Room, width: u32, height: u32, grain: Grain) -> FogGrid needs { gpu.Driver } fails { gpu.Error } {
+    let c = cells(sizes(width, height, grain).fog)
     FogGrid {
-        now: volume(mut g, size, f)?, before: volume(mut g, size, f)?, sum: volume(mut g, size, f)?
-        lamps: g.buffer((MOST_LAMPS * 64).to_u32(), compute_read: true)?, bodies: g.buffer((MOST_BODIES * 80).to_u32(), compute_read: true)?
-        bits: g.buffer(16 * 9 * 24 * 40 * 4, compute_read: true, compute_write: true)?
+        now: r.texture(mut g, "now", c)?, before: r.texture(mut g, "before", c)?, sum: r.texture(mut g, "sum", c)?
+        lamps: r.buffer(mut g, (MOST_LAMPS * 64).to_u32(), gpu.BufferUse { compute_read: true })?, bodies: r.buffer(mut g, (MOST_BODIES * 64).to_u32(), gpu.BufferUse { compute_read: true })?
+        bits: r.buffer(mut g, 16 * 9 * 24 * 40 * 4, gpu.BufferUse { compute_read: true, compute_write: true })?
     }
 }
 
 /// Room for the clouds of a picture of this size.
-pub fn CloudTextures.open(mut g: gpu.Gpu, width: u32, height: u32) -> CloudTextures needs { gpu.Driver } fails { gpu.Error } {
-    let s = sizes(width, height)
-    let f = gpu.Format.Rgba16Float
+fn CloudTextures.open(mut g: gpu.Gpu, mut r: Room, width: u32, height: u32, grain: Grain) -> CloudTextures needs { gpu.Driver } fails { gpu.Error } {
+    let s = sizes(width, height, grain)
     CloudTextures {
-        shape: volume(mut g, [128, 128, 128], .Rgba8)?, detail: volume(mut g, [32, 32, 32], .Rgba8)?, weather: volume(mut g, [512, 512, 1], .Rgba8)?
-        traced: flat(mut g, s.traced[0], s.traced[1], f)?, traced_far: flat(mut g, s.traced[0], s.traced[1], .R32Float)?
-        kept: flat(mut g, s.kept[0], s.kept[1], f)?, before: flat(mut g, s.kept[0], s.kept[1], f)?
-        kept_far: flat(mut g, s.kept[0], s.kept[1], .R32Float)?
-        shade: flat(mut g, SHADE_TEXELS, SHADE_TEXELS, .R32Float)?
+        shape: r.texture(mut g, "shape", gpu.TextureSpec { format: .Rgba8, ..cells([128, 128, 128]) })?, detail: r.texture(mut g, "detail", gpu.TextureSpec { format: .Rgba8, ..cells([64, 64, 64]) })?
+        weather: r.texture(mut g, "weather", gpu.TextureSpec { format: .Rgba8, ..cells([512, 512, 1]) })?
+        traced: r.texture(mut g, "traced", sheet(s.traced, .Rgba16Float))?, traced_far: r.texture(mut g, "traced far", sheet(s.traced, .R32Float))?
+        kept: r.texture(mut g, "kept", sheet(s.kept, .Rgba16Float))?, before: r.texture(mut g, "before", sheet(s.kept, .Rgba16Float))?
+        kept_far: r.texture(mut g, "kept far", sheet(s.kept, .R32Float))?
+        shade: r.texture(mut g, "shade", sheet([SHADE_TEXELS, SHADE_TEXELS], .R32Float))?
     }
 }
 
@@ -137,8 +152,16 @@ pub fn Passes.planet(p: Passes, mut c: gpu.Commands, f: Frame, to: SkyTables) ne
     let pass = c.compute([write(to.again)], [])
     pass.bind(p.again)
     pass.textures([gpu.Sampled { texture: to.through, sampler: p.smooth }])
-    pass.dispatch(4, 4)
+    pass.dispatch(28, 4)
     pass.end()
+    // Two rounds, there and back.
+    for x in [(to.again, to.again_before), (to.again_before, to.again)] {
+        let pass = c.compute([write(x.1)], [])
+        pass.bind(p.gather)
+        pass.textures([gpu.Sampled { texture: x.0, sampler: p.smooth }])
+        pass.dispatch(28, 4)
+        pass.end()
+    }
 }
 
 /// Fills the table of the sky around the eye. `shade` is the map that `cloud_shade` fills.
@@ -168,10 +191,10 @@ pub fn Passes.cloud_noise(p: Passes, mut c: gpu.Commands, to: CloudTextures) nee
     pass.bind(p.shape)
     pass.dispatch(32, 32, 32)
     pass.end()
-    c.compute_uniform(0, [32, 0, 0, 0])
+    c.compute_uniform(0, [64, 0, 0, 0])
     let pass = c.compute([write(to.detail)], [])
     pass.bind(p.detail)
-    pass.dispatch(8, 8, 8)
+    pass.dispatch(16, 16, 16)
     pass.end()
     c.compute_uniform(0, [512, 0, 0, 0])
     let pass = c.compute([write(to.weather)], [])
@@ -216,19 +239,27 @@ pub fn Passes.cloud_keep(p: Passes, mut c: gpu.Commands, f: Frame, to: CloudText
     pass.end()
 }
 
-/// Lights the fog. `shadow` is the shadow map, or any texture when the frame has none.
-pub fn Passes.fog(p: Passes, mut c: gpu.Commands, f: Frame, shadow: gpu.Texture, shade: gpu.Texture, to: FogGrid) needs { gpu.Driver } {
+/// Lights the fog. `shadow` is the shadow map, or any array when the frame has none, and `smoke` any volumes.
+pub fn Passes.fog(p: Passes, mut c: gpu.Commands, f: Frame, shadow: gpu.Texture, shade: gpu.Texture, smoke: Smoke, to: FogGrid) needs { gpu.Driver } {
+    let lamps = f.lamp_buffer ?? to.lamps
     c.compute_uniform(0, f.bits)
     let pass = c.compute([], [to.bits])
     pass.bind(p.lists)
-    pass.buffers([to.lamps, to.bodies])
+    pass.buffers([lamps, to.bodies])
     pass.dispatch(4, 3, 6)
     pass.end()
     let pass = c.compute([write(to.now)], [])
-    pass.bind(p.light)
-    pass.textures([gpu.Sampled { texture: to.before, sampler: p.smooth }, gpu.Sampled { texture: shadow, sampler: p.nearest }, gpu.Sampled { texture: shade, sampler: p.smooth }])
-    pass.buffers([to.lamps, to.bodies, to.bits])
-    pass.dispatch(groups(to.now.width, 4), groups(to.now.height, 4), 16)
+    pass.bind(if f.listed is .Some(_) { p.listed } else { p.light })
+    let maps: Vec<gpu.Sampled> = [
+        gpu.Sampled { texture: to.before, sampler: p.smooth }, gpu.Sampled { texture: shadow, sampler: p.nearest }, gpu.Sampled { texture: shade, sampler: p.smooth }
+        gpu.Sampled { texture: smoke.media, sampler: p.smooth }, gpu.Sampled { texture: smoke.glow, sampler: p.smooth }
+    ]
+    if f.listed is .Some(l) { maps.append_copy([gpu.Sampled { texture: l.maps.atlas, sampler: p.nearest }, gpu.Sampled { texture: l.around, sampler: p.smooth }]) }
+    // Something has to be bound, and `Scene.walls` says whether the shader looks at it.
+    maps.push(gpu.Sampled { texture: f.solid ?? shade, sampler: p.nearest })
+    pass.textures(maps)
+    if f.listed is .Some(l) { pass.buffers([l.lamps.lamps, to.bodies, to.bits, l.lamps.bits, l.lamps.steps, l.maps.cubes]) } else { pass.buffers([lamps, to.bodies, to.bits]) }
+    pass.dispatch(groups(to.now.width, 4), groups(to.now.height, 4), groups(to.now.layers, 4))
     pass.end()
     let pass = c.compute([write(to.sum)], [])
     pass.bind(p.sum)
@@ -251,5 +282,15 @@ pub fn Passes.compose(p: Passes, mut c: gpu.Commands, f: Frame, solid: gpu.Textu
         gpu.Sampled { texture: clouds.shade, sampler: p.smooth }
     ])
     pass.draw(3)
+    pass.end()
+}
+
+/// Fills a volume with the air before every place in view, for see-through things. `veil.slangh` reads it.
+pub fn Passes.veil(p: Passes, mut c: gpu.Commands, f: Frame, sheets: [gpu.Sampled; 4], to: gpu.Texture) needs { gpu.Driver } {
+    c.compute_uniform(0, f.bits)
+    let pass = c.compute([write(to)], [])
+    pass.bind(p.veil)
+    pass.textures(sheets)
+    pass.dispatch(groups(to.width, 8), groups(to.height, 8), groups(to.layers, 4))
     pass.end()
 }

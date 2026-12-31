@@ -60,7 +60,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/worlds/`](engine/worlds/package.blood) ([list](engine/worlds/api.md)) | Levels as text, tile maps, terrain, generated layouts and streaming. A module in the namespace `worlds` |
 | [`engine/vgeo/`](engine/vgeo/package.blood) ([list](engine/vgeo/api.md)) | Draws virtual geometry on the GPU, for scenes of hundreds of millions of triangles. Namespace `vgeo` |
 | [`engine/net/`](engine/net/package.blood) ([list](engine/net/api.md)) | Multiplayer: shared components, a server with prediction, rollback for two to four players, and a simulated network. Namespace `net` |
-| [`engine/air/`](engine/air/package.blood) ([list](engine/air/api.md)) | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
+| [`engine/air/`](engine/air/package.blood) ([list](engine/air/api.md)) | A real sky for any 3D game, as the layer `air.Outdoors`: sun, moon, stars, clouds, haze, and fog with the light of the sun and of lamps. `cx.scene.day(19.5)` says the hour. Namespace `air` |
 | [`engine/vfx/`](engine/vfx/package.blood) ([list](engine/vfx/api.md)) | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
 | [`engine/scenery/`](engine/scenery/package.blood) ([list](engine/scenery/api.md)) | Draws what a game has besides models and sprites in the same frame. For now that is its effects from `engine/fx`. Namespace `scenery` |
 | [`engine/vorbis/`](engine/vorbis/package.blood) ([list](engine/vorbis/api.md)) | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
@@ -102,6 +102,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/vgeo_check/`, `examples/vgeo_check_cli/` | Flies through a canyon of 842 million triangles, a forest and a crowd, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png), [`sheets/forest.png`](examples/vgeo_check/sheets/forest.png) and [`sheets/crowd.png`](examples/vgeo_check/sheets/crowd.png) show them |
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
+| `examples/sky_check/` | The sky in the renderer's frame, and what it costs: [`day.png`](examples/sky_check/pictures/day.png), a [`room.png`](examples/sky_check/pictures/room.png) in the morning and a [`street.png`](examples/sky_check/pictures/street.png) in fog |
 | `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
 | `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
 | `examples/harbour/` | A harbour at night in 3D: models with shadows, lamps, music, sounds, actions and a save, all loaded from files |

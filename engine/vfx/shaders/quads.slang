@@ -2,6 +2,7 @@
 #include "sdl.slangh"
 #include "exact.slang"
 #include "show.slang"
+#include "veil.slangh"
 
 VERTEX_UNIFORM(Show, show, 0);
 VERTEX_STORAGE(StructuredBuffer<Quad>, quads, 0);
@@ -87,7 +88,8 @@ FRAGMENT_SAMPLED(Sampler2DArray, lit_back, 2);      // and from the left, from b
 FRAGMENT_SAMPLED(Sampler2DArray, pictures, 3);
 FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler2D, shadow_map, 5);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 6);
+FRAGMENT_SAMPLED(Sampler3D, air, 6);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 7);
 #define show seen
 #include "light.slang"
 
@@ -171,12 +173,22 @@ float4 shaded(Out i)
     return float4(c.rgb * i.color.rgb * light * k, k);
 }
 
+// The same through the air before it. What only adds light loses some of it, and the air's own light is in the background
+// already.
+float4 through_air(Out i, float4 c)
+{
+    float4 v = veil_before(air, i.pos.xy * show.size.zw, i.uv.w);
+    c.rgb = c.rgb * v.a + ((i.what.x & ADDS) != 0 ? 0 : v.rgb * c.a);
+    return c;
+}
+
 // For quads from back to front. What adds light covers nothing.
 [shader("fragment")]
 float4 quad_fs(Out i) : SV_Target
 {
     float4 c = shaded(i);
     if (c.a <= 0) discard;
+    c = through_air(i, c);
     return float4(c.rgb, (i.what.x & ADDS) != 0 ? 0 : c.a);
 }
 
@@ -189,6 +201,7 @@ Weighted quad_weighted_fs(Out i)
 {
     float4 c = shaded(i);
     if (c.a <= 0) discard;
+    c = through_air(i, c);
     Weighted o = (Weighted)0;
     if ((i.what.x & ADDS) != 0) { o.glow = float4(c.rgb, 1); return o; }
     float z = i.uv.w;

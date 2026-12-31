@@ -1,5 +1,6 @@
 // Flat pictures, bands and balls of fog in the 3D scene.
 #include "pass.slangh"
+#include "veil.slangh"
 
 VERTEX_FRAME;
 
@@ -68,6 +69,7 @@ CardOut band_vs(BandIn q)
 
 FRAGMENT_FRAME;
 FRAGMENT_SAMPLED(Sampler2D, image, 0);
+FRAGMENT_SAMPLED(Sampler3D, air, 1);
 
 [shader("fragment")]
 float4 card_fs(CardOut i) : SV_Target
@@ -81,5 +83,7 @@ float4 card_fs(CardOut i) : SV_Target
         color.a *= i.kind.x == 2 ? e : e * e * e;
     }
     float3 light = color.rgb * color.a * glow_shown(frame);
-    return float4(min(light, 60000), i.kind.y > 0 ? 0 : color.a);
+    float covers = i.kind.y > 0 ? 0 : color.a;
+    float4 v = veil_before(air, i.pos.xy * frame.size.zw, 1 / max(i.pos.w, 1e-9));
+    return float4(min(light * v.a + v.rgb * covers, 60000), covers);
 }

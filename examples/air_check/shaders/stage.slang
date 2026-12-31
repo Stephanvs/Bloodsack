@@ -1,6 +1,6 @@
 // Solid things to put air over: boxes and hills, traced for each pixel. They stand in for a renderer.
 #include "../../../engine/air/shaders/air.slang"
-FRAGMENT_UNIFORM(Frame, frame, 0);
+FRAGMENT_UNIFORM(AirFrame, frame, 0);
 
 struct Box { float4 low; float4 high; float4 color; };
 // `what`: boxes, 1 for hills, 1 for white walls without light, share of the sky's light

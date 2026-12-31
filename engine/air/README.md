@@ -2,7 +2,53 @@
 
 The sky and everything in it: the atmosphere of a planet from the ground to space, the sun, the moon and the stars, haze over distance, fog with light shafts, and clouds. The time of day and the weather are a few numbers with good defaults.
 
-## Draw a sky
+A game needs two lines. The layer goes into `main`:
+
+```blood
+provide { platform.Native, light.Dynamic(light.Options {}), air.Outdoors(air.Options {}), platform.Desktop(options) } { sack.run<MyGame>()? }
+```
+
+And `draw` says what time it is:
+
+```blood
+cx.scene.day(19.5)              // half past seven in the evening
+```
+
+The sun of this sky then lights the scene and throws its shadows, and at night the moon does. The light from all around, the haze, the clouds and the exposure follow the hour.
+
+## The weather
+
+`day` comes first, and single fields of the sky after it:
+
+```blood
+cx.scene.day(6.5, sack.Almanac { latitude: 60.0, date: 100.0 })
+cx.scene.sky.fog = 0.4
+cx.scene.sky.fog_height = 15.0
+cx.scene.sky.clouds = 0.6
+```
+
+`sack.Sky` has the numbers of the weather, and `sack.Almanac` the place on Earth, the day of the year, the moon, and how dark a night is. A number that cannot be drawn with is a line in `Renderer.problems`, and so is a new `Sky` or a second sun after `day`.
+
+While the camera is in a room without windows, set `cx.scene.sky.open = 0.02`. The camera then adapts to the lamps in there.
+
+## A clock, and mist at a place
+
+A game whose rules ask for the hour keeps it in its world, with an `air.Part`:
+
+```blood
+w.air.weather = air.golden_hour()                    // in `setup`
+w.air.clock.hours_a_minute = 0.5
+air.System_for_pass_time(mut w.air, mut cx)          // in `fixed_update`
+w.air.show(w.transform, mut cx.scene)                // in `draw`, in the place of `cx.scene.day(..)`
+```
+
+`w.air.turn_to(air.storm(), 60.0)` lets a storm come up in a minute. The presets are `clear_noon`, `golden_hour`, `overcast`, `storm`, `misty_morning` and `moonlit_night`. An entity with `air.Mist` has fog around it: a ball at `soft: 1.0`, and a box that fills a cellar at `soft: 0.0`. The lamps of the scene shine into it by themselves.
+
+[`package.blood`](package.blood) says what all of this costs, and `blood run --release sky_check.main -- hours DIR` draws it.
+
+## Without the engine's renderer
+
+Everything from here on is for tools and for renderers of your own. A game does not need it.
 
 ```blood
 let sky = air.Air.open(mut gpu, 1920, 1080)?
@@ -23,7 +69,7 @@ sky.close(gpu)
 - Multiply the light in `solid` by `frame.exposure`. Tone mapping comes after `picture`.
 - `sky.frame` is the only call each frame that can fail. It names what is wrong with a number and what it may be. It also reports a forgotten `finish` and textures of the wrong size.
 
-## Light your things
+### Light your things
 
 `frame.daylight` has all a renderer needs.
 
@@ -35,7 +81,7 @@ let shown = albedo.mul(direct.add(around)).scale(day.exposure)
 
 `day.toward` is the sun by day and the moon by night. Point the shadow map along it. `day.ambient` holds nine numbers for each colour, for a shader too. The shadows of the clouds are in the texture `sky.clouds.shade`, and `cloud_shadow` in `shaders/air.slang` reads it.
 
-## The weather
+### The weather in numbers
 
 ```blood
 let evening = air.Weather { hour: 19.5, clouds: 0.5 }
@@ -49,36 +95,31 @@ let mist = air.Weather { fog: 0.4, fog_height: 20.0, ..air.golden_hour() }
 | `fog`, `fog_height`, `fog_base` | Fog on the ground. 0.3 hides hills and 1 hides your feet |
 | `clouds`, `storm`, `wind` | Cover from 0 to 1, from fair weather to thunderclouds |
 
-Presets: `clear_noon`, `golden_hour`, `overcast`, `storm`, `misty_morning` and `moonlit_night`.
+`Scene` takes more: lamps that shine into the fog, bodies of fog and smoke, a shadow map for light shafts, another planet such as `air.Planet.mars()`, how far the wind has come, and `cut: true` for a frame when the camera jumps. Smoke from particles goes in as plain data: `air.Body.puff(pos, radius, density, color)` for each puff.
 
-`Scene` takes more: lamps that shine into the fog, bodies of fog and smoke, a shadow map for light shafts, another planet such as `air.Planet.mars()`, and `cut: true` for a frame when the camera jumps.
+A window that changes its size needs `sky.fit(mut gpu, width, height)` before `frame`. It makes only those textures anew that go with the size.
 
-## In a game's world
-
-Put an `air.Part` in the world and call `air.System_for_pass_time(mut w.air, mut cx)` from `fixed_update`. Then `w.air.clock.hours_a_minute` moves the sun, and `w.air.turn_to(air.storm(), 60.0)` lets a storm come up in a minute. Entities with `air.Mist` carry fog and entities with `air.Lantern` shine into it. `w.air.scene(view, w.transform)` gives the scene to draw.
-
-Smoke from particles goes in as plain data: `air.Body.puff(pos, radius, density, color)` for each puff.
-
-## See-through things
+### See-through things
 
 Draw them after `finish`, over `picture`. Include `shaders/air.slang` and pass your colour through `through_air`, which puts the haze and the fog before it. `sky.sheets()` gives its four textures in order, and `frame.numbers` is its uniform. `examples/air_check/shaders/glass.slang` is a complete example. Clouds before a see-through thing are not in it.
 
-## Shadow maps
+### Shadow maps
 
 `air.Shadow` takes one flat depth texture, smaller nearer to the light, and up to four matrices that each map the world onto their part of it. `air.to_map` makes one from the clip matrix the map was drawn with.
 
 ## What it does not do
 
 - Haze takes no shadows from hills. Only clouds, and the shadow map within `fog_reach`, throw shafts.
-- Lamps throw no shadows into the fog.
+- Lamps throw shadows into the fog with the layer `light.Dynamic`, or when `Scene.listed` has their shadow maps. Without either they shine through walls.
+- Fog dims the sun by the height of what it shines on. The light from all around is the same everywhere: the one at the foot of the fog. So a hill that stands out of thick fog gets a little more of it than it should.
 - Fog beyond `fog_reach` is height fog only.
 - Light that bounces inside clouds is an approximation with four terms.
-- For a turbidity of 2 the brightness of the sky is off by 3 percent on average and by 13 at worst, from noon to sunset. With the sun on the horizon or just below it, a look along the horizon from the ground is about 30 percent too dark. Finer tables do not change that. It is the limit of the method, which takes light that has bounced many times to come from everywhere.
+- For a turbidity of 2 the brightness of the sky is off by 3 percent on average and by 13 at worst, from noon to sunset. Along the horizon alone it is about 10 percent on average and 23 at worst, and with a high sun it is too bright there. Finer tables do not change that. It is the limit of the method, which takes light that has bounced many times to come from everywhere.
 - A change of `turbidity` or of the planet shows after about half a second, because its tables are built a row a frame. A `cut` builds them at once, which takes some tens of milliseconds.
 
 ## How it is built
 
-The pure part (`planet`, `tables`, `clock`, `light`, `weather`, `fog`) needs no GPU. `passes.blood` holds each pass as a plain function of named textures, for a render graph.
+The pure part (`planet`, `tables`, `light`, `weather`, `fog`) needs no GPU. `passes.blood` holds each pass as a plain function of named textures, for a render graph.
 
 | Pass | Writes |
 |---|---|

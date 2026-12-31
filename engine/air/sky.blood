@@ -16,46 +16,129 @@ namespace air
 /// The textures, pipelines and memory of the air of one view.
 pub struct Air {
     pub passes: Passes
-    pub tables: Tables
+    pub above: Above
     pub sky: SkyTables
     pub fog: FogGrid
     pub clouds: CloudTextures
     priv blank: gpu.Texture
+    /// In the place of a shadow map and of smoke.
+    priv blank_map: gpu.Texture
+    priv blank_smoke: gpu.Texture
     priv staging: gpu.Staging
     priv past: Option<Past> = .None
     /// Frames drawn so far.
     pub frames: u32 = 0
-    priv planet_done: bool = false
-    /// Tables of another planet that are not complete yet.
-    priv next: Option<Tables> = .None
+    /// `Above.number` of the air that the tables on the card are for, and of the one that this frame has.
+    priv planet_done: Option<u64> = .None
+    priv planet: u64 = 0
     priv blank_done: bool = false
-    /// The light of the last scene, and what it depended on.
-    priv known: Option<([f32; 8], Daylight)> = .None
+    /// Notices a `begin` or a `finish` in the wrong order. A frame plan that keeps them in order, and repeats them
+    /// to measure them, turns it off.
+    pub checks_order: bool = true
     /// Whether `begin` waits for its `finish`.
     priv begun: bool = false
     /// A mistake that a call noticed that cannot fail. `frame` reports it.
     priv trouble: Option<str> = .None
     priv noise_done: bool = false
+    priv shaded: bool = false
+    /// Frames that had clouds.
+    priv cloudy: u32 = 0
+    pub grain: Grain
+    /// Where the map of cloud shadows was made last, and whether this frame makes it again.
+    priv shade_at: math.Vec2 = math.Vec2.ZERO
+    priv anew: bool = true
     priv width: u32
     priv height: u32
+    priv room: Room
 }
 
 /// Makes everything for pictures of `width` by `height`. `format` is the picture that `draw` fills.
-pub fn Air.open(mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format = gpu.Format.Rgba16Float) -> Air needs { gpu.Driver } fails { gpu.Error } {
+pub fn Air.open(mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format = gpu.Format.Rgba16Float, grain: Grain = Grain {}) -> Air needs { gpu.Driver } fails { gpu.Error } {
+    let passes = Passes.open(mut g, format)?
+    Air.open_with(mut g, passes, width, height, grain)?
+}
+
+/// The same with pipelines that are there already, for a second view on one device.
+pub fn Air.open_with(mut g: gpu.Gpu, passes: Passes, width: u32, height: u32, grain: Grain = Grain {}) -> Air needs { gpu.Driver } fails { gpu.Error } {
+    let room = Room { textures: [], buffers: [] }
+    let made = try Air.fill(mut g, mut room, passes, width, height, grain)
+    // A card that is full must not lose what was made so far as well.
+    if made is .Err(_) { room.empty(mut g) }
+    let air = move made?
+    air.room = move room
+    air
+}
+
+/// What an air holds on the card, to give it back.
+struct Room { textures: Vec<gpu.Texture>, buffers: Vec<gpu.Buffer> }
+
+fn Room.empty(mut r: Room, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for t in r.textures { g.release_texture(t) }
+    for b in r.buffers { g.release_buffer(b) }
+    r.textures.clear()
+    r.buffers.clear()
+}
+
+/// Gives one texture back, and makes another in its place.
+fn Room.instead(mut r: Room, mut g: gpu.Gpu, old: gpu.Texture, spec: gpu.TextureSpec) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let known = r.textures.len()
+    r.textures.retain { t => t != old }
+    // It may be gone already, when the card had no room for the new one the last time.
+    if r.textures.len() < known { g.release_texture(old) }
+    let t = g.texture(spec)?
+    r.textures.push(t)
+    t
+}
+
+priv fn Air.fill(mut g: gpu.Gpu, mut room: Room, passes: Passes, width: u32, height: u32, grain: Grain) -> Air needs { gpu.Driver } fails { gpu.Error } {
     if width == 0 || height == 0 { fail gpu.Error { what: "open the air", why: "the picture is $width by $height pixels. Give it the size of the picture to draw" } }
     Air {
-        passes: Passes.open(mut g, format)?, tables: Tables.new(Planet.earth(2.0)), sky: SkyTables.open(mut g)?
-        fog: FogGrid.open(mut g, width, height)?, clouds: CloudTextures.open(mut g, width, height)?
-        blank: g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Rgba8, uses: gpu.TextureUse { sampled: true } })?
-        staging: g.staging(1 << 18)?, width, height
+        passes, above: Above.new(), sky: SkyTables.open(mut g, mut room)?
+        fog: FogGrid.open(mut g, mut room, width, height, grain)?, clouds: CloudTextures.open(mut g, mut room, width, height, grain)?, grain
+        blank: room.texture(mut g, "blank", gpu.TextureSpec { width: 1, height: 1, format: .Rgba8, uses: gpu.TextureUse { sampled: true } })?
+        blank_map: room.texture(mut g, "blank map", gpu.TextureSpec { width: 1, height: 1, format: .R32Float, shape: .Array, layers: 1 })?
+        blank_smoke: room.texture(mut g, "blank smoke", gpu.TextureSpec { width: 1, height: 1, format: .Rgba8, shape: .Volume, layers: 1 })?
+        // The last, so that there is none to give back when the card is full.
+        staging: g.staging(1 << 18)?, room: Room { textures: [], buffers: [] }, width, height
     }
 }
 
-/// Releases what the GPU does not own.
-pub fn Air.close(move a: Air, g: gpu.Gpu) needs { gpu.Driver } {
-    let Air { staging, .. } = move a
-    g.release_staging(move staging)
+/// The textures of the clouds, with a white pixel in the place of those that no pass has filled yet.
+priv fn Air.filled(a: Air) -> CloudTextures {
+    let t = a.clouds
+    if !a.noise_done { t = CloudTextures { shade: a.blank, kept: a.blank, kept_far: a.blank, ..t } }
+    if a.cloudy == 0 { t.before = a.blank }
+    t
 }
+
+/// Smoke for a scene without any.
+pub fn Air.no_smoke(a: Air) -> Smoke { Smoke { media: a.blank_smoke, glow: a.blank_smoke } }
+
+/// Gives everything back that belongs to this view. The pipelines stay with the device.
+pub fn Air.close(move a: Air, mut g: gpu.Gpu) needs { gpu.Driver } {
+    let Air { staging, room, .. } = move a
+    g.release_staging(move staging)
+    room.empty(mut g)
+}
+
+/// Gives it another size, or does nothing when it has that one. Tables, cloud shapes and the shadows of the clouds do not depend on
+/// the size and stay. The fog and the clouds of the last frame are read once more by the next, so a new size is no cut. Call it in
+/// each frame before `frame`.
+pub fn Air.fit(mut a: Air, mut g: gpu.Gpu, width: u32, height: u32) needs { gpu.Driver } fails { gpu.Error } {
+    if width == 0 || height == 0 { fail gpu.Error { what: "fit the air", why: "the picture is $width by $height pixels" } }
+    let s = sizes(width, height, a.grain)
+    // The next frame writes into `before` of both and reads what the last one wrote.
+    if !has(a.fog.before, s.fog[0], s.fog[1], s.fog[2]) { a.fog.before = a.room.instead(mut g, a.fog.before, cells(s.fog))? }
+    if !has(a.fog.sum, s.fog[0], s.fog[1], s.fog[2]) { a.fog.sum = a.room.instead(mut g, a.fog.sum, cells(s.fog))? }
+    if !has(a.clouds.before, s.kept[0], s.kept[1], 1) { a.clouds.before = a.room.instead(mut g, a.clouds.before, sheet(s.kept, .Rgba16Float))? }
+    if !has(a.clouds.kept_far, s.kept[0], s.kept[1], 1) { a.clouds.kept_far = a.room.instead(mut g, a.clouds.kept_far, sheet(s.kept, .R32Float))? }
+    if !has(a.clouds.traced, s.traced[0], s.traced[1], 1) { a.clouds.traced = a.room.instead(mut g, a.clouds.traced, sheet(s.traced, .Rgba16Float))? }
+    if !has(a.clouds.traced_far, s.traced[0], s.traced[1], 1) { a.clouds.traced_far = a.room.instead(mut g, a.clouds.traced_far, sheet(s.traced, .R32Float))? }
+    a.width = width
+    a.height = height
+}
+
+priv fn has(t: gpu.Texture, width: u32, height: u32, layers: u32) -> bool { t.width == width && t.height == height && t.layers == layers }
 
 /// What a shader needs to put see-through things into the air, in the order of the arguments of
 /// `through_air` in `shaders/air.slang`: haze, haze that gets through, fog, cloud shadows. Bind them
@@ -64,115 +147,117 @@ pub fn Air.sheets(a: Air) -> [gpu.Sampled; 4] {
     let s = a.passes.smooth
     [
         gpu.Sampled { texture: a.sky.haze, sampler: s }, gpu.Sampled { texture: a.sky.haze_through, sampler: s }
-        gpu.Sampled { texture: a.fog.sum, sampler: s }, gpu.Sampled { texture: a.clouds.shade, sampler: s }
+        gpu.Sampled { texture: a.fog.sum, sampler: s }, gpu.Sampled { texture: a.filled().shade, sampler: s }
     ]
-}
-
-fn same(a: math.Vec3, b: math.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
-
-fn Planet.same(a: Planet, b: Planet) -> bool {
-    a.radius == b.radius && a.height == b.height && same(a.ground, b.ground) && same(a.gas, b.gas) && a.gas_height == b.gas_height && same(a.dust, b.dust)
-        && same(a.dust_dark, b.dust_dark) && a.dust_height == b.dust_height && a.dust_forward == b.dust_forward && same(a.ozone, b.ozone)
-        && a.ozone_middle == b.ozone_middle && a.ozone_reach == b.ozone_reach && a.sea == b.sea
-}
-
-/// Checks the scene and brings the tables of the planet up to date.
-priv fn Air.follow(mut a: Air, s: Scene) fails { gpu.Error } {
-    if s.problem() is .Some(why) { fail gpu.Error { what: "draw the air", why } }
-    if s.view.lens.width != a.width || s.view.lens.height != a.height {
-        fail gpu.Error { what: "draw the air", why: "the view is ${s.view.lens.width} by ${s.view.lens.height} and the air was opened for ${a.width} by ${a.height}. Open it again after a resize" }
-    }
-    let planet = s.planet ?? s.weather.planet()
-    if planet.same(a.tables.planet) { return }
-    if a.frames == 0 || s.cut {
-        a.tables = Tables.new(planet)
-        a.known = .None
-        a.next = .None
-        a.planet_done = false
-        return
-    }
-    // While the haze changes, the next tables are built a row or two a frame, and the air stays as it
-    // was until they are complete. That takes about half a second and never holds up a frame.
-    let next = std.mem.replace(mut a.next, .None) ?? Tables.start(planet)
-    if next.go_on() {
-        a.tables = move next
-        a.known = .None
-        a.planet_done = false
-    } else { a.next = .Some(move next) }
-}
-
-/// The light of a scene, or the last one again when nothing that it depends on has changed.
-priv fn Air.day(mut a: Air, s: Scene) -> Daylight {
-    let w = s.weather
-    let key: [f32; 8] = [w.hour, w.latitude, w.day, w.moon, w.clouds, w.storm, a.tables.planet.dust.y, std.f32.round(a.tables.planet.altitude(s.view.eye))]
-    if a.known is .Some(k) && k.0 == key && !s.cut { return k.1 }
-    let day = w.daylight(a.tables, s.view.eye)
-    a.known = .Some((key, day))
-    day
 }
 
 /// The light of the sun, the moon and the sky for this scene, without anything else. `frame` has it too.
 /// Ask for it first when you need its `toward` to place a shadow map.
 pub fn Air.light(mut a: Air, s: Scene) -> Daylight fails { gpu.Error } {
-    a.follow(s)?
-    let day = a.day(s)
+    a.check(s)?
+    a.above.follow(s.planet ?? s.weather.planet(), a.frames == 0 || s.cut)
+    let day = a.above.day(s.weather, s.weather.heavens(), s.view.eye, s.cut)
     Daylight { exposure: s.exposure ?? day.exposure, ..day }
+}
+
+priv fn Air.check(a: Air, s: Scene) fails { gpu.Error } {
+    if s.problem() is .Some(why) { fail gpu.Error { what: "draw the air", why } }
+    if s.view.lens.width != a.width || s.view.lens.height != a.height {
+        fail gpu.Error { what: "draw the air", why: "the view is ${s.view.lens.width} by ${s.view.lens.height} and the air was opened for ${a.width} by ${a.height}. Open it again after a resize" }
+    }
 }
 
 /// Works out one frame: the light, and every number the passes need. This is the only call each frame
 /// that can fail, so make it before you start the commands.
 pub fn Air.frame(mut a: Air, s: Scene) -> Frame fails { gpu.Error } {
-    a.follow(s)?
+    a.check(s)?
     if a.trouble is .Some(why) {
         let why = why.clone()
         a.trouble = .None
         fail gpu.Error { what: "draw the air", why }
     }
-    let day = a.day(s)
-    Frame.build(s, a.tables, day, a.past, a.frames)
+    let day = a.light(s)?
+    a.turn_to(a.above.number, s)
+    Frame.build(s, a.above.tables, day, a.past, a.frames, a.grain, a.shade_at)
+}
+
+/// The same with a light that is worked out already.
+fn Air.frame_under(mut a: Air, s: Scene, above: Above, day: Daylight) -> Frame {
+    a.turn_to(above.number, s)
+    Frame.build(s, above.tables, day, a.past, a.frames, a.grain, a.shade_at)
+}
+
+/// The tables on the card are made again when they are for another air. The sky around the eye and the shadows of clouds
+/// change slowly, so a coarse grain leaves them for some frames.
+priv fn Air.turn_to(mut a: Air, number: u64, s: Scene) {
+    if a.planet_done != .Some(number) { a.planet_done = .None }
+    a.planet = number
+    a.anew = a.planet_done is .None || s.cut || a.frames % std.num.max(a.grain.every, 1) == 0
+    if a.anew { a.shade_at = shade_middle(s.view.eye) }
 }
 
 /// Records what does not need the picture of solid things: the sky, the haze and the shadows of the
 /// clouds. Then draw your things. `Frame.daylight` lights them, `Frame.exposure` scales their light,
 /// and `clouds.shade` holds the shadows of the clouds.
 pub fn Air.begin(mut a: Air, g: gpu.Gpu, mut c: gpu.Commands, f: Frame) needs { gpu.Driver } {
-    if a.begun { a.trouble = .Some("`begin` ran twice without `finish`, so a picture has no air. Call `finish` after your things are drawn") }
+    if a.begun && a.checks_order { a.trouble = .Some("`begin` ran twice without `finish`, so a picture has no air. Call `finish` after your things are drawn") }
     a.begun = true
-    if !a.blank_done { a.staging.image(g, a.blank, [255, 255, 255, 255]) }
+    if !a.blank_done {
+        a.staging.image(g, a.blank, [255, 255, 255, 255])
+        a.staging.image(g, a.blank_map, [0, 0, 0, 0])
+        a.staging.image(g, a.blank_smoke, [0, 0, 0, 0])
+    }
     a.blank_done = true
-    a.staging.f32s(g, a.fog.lamps, 0, f.lamps)
-    a.staging.f32s(g, a.fog.bodies, 0, f.bodies)
+    // A buffer that a pass reads has something in it, also when there are none.
+    for x in [(a.fog.lamps, f.lamps.clone()), (a.fog.bodies, f.bodies.clone())] { a.staging.f32s(g, x.0, 0, if x.1.is_empty() { Vec.filled<f32>(16, 0.0) } else { x.1.clone() }) }
     a.staging.flush(g, mut c)
-    if !a.planet_done { a.passes.planet(mut c, f, a.sky) }
-    a.planet_done = true
+    if a.planet_done is .None { a.passes.planet(mut c, f, a.sky) }
+    a.planet_done = .Some(a.planet)
     if f.cloudy {
         if !a.noise_done { a.passes.cloud_noise(mut c, a.clouds) }
         a.noise_done = true
-        a.passes.cloud_shade(mut c, f, a.clouds)
+        if a.anew || !a.shaded { a.passes.cloud_shade(mut c, f, a.clouds) }
+        a.shaded = true
     }
-    a.passes.sky(mut c, f, a.clouds.shade, a.sky)
-    a.passes.haze(mut c, f, a.clouds.shade, a.sky)
+    if a.anew { a.passes.sky(mut c, f, a.filled().shade, a.sky) }
+    a.passes.haze(mut c, f, a.filled().shade, a.sky)
 }
 
 /// Records the clouds and the fog, and puts all the air over the picture of solid things into `to`.
 /// `solid` holds light times `Frame.exposure`, and `depth` is its depth buffer. Fill the shadow map
 /// of the scene before this.
 pub fn Air.finish(mut a: Air, mut c: gpu.Commands, f: Frame, solid: gpu.Texture, depth: gpu.Texture, to: gpu.Texture) needs { gpu.Driver } {
-    if !a.begun { a.trouble = .Some("`finish` ran without `begin`, so the sky is an old one. Call `begin` with the same frame first") }
+    if !a.begun && a.checks_order { a.trouble = .Some("`finish` ran without `begin`, so the sky is an old one. Call `begin` with the same frame first") }
     a.begun = false
     for t in [("solid", solid), ("depth", depth), ("to", to)] {
         if t.1.width != a.width || t.1.height != a.height {
             a.trouble = .Some("`finish` got a texture `${t.0}` of ${t.1.width} by ${t.1.height}, and the air was opened for ${a.width} by ${a.height}. Both must have the size of the picture")
         }
     }
+    a.draw_clouds(mut c, f, depth)
+    a.fill_fog(mut c, f)
+    a.cover(mut c, f, solid, depth, to)
+}
+
+/// The first part of `finish`: marches through the clouds.
+fn Air.draw_clouds(mut a: Air, mut c: gpu.Commands, f: Frame, depth: gpu.Texture) needs { gpu.Driver } {
+    if !f.cloudy { return }
+    a.clouds = CloudTextures { kept: a.clouds.before, before: a.clouds.kept, ..a.clouds }
+    a.passes.cloud_trace(mut c, f, depth, a.sky, a.clouds)
+    a.passes.cloud_keep(mut c, f, a.filled())
+    a.cloudy += 1
+}
+
+/// The second: lights the fog. The shadow maps are drawn by then.
+fn Air.fill_fog(mut a: Air, mut c: gpu.Commands, f: Frame) needs { gpu.Driver } {
     a.fog = FogGrid { now: a.fog.before, before: a.fog.now, ..a.fog }
-    if f.cloudy {
-        a.clouds = CloudTextures { kept: a.clouds.before, before: a.clouds.kept, ..a.clouds }
-        a.passes.cloud_trace(mut c, f, depth, a.sky, a.clouds)
-        a.passes.cloud_keep(mut c, f, a.clouds)
-    }
-    a.passes.fog(mut c, f, f.shadow ?? a.blank, a.clouds.shade, a.fog)
-    a.passes.compose(mut c, f, solid, depth, a.sky, a.fog, a.clouds, to)
+    let grid = if a.frames == 0 { FogGrid { before: a.blank_smoke, ..a.fog } } else { a.fog }
+    a.passes.fog(mut c, f, f.shadow ?? a.blank_map, a.filled().shade, f.smoke ?? a.no_smoke(), grid)
+}
+
+/// The last: puts all of the air over the picture.
+fn Air.cover(mut a: Air, mut c: gpu.Commands, f: Frame, solid: gpu.Texture, depth: gpu.Texture, to: gpu.Texture) needs { gpu.Driver } {
+    a.passes.compose(mut c, f, solid, depth, a.sky, a.fog, a.filled(), to)
     a.past = .Some(f.past)
     a.frames += 1
 }

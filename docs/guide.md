@@ -1109,6 +1109,8 @@ Its `package.blood` has `Dep { name: "phys3" }` beside `sack`. In a project from
 
 A camera that glides, stays out of walls and rides on rails is in `engine/cine`: `cine.Cam3.follow()`. A model from a glTF file takes the place of the ball when you name it: `sack.Model { path: "models/hero.glb" }`. The host loads it when the game first draws it. `sack.Light` has torches, street lamps and a noon by name.
 
+Say the hour in the place of a sun, `scene.day(19.5)`, and the sun, its colour, the sky and all the light from it follow, from sunrise to a night with a moon. `sack add air` brings a real sky for it, with clouds, haze and fog. Its layer goes into `main`: see [`engine/air`](../engine/air/package.blood).
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.

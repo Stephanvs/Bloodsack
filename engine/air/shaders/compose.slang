@@ -1,6 +1,6 @@
 // Puts the air over a picture of solid things: sky, haze, clouds and fog, from far to near.
 #include "air.slang"
-FRAGMENT_UNIFORM(Frame, frame, 0);
+FRAGMENT_UNIFORM(AirFrame, frame, 0);
 FRAGMENT_SAMPLED(Sampler2D, solid, 0);
 FRAGMENT_SAMPLED(Sampler2D, depths, 1);
 FRAGMENT_SAMPLED(Sampler2D, view, 2);
@@ -51,7 +51,8 @@ float smooth_noise(float3 p)
 
 // Stars lie in the cells of a cube around the world. Each cell has one, and few are bright. A star is
 // a blur of about a pixel that carries all its light, so it does not flicker as the camera turns.
-float3 stars(float3 dir, float pixel)
+// `strong` is the Milky Way's own strength beside that of the stars.
+float3 stars(float3 dir, float pixel, float strong)
 {
     float3 d = float3(dot(frame.stars[0].xyz, dir), dot(frame.stars[1].xyz, dir), dot(frame.stars[2].xyz, dir));
     float3 a = abs(d);
@@ -86,7 +87,7 @@ float3 stars(float3 dir, float pixel)
     {
         float cloud = smooth_noise(d * 7) * 0.5 + smooth_noise(d * 15 + 31) * 0.3 + smooth_noise(d * 34 + 77) * 0.2;
         float dark = smoothstep(0.42, 0.62, smooth_noise(d * 9 + 50) * 0.6 + smooth_noise(d * 21 + 90) * 0.4) * exp(-square(across / 0.1));
-        sum += float3(0.95, 0.98, 1.1) * 0.0011 * band * square(cloud) * 2.2 * (1 - 0.75 * dark);
+        sum += float3(0.95, 0.98, 1.1) * 0.0011 * strong * band * square(cloud) * 2.2 * (1 - 0.75 * dark);
     }
     return sum;
 }
@@ -119,7 +120,7 @@ float3 beyond(float3 dir)
         float rough = smooth_noise(n * 14 + 60) * 0.25 + 0.87;
         sum += frame.stars[1].w * float3(1.02, 1, 0.94) * hidden * lit * rough * lerp(0.55, 1.15, seas);
     }
-    if (frame.stars[0].w > 0) sum += (stars(dir, pixel) + float3(0.00016, 0.0002, 0.0003)) * frame.stars[0].w * (1 - hidden);
+    if (frame.stars[0].w > 0) sum += (stars(dir, pixel, frame.night.w) * frame.stars[0].w + frame.night.rgb) * (1 - hidden);
     return sum;
 }
 
@@ -196,16 +197,18 @@ float4 compose_fs(Out i) : SV_Target
     {
         depth = linear_depth(frame, raw);
         Seen h = haze_to(frame, haze, haze_through, i.uv, depth * longer);
-        color = h.light + h.through * solid.SampleLevel(i.uv, 0).rgb;
+        // What is solid has the exposure of the picture, and the air has the one that it is kept at.
+        color = h.light + h.through * solid.SampleLevel(i.uv, 0).rgb / max(frame.shown.x, 1e-6);
     }
     if (frame.cloud_more.z > 0)
     {
         // The cloud's own light already has the haze before it.
-        float4 c = cloud.SampleLevel(i.uv, 0);
+        float4 c = sharp_at(cloud, i.uv, frame.cloud_size.zw);
+        c.a = min(c.a, 1);
         // A cloud that a thing stands in covers it softly.
         float over = empty ? 1 : saturate((depth * longer - cloud_far.SampleLevel(i.uv, 0).r * 1000) / 400);
         color = lerp(color, c.rgb + c.a * color, over);
     }
     Fogged g = fog_to(frame, fog, shade, i.uv, dir, depth * longer);
-    return float4(min(g.light + g.through * color, 60000), 1);
+    return float4(min((g.light + g.through * color) * frame.shown.x, 60000), 1);
 }

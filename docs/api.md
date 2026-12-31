@@ -7,7 +7,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | Package | What it is for | Its types and functions |
 |---|---|---|
 | `sack` | Bloodsack as an entity component system | below |
-| [`air`](../engine/air/package.blood) | Sky and air: the atmosphere of a planet, the sun, the moon and the stars, haze over distance, fog with light shafts, and clouds | [list](../engine/air/api.md) |
+| [`air`](../engine/air/package.blood) | Sky and air: a real sky with a sun, a moon, stars and clouds, haze over distance, and fog with the light of the sun and of lamps in it | [list](../engine/air/api.md) |
 | [`anim`](../engine/anim/package.blood) | Animation for 2D and 3D games | [list](../engine/anim/api.md) |
 | [`assets`](../engine/assets/package.blood) | Loading files into typed assets | [list](../engine/assets/api.md) |
 | [`bc`](../engine/bc/package.blood) | Block compression: pictures that a graphics card reads while they are packed | [list](../engine/bc/api.md) |
@@ -63,7 +63,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 136 types and 363 functions, in the namespace `sack`.
+Every game has it. These are its 138 types and 368 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -105,6 +105,7 @@ Every game has it. These are its 136 types and 363 functions, in the namespace `
 | `vec` | Colour and vector helpers |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
+| `sky` | The sky of the 3D picture, and the time of day |
 
 ## `marks.blood`: The derives that say what a type is
 
@@ -2109,23 +2110,6 @@ pub struct WorldText {
     pub size: f32
 }
 
-/// `Sky.light` for a sky that goes with the scene's sun.
-pub const FROM_SUN: f32 = -1.0
-
-/// The sky of a 3D picture: what is behind everything, and the light it sheds on it.
-@derive(Copy, Eq, Show, Dump)
-pub struct Sky {
-    /// Straight up.
-    pub top: Color = Color { r: 0.46, g: 0.6, b: 0.82, a: 1.0 }
-    /// At the horizon.
-    pub side: Color = Color { r: 0.8, g: 0.87, b: 0.94, a: 1.0 }
-    /// The colour of the land below the horizon. The sun and the sky light it, and it sends light back up.
-    pub ground: Color = Color { r: 0.55, g: 0.53, b: 0.5, a: 1.0 }
-    /// How bright a white part of it is, in candela for each square metre. A clear day has 23,000, dusk 1, and a night
-    /// 0.02. `FROM_SUN` takes what goes with the scene's sun, so a moon makes a night. A scene without a sun has 0.7.
-    pub light: f32 = FROM_SUN
-}
-
 /// What a card shows.
 @derive(Copy, Eq)
 pub enum CardLook {
@@ -2167,11 +2151,16 @@ pub struct BandPoint {
     pub adds: bool = false
 }
 
-/// A soft ball of fog.
+/// Fog or smoke at a place: a soft ball, or with `stretch` and `soft` a flat layer or a room full of it.
 @derive(Copy)
 pub struct Puff {
     pub pos: math.Vec3
     pub radius: f32
+    /// How much longer it is along each of its own axes, and how those are turned. `(4.0, 1.0, 4.0)` lies flat.
+    pub stretch: math.Vec3 = math.Vec3.ONE
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    /// At 1 it fades from its middle outward. Toward 0 it is a box, full of fog up to a short edge.
+    pub soft: f32 = 1.0
     /// How much light it stops in one metre, in its middle.
     pub density: f32 = 1.0
     /// The light it sends back, linear.
@@ -2221,6 +2210,9 @@ pub struct Scene {
     /// Text that `Look2.Text` shows.
     pub texts: Vec<WorldText> = []
     pub sky: Sky = Sky {}
+    /// Simulated seconds since the start, at the moment that it shows. Clouds and smoke drift by them, so they stand still in a pause
+    /// and in a photo mode, and a replay shows them again. In `draw` it is set already. A tool without a game counts it on itself.
+    pub now: f64 = 0.0
     /// Multiplies all light in the 3D picture. 2 is one stop brighter.
     pub exposure: f32 = 1.0
     /// The camera adapts to the light at the place that it looks at, as an eye does. Off, `exposure` alone counts.
@@ -2281,7 +2273,7 @@ pub fn Scene.look(mut s: Scene, from_: math.Vec3, target: math.Vec3)
 /// The place of `image` in the scene's table, for a `Card`.
 pub fn Scene.image(mut s: Scene, image: Image) -> u32
 
-/// Whether anything shows in 3D. A 2D game's picture then skips all of that work.
+/// Whether anything shows in 3D, if only the sky of `Scene.day`. A 2D game's picture then skips all of that work.
 pub fn Scene.has_space(s: Scene) -> bool
 
 /// How many times `image` is drawn.
@@ -2341,13 +2333,20 @@ pub fn Light.spot(lumens: f32 = 1000.0, cone: f32 = 40.0, color: Color = Color.W
 /// How bright the sky is: `Sky.light`, or what goes with the brightest sun when that is `FROM_SUN`.
 pub fn Scene.sky_light(s: Scene) -> f32
 
-/// The light around the place that the camera looks at, in lux: the suns, the sky, and the lamps that reach it. It is
-/// taken over what the camera sees there, half as wide as the camera is away, so a lamp beside a table fills the eye
-/// from a chair and is one spot among others from across the yard. What stands in the way does not count.
+/// The light around the place that the camera looks at, in lux: the suns and the sky as far as `Sky.open` lets them in, and the
+/// lamps that reach it.
 pub fn Scene.light_there(s: Scene) -> f32
+
+/// The part of `light_there` that comes from lamps. It is taken over what the camera sees there, half as wide as the
+/// camera is away, so a lamp beside a table fills the eye from a chair and is one spot among others from across the yard.
+/// What stands in the way does not count.
+pub fn Scene.lamps_there(s: Scene) -> f32
 
 /// What all light in the 3D picture is multiplied by. A white wall in the light of `light_there` then looks almost white.
 pub fn Scene.exposed(s: Scene) -> f32
+
+/// The same for a renderer that knows better how much light there is, in lux. `exposure` and `adapts` are the scene's.
+pub fn exposure_for(lux: f32, exposure: f32 = 1.0, adapts: bool = true) -> f32
 
 /// How bright a colour is to the eye, from 0 to 1 for the colours of a screen.
 pub fn Color.brightness(c: Color) -> f32
@@ -3223,4 +3222,93 @@ pub fn add_event(mut events: Vec<InputEvent>, device: Device, e: InputEvent)
 
 /// Adds the events of another frame, each still from its own device.
 pub fn add_events(mut events: Vec<InputEvent>, more: Vec<InputEvent>)
+```
+
+## `sky.blood`: The sky of the 3D picture, and the time of day
+
+```blood
+/// `Sky.light` for a sky that goes with the scene's sun.
+pub const FROM_SUN: f32 = -1.0
+
+/// The sky of a 3D picture: what is behind everything, and the light it sheds on it.
+@derive(Copy, Eq, Dump)
+pub struct Sky {
+    /// Straight up.
+    pub top: Color = Color { r: 0.46, g: 0.6, b: 0.82, a: 1.0 }
+    /// At the horizon.
+    pub side: Color = Color { r: 0.8, g: 0.87, b: 0.94, a: 1.0 }
+    /// The colour of the land below the horizon. The sun and the sky light it, and it sends light back up.
+    pub ground: Color = Color { r: 0.55, g: 0.53, b: 0.5, a: 1.0 }
+    /// How bright a white part of it is, in candela for each square metre. A clear day has 23,000, dusk 1, and a night
+    /// 0.02. `FROM_SUN` takes what goes with the scene's sun, so a moon makes a night. A scene without a sun has 0.7.
+    pub light: f32 = FROM_SUN
+    /// How much of the light of the sky gets to where the camera is, 0 to 1. A renderer lets it shine from all around and through
+    /// walls, so a cellar at noon is as bright as the street: set it to 0.02 while the camera is inside. The camera then adapts
+    /// to the lamps in there, and no longer to the sun and the sky outside. With the layer `light.Dynamic` walls keep the sky out by
+    /// themselves, and this only tells the camera.
+    pub open: f32 = 1.0
+    /// The hour that `Scene.day` showed. Without one the sky goes by the scene's own sun.
+    pub hour: Option<f32> = .None
+    pub almanac: Almanac = Almanac {}
+
+    // What `air.Outdoors` shows, and the small sky does not.
+    /// The part of the sky that clouds cover, 0 to 1.
+    pub clouds: f32 = 0.35
+    /// From fair weather at 0 to thunderclouds at 1.
+    pub storm: f32 = 0.0
+    /// How hazy the air is, from 0 for the clearest there is to 1, where hills a few kilometres away fade. Less haze makes a
+    /// deeper blue.
+    pub haze: f32 = 0.05
+    /// Fog on the ground, from 0 for none to 1. One sees about 2,000 metres through 0.3, 400 through 0.5, 80 through 0.7 and 8
+    /// through 1.
+    pub fog: f32 = 0.0
+    /// The height in metres over which the fog thins out. 5 lies in the hollows, and 40 hides houses.
+    pub fog_height: f32 = 40.0
+    /// The height of the ground that the fog lies on.
+    pub fog_base: f32 = 0.0
+    /// How fast the clouds drift, in metres a second along `X` and `Z`. They go by `Scene.now` and stand still in a pause.
+    pub wind: math.Vec2 = math.Vec2 { x: 9.0, y: 4.0 }
+}
+
+/// Where on Earth, on which day and under which moon, for `Scene.day`. The date and the moon are those of the hours from 0 to 24, and
+/// both go on with the hour: 30 is six in the morning of the next date. So a clock that counts on past 24 needs no more than
+/// that. One that begins at 0 again at midnight adds 1 to `date` and 1.0 / 29.53 to `moon`, or the stars and the moon jump back by a day.
+@derive(Copy, Eq, Show, Dump)
+pub struct Almanac {
+    /// Degrees north of the equator, or south when negative.
+    pub latitude: f32 = 45.0
+    /// The day of the year, 1 to 365. 172 is the longest in the north, and 355 the shortest. After 365 the year begins anew.
+    pub date: f32 = 172.0
+    /// The age of the moon at noon of that day: 0 is new, 0.5 is full and 1 is new again. A full moon rises when the sun sets.
+    pub moon: f32 = 0.5
+    /// How bright a night is shown. 1 is a night in a film, where one finds the way by the moon, and by the stars alone too. 0.17
+    /// has the moon as it really is, and 0 is black.
+    pub night: f32 = 1.0
+}
+
+/// Where the sun, the moon and the stars are. East is `+X`, up is `+Y` and north is `-Z`.
+@derive(Copy)
+pub struct Heavens {
+    /// Unit vectors to the sun and the moon.
+    pub sun: math.Vec3
+    pub moon: math.Vec3
+    /// How bright the moon is, as a share of the full moon.
+    pub moon_share: f32
+    /// Turns a direction in the world to one among the stars: one row for each axis.
+    pub stars: [math.Vec3; 3]
+}
+
+/// The heavens at an `hour` of sun time, so the sun is highest at 12. An hour past 24 is on the next day, so a game may count
+/// on: `hour: 30.0` is six in the morning after. A number that is none counts as the default.
+pub fn Almanac.heavens(a: Almanac, hour: f32) -> Heavens
+
+/// Shows the sky at an hour from 0 to 24, with the sun or the moon in its place: `scene.day(6.5)` is a morning. For rooms see `Sky.open`.
+///
+/// Call it first, and set single fields of the sky after it: `scene.sky.fog = 0.3`. A whole new `Sky` would take the hour away
+/// again. It takes the place of a sun that the scene has, and a sun that comes after it is a second one. Both are lines in
+/// `Renderer.problems`.
+pub fn Scene.day(mut s: Scene, hour: f32, how: Almanac = Almanac {})
+
+/// What the scene did to its own `day` afterwards, for a renderer to tell. `.None` when all is well.
+pub fn Scene.day_trouble(s: Scene) -> Option<str>
 ```

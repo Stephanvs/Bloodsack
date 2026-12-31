@@ -1,6 +1,6 @@
 // A see-through pane across the whole view, to test the air in front of see-through things.
 #include "../../../engine/air/shaders/air.slang"
-FRAGMENT_UNIFORM(Frame, frame, 0);
+FRAGMENT_UNIFORM(AirFrame, frame, 0);
 struct Pane { float4 color; float4 distance; };
 FRAGMENT_UNIFORM(Pane, pane, 1);
 FRAGMENT_SAMPLED(Sampler3D, haze, 0);

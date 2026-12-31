@@ -2,16 +2,17 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Sky and air: the atmosphere of a planet, the sun, the moon and the stars, haze over distance, fog with light shafts, and clouds. The comment in [`package.blood`](package.blood) says how to begin. These are the 31 types and 91
+Sky and air: a real sky with a sun, a moon, stars and clouds, haze over distance, and fog with the light of the sun and of lamps in it. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 105
 functions of the package, in the namespace `air`.
 
 | File | What it holds |
 |---|---|
-| `part` | The sky in a game's world: the weather and its clock, and entities that carry fog or shine into it |
-| `clock` | Where the sun, the moon and the stars are |
+| `part` | The weather and its clock in a game's world, and entities that carry fog |
+| `above` | The light that comes down from the sky, worked out on the processor and kept while nothing changes |
 | `fog` | Fog near the camera: fog that lies on the ground, bodies of fog and smoke, and lamps that shine into them |
 | `frame` | One frame's description, and the numbers the shaders read |
 | `light` | Light from the sky for surfaces: the sun or the moon after the air has taken its share, and the light of the whole sky as spherical harmonics |
+| `outdoors` | The layer that puts a real sky into the renderer's frame |
 | `passes` | The passes on the GPU |
 | `planet` | A planet and its air, as numbers, and the geometry of rays around it |
 | `shaders` | `shaders` |
@@ -20,33 +21,27 @@ functions of the package, in the namespace `air`.
 | `view` | The camera, as the passes need it |
 | `weather` | The sky as a game describes it, and the presets |
 
-## `part.blood`: The sky in a game's world: the weather and its clock, and entities that carry fog or shine into it
+## `part.blood`: The weather and its clock in a game's world, and entities that carry fog
 
 ```blood
-/// Fog, steam or smoke around an entity. It moves and turns with the entity's transform.
+/// Fog, steam or smoke around an entity: a cloud over a swamp, a layer in a pit, or a cellar full of it. It turns with the entity.
+/// Fog that lies on all of the ground is `Weather.fog`.
+///
+/// ```blood
+/// air.Mist { size: math.Vec3.new(30.0, 2.0, 20.0) }                       // lies flat over a swamp
+/// air.Mist { size: math.Vec3.new(6.0, 2.5, 8.0), soft: 0.1, density: 0.1 }   // fills a cellar from wall to wall
+/// ```
 @derive(Copy, sack.Component)
 pub struct Mist {
-    /// Half its size along the entity's axes, in metres.
-    pub half: math.Vec3 = math.Vec3 { x: 3.0, y: 1.5, z: 3.0 }
-    pub form: Form = Form.Ellipsoid
+    /// Its sides in metres. The scale of the entity's transform counts too.
+    pub size: math.Vec3 = math.Vec3 { x: 6.0, y: 6.0, z: 6.0 }
+    /// At 1 it fades from its middle outward: a ball, or an egg when its sides are not the same. At 0 it is a box, full of fog up
+    /// to a short edge.
+    pub soft: f32 = 1.0
+    /// The share of light that its middle takes in each metre. 0.05 is a haze and 1 a thick cloud of smoke.
+    pub density: f32 = 0.3
     /// White for steam, grey for smoke.
     pub color: sack.Color = sack.Color { r: 0.95, g: 0.95, b: 0.95, a: 1.0 }
-    /// The share of light it takes in each metre. 0.05 is a haze and 1 a thick cloud of smoke.
-    pub extinction: f32 = 0.3
-    /// The part of the way to the middle over which its edge fades.
-    pub soft: f32 = 0.6
-}
-
-/// A lamp whose light shows in the fog around an entity. It lights only the fog. Give the entity a
-/// `sack.Light` as well, so that it lights things.
-@derive(Copy, sack.Component)
-pub struct Lantern {
-    pub color: sack.Color = sack.Color { r: 1.0, g: 0.78, b: 0.5, a: 1.0 }
-    /// Its strength. A bulb of 800 lumen has about 64, and a car's headlight about 20000.
-    pub candela: f32 = 64.0
-    pub range: f32 = 20.0
-    /// Half the angle of a cone that points the way the entity faces, in degrees. 0 shines all around.
-    pub cone: f32 = 0.0
 }
 
 /// How the time of day and the weather move on.
@@ -54,8 +49,6 @@ pub struct Lantern {
 pub struct Clock {
     /// Hours of the day that pass in a minute of play. 0 stops the sun, and 24 is a day a minute.
     pub hours_a_minute: f32 = 0.0
-    /// Seconds of play. Clouds drift with it.
-    pub seconds: f32 = 0.0
     /// The weather that is on its way, and the seconds until it is there.
     pub coming: Weather = Weather {}
     pub left: f32 = 0.0
@@ -65,7 +58,6 @@ pub struct Clock {
 @derive(sack.Part)
 pub struct Part {
     pub mist: sack.Store<Mist> = sack.Store.new()
-    pub lantern: sack.Store<Lantern> = sack.Store.new()
     pub weather: Weather = Weather {}
     pub clock: Clock = Clock {}
 }
@@ -83,35 +75,32 @@ pub fn pass_time(mut weather: Weather, mut clock: Clock, time: sack.Time)
 /// stays its own.
 pub fn Part.turn_to(mut p: Part, weather: Weather, seconds: f32)
 
-/// The scene to draw: this weather, and the mist and the lanterns of all entities with a transform.
-/// When there are more than a frame can take, the ones nearest to the camera go in.
-pub fn Part.scene(p: Part, view: View, transform: sack.Store<sack.Transform3>) -> Scene
-
-/// The view of the engine's 3D camera for a picture of this size.
-pub fn View.of(camera: sack.Camera3, transform: sack.Transform3, width: u32, height: u32) -> View
+/// Shows the hour, the weather and the mist of every entity with a transform. Call it from `draw`:
+/// `w.air.show(w.transform, mut cx.scene)`. The scene's lights shine into the mist by themselves.
+pub fn Part.show(p: Part, transform: sack.Store<sack.Transform3>, mut scene: sack.Scene)
 ```
 
-## `clock.blood`: Where the sun, the moon and the stars are
+## `above.blood`: The light that comes down from the sky, worked out on the processor and kept while nothing changes
 
 ```blood
-/// What is above a place at a moment.
-@derive(Copy)
-pub struct Heavens {
-    /// Unit vectors to the sun and the moon.
-    pub sun: math.Vec3
-    pub moon: math.Vec3
-    /// Turns a direction in the world to one among the stars: one row for each axis.
-    pub stars: [math.Vec3; 3]
+/// The tables of the air over a place, and the last light that was worked out with them.
+pub struct Above {
+    pub tables: Tables
+    /// Another one for each air, so that a card notices when its own tables are for an old one.
+    number: u64 = 1
+    // private state
 }
 
-/// The heavens at an `hour` of sun time from 0 to 24, so the sun is highest at 12. `latitude` is in
-/// degrees, north positive. `day` counts from 1 on the first of January. `moon` is its age from 0 for
-/// new over 0.5 for full to 1.
-pub fn heavens(hour: f32, latitude: f32, day: f32, moon: f32) -> Heavens
+/// The air of a clear day on Earth.
+pub fn Above.new() -> Above
 
-/// How bright the moon is, as a share of the full moon, from the directions of both lights. The fit
-/// is the usual one for the magnitude of the moon by its phase (Allen, 1976).
-pub fn moon_share(sun: math.Vec3, moon: math.Vec3) -> f32
+/// Brings the tables up to date. While the haze changes, the next ones are built a row or two a frame, and the air stays as
+/// it was until they are complete. That takes about half a second and never holds up a frame. `at_once` builds them all.
+pub fn Above.follow(mut a: Above, planet: Planet, at_once: bool = false)
+
+/// The light under this weather at a place, or the last one again when nothing that it depends on has changed. The sun and the
+/// moon are always where they are now. What the sky sends from every side follows within a third of a second, or at once with `anew`.
+pub fn Above.day(mut a: Above, w: Weather, h: Heights, eye: math.Vec3, anew: bool = false) -> Daylight
 ```
 
 ## `fog.blood`: Fog near the camera: fog that lies on the ground, bodies of fog and smoke, and lamps that shine into them
@@ -135,31 +124,27 @@ pub struct GroundFog {
 /// Fog you can see `metres` through, by Koschmieder's rule that a black thing fades to 2 percent contrast.
 pub fn GroundFog.sight(metres: f32) -> GroundFog
 
-/// The form of a body of fog.
-@derive(Copy, Eq, Show, sack.Dump)
-pub enum Form {
-    /// Thickest in its middle, like a puff of smoke.
-    Puff
-    /// Even inside, with a soft edge.
-    Ellipsoid
-    /// Even inside, with soft sides.
-    Box
-}
+/// What this fog leaves of the sun at a height, for a sun whose way has the height `up`: the share that still comes straight, and the
+/// share that arrives from all of the sky, both of what falls on level ground. The shaders have the same as `sun_in_fog`: Eddington's
+/// two-stream solution. Both together are never more than 1.
+pub fn GroundFog.sunlight(f: GroundFog, y: f32, up: f32) -> (f32, f32)
 
-/// A body of fog or smoke at a place. Smoke particles are many small ones.
+/// The share of the light of an even sky that gets down through this fog to a height.
+pub fn GroundFog.skylight(f: GroundFog, y: f32) -> f32
+
+/// A body of fog or smoke at a place. Smoke particles are many small ones. Billows that drift with the wind eat into its edge.
 @derive(Copy)
 pub struct Body {
     pub pos: math.Vec3
     /// Half its size along its own axes.
     pub half: math.Vec3
-    pub form: Form = Form.Ellipsoid
     pub rotation: math.Quat = math.Quat.IDENTITY
     /// The share of light it scatters and does not swallow. White steam is near 1 and black soot near 0.1.
     pub color: math.Vec3 = math.Vec3 { x: 0.95, y: 0.95, z: 0.95 }
     /// The share of light it takes in each metre.
     pub extinction: f32 = 0.2
-    /// The part of the way to the middle over which its edge fades, 0 to 1.
-    pub soft: f32 = 0.3
+    /// At 1 it fades from its middle outward, as a puff of smoke does. Toward 0 it is a box, full of fog up to a short edge.
+    pub soft: f32 = 1.0
 }
 
 /// A ball of smoke, thickest in its middle. The numbers of a fog puff of `fx` fit here.
@@ -194,18 +179,43 @@ pub const MOST_BODIES: u64 = 1024
 /// to 1, and smaller is nearer to the light.
 @derive(Copy)
 pub struct Shadow {
-    /// A flat depth texture. Its uses must include `sampled`.
+    /// An array of depth textures, one layer for each cascade. Its uses must include `sampled`.
     pub map: gpu.Texture
     /// From the world to the map: x and y from 0 to 1 with y down, and z as the map's depth. One matrix
-    /// for each cascade, finest first, each onto its own part of the map.
+    /// for each cascade, finest first.
     pub to_map: [math.Mat4; 4]
     pub cascades: u32 = 1
-    /// How much nearer a thing must be to cast a shadow.
-    pub bias: f32 = 0.002
+    /// How many metres nearer to the light a thing must be to cast a shadow.
+    pub bias: f32 = 0.05
 }
 
 /// A map from the clip space that a shadow map was drawn with to the numbers `Shadow` wants.
 pub fn to_map(clip: math.Mat4) -> math.Mat4
+
+/// Lamps that somebody else keeps on the GPU, in the 64 bytes that `render.World.lights` has. The fog then
+/// takes them from there, also the ones that other passes add.
+@derive(Copy)
+pub struct LampBuffer {
+    pub buffer: gpu.Buffer
+    pub count: u32
+    /// All their light added up. When it jumps, the fog forgets its past, so that no light lingers.
+    pub strength: f32 = 0.0
+}
+
+/// What a renderer knows of the light in the air: its sorted lamps, their shadow maps, and the mean light from all around.
+@derive(Copy)
+pub struct Listed { pub lamps: render.LampLists, pub maps: render.LampMaps, pub around: gpu.Texture }
+
+/// Smoke in a grid like the fog's own: 3D textures in the shape that `sizes` gives, from the eye to `fog_reach`.
+@derive(Copy)
+pub struct Smoke {
+    /// What it scatters in red, green and blue, and its extinction, for each metre.
+    pub media: gpu.Texture
+    /// Light that it gives off for each metre, and the share of the sun that gets through it.
+    pub glow: gpu.Texture
+    /// Multiplies `glow`, to turn it into light in candela for each square metre.
+    pub nits: f32 = 1.0
+}
 
 /// Everything the air needs to know about a frame. Only `view` has no default:
 /// `air.Scene { view, weather: air.golden_hour() }`.
@@ -216,11 +226,20 @@ pub struct Scene {
     pub planet: Option<Planet> = .None
     /// Seconds since the game started. Clouds drift with it.
     pub seconds: f32 = 0.0
+    /// How far the wind has carried the clouds and the smoke. Without it they are where a wind that never changed would have them.
+    pub drift: Option<Drift> = .None
     pub lamps: Vec<Lamp> = []
+    /// Takes the place of `lamps`.
+    pub lamp_buffer: Option<LampBuffer> = .None
+    /// Lamps that the renderer has sorted, with their shadow maps. They take the place of both.
+    pub listed: Option<Listed> = .None
     /// Smoke and local fog.
     pub bodies: Vec<Body> = []
+    pub smoke: Option<Smoke> = .None
     /// Without it nothing casts shafts into the fog.
     pub shadow: Option<Shadow> = .None
+    /// The fog gets the depth of solid things, as `Frame.solid`, so that none of it takes light from behind a wall.
+    pub walls: bool = false
     /// How far the fog grid reaches, in metres. Height fog goes on beyond it, without lamps and shafts.
     pub fog_reach: f32 = 150.0
     /// The share of the sky's light that gets to the fog. A room with a small window has about 0.05.
@@ -240,6 +259,38 @@ pub struct Scene {
 /// What is wrong with the scene and how to put it right. `.None` when it can be drawn.
 pub fn Scene.problem(s: Scene) -> Option<str>
 
+/// How fine the air is worked out. The light and the colours are the same with every one.
+@derive(Copy, Eq)
+pub struct Grain {
+    /// Pixels to a cell of the fog across and down, and its cells in depth.
+    pub fog: u32 = 8
+    pub slices: u32 = 64
+    /// Pixels to a ray through the clouds, across and down. Four frames together make a picture with twice as many.
+    pub clouds: u32 = 4
+    /// How many steps a ray takes, beside the usual.
+    pub steps: f32 = 1.0
+    /// The sky around the eye and the shadows of the clouds are made again in every so many frames.
+    pub every: u32 = 1
+}
+
+/// How far the wind has carried the clouds and the smoke, added up frame by frame. Were it the wind of now times all seconds of play, a
+/// wind that changes would send the clouds across the sky.
+@derive(Copy)
+pub struct Drift {
+    /// Along `X` and `Z`, in metres. A sum of so many small steps needs the digits.
+    pub clouds: [f64; 2] = [0.0, 0.0]
+    /// The part of it that came with the last frame.
+    pub step: math.Vec2 = math.Vec2.ZERO
+    /// The smoke rises too.
+    pub smoke: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Where a wind that always was the same has carried them by now.
+pub fn Drift.at(wind: math.Vec2, seconds: f64) -> Drift
+
+/// The same some seconds later.
+pub fn Drift.later(d: Drift, wind: math.Vec2, seconds: f32) -> Drift
+
 /// The numbers of a frame in the order of `Frame` in `shaders/air.slang`.
 pub struct Frame {
     pub numbers: Vec<f32>
@@ -248,8 +299,15 @@ pub struct Frame {
     pub daylight: Daylight
     /// What light is multiplied by before it is stored. Draw solid things with it too.
     pub exposure: f32
+    /// The same for all that is kept from frame to frame: never below `DARKEST`.
+    pub kept: f32
     pub cloudy: bool
     pub shadow: Option<gpu.Texture>
+    pub smoke: Option<Smoke>
+    pub lamp_buffer: Option<gpu.Buffer>
+    pub listed: Option<Listed>
+    /// The depth buffer, for a scene with `walls`.
+    pub solid: Option<gpu.Texture>
     /// The lamps and the bodies of fog, as the shaders read them.
     pub lamps: Vec<f32>
     pub bodies: Vec<f32>
@@ -292,6 +350,18 @@ pub const MOONLIGHT: math.Vec3 = math.Vec3 { x: 0.2, y: 0.265, z: 0.36 }
 /// The faint glow of a night sky without a moon, in candela for each square metre.
 pub const NIGHT_GLOW: math.Vec3 = math.Vec3 { x: 0.00016, y: 0.0002, z: 0.0003 }
 
+/// What a night has besides the moon. The defaults are a real one.
+@derive(Copy)
+pub struct Night {
+    /// The glow of the high air as the eye sees it, and as it lights things. A film's night shows a dark sky and still lights
+    /// the ground, so the two may differ.
+    pub shown: math.Vec3 = NIGHT_GLOW
+    pub sheds: math.Vec3 = NIGHT_GLOW
+    /// What the stars are multiplied by, and the Milky Way once more.
+    pub stars: f32 = 1.0
+    pub band: f32 = 1.0
+}
+
 /// All the light a renderer needs from the sky, at one place and moment.
 ///
 /// ```blood
@@ -313,6 +383,14 @@ pub struct Daylight {
     pub sun: FarLight
     pub moon: FarLight
     pub stars: [math.Vec3; 3]
+    pub night: Night = Night {}
+    /// The mean light of the sky a little above the horizon, on all sides, without the glow around the sun.
+    pub horizon: math.Vec3 = math.Vec3.ZERO
+    /// The share of the sun's light that clouds keep from the ground as a whole: nothing while there are gaps for it to shine
+    /// through, and all of it when the sky is closed.
+    pub closed: f32 = 0.0
+    /// The share of the sky that is cloud and not a gap.
+    pub shut: f32 = 0.0
     /// The light of the clear sky above the clouds, and the light that comes out below them.
     pub cloud_top: math.Vec3
     pub cloud_low: math.Vec3
@@ -326,10 +404,30 @@ pub fn exposure_for(lux: f32) -> f32
 pub fn brightness(c: math.Vec3) -> f32
 ```
 
+## `outdoors.blood`: The layer that puts a real sky into the renderer's frame
+
+```blood
+/// How much the sky may cost. The light and the colours stay the same.
+@derive(Copy, Eq, Show)
+pub enum Tier { High, Medium, Low }
+@derive(Copy)
+pub struct Options { pub tier: Tier = Tier.High }
+
+/// The sky of the scene in the numbers of this package.
+pub fn Weather.of(sky: sack.Sky) -> Weather
+
+/// What a camera that is set to daylight makes of the sun: white paper at noon is white, and not yellow.
+pub const BALANCE: math.Vec3 = math.Vec3 { x: 0.937, y: 1.011, z: 1.098 }
+
+/// Name it in `main` after `platform.Native`.
+pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver }
+```
+
 ## `passes.blood`: The passes on the GPU
 
 ```blood
-/// Every pipeline and sampler of the package. One serves any number of views.
+/// Every pipeline and sampler of the package. One serves any number of views, and the device keeps it until it is closed.
+@derive(Copy)
 pub struct Passes {
     /// Blends between texels and holds the edge.
     pub smooth: gpu.Sampler
@@ -348,8 +446,9 @@ pub fn Passes.open(mut g: gpu.Gpu, format: gpu.Format = gpu.Format.Rgba16Float) 
 pub struct SkyTables {
     /// 256 by 64: what gets through from space.
     pub through: gpu.Texture
-    /// 32 by 32: light scattered more than once.
+    /// 224 by 32: light scattered more than once, and from where it comes. The second is the round before.
     pub again: gpu.Texture
+    pub again_before: gpu.Texture
     /// 256 by 256: the sky around the eye.
     pub view: gpu.Texture
     /// 64 by 64 by 48: the light of the haze, and what gets through it.
@@ -384,15 +483,6 @@ pub struct CloudTextures {
     pub shade: gpu.Texture
 }
 
-/// Room for the tables of one view.
-pub fn SkyTables.open(mut g: gpu.Gpu) -> SkyTables needs { gpu.Driver } fails { gpu.Error }
-
-/// Room for the fog of a picture of this size.
-pub fn FogGrid.open(mut g: gpu.Gpu, width: u32, height: u32) -> FogGrid needs { gpu.Driver } fails { gpu.Error }
-
-/// Room for the clouds of a picture of this size.
-pub fn CloudTextures.open(mut g: gpu.Gpu, width: u32, height: u32) -> CloudTextures needs { gpu.Driver } fails { gpu.Error }
-
 /// Fills the two tables that depend on the planet alone.
 pub fn Passes.planet(p: Passes, mut c: gpu.Commands, f: Frame, to: SkyTables) needs { gpu.Driver }
 
@@ -414,12 +504,15 @@ pub fn Passes.cloud_trace(p: Passes, mut c: gpu.Commands, f: Frame, depth: gpu.T
 /// Builds the clouds up over frames.
 pub fn Passes.cloud_keep(p: Passes, mut c: gpu.Commands, f: Frame, to: CloudTextures) needs { gpu.Driver }
 
-/// Lights the fog. `shadow` is the shadow map, or any texture when the frame has none.
-pub fn Passes.fog(p: Passes, mut c: gpu.Commands, f: Frame, shadow: gpu.Texture, shade: gpu.Texture, to: FogGrid) needs { gpu.Driver }
+/// Lights the fog. `shadow` is the shadow map, or any array when the frame has none, and `smoke` any volumes.
+pub fn Passes.fog(p: Passes, mut c: gpu.Commands, f: Frame, shadow: gpu.Texture, shade: gpu.Texture, smoke: Smoke, to: FogGrid) needs { gpu.Driver }
 
 /// Draws the solid picture with all the air over it into `to`. `solid` holds light times the frame's
 /// exposure.
 pub fn Passes.compose(p: Passes, mut c: gpu.Commands, f: Frame, solid: gpu.Texture, depth: gpu.Texture, sky: SkyTables, fog: FogGrid, clouds: CloudTextures, to: gpu.Texture) needs { gpu.Driver }
+
+/// Fills a volume with the air before every place in view, for see-through things. `veil.slangh` reads it.
+pub fn Passes.veil(p: Passes, mut c: gpu.Commands, f: Frame, sheets: [gpu.Sampled; 4], to: gpu.Texture) needs { gpu.Driver }
 ```
 
 ## `planet.blood`: A planet and its air, as numbers, and the geometry of rays around it
@@ -529,6 +622,9 @@ pub fn fade(depth: math.Vec3) -> math.Vec3
 /// `again_cs` of `shaders/again.slang`.
 pub fn again_cs() -> gpu.Shader
 
+/// `around_cs` of `shaders/around.slang`.
+pub fn around_cs() -> gpu.Shader
+
 /// `cloud_keep_cs` of `shaders/cloud_keep.slang`.
 pub fn cloud_keep_cs() -> gpu.Shader
 
@@ -556,11 +652,17 @@ pub fn compose_fs() -> gpu.Shader
 /// `fog_light_cs` of `shaders/fog_light.slang`.
 pub fn fog_light_cs() -> gpu.Shader
 
+/// `fog_listed_cs` of `shaders/fog_listed.slang`.
+pub fn fog_listed_cs() -> gpu.Shader
+
 /// `fog_lists_cs` of `shaders/fog_lists.slang`.
 pub fn fog_lists_cs() -> gpu.Shader
 
 /// `fog_sum_cs` of `shaders/fog_sum.slang`.
 pub fn fog_sum_cs() -> gpu.Shader
+
+/// `gather_cs` of `shaders/gather.slang`.
+pub fn gather_cs() -> gpu.Shader
 
 /// `haze_cs` of `shaders/haze.slang`.
 pub fn haze_cs() -> gpu.Shader
@@ -570,6 +672,9 @@ pub fn sky_view_cs() -> gpu.Shader
 
 /// `through_cs` of `shaders/through.slang`.
 pub fn through_cs() -> gpu.Shader
+
+/// `veil_cs` of `shaders/veil.slang`.
+pub fn veil_cs() -> gpu.Shader
 ```
 
 ## `sky.blood`: All the air of one view: `begin` before you draw solid things, `finish` after
@@ -578,20 +683,35 @@ pub fn through_cs() -> gpu.Shader
 /// The textures, pipelines and memory of the air of one view.
 pub struct Air {
     pub passes: Passes
-    pub tables: Tables
+    pub above: Above
     pub sky: SkyTables
     pub fog: FogGrid
     pub clouds: CloudTextures
     /// Frames drawn so far.
     pub frames: u32 = 0
+    /// Notices a `begin` or a `finish` in the wrong order. A frame plan that keeps them in order, and repeats them
+    /// to measure them, turns it off.
+    pub checks_order: bool = true
+    pub grain: Grain
     // private state
 }
 
 /// Makes everything for pictures of `width` by `height`. `format` is the picture that `draw` fills.
-pub fn Air.open(mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format = gpu.Format.Rgba16Float) -> Air needs { gpu.Driver } fails { gpu.Error }
+pub fn Air.open(mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format = gpu.Format.Rgba16Float, grain: Grain = Grain {}) -> Air needs { gpu.Driver } fails { gpu.Error }
 
-/// Releases what the GPU does not own.
-pub fn Air.close(move a: Air, g: gpu.Gpu) needs { gpu.Driver }
+/// The same with pipelines that are there already, for a second view on one device.
+pub fn Air.open_with(mut g: gpu.Gpu, passes: Passes, width: u32, height: u32, grain: Grain = Grain {}) -> Air needs { gpu.Driver } fails { gpu.Error }
+
+/// Smoke for a scene without any.
+pub fn Air.no_smoke(a: Air) -> Smoke
+
+/// Gives everything back that belongs to this view. The pipelines stay with the device.
+pub fn Air.close(move a: Air, mut g: gpu.Gpu) needs { gpu.Driver }
+
+/// Gives it another size, or does nothing when it has that one. Tables, cloud shapes and the shadows of the clouds do not depend on
+/// the size and stay. The fog and the clouds of the last frame are read once more by the next, so a new size is no cut. Call it in
+/// each frame before `frame`.
+pub fn Air.fit(mut a: Air, mut g: gpu.Gpu, width: u32, height: u32) needs { gpu.Driver } fails { gpu.Error }
 
 /// What a shader needs to put see-through things into the air, in the order of the arguments of
 /// `through_air` in `shaders/air.slang`: haze, haze that gets through, fog, cloud shadows. Bind them
@@ -647,6 +767,9 @@ pub struct Tables {
     pub soft: Vec<math.Vec3>
     /// Light scattered twice or more, for a sun of strength 1, by row from the ground up.
     pub again: Vec<math.Vec3>
+    /// From where the light comes that is scattered for the second time, six numbers for each of these: see `Sides`.
+    sides: Vec<[math.Vec3; 6]>
+    // private state
 }
 
 /// One light far away: the sun or the moon.
@@ -709,6 +832,9 @@ pub struct Look {
 /// What a ray from `eye` along the unit vector `dir` sees of the air: `tables.look(eye, dir, [sun])`.
 /// The discs of the lights themselves are not in it.
 pub fn Tables.look(t: Tables, eye: math.Vec3, dir: math.Vec3, lights: [FarLight], how: Look = Look {}) -> Seen
+
+/// One of the six numbers of `sides`, from 0, for every texel.
+pub fn Tables.sides_of(t: Tables, k: u64) -> Vec<math.Vec3>
 ```
 
 ## `view.blood`: The camera, as the passes need it
@@ -771,8 +897,10 @@ pub struct Weather {
     pub latitude: f32 = 45.0
     /// The day of the year, 1 to 366. 172 is the longest in the north.
     pub day: f32 = 172.0
-    /// The age of the moon: 0 is new, 0.5 is full and 1 is new again.
+    /// The age of the moon at noon of that day: 0 is new, 0.5 is full and 1 is new again.
     pub moon: f32 = 0.5
+    /// How bright a night is shown, as in `sack.Almanac`: 1 is a night in a film, 0.17 a real one and 0 is black.
+    pub night: f32 = 1.0
     /// How hazy the air is: 1 is pure gas, 2 a clear day and 10 thick haze.
     pub turbidity: f32 = 2.0
     /// Fog on the ground: 0 is none, 0.3 hides hills and 1 hides your own feet.
@@ -816,6 +944,9 @@ pub fn Weather.later(w: Weather, hours: f32) -> Weather
 /// Part of the way from one weather to another, for `t` from 0 to 1. The time and place are the first's.
 pub fn Weather.toward(w: Weather, to: Weather, t: f32) -> Weather
 
+/// Shows this weather at its hour, in the place of a sun that the scene has: `air.golden_hour().show(mut cx.scene)` in `draw`.
+pub fn Weather.show(w: Weather, mut scene: sack.Scene)
+
 /// Earth with this weather's haze.
 pub fn Weather.planet(w: Weather) -> Planet
 
@@ -842,7 +973,22 @@ pub struct Clouds {
 /// The clouds of this weather.
 pub fn Weather.cloud_layer(w: Weather) -> Clouds
 
+/// The lights above a place, before the air takes its share.
+@derive(Copy)
+pub struct Heights {
+    pub sun: FarLight
+    pub moon: FarLight
+    pub stars: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    pub night: Night = Night {}
+}
+
+/// What stands above at the hour of this weather, as bright as it really is.
+pub fn Weather.heavens(w: Weather) -> Heights
+
 /// All the light a renderer needs, for a camera at `eye`. `tables` belongs to the planet:
 /// `air.Tables.new(weather.planet())`.
 pub fn Weather.daylight(w: Weather, tables: Tables, eye: math.Vec3) -> Daylight
+
+/// The same under lights that somebody else has placed.
+pub fn Weather.daylight_under(w: Weather, tables: Tables, eye: math.Vec3, h: Heights) -> Daylight
 ```

@@ -1,6 +1,6 @@
 // Builds clouds with four times the pixels that were marched, from this frame and the ones before.
 #include "air.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, far, 1);
 COMPUTE_SAMPLED(Sampler2D, before, 2);
@@ -40,13 +40,13 @@ void cloud_keep_cs(uint3 id : SV_DispatchThreadID)
         float2 old = float2(dot(p, frame.old_right.xyz) / (z * frame.old_right.w), -dot(p, frame.old_up.xyz) / (z * frame.old_up.w)) * 0.5 + 0.5;
         if (z > 0 && all(old > 0) && all(old < 1))
         {
-            float4 was = before.SampleLevel(old, 0);
+            float4 was = sharp_at(before, old, frame.cloud_size.zw);
             was.rgb *= frame.moon.w;
             // History may not leave the range of what is there now, or old clouds would drag behind.
             float4 room = (high - low) * 0.25;
             was = clamp(was, low - room, high + room);
             bool fresh = all(int2(id.xy & 1) == turn);
-            found = lerp(found, was, fresh ? frame.cloud_more.w * 0.92 : frame.cloud_more.w);
+            if (all(isfinite(was))) found = lerp(found, was, fresh ? frame.cloud_more.w * 0.92 : frame.cloud_more.w);
         }
     }
     kept[id.xy] = max(found, 0);

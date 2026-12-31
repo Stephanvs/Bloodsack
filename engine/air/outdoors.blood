@@ -1,0 +1,429 @@
+/// The layer that puts a real sky into the renderer's frame.
+///
+/// | Pass | Where | Does |
+/// |---|---|---|
+/// | `air sky` | `.Prepare` | the tables of the sky, the haze, and the shadows of clouds |
+/// | `air around` | `.Prepare` | `environment`: the light of this sky from every side, in place of the renderer's own |
+/// | `air clouds` | `.Air` | a quarter of the clouds' pixels, and what the last frames had of the others |
+/// | `air fog` | `.Air` | the light of the sun and of lamps in the cells of the fog |
+/// | `air over` | `.Air` | all of it over `hdr`, in place of the renderer's `sky` |
+/// | `air veil` | `.Air` | the haze and the fog before see-through things, in a volume that they read |
+namespace air
+
+/// How much the sky may cost. The light and the colours stay the same.
+@derive(Copy, Eq, Show)
+pub enum Tier { High, Medium, Low }
+
+fn Tier.grain(t: Tier) -> Grain {
+    match t {
+        .High => Grain {}
+        .Medium => Grain { fog: 12, slices: 48, clouds: 5, steps: 0.7, every: 2 }
+        .Low => Grain { fog: 16, slices: 32, clouds: 8, steps: 0.45, every: 4 }
+    }
+}
+
+@derive(Copy)
+pub struct Options { pub tier: Tier = Tier.High }
+
+/// What the layer keeps from frame to frame for one renderer. Several may take turns, as for a split screen.
+struct Kept {
+    /// `World.number` of the renderer, and the last frame of all renderers that was its.
+    world: u64
+    used: u64
+    above: Above
+    /// This frame's weather and its light. `.None` in a frame without a sun and without an hour, which keeps the small sky.
+    now: Option<(Weather, Daylight)>
+    open: f32
+    /// The sunlight that fog spreads over the sky, in candela for each square metre, and the share that it leaves of the sky's own light.
+    spread: math.Vec3
+    dimmed: f32
+    /// The simulated time of this frame, and how far the wind has come by then.
+    seconds: f64
+    drift: Option<Drift>
+    /// When the last frame was drawn, and its hour.
+    drawn: f32
+    hour: f32
+    /// What the sun and the sky sent to the ground then, in lux.
+    light: f32
+    cut: bool
+    air: Option<Air>
+    frame: Option<Frame>
+}
+
+/// What it keeps for all of them.
+struct Held {
+    /// The device that all of this is on.
+    device: u64
+    passes: Option<Passes>
+    views: Vec<Kept>
+    /// How many there may be, and the numbers of some that had to go.
+    most: u64
+    gone: Vec<u64>
+    /// The air of renderers that have not drawn for long, to give back with the next frame.
+    old: Vec<Air>
+    count: u64
+}
+
+/// So many renderers have an air of their own at first. Another one then takes the place of the one that waited longest, or a tool
+/// that opens one after the other would fill the card. When one comes back that had to go, the game does draw so many views in turns,
+/// and there is room for one more from then on.
+const FIRST_VIEWS: u64 = 4
+
+fn hold() -> std.sync.Shared<std.sync.Mutex<Held>> { std.sync.Shared.new_mutex(Held { device: 0, passes: .None, views: [], most: FIRST_VIEWS, gone: [], old: [], count: 0 }) }
+fn let_go(move held: std.sync.Shared<std.sync.Mutex<Held>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Where the renderer with this number is in the list. It gets a place when it has none.
+fn Held.find(mut h: Held, world: u64) -> u64 {
+    for i in 0..h.views.len() { if h.views[i].world == world { return i } }
+    if h.gone.contains(world) {
+        h.gone.retain { w => w != world }
+        h.most += 1
+    }
+    if h.views.len() >= h.most {
+        let last: u64 = 0
+        for i in 1..h.views.len() { if h.views[i].used < h.views[last].used { last = i } }
+        if std.mem.take(mut h.views[last].air) is .Some(a) { h.old.push(move a) }
+        let gone = h.views[last].world
+        h.views.retain { k => k.world != gone }
+        h.gone.push(gone)
+        if h.gone.len() > 64 { h.gone = h.gone[32..].to_vec() }
+    }
+    h.views.push(Kept {
+        world, used: 0, above: Above.new(), now: .None, open: 1.0, spread: math.Vec3.ZERO, dimmed: 1.0, seconds: 0.0, drift: .None, drawn: 0.0, hour: 0.0, light: 0.0, cut: true, air: .None, frame: .None
+    })
+    h.views.len() - 1
+}
+
+fn Held.look_up(mut h: Held, mut plan: render.Plan) -> bool {
+    let i = h.find(plan.world)
+    h.count += 1
+    h.views[i].used = h.count
+    h.views[i].look_up(mut plan)
+}
+
+/// The pipelines, made once for each device. Another device has none of what is here.
+fn Held.ready(mut h: Held, mut g: gpu.Gpu) -> Passes needs { gpu.Driver } fails { gpu.Error } {
+    if h.device != g.id() {
+        h.device = g.id()
+        h.passes = .None
+        h.old.clear()
+        for k in mut h.views {
+            k.air = .None
+            k.frame = .None
+        }
+    }
+    while h.old.len() > 0 {
+        let .Ok(a) = try h.old.pop() else { break }
+        a.close(mut g)
+    }
+    if h.passes is .Some(p) { return p }
+    let p = Passes.open(mut g)?
+    h.passes = .Some(p)
+    p
+}
+
+/// A number that can be drawn with: the default for one that is none.
+fn finite(x: f32, otherwise: f32) -> f32 { if x.is_finite() { x } else { otherwise } }
+
+/// Metres a second. No wind on Earth has 300, and the clouds may still race in a time lapse.
+fn gale(x: f32) -> f32 { std.f32.clamp(finite(x, 0.0), -10000.0, 10000.0) }
+/// How bright a night is. At 1000 it is as bright as an evening.
+fn bright(x: f32) -> f32 { std.f32.clamp(finite(x, 1.0), 0.0, 1000.0) }
+
+fn share(x: f32) -> f32 { std.f32.clamp(if x.is_finite() { x } else { 0.0 }, 0.0, 1.0) }
+fn largest(v: math.Vec3) -> f32 { std.f32.max(v.x, std.f32.max(v.y, v.z)) }
+
+/// The sky of the scene in the numbers of this package.
+pub fn Weather.of(sky: sack.Sky) -> Weather {
+    Weather {
+        hour: std.f32.rem_euclid(finite(sky.hour ?? 12.0, 12.0), 24.0), latitude: std.f32.clamp(finite(sky.almanac.latitude, 45.0), -90.0, 90.0), day: std.f32.rem_euclid(finite(sky.almanac.date, 172.0), 365.0)
+        moon: std.f32.rem_euclid(finite(sky.almanac.moon, 0.5), 1.0), night: bright(sky.almanac.night)
+        turbidity: 1.0 + 9.0 * share(sky.haze), fog: share(sky.fog), fog_height: std.f32.clamp(finite(sky.fog_height, 40.0), 0.5, HIGHEST_FOG), fog_base: std.f32.clamp(finite(sky.fog_base, 0.0), -HIGHEST_FOG, HIGHEST_FOG)
+        clouds: share(sky.clouds), storm: share(sky.storm), wind: math.Vec2.new(gale(sky.wind.x), gale(sky.wind.y))
+    }
+}
+
+/// What is wrong with the numbers of a sky, in the words of the game that wrote them.
+fn trouble_of(sky: sack.Sky) -> Option<str> {
+    for x in [("haze", sky.haze), ("open", sky.open)] { if !(x.1 >= 0.0 && x.1 <= 1.0) { return .Some("sky.${x.0} is ${x.1}. It goes from 0 to 1") } }
+    let a = sky.almanac
+    if !(a.date.is_finite() && a.moon.is_finite()) { return .Some("almanac.date is ${a.date} and almanac.moon is ${a.moon}. The date is the day of the year, from 1 to 365, and the moon goes from 0 to 1") }
+    Weather {
+        latitude: a.latitude, night: a.night, fog: sky.fog, fog_height: sky.fog_height, fog_base: sky.fog_base, clouds: sky.clouds, storm: sky.storm, wind: sky.wind
+    }.problem_of("sky", "almanac")
+}
+
+/// When the light of the day gets so many times stronger or weaker from one frame to the next, the game has jumped to another hour. That
+/// is a new picture, as after a jump of the camera: nothing of the noon may be left at midnight, neither in the fog nor in the
+/// light that walls send back. Dusk in a day of 24 seconds has 1.2.
+const JUMP: f32 = 4.0
+
+/// How far the exposure goes from what suits the ground to what suits a brighter sky.
+const BY_THE_SKY: f32 = 0.9
+/// How much darker a weaker light looks: with ten times less of it the picture has this power of ten less.
+const EVENING: f32 = 0.17
+/// How much farther the camera opens under a sky than for the light on the ground alone. White paper in the noon sun is then
+/// nearly white on the screen, and not a light grey.
+const SUNNY: f32 = 1.35
+
+/// A sun of the scene's own has this many lux where it stands highest.
+const NOON: f32 = 100000.0
+/// A full moon in a film has 1.5 lux, and a real one 0.25.
+const FILM: f32 = 6.0
+/// What a camera that is set to daylight makes of the sun: white paper at noon is white, and not yellow.
+pub const BALANCE: math.Vec3 = math.Vec3 { x: 0.937, y: 1.011, z: 1.098 }
+
+/// A night in a film, at this share. The sky is dark and blue, one sees the bright stars and a hint of the Milky Way, and
+/// there is light enough on the ground to find the way without a moon.
+fn film_night(much: f32) -> Night { Night { shown: math.Vec3.new(0.008, 0.016, 0.042).scale(much), sheds: math.Vec3.new(0.07, 0.11, 0.2).scale(much), stars: 5.0 * much, band: 4.0 } }
+
+/// The lights above the scene: at its hour, or where its own sun stands. `.None` when it has neither.
+fn heights_of(o: render.Outside) -> Option<Heights> {
+    if o.sky.hour is .Some(hour) {
+        let h = o.sky.almanac.heavens(hour)
+        let night = bright(o.sky.almanac.night)
+        return .Some(Heights {
+            sun: FarLight { toward: h.sun, lux: SUNLIGHT.mul(BALANCE) }, moon: FarLight { toward: h.moon, lux: MOONLIGHT.scale(h.moon_share * FILM * night) }
+            stars: h.stars, night: film_night(night)
+        })
+    }
+    let .Some(sun) = o.sun else { return .None }
+    // What the game says is what it gives at noon, and the air takes its share as it sinks.
+    let h = sack.Almanac {}.heavens(0.0)
+    .Some(Heights { sun: FarLight { toward: sun.toward.neg(), lux: SUNLIGHT.mul(BALANCE).mul(sun.light).scale(1.0 / NOON) }, moon: FarLight { toward: math.Vec3.NEG_Y, lux: math.Vec3.ZERO }, stars: h.stars, night: film_night(1.0) })
+}
+
+/// Linear light from 0 to 1 as the colour that people pick.
+fn color_of(c: math.Vec3) -> sack.Color { sack.Color.rgb(picked(c.x), picked(c.y), picked(c.z)) }
+fn picked(x: f32) -> f32 { if x <= 0.0031308 { std.f32.max(x, 0.0) * 12.92 } else { 1.055 * std.f32.pow(std.f32.min(x, 1.0), 0.41666667) - 0.055 } }
+
+/// Works out the light of this frame and gives it to everything that draws. False when the scene has no sky of its own.
+fn Kept.look_up(mut k: Kept, mut plan: render.Plan) -> bool {
+    k.now = .None
+    if !plan.space { return false }
+    plan.shows_fog = true
+    let .Some(h) = heights_of(plan.outside) else {
+        if plan.outside.sky.fog > 0.0 { plan.note("The scene has fog but neither a sun nor an hour, so the simple sky without fog is drawn. Call `scene.day(12.0)` or `scene.sun(..)` in `draw`") }
+        return false
+    }
+    if trouble_of(plan.outside.sky) is .Some(why) { plan.note("$why. The sky is drawn with the nearest number that there is, or with the default") }
+    let w = Weather.of(plan.outside.sky)
+    // In a time lapse the light changes faster than a camera adapts, and a sunrise would be glaring. An hour in a second
+    // makes it ten times as fast.
+    let hour = plan.outside.sky.hour ?? 0.0
+    let passed = plan.time - k.drawn
+    if !plan.cut && passed > 0.0 { plan.outside.pace += std.f32.min((hour - k.hour).abs() / passed, 4.0) * 22.5 }
+    k.hour = hour
+    k.drawn = plan.time
+    // A clock that has no time for one frame does not blow the clouds away for good.
+    let now = if plan.outside.now.abs() < 1.0e9 { plan.outside.now } else { k.seconds }
+    k.drift = .Some(if k.drift is .Some(d) { d.later(w.wind, (now - k.seconds).to_f32()) } else { Drift.at(w.wind, now) })
+    k.seconds = now
+    k.open = share(plan.outside.sky.open)
+    k.above.follow(w.planet(), plan.cut)
+    let day = k.above.day(w, h, plan.outside.eye.pos, plan.cut)
+    k.now = .Some((w, day))
+    // Between clouds the sun shines with all its light, or a noon would have neither light nor shade. Where they close the
+    // sky its light comes from all around, and `ambient` has it.
+    let straight = day.lux.scale(1.0 - day.closed)
+    // Fog takes a part of the sun at every thing that it shines on, by the height of the thing. It spreads some of that over the sky.
+    // The light from all around is the same for the whole picture, so it is the one at the foot of the fog, wherever the camera is.
+    let fog = w.ground_fog()
+    let (_, around) = fog.sunlight(fog.base, day.toward.y)
+    k.spread = straight.scale(around * std.f32.max(day.toward.y, 0.0) / std.f32.PI).mul(fog.color)
+    k.dimmed = fog.skylight(fog.base)
+    let veiled = fog.for_sun(day.toward.y)
+    plan.outside.sun = if brightness(straight) > 0.0 { .Some(render.Sun { toward: day.toward.neg(), light: straight, fog: veiled }) } else { .None }
+    let up = day.ambient.on(math.Vec3.Y).scale(k.dimmed).add(k.spread)
+    let light = std.f32.max(brightness(straight) + brightness(up) * std.f32.PI, 0.01)
+    if !plan.cut && (light > k.light * JUMP || light * JUMP < k.light) { plan.cut = true }
+    k.light = light
+    k.cut = plan.cut
+    let side = math.Vec3.ZERO
+    for way in [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Z, math.Vec3.NEG_Z] { side = side.add(day.ambient.on(way).scale(0.25)) }
+    // Fog shines from above, so a wall gets half of it.
+    side = side.scale(k.dimmed).add(k.spread.scale(0.5))
+    let most = std.f32.max(std.f32.max(largest(up), largest(side)), 1.0e-9)
+    // The three colours that shaders without a table of the sky go by.
+    plan.outside.sky = sack.Sky { top: color_of(up.scale(1.0 / most)), side: color_of(side.scale(1.0 / most)), light: most, ..plan.outside.sky }
+    // At dusk the sky is some times as bright as white paper on the ground, and most of all beside the sun. A camera that went
+    // by the ground alone would show a white sky and no gold, so it goes most of the way to the sky that it looks at, and what
+    // stands before it gets dark.
+    let ground = (brightness(straight) * veiled.left(plan.outside.eye.target.y) + brightness(up) * std.f32.PI) * k.open
+    let sky = brightness(k.above.sky_before(plan.outside.eye, day, h)) * std.f32.PI * k.open
+    let seen = std.f32.max(ground, std.f32.lerp(ground, sky, BY_THE_SKY))
+    // An eye does not make up for all that is missing either, so an evening looks darker than a noon.
+    plan.outside.adapt(seen * std.f32.pow(std.f32.max(NOON / std.f32.max(seen, 0.01), 1.0), EVENING) / SUNNY)
+    true
+}
+
+/// Name it in `main` after `platform.Native`.
+pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<Held>> = hold();
+    defer let_go(move held);
+
+    fn list(mut plan: render.Plan) {
+        let on = std.sync.Shared.with_mutex(held) { mut h => h.look_up(mut plan) }
+        render.Passes.list(mut plan)
+        if !on { return }
+        plan.drop("sky")
+        plan.drop("environment")
+        plan.pass("air sky", at: .Prepare, by: .Compute)
+        plan.pass("air around", at: .Prepare, by: .Compute, makes: [render.Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
+        plan.pass("air clouds", at: .Air, by: .Compute, reads: ["depth"])
+        plan.pass("air fog", at: .Air, by: .Compute, reads: ["shadow", "depth"])
+        plan.pass("air over", at: .Air, reads: ["depth"], writes: ["hdr"], makes: [render.Make { name: "air mixed" }])
+        plan.pass("air veil", at: .Air, by: .Compute, makes: [render.Make { name: "air veil", size: .Fixed { width: VEIL[0], height: VEIL[1] }, shape: .Volume, layers: VEIL[2] }])
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        let done = match f.name {
+            "air sky" => std.sync.Shared.with_mutex(held) { mut h => try h.draw_sky(how, mut g, mut c, mut f) }
+            "air around" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.world.number); try h.views[i].gather(mut g, mut c, mut f) } }
+            "air clouds" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.world.number); h.views[i].draw_clouds(mut c, mut f) } }
+            "air fog" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.world.number); h.views[i].fill_fog(mut c, mut f) } }
+            "air over" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.world.number); h.views[i].cover(mut c, mut f) } }
+            "air veil" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.world.number); h.views[i].lay_veil(mut c, mut f) } }
+            _ => return render.Passes.run(mut g, mut c, mut f)?
+        }
+        // These passes have numbers of their own in slot 0. The frame's go back.
+        let numbers = f.view.numbers()
+        c.vertex_uniform(0, numbers)
+        c.fragment_uniform(0, numbers)
+        c.compute_floats(0, numbers)
+        done?
+    }
+}
+
+/// Cells of the volume for see-through things: across, down and deep. `veil.slangh` has the depth too.
+const VEIL: [u32; 3] = [160, 90, 64]
+
+/// Metres in which fog has the shadows of things and the light of lamps.
+const FOG_REACH: f32 = 150.0
+
+fn view_of(v: render.View) -> View {
+    let m = v.to_view
+    View {
+        eye: v.eye, right: math.Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x), up: math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y), forward: math.Vec3.new(-m.x_axis.z, -m.y_axis.z, -m.z_axis.z)
+        lens: Lens { fov: v.fov * 180.0 / std.f32.PI, width: v.width, height: v.height, near: render.NEAR, far: 1.0e9 }
+    }
+}
+
+/// All the light of the scene's lamps together, in candela.
+fn strength_of(w: render.World) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..w.light_words.len() / 16 { if w.light_words[i * 16 + 12] != 0 { sum += std.f32.from_bits(w.light_words[i * 16 + 7]) } }
+    sum
+}
+
+priv fn Held.draw_sky(mut h: Held, how: Options, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let i = h.find(f.world.number)
+    let passes = h.ready(mut g)?
+    h.views[i].draw_sky(how, passes, mut g, mut c, mut f)?
+}
+
+priv fn Kept.draw_sky(mut k: Kept, how: Options, passes: Passes, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(now) = k.now else { return }
+    if k.air is .None {
+        let air = Air.open_with(mut g, passes, f.view.width, f.view.height, how.tier.grain())?
+        // The plan keeps the passes in order, and `Renderer.measure` runs each many times.
+        air.checks_order = false
+        k.air = .Some(move air)
+    }
+    f.world.wants_around = true
+    let .Some(air) = std.mem.take(mut k.air) else { return }
+    // The size of the window, or of the drawn picture when the lens changes that by itself.
+    let fits = try air.fit(mut g, f.view.width, f.view.height)
+    if fits is .Err(e) {
+        k.air = .Some(move air)
+        fail e.clone()
+    }
+    let maps: [math.Mat4; 4] = [math.Mat4.IDENTITY; 4]
+    for i in 0..4u64 { maps[i] = to_map(f.world.shadows.to_clip[i]) }
+    // The maps are drawn after this pass, and `cover` puts them in the place of this stand-in.
+    let shadow: Option<Shadow> = if f.view.sun is .Some(_) { .Some(Shadow { map: air.no_smoke().media, to_map: maps, cascades: 4 }) } else { .None }
+    let bodies: Vec<Body> = []
+    let puffs = f.cards.near_puffs(f.view.eye, FOG_REACH)
+    f.world.far_fog = .Some(render.FarFog { around: now.1.ambient.mean().scale(k.open), reach: FOG_REACH })
+    for i in 0..puffs.len() / 16 {
+        let q: [f32] = puffs[i * 16..i * 16 + 16]
+        bodies.push(Body {
+            pos: math.Vec3.new(q[0], q[1], q[2]), color: math.Vec3.new(q[4], q[5], q[6]), extinction: q[7], half: math.Vec3.new(q[8], q[9], q[10]), soft: q[11]
+            rotation: math.Quat.from_xyzw(q[12], q[13], q[14], q[15])
+        })
+    }
+    // The nearest, when there are more than the fog takes. They come last.
+    if bodies.len() > MOST_BODIES { bodies = bodies[bodies.len() - MOST_BODIES..bodies.len()].to_vec() }
+    let scene = Scene {
+        view: view_of(f.view), weather: now.0, bodies, fog_reach: FOG_REACH, seconds: k.seconds.to_f32(), drift: k.drift, exposure: .Some(f.view.exposure), cut: !f.view.steady, shadow, fog_open: k.open, walls: true
+        lamp_buffer: .Some(LampBuffer { buffer: f.world.lights, count: f.view.lights, strength: strength_of(f.world) })
+    }
+    let frame = air.frame_under(scene, k.above, now.1)
+    air.begin(g, mut c, frame)
+    k.frame = .Some(move frame)
+    k.air = .Some(move air)
+}
+
+priv fn Kept.gather(mut k: Kept, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if k.now is .Some(now) && k.frame is .Some(frame) && k.air is .Some(air) { gather_with(now.1, frame, air, k.open, k.spread, k.dimmed, mut g, mut c, mut f)? }
+}
+
+priv fn gather_with(day: Daylight, frame: Frame, air: Air, open: f32, spread: math.Vec3, dimmed: f32, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let e = frame.kept
+    let (low, night) = (day.cloud_low.scale(e), day.night.sheds.scale(1.4 * e))
+    let x = f.compute_pipeline(mut g, "air around") { => around_cs() }?
+    c.compute_uniform(0, frame.bits)
+    c.compute_floats(1, [low.x, low.y, low.z, day.shut, night.x, night.y, night.z, open, spread.x * e, spread.y * e, spread.z * e, dimmed])
+    let p = c.compute([gpu.TextureWrite { texture: f.texture("environment") }], [])
+    p.bind(x)
+    p.textures([gpu.Sampled { texture: air.sky.view, sampler: air.passes.smooth }])
+    p.dispatch(64, 8)
+    p.end()
+}
+
+/// Runs a part of the air with this frame's numbers.
+priv fn Kept.with_air(mut k: Kept, work: (mut Air, mut Frame) -> ()) {
+    let .Some(frame) = std.mem.take(mut k.frame) else { return }
+    if std.mem.take(mut k.air) is .Some(air) {
+        let air = move air
+        work(mut air, mut frame)
+        k.air = .Some(move air)
+    }
+    k.frame = .Some(move frame)
+}
+
+priv fn Kept.draw_clouds(mut k: Kept, mut c: gpu.Commands, mut f: render.Frame) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
+    let depth = f.texture("depth")
+    k.with_air { mut air, mut frame => air.draw_clouds(mut c, frame, depth) }
+    .Ok(())
+}
+
+priv fn Kept.fill_fog(mut k: Kept, mut c: gpu.Commands, mut f: render.Frame) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
+    let shadow = f.texture("shadow")
+    let listed: Option<Listed> = if f.world.lists is .Some(l) && f.world.lamp_maps is .Some(m) && f.world.around is .Some(a) { .Some(Listed { lamps: l, maps: m, around: a }) } else { .None }
+    let depth = f.texture("depth")
+    k.with_air { mut air, mut frame =>
+        frame.solid = .Some(depth)
+        if frame.shadow is .Some(_) { frame.shadow = .Some(shadow) }
+        // Sorted by now, and their shadow maps are drawn.
+        frame.listed = listed
+        air.fill_fog(mut c, frame)
+    }
+    .Ok(())
+}
+
+priv fn Kept.cover(mut k: Kept, mut c: gpu.Commands, mut f: render.Frame) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
+    let (hdr, mixed, depth) = (f.texture("hdr"), f.texture("air mixed"), f.texture("depth"))
+    k.with_air { mut air, mut frame => air.cover(mut c, frame, hdr, depth, mixed) }
+    c.blit(mixed, hdr)
+    .Ok(())
+}
+
+priv fn Kept.lay_veil(mut k: Kept, mut c: gpu.Commands, mut f: render.Frame) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
+    if k.frame is .Some(frame) && k.air is .Some(air) {
+        let to = f.texture("air veil")
+        air.passes.veil(mut c, frame, air.sheets(), to)
+        f.world.veil = .Some(to)
+    }
+    .Ok(())
+}

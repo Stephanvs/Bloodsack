@@ -28,7 +28,7 @@ Out solid_fs(Seen i, bool front : SV_IsFrontFace) { return write(i, shade(i, fro
 [shader("fragment")]
 Out cut_fs(Seen i, bool front : SV_IsFrontFace) { return write(i, shade(i, front, true)); }
 
-// All light of a cut-out thing in one colour. `glass_fs` is the same for solid things.
+// All light of a cut-out thing in one colour.
 [shader("fragment")]
 float4 whole_cut_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
 {
@@ -36,7 +36,7 @@ float4 whole_cut_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
     return float4(min(x.direct + x.around, 60000), 1);
 }
 
-// What a pane leaves of the light from behind it. `glass_fs` then adds what the pane itself sends.
+// What a pane leaves of the light from behind it. `glass.slang` then adds what the pane itself sends.
 [shader("fragment")]
 float4 veil_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
 {
@@ -44,9 +44,10 @@ float4 veil_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
     return float4(lerp(1, x.passes, x.alpha), 1);
 }
 
+// The same for a solid one.
 [shader("fragment")]
-float4 glass_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
+float4 whole_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
 {
     Lit x = shade(i, front, false);
-    return float4(min(x.direct + x.around, 60000), x.alpha);
+    return float4(min(x.direct + x.around, 60000), 1);
 }

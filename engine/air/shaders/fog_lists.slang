@@ -1,7 +1,7 @@
 // Which lamps and which bodies of fog touch each block of the fog grid, one bit for each.
 // Every block looks at every light, so no list can overflow.
 #include "air.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_READ(StructuredBuffer<float4>, lamps, 0);
 COMPUTE_READ(StructuredBuffer<float4>, bodies, 1);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, bits, 0);
@@ -44,7 +44,7 @@ void fog_lists_cs(uint3 id : SV_DispatchThreadID)
     for (uint w = 0; w < 32; w++)
     {
         uint word = 0;
-        for (uint i = w * 32; i < min(w * 32 + 32, uint(frame.fog_more.x)); i++) if (touches(lo, hi, bodies[i * 5])) word |= 1u << (i & 31);
+        for (uint i = w * 32; i < min(w * 32 + 32, uint(frame.fog_more.x)); i++) if (touches(lo, hi, bodies[i * 4])) word |= 1u << (i & 31);
         bits[at * 40 + 8 + w] = word;
     }
 }

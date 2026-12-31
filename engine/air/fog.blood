@@ -20,36 +20,51 @@ pub struct GroundFog {
 /// Fog you can see `metres` through, by Koschmieder's rule that a black thing fades to 2 percent contrast.
 pub fn GroundFog.sight(metres: f32) -> GroundFog { GroundFog { extinction: 3.912 / std.f32.max(metres, 1.0) } }
 
-/// The form of a body of fog.
-@derive(Copy, Eq, Show, sack.Dump)
-pub enum Form {
-    /// Thickest in its middle, like a puff of smoke.
-    Puff
-    /// Even inside, with a soft edge.
-    Ellipsoid
-    /// Even inside, with soft sides.
-    Box
+/// What this fog leaves of the sun at a height, for a sun whose way has the height `up`: the share that still comes straight, and the
+/// share that arrives from all of the sky, both of what falls on level ground. The shaders have the same as `sun_in_fog`: Eddington's
+/// two-stream solution. Both together are never more than 1.
+pub fn GroundFog.sunlight(f: GroundFog, y: f32, up: f32) -> (f32, f32) {
+    let up = std.f32.max(up, LOWEST)
+    let depth = f.above(y)
+    let straight = std.f32.exp(-depth / up)
+    let all = (0.6666667 + up + (0.6666667 - up) * straight) / (1.3333333 + (1.0 - f.forward) * depth)
+    // The solution is an approximation, and for fog that scatters nearly all of it forward it gives a little too much.
+    (straight, std.f32.max(std.f32.min(all, 1.0) - straight, 0.0))
 }
 
-/// A body of fog or smoke at a place. Smoke particles are many small ones.
+/// Below about 3 degrees the way through the fog is taken for no longer.
+const LOWEST: f32 = 0.05
+
+/// The share of the light of an even sky that gets down through this fog to a height.
+pub fn GroundFog.skylight(f: GroundFog, y: f32) -> f32 { 1.3333333 / (1.3333333 + (1.0 - f.forward) * f.above(y)) }
+
+/// The optical depth of all fog straight above a height.
+priv fn GroundFog.above(f: GroundFog, y: f32) -> f32 {
+    let over = y - f.base
+    f.extinction * if over < 0.0 { f.height - over } else { f.height * std.f32.exp(-over / f.height) }
+}
+
+/// The same fog for whatever the sun shines on.
+fn GroundFog.for_sun(f: GroundFog, up: f32) -> render.SunFog { render.SunFog { depth: f.extinction * f.height / std.f32.max(up, LOWEST), base: f.base, height: f.height } }
+
+/// A body of fog or smoke at a place. Smoke particles are many small ones. Billows that drift with the wind eat into its edge.
 @derive(Copy)
 pub struct Body {
     pub pos: math.Vec3
     /// Half its size along its own axes.
     pub half: math.Vec3
-    pub form: Form = Form.Ellipsoid
     pub rotation: math.Quat = math.Quat.IDENTITY
     /// The share of light it scatters and does not swallow. White steam is near 1 and black soot near 0.1.
     pub color: math.Vec3 = math.Vec3 { x: 0.95, y: 0.95, z: 0.95 }
     /// The share of light it takes in each metre.
     pub extinction: f32 = 0.2
-    /// The part of the way to the middle over which its edge fades, 0 to 1.
-    pub soft: f32 = 0.3
+    /// At 1 it fades from its middle outward, as a puff of smoke does. Toward 0 it is a box, full of fog up to a short edge.
+    pub soft: f32 = 1.0
 }
 
 /// A ball of smoke, thickest in its middle. The numbers of a fog puff of `fx` fit here.
 pub fn Body.puff(pos: math.Vec3, radius: f32, extinction: f32, color: sack.Color) -> Body {
-    Body { pos, half: math.Vec3.splat(radius), form: .Puff, color: math.Vec3.new(color.r, color.g, color.b), extinction }
+    Body { pos, half: math.Vec3.splat(radius), color: math.Vec3.new(color.r, color.g, color.b), extinction }
 }
 
 /// A lamp that shines into the fog. Its light is in candela: a bulb of 800 lumen has about 64.
@@ -72,34 +87,38 @@ pub const MOST_LAMPS: u64 = 256
 /// See `MOST_LAMPS`.
 pub const MOST_BODIES: u64 = 1024
 
-/// Sixteen numbers for each lamp, as the shaders read them.
-fn pack_lamps(lamps: [Lamp], exposure: f32) -> Vec<f32> {
+/// Sixteen numbers for each lamp, as the shaders read them. `render.World.lights` has the same.
+fn pack_lamps(lamps: [Lamp]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(lamps.len() * 16)
     for l in lamps {
         let way = l.toward ?? math.Vec3.ZERO
-        let cone = l.toward is .Some(_)
+        let kind: u32 = if l.toward is .Some(_) { 2 } else { 1 }
         for v in [
-            l.pos.x, l.pos.y, l.pos.z, l.range, l.candela.x, l.candela.y, l.candela.z, exposure
+            l.pos.x, l.pos.y, l.pos.z, l.range, l.candela.x, l.candela.y, l.candela.z, brightness(l.candela)
             way.x, way.y, way.z, std.f32.cos(l.outer * 0.017453292)
-            if cone { 1.0 } else { 0.0 }, 0.0, std.f32.cos(l.inner * 0.017453292), 0.0
+            std.f32.from_bits(kind), 0.0, std.f32.cos(l.inner * 0.017453292), 0.0
         ] { out.push(v) }
     }
     out
 }
 
-/// Twenty numbers for each body. A body thinner than a cell of the grid is spread over one with the
+/// The edge of a box of fog, as a share of the way to its middle. A shorter one would flicker between the cells of the grid.
+const SHORT_EDGE: f32 = 0.08
+
+/// Sixteen numbers for each body. A body thinner than a cell of the grid is spread over one with the
 /// same mass, so far smoke neither flickers nor disappears.
 fn pack_bodies(bodies: [Body], eye: math.Vec3, cell: f32) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(bodies.len() * 20)
+    let out: Vec<f32> = Vec.with_capacity(bodies.len() * 16)
     for b in bodies {
         let least = b.pos.distance(eye) * cell
         let half = b.half.max(math.Vec3.splat(least))
         let thin = b.half.x * b.half.y * b.half.z / std.f32.max(half.x * half.y * half.z, 1.0e-12)
-        let reach = if b.form == Form.Box { half.length() } else { std.f32.max(std.f32.max(half.x, half.y), half.z) }
+        // A ball ends at its longest side, and a box at its corners. Billows go a little farther.
+        let soft = std.f32.clamp(b.soft, SHORT_EDGE, 1.0)
+        let reach = half.scale(1.0 - soft).length() + std.f32.max(std.f32.max(half.x, half.y), half.z) * soft * 1.15
         for v in [
-            b.pos.x, b.pos.y, b.pos.z, reach, half.x, half.y, half.z, match b.form { .Puff => 0.0, .Ellipsoid => 1.0, .Box => 2.0 }
+            b.pos.x, b.pos.y, b.pos.z, reach, half.x, half.y, half.z, soft
             b.rotation.x, b.rotation.y, b.rotation.z, b.rotation.w, b.color.x, b.color.y, b.color.z, std.f32.max(b.extinction, 0.0) * thin
-            std.f32.max(b.soft, 0.01), 0.0, 0.0, 0.0
         ] { out.push(v) }
     }
     out

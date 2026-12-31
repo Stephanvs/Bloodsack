@@ -1,9 +1,10 @@
 // See-through models: the sun, the lamps of the tile with their shadows, and what has bounced. Glass is not in the depth
 // picture, so what is worked out for each pixel of the picture says nothing about it. The points of the light field do.
-#define MAPS 13
+#define MAPS 14
 #include "field.slangh"
 #include "lamp_shadow.slangh"
 #include "../../render/shaders/model.slangh"
+#include "veil.slangh"
 
 struct Mine
 {
@@ -16,10 +17,11 @@ FRAGMENT_SAMPLED(Sampler2D, lamp_raw, 9);
 FRAGMENT_SAMPLED(Sampler2D, lobes, 10);
 FRAGMENT_SAMPLED(Sampler2D, field_map, 11);
 FRAGMENT_SAMPLED(Sampler2D, reach_map, 12);
-FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 14);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 15);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 16);
-FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 17);
+FRAGMENT_SAMPLED(Sampler3D, air, 13);
+FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 15);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 16);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 17);
+FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 18);
 
 float3 from_lamps(Seen i, Lit x)
 {
@@ -69,5 +71,6 @@ float4 shine_glass_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
         lit += from_lamps(i, x) + from_around(i.at.xyz, x);
         sum += lit * frame.expose.x;
     }
-    return float4(min(sum, 60000), x.alpha);
+    float4 v = veil_before(air, i.pos.xy * frame.size.zw, i.at.w);
+    return float4(min(sum * v.a + v.rgb * (1 - x.passes), 60000), x.alpha);
 }

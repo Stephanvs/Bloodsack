@@ -1,0 +1,239 @@
+// The light that each cell of the fog grid sends to the eye, for each metre, and its extinction.
+//
+// `LISTED` takes the lamps of `render.World.lists`, which are sorted by tiles, and their shadow maps. Without it the pass has
+// lists of its own.
+#ifndef FOG_LIGHT_SLANGH
+#define FOG_LIGHT_SLANGH
+#ifdef LISTED
+#include "../../render/shaders/lamp_lists.slangh"
+#include "../../render/shaders/lamp_maps.slangh"
+#include "veil.slangh"
+#endif
+#include "air.slang"
+COMPUTE_UNIFORM(AirFrame, frame, 0);
+COMPUTE_SAMPLED(Sampler3D, before, 0);
+COMPUTE_SAMPLED(Sampler2DArray, shadow, 1);
+COMPUTE_SAMPLED(Sampler2D, clouds, 2);
+COMPUTE_SAMPLED(Sampler3D, smoke, 3);
+COMPUTE_SAMPLED(Sampler3D, smoke_light, 4);
+#ifdef LISTED
+COMPUTE_SAMPLED(Sampler2D, lamp_map, 5);
+COMPUTE_SAMPLED(Sampler3D, around_map, 6);
+COMPUTE_SAMPLED(Sampler2D, solid, 7);
+COMPUTE_READ(StructuredBuffer<Light>, lamps, 8);
+COMPUTE_READ(StructuredBuffer<float4>, bodies, 9);
+COMPUTE_READ(StructuredBuffer<uint>, bits, 10);
+COMPUTE_READ(StructuredBuffer<uint>, lamp_bits, 11);
+COMPUTE_READ(StructuredBuffer<uint>, lamp_steps, 12);
+COMPUTE_READ(StructuredBuffer<Cube>, cubes, 13);
+#else
+COMPUTE_SAMPLED(Sampler2D, solid, 5);
+COMPUTE_READ(StructuredBuffer<float4>, lamps, 6);
+COMPUTE_READ(StructuredBuffer<float4>, bodies, 7);
+COMPUTE_READ(StructuredBuffer<uint>, bits, 8);
+#endif
+COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, now, 0);
+
+float3 turn_back(float4 q, float3 v) { return v + 2 * cross(-q.xyz, cross(-q.xyz, v) + q.w * v); }
+
+// Noise from 0 to 1 that goes on and on: chance at the corners of cubes, blended between them.
+float chance_at(int3 p)
+{
+    uint n = uint(p.x) * 1597334677u ^ uint(p.y) * 3812015801u ^ uint(p.z) * 2798796415u;
+    n = (n ^ (n >> 15)) * 2246822519u;
+    return float((n ^ (n >> 13)) & 0xFFFF) / 65535;
+}
+float billows(float3 p)
+{
+    float sum = 0, weight = 0.55;
+    for (uint k = 0; k < 3; k++)
+    {
+        int3 i = int3(floor(p));
+        float3 t = p - i;
+        t = t * t * (3 - 2 * t);
+        float4 low = float4(chance_at(i), chance_at(i + int3(1, 0, 0)), chance_at(i + int3(0, 1, 0)), chance_at(i + int3(1, 1, 0)));
+        float4 high = float4(chance_at(i + int3(0, 0, 1)), chance_at(i + int3(1, 0, 1)), chance_at(i + int3(0, 1, 1)), chance_at(i + int3(1, 1, 1)));
+        float4 across = lerp(low, high, t.z);
+        float2 up = lerp(across.xz, across.yw, t.x);
+        sum += lerp(up.x, up.y, t.y) * weight;
+        weight *= 0.5;
+        p = p * 2.03 + 17.3;
+    }
+    return sum / 0.9625;
+}
+
+// How much of a body is at a place, 0 to 1.
+float body_at(uint i, float3 at)
+{
+    float4 place = bodies[i * 4], shape = bodies[i * 4 + 1];
+    float3 p = turn_back(bodies[i * 4 + 2], at - place.xyz) / shape.xyz;
+    // A box whose edges are as round as it is soft. At 1 nothing is left of the box, and it is a ball.
+    float r = length(max(abs(p) - (1 - shape.w), 0)) / shape.w;
+    if (r >= 1.15) return 0;
+    // Smoke has no smooth edge: billows eat into it from its rim, and the wind carries them through. Each body has its own, by where
+    // it stands on a grid of its size, so that a moving one keeps them.
+    float least = max(min(shape.x, min(shape.y, shape.z)), 0.05);
+    float n = billows((p * shape.xyz * 2.1 - frame.smoke.xyz * 0.8) / least + float3(i * 7.31, i * 3.17, i * 5.77));
+    return saturate((1.25 - r * 1.05 - n * 1.15) * 2.4);
+}
+
+// 1 where the sun's light arrives in the shadow map the game gave. Outside of it there is no shadow.
+float sun_seen(float3 at)
+{
+    for (uint i = 0; i < uint(frame.fog_more.y); i++)
+    {
+        float4 p = mul(frame.shadow[i], float4(at, 1));
+        p.xyz /= p.w;
+        if (any(p.xyz <= 0) || any(p.xyz >= 1)) continue;
+        // A metre of the world is so much of the map's depth, which goes from one end of the scene to the other.
+        float metre = length(frame.shadow[i][2].xyz);
+        return p.z - frame.fog_more.z * metre <= shadow.SampleLevel(float3(p.xy, i), 0).r ? 1 : 0;
+    }
+    return 1;
+}
+
+#ifdef LISTED
+// Light from one lamp that the fog scatters along `dir`, behind what stands in its way.
+float3 from_lamp(Light l, float3 at, float3 dir, float size, float extinction)
+{
+    float3 toward;
+    float3 light = lamp_at(l, at, toward);
+    if (all(light <= 0)) return 0;
+    if (l.shadow != 0xFFFFFFFF && !lamp_seen(cubes[l.shadow], lamp_map, at)) return 0;
+    float d2 = dot(l.at.xyz - at, l.at.xyz - at);
+    // A cell has a size, so its mean light stays finite when the lamp is inside it.
+    return light * frame.sun_light.w * d2 / (d2 + square(size * 0.5)) * exp(-extinction * sqrt(d2)) * hg(dot(dir, toward), frame.fog.w);
+}
+#else
+// Light from one lamp that the fog scatters along `dir`, with the lamp's light thinned on its way.
+float3 from_lamp(uint i, float3 at, float3 dir, float size, float extinction)
+{
+    float4 place = lamps[i * 4], color = lamps[i * 4 + 1], spot = lamps[i * 4 + 2];
+    float3 to = place.xyz - at;
+    float d2 = dot(to, to);
+    float window = square(saturate(1 - square(d2 / (place.w * place.w))));
+    if (window == 0) return 0;
+    float d = sqrt(d2);
+    to /= max(d, 1e-4);
+    float cone = 1;
+    uint kind = asuint(lamps[i * 4 + 3].x);
+    // A panel shines ahead, and a tube across.
+    if (kind == 5) cone = saturate(dot(-to, spot.xyz));
+    if (kind == 4) cone = sqrt(saturate(1 - square(dot(to, spot.xyz))));
+    if (kind == 2)
+    {
+        // Near the lamp a cell is wider than the cone, so it gets the share that the cone fills.
+        float blur = size / max(d, size);
+        float outer = spot.w - blur * 0.5 * sqrt(1 - spot.w * spot.w), inner = max(lamps[i * 4 + 3].z, outer + 1e-3);
+        float narrow = saturate((1 - spot.w) * 2 / max(square(blur * 0.5), 1e-6));
+        cone = square(saturate((dot(-to, spot.xyz) - outer) / (inner - outer))) * narrow;
+    }
+    // A cell has a size, so its mean light stays finite when the lamp is inside it.
+    return color.rgb * frame.sun_light.w * window * cone * exp(-extinction * d) * hg(dot(dir, to), frame.fog.w) / (d2 + square(size * 0.5));
+}
+
+#endif
+
+float luminance_of(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float shape_size(uint i) { float3 h = bodies[i * 4 + 1].xyz; return min(h.x, min(h.y, h.z)); }
+
+void light_cell(uint3 id)
+{
+    float3 grid = frame.fog_grid.xyz;
+    if (any(id >= uint3(grid))) return;
+    // Each frame looks at another place in the cell, and history averages them.
+    float n = frame.depth.w;
+    float2 move = frac(float2(0.75487767, 0.56984029) * n + 0.5) - 0.5;
+    float deep = dither(id.xy + 0.5, n) - 0.5;
+    float3 uvs = (id + 0.5 + float3(move, deep)) / grid;
+    float longer;
+    float3 dir = ray_through(frame, uvs.xy, longer);
+    float distance = slice_start(frame, uvs.z);
+    // A cell that reaches into a wall takes the light from before it. Behind the wall there may be a sunny day.
+    if (frame.smoke.w > 0) distance = min(distance, max(linear_depth(frame, solid.SampleLevel(uvs.xy, 0).r) * longer * 0.98 - 0.1, 0.05));
+    float3 at = frame.eye.xyz + dir * distance;
+    float size = distance * 2 * frame.up.w / grid.y;
+
+    float thick = fog_extinction(frame, at.y);
+    float even = thick;
+    float3 scatter = thick * frame.fog_color.rgb;
+    float boost = 1;
+    uint3 block = min(uint3(uvs * float3(16, 9, 24)), uint3(15, 8, 23));
+    uint first = ((block.z * 9 + block.y) * 16 + block.x) * 40;
+    for (uint w = 0; w * 32 < uint(frame.fog_more.x); w++)
+    {
+        for (uint word = bits[first + 8 + w]; word != 0; word &= word - 1)
+        {
+            uint i = w * 32 + firstbitlow(word);
+            float4 color = bodies[i * 4 + 3];
+            float much = color.a * body_at(i, at);
+            thick += much;
+            scatter += color.rgb * much;
+            // In a thick puff light bounces on, the whiter the more. That is why steam is white.
+            boost = max(boost, 1 + 2.2 * square(luminance_of(color.rgb)) * saturate(much * shape_size(i) * 0.5));
+        }
+    }
+
+    float3 glow = 0;
+    float clear = 1;
+    if (frame.cloud_low.w > 0)
+    {
+        float4 m = smoke.SampleLevel(uvs, 0), g = smoke_light.SampleLevel(uvs, 0);
+        thick += m.a;
+        scatter += m.rgb;
+        glow = g.rgb * frame.cloud_low.w;
+        clear = g.a;
+    }
+
+    float c = dot(dir, frame.sun_way());
+    float2 sun = sun_in_fog(frame, at.y);
+    float3 beam = frame.fog_sun.rgb * cloud_shadow(frame, clouds, at);
+    float seen = sun_seen(at) * sun.x * clear;
+#ifdef LISTED
+    float3 around = around_before(around_map, uvs.xy, distance / longer);
+    // Sunlight that fog has sent on comes from all of the sky and gets in where the sky does. The light from around has it already.
+    sun.y = 0;
+#else
+    float3 around = ambient_mean(frame) * frame.fog_more.w;
+#endif
+    float3 light = 0;
+    if (thick > 0)
+    {
+        // Light that has bounced goes all ways, so a thick puff in the sun is bright from every side.
+        light = beam * (seen * lerp(hg(c, frame.fog.w), 0.0795775, saturate(boost - 1)) + sun.y * frame.fog_more.w) + around;
+#ifdef LISTED
+        EACH_LAMP(k, uvs.xy * frame.size.xy, distance / longer, lamp_bits, lamp_steps) light += from_lamp(lamps[k], at, dir, size, even);
+#else
+        for (uint w = 0; w * 32 < uint(frame.fog_grid.w); w++)
+            for (uint word = bits[first + w]; word != 0; word &= word - 1) light += from_lamp(w * 32 + firstbitlow(word), at, dir, size, even);
+#endif
+    }
+    // The air itself, which the haze volume leaves out up to here.
+    Medium m = medium_at(frame, altitude(frame, at));
+    float3 air = beam * seen * (m.gas * gas_phase(c) + m.dust * dust_phase(c, frame.planet.z)) + around * (m.gas + m.dust);
+    float4 found = float4(scatter * light * boost + glow + air, thick + dot(m.extinction, float3(0.2126, 0.7152, 0.0722)));
+
+    if (frame.old_eye.w > 0)
+    {
+        // Where the middle of the cell was in the last frame.
+        float3 centre = (id + 0.5) / grid;
+        dir = ray_through(frame, centre.xy, longer);
+        float3 p = frame.eye.xyz + dir * (slice_start(frame, centre.z)) - frame.old_eye.xyz;
+        float z = dot(p, frame.old_forward.xyz);
+        if (z > 0)
+        {
+            float2 xy = float2(dot(p, frame.old_right.xyz) / (z * frame.old_right.w), -dot(p, frame.old_up.xyz) / (z * frame.old_up.w)) * 0.5 + 0.5;
+            float3 old = float3(xy, slice_of(frame, length(p)));
+            if (all(old > 0) && all(old < 1))
+            {
+                float4 kept = before.SampleLevel(old, 0);
+                kept.rgb *= frame.moon.w;
+                // Light that is no number would stay for ever.
+                if (all(isfinite(kept))) found = lerp(found, kept, frame.fog_sun.w);
+            }
+        }
+    }
+    // One lamp or one puff without a number must not fill the past with the brightest light there is.
+    now[id] = all(isfinite(found)) ? min(found, 60000) : 0;
+}
+#endif

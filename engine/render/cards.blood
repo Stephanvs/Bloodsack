@@ -3,7 +3,7 @@ namespace render
 
 const CARD_FLOATS: u64 = 20
 const BAND_FLOATS: u64 = 8
-const PUFF_FLOATS: u64 = 8
+const PUFF_FLOATS: u64 = 16
 
 /// Cards next to each other that show the same image.
 @derive(Copy)
@@ -18,13 +18,17 @@ pub struct Cards {
     priv card_data: Vec<f32> = []
     priv band_data: Vec<f32> = []
     priv puff_data: Vec<f32> = []
+    /// How many of them `through` draws. The others are near the camera, and a layer shows them.
+    priv puffs_left: u32 = 0
+    /// How many of them have a number that is none. They are not drawn.
+    broken: u32 = 0
     priv runs: Vec<CardRun> = []
 }
 
 pub fn Cards.open(mut g: gpu.Gpu) -> Cards needs { gpu.Driver } fails { gpu.Error } {
     Cards {
         cards: named(mut g, 80 * 64, gpu.BufferUse { vertex: true }, "cards")?, bands: named(mut g, 32 * 64, gpu.BufferUse { vertex: true }, "bands")?
-        puffs: named(mut g, 32 * 64, gpu.BufferUse { vertex: true }, "puffs")?, staging: g.staging(1 << 16)?
+        puffs: named(mut g, 64 * 64, gpu.BufferUse { vertex: true }, "puffs")?, staging: g.staging(1 << 16)?
     }
 }
 
@@ -35,10 +39,29 @@ pub fn Cards.close(move x: Cards, g: gpu.Gpu) needs { gpu.Driver } {
 
 /// How many triangles' corners the bands have, for a pass that draws them itself.
 pub fn Cards.band_corners(x: Cards) -> u32 { (x.band_data.len() / BAND_FLOATS).to_u32() }
-/// How many balls of fog there are.
-pub fn Cards.puff_count(x: Cards) -> u32 { (x.puff_data.len() / PUFF_FLOATS).to_u32() }
-/// 32 bytes a ball: its middle and radius, then its light and density.
+/// How many balls of fog the pass `through` draws. They come first in `puff_buffer`.
+pub fn Cards.puff_count(x: Cards) -> u32 { x.puffs_left }
+/// 64 bytes a ball: its middle and how far it goes from there, its light and density, half its sides and how soft it is, and its turn.
 pub fn Cards.puff_buffer(x: Cards) -> gpu.Buffer { x.puffs }
+/// The balls of fog within `reach` metres of `eye`, for a layer that shows them another way and sets `World.far_fog` to the same
+/// reach. Sixteen numbers each, as in `puff_buffer`. Over the last fifth of the way they get thinner, and the pass `through` draws
+/// what is missing there and all of those that are farther.
+pub fn Cards.near_puffs(mut x: Cards, eye: math.Vec3, reach: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    // The farthest come first. Those after the last far one need not be drawn.
+    let far: u64 = 0
+    for i in 0..x.puff_data.len() / PUFF_FLOATS {
+        let q: [f32] = x.puff_data[i * PUFF_FLOATS..(i + 1) * PUFF_FLOATS]
+        let near = 1.0 - std.f32.smoothstep(reach * 0.8, reach, math.Vec3.new(q[0], q[1], q[2]).distance(eye) + q[3])
+        if near < 1.0 { far = i + 1 }
+        if near > 0.0 { for k in 0..PUFF_FLOATS { out.push(if k == 7 { q[k] * near } else { q[k] }) } }
+    }
+    x.puffs_left = far.to_u32()
+    out
+}
+
+/// Whether each of these is a number. The sum of some is none as soon as one of them is.
+priv fn is_whole(pos: math.Vec3, size: f32, color: sack.Color) -> bool { (pos.x + pos.y + pos.z + size + color.r + color.g + color.b + color.a).is_finite() }
 
 /// Turns the scene's effects into numbers for the GPU. `images` has a texture for each of the scene's.
 fn Cards.gather(mut x: Cards, scene: sack.Scene, images: Vec<gpu.Texture>, view: View) {
@@ -46,10 +69,12 @@ fn Cards.gather(mut x: Cards, scene: sack.Scene, images: Vec<gpu.Texture>, view:
     x.band_data.clear()
     x.puff_data.clear()
     x.runs.clear()
+    x.broken = 0
     let order: Vec<(f32, u64)> = []
     for i in 0..scene.cards.len() {
         let q = scene.cards[i]
         if q.size <= 0.0 || (q.color.a <= 0.0 && !q.adds) { continue }
+        if !is_whole(q.pos, q.size + q.angle, q.color) { x.broken += 1; continue }
         order.push((if q.adds { -1.0 } else { q.pos.distance_sq(view.eye) }, i))
     }
     order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
@@ -69,6 +94,7 @@ fn Cards.gather(mut x: Cards, scene: sack.Scene, images: Vec<gpu.Texture>, view:
     for i in 1..std.num.max(n, 1) {
         if i >= n || !scene.bands[i].joins { continue }
         let (a, b) = (scene.bands[i - 1], scene.bands[i])
+        if !(is_whole(a.pos, a.width, a.color) && is_whole(b.pos, b.width, b.color)) { x.broken += 1; continue }
         let before = if i >= 2 && a.joins { scene.bands[i - 2].pos } else { a.pos }
         let after = if i + 1 < n && scene.bands[i + 1].joins { scene.bands[i + 1].pos } else { b.pos }
         let wa = band_side(b.pos.sub(before), view.eye.sub(a.pos)).scale(a.width * 0.5)
@@ -80,12 +106,20 @@ fn Cards.gather(mut x: Cards, scene: sack.Scene, images: Vec<gpu.Texture>, view:
         for k in corners { for v in [k.0.x, k.0.y, k.0.z, k.1, k.2.r, k.2.g, k.2.b, if b.adds { -std.num.max(k.2.a, 1e-6) } else { std.num.max(k.2.a, 1e-6) }] { x.band_data.push(v) } }
     }
     let balls: Vec<(f32, u64)> = []
-    for i in 0..scene.puffs.len() { if scene.puffs[i].radius > 0.0 && scene.puffs[i].density > 0.0 { balls.push((scene.puffs[i].pos.distance_sq(view.eye), i)) } }
+    for i in 0..scene.puffs.len() {
+        let q = scene.puffs[i]
+        if q.radius <= 0.0 || q.density <= 0.0 { continue }
+        if is_whole(q.pos.add(q.stretch), q.radius + q.density + q.soft + q.rotation.x + q.rotation.y + q.rotation.z + q.rotation.w, q.color) { balls.push((q.pos.distance_sq(view.eye), i)) } else { x.broken += 1 }
+    }
     balls.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
     for o in balls {
         let q = scene.puffs[o.1]
-        for v in [q.pos.x, q.pos.y, q.pos.z, q.radius, q.color.r, q.color.g, q.color.b, q.density] { x.puff_data.push(v) }
+        let (half, soft) = (q.stretch.abs().scale(q.radius).max(math.Vec3.splat(1e-4)), std.num.clamp(q.soft, 0.08, 1.0))
+        // A ball ends at its longest side, and a box at its corners.
+        let reach = half.scale(1.0 - soft).length() + std.num.max(std.num.max(half.x, half.y), half.z) * soft
+        for v in [q.pos.x, q.pos.y, q.pos.z, reach, q.color.r, q.color.g, q.color.b, q.density, half.x, half.y, half.z, soft, q.rotation.x, q.rotation.y, q.rotation.z, q.rotation.w] { x.puff_data.push(v) }
     }
+    x.puffs_left = balls.len().to_u32()
 }
 
 /// The way across a band that turns its width to the camera.

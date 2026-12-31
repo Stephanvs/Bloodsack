@@ -1,6 +1,6 @@
 // Marches through the clouds for a quarter of the screen's pixels in each direction.
 #include "cloud_shapes.slang"
-COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler3D, shape, 0);
 COMPUTE_SAMPLED(Sampler3D, detail, 1);
 COMPUTE_SAMPLED(Sampler3D, weather, 2);
@@ -12,6 +12,9 @@ COMPUTE_SAMPLED(Sampler3D, haze_through, 7);
 COMPUTE_SAMPLED(Sampler2D, shade, 8);
 COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, light, 0);
 COMPUTE_WRITE([vk::image_format("r32f")] RWTexture2D<float>, far, 1);
+
+// So many short steps make a long one.
+static const uint SHORT = 5;
 
 // The part of a ray that is in the layer of clouds.
 float2 in_layer(float3 eye, float3 dir)
@@ -74,37 +77,58 @@ void cloud_trace_cs(uint3 id : SV_DispatchThreadID)
     float jitter = dither(id.xy + 0.5, floor(frame.depth.w * 0.25));
     uint steps = uint(frame.cloud_more.y * frame.cloud_top.w);
     float fine = frame.cloud_top.w, least = frame.cloud.y / 34 / fine, most = (range.y - range.x) / 14 / fine, pixel = 2 * frame.up.w / frame.cloud_size.w;
-    float3 sun = 0;
+    // Long steps lead through clear air. Where one meets a cloud the ray goes back to its start and on in short ones, because
+    // light gets only some tens of metres into a cloud, and all of its shape is in them.
+    bool within = false;
+    uint clear = 0, lit = 0;
+    float3 source = 0;
     for (uint i = 0; i < steps && t < range.y && left > 0.01; i++)
     {
-        float step = min(max(least, t * 0.0065 / fine), max(most, 1));
+        float wide = min(max(least, t * 0.0065 / fine), max(most, 1));
+        float step = within ? max(wide / SHORT, t * pixel) : wide;
         float at_t = t + step * jitter;
         float3 at = eye + dir * at_t;
         float high = 0;
         float thick = at_t < range.y ? cloud_at(frame, shape, detail, weather, at, true, at_t * pixel, high) : 0;
+        if (thick <= 0)
+        {
+            t += step;
+            if (within && ++clear > SHORT) within = false;
+            continue;
+        }
+        clear = 0;
+        if (!within)
+        {
+            within = true;
+            lit = 0;
+            continue;
+        }
         t += step;
-        if (thick <= 0) continue;
-        // How much cloud is between here and the sun, in steps that grow.
-        float depth = 0, s = 0, length = 45;
-        for (uint k = 0; k < 6; k++)
+        // The light changes more slowly than the cloud, so every second step asks for it.
+        if ((lit++ & 1) == 0)
         {
-            float unused = 0;
-            depth += cloud_at(frame, shape, detail, weather, at + way * (s + length * 0.5), k < 2, max(at_t * pixel, length * 0.5), unused) * length;
-            s += length;
-            length *= 1.8;
+            // How much cloud is between here and the sun, in steps that grow.
+            float depth = 0, s = 0, length = 25;
+            for (uint k = 0; k < 7; k++)
+            {
+                float unused = 0;
+                depth += cloud_at(frame, shape, detail, weather, at + way * (s + length * 0.5), k < 3, max(at_t * pixel, length * 0.5), unused) * length;
+                s += length;
+                length *= 1.8;
+            }
+            float h = altitude(frame, at);
+            float3 sun = outside * from_space(frame, through, h, dot(up_at(frame, at, h), way), frame.planet.w).exact;
+            source = 0;
+            float share = 1, thin = 1;
+            for (uint k = 0; k < BOUNCES; k++)
+            {
+                source += sun * share * phase[k] * exp(-depth * thin);
+                share *= 0.6;
+                thin *= 0.35;
+            }
+            // Light from all around gets less deep into the middle of a cloud than to its edges.
+            source += lerp(from_down, from_up, saturate(high)) * (0.35 + 0.65 * exp(-depth * 0.06));
         }
-        float h = altitude(frame, at);
-        sun = outside * from_space(frame, through, h, dot(up_at(frame, at, h), way), frame.planet.w).exact;
-        float3 source = 0;
-        float share = 1, thin = 1;
-        for (uint k = 0; k < BOUNCES; k++)
-        {
-            source += sun * share * phase[k] * exp(-depth * thin);
-            share *= 0.6;
-            thin *= 0.35;
-        }
-        // Light from all around gets less deep into the middle of a cloud than to its edges.
-        source += lerp(from_down, from_up, saturate(high)) * (0.35 + 0.65 * exp(-depth * 0.06));
         float kept = exp(-thick * step);
         sum += left * source * (1 - kept);
         reach += at_t * left * (1 - kept);

@@ -5,14 +5,14 @@ namespace air
 /// to 1, and smaller is nearer to the light.
 @derive(Copy)
 pub struct Shadow {
-    /// A flat depth texture. Its uses must include `sampled`.
+    /// An array of depth textures, one layer for each cascade. Its uses must include `sampled`.
     pub map: gpu.Texture
     /// From the world to the map: x and y from 0 to 1 with y down, and z as the map's depth. One matrix
-    /// for each cascade, finest first, each onto its own part of the map.
+    /// for each cascade, finest first.
     pub to_map: [math.Mat4; 4]
     pub cascades: u32 = 1
-    /// How much nearer a thing must be to cast a shadow.
-    pub bias: f32 = 0.002
+    /// How many metres nearer to the light a thing must be to cast a shadow.
+    pub bias: f32 = 0.05
 }
 
 /// A map from the clip space that a shadow map was drawn with to the numbers `Shadow` wants.
@@ -21,6 +21,31 @@ pub fn to_map(clip: math.Mat4) -> math.Mat4 {
         x_axis: math.Vec4.new(0.5, 0.0, 0.0, 0.0), y_axis: math.Vec4.new(0.0, -0.5, 0.0, 0.0)
         z_axis: math.Vec4.new(0.0, 0.0, 1.0, 0.0), w_axis: math.Vec4.new(0.5, 0.5, 0.0, 1.0)
     }.mul(clip)
+}
+
+/// Lamps that somebody else keeps on the GPU, in the 64 bytes that `render.World.lights` has. The fog then
+/// takes them from there, also the ones that other passes add.
+@derive(Copy)
+pub struct LampBuffer {
+    pub buffer: gpu.Buffer
+    pub count: u32
+    /// All their light added up. When it jumps, the fog forgets its past, so that no light lingers.
+    pub strength: f32 = 0.0
+}
+
+/// What a renderer knows of the light in the air: its sorted lamps, their shadow maps, and the mean light from all around.
+@derive(Copy)
+pub struct Listed { pub lamps: render.LampLists, pub maps: render.LampMaps, pub around: gpu.Texture }
+
+/// Smoke in a grid like the fog's own: 3D textures in the shape that `sizes` gives, from the eye to `fog_reach`.
+@derive(Copy)
+pub struct Smoke {
+    /// What it scatters in red, green and blue, and its extinction, for each metre.
+    pub media: gpu.Texture
+    /// Light that it gives off for each metre, and the share of the sun that gets through it.
+    pub glow: gpu.Texture
+    /// Multiplies `glow`, to turn it into light in candela for each square metre.
+    pub nits: f32 = 1.0
 }
 
 /// Everything the air needs to know about a frame. Only `view` has no default:
@@ -32,11 +57,20 @@ pub struct Scene {
     pub planet: Option<Planet> = .None
     /// Seconds since the game started. Clouds drift with it.
     pub seconds: f32 = 0.0
+    /// How far the wind has carried the clouds and the smoke. Without it they are where a wind that never changed would have them.
+    pub drift: Option<Drift> = .None
     pub lamps: Vec<Lamp> = []
+    /// Takes the place of `lamps`.
+    pub lamp_buffer: Option<LampBuffer> = .None
+    /// Lamps that the renderer has sorted, with their shadow maps. They take the place of both.
+    pub listed: Option<Listed> = .None
     /// Smoke and local fog.
     pub bodies: Vec<Body> = []
+    pub smoke: Option<Smoke> = .None
     /// Without it nothing casts shafts into the fog.
     pub shadow: Option<Shadow> = .None
+    /// The fog gets the depth of solid things, as `Frame.solid`, so that none of it takes light from behind a wall.
+    pub walls: bool = false
     /// How far the fog grid reaches, in metres. Height fog goes on beyond it, without lamps and shafts.
     pub fog_reach: f32 = 150.0
     /// The share of the sky's light that gets to the fog. A room with a small window has about 0.05.
@@ -71,9 +105,23 @@ pub fn Scene.problem(s: Scene) -> Option<str> {
 @derive(Copy, Eq)
 struct Sizes { fog: [u32; 3], traced: [u32; 2], kept: [u32; 2] }
 
-fn sizes(width: u32, height: u32) -> Sizes {
-    let traced: [u32; 2] = [(width + 3) / 4, (height + 3) / 4]
-    Sizes { fog: [(width + 7) / 8, (height + 7) / 8, 64], traced, kept: [traced[0] * 2, traced[1] * 2] }
+/// How fine the air is worked out. The light and the colours are the same with every one.
+@derive(Copy, Eq)
+pub struct Grain {
+    /// Pixels to a cell of the fog across and down, and its cells in depth.
+    pub fog: u32 = 8
+    pub slices: u32 = 64
+    /// Pixels to a ray through the clouds, across and down. Four frames together make a picture with twice as many.
+    pub clouds: u32 = 4
+    /// How many steps a ray takes, beside the usual.
+    pub steps: f32 = 1.0
+    /// The sky around the eye and the shadows of the clouds are made again in every so many frames.
+    pub every: u32 = 1
+}
+
+fn sizes(width: u32, height: u32, g: Grain) -> Sizes {
+    let traced: [u32; 2] = [(width + g.clouds - 1) / g.clouds, (height + g.clouds - 1) / g.clouds]
+    Sizes { fog: [(width + g.fog - 1) / g.fog, (height + g.fog - 1) / g.fog, g.slices], traced, kept: [traced[0] * 2, traced[1] * 2] }
 }
 
 /// How far the haze volume reaches, in metres.
@@ -82,9 +130,52 @@ const HAZE_REACH: f32 = 150000.0
 const SHADE_REACH: f32 = 12000.0
 const SHADE_TEXELS: u32 = 512
 
-/// What the last frame leaves for the next one.
+/// The middle of the map of cloud shadows for an eye here. It moves by whole texels.
+fn shade_middle(eye: math.Vec3) -> math.Vec2 {
+    let texel = SHADE_REACH * 2.0 / SHADE_TEXELS.to_f32()
+    math.Vec2.new(std.f32.round(eye.x / texel) * texel, std.f32.round(eye.z / texel) * texel)
+}
+
+/// What the last frame leaves for the next one. `light` is what the sun and the sky send into the air, and `black` is a frame that
+/// nobody saw anything of.
 @derive(Copy)
-struct Past { view: View, exposure: f32, seconds: f32, lamps: f32 }
+struct Past { view: View, exposure: f32, seconds: f32, lamps: f32, light: f32, black: bool }
+
+/// Light is kept at no less than this exposure. A game that fades to black with `Scene.exposure = 0.0` would else leave nothing but
+/// zeros, and dividing by them makes the next picture white.
+const DARKEST: f32 = 0.000001
+
+/// How far the wind has carried the clouds and the smoke, added up frame by frame. Were it the wind of now times all seconds of play, a
+/// wind that changes would send the clouds across the sky.
+@derive(Copy)
+pub struct Drift {
+    /// Along `X` and `Z`, in metres. A sum of so many small steps needs the digits.
+    pub clouds: [f64; 2] = [0.0, 0.0]
+    /// The part of it that came with the last frame.
+    pub step: math.Vec2 = math.Vec2.ZERO
+    /// The smoke rises too.
+    pub smoke: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+/// All patterns of the clouds repeat after so many metres, so the drift begins again there and keeps its digits on the card.
+const REPEATS: f64 = 32000.0
+/// Smoke does not repeat. Its billows change once in some days of play.
+const SMOKE_REPEATS: f64 = 262144.0
+
+/// Where a wind that always was the same has carried them by now.
+pub fn Drift.at(wind: math.Vec2, seconds: f64) -> Drift { Drift { step: math.Vec2.ZERO, ..Drift {}.blown(wind, seconds) } }
+
+/// The same some seconds later.
+pub fn Drift.later(d: Drift, wind: math.Vec2, seconds: f32) -> Drift { d.blown(wind, seconds.to_f64()) }
+
+/// Near the ground there is a tenth of the wind up there.
+priv fn Drift.blown(d: Drift, wind: math.Vec2, seconds: f64) -> Drift {
+    let (x, z) = (wind.x.to_f64() * seconds, wind.y.to_f64() * seconds)
+    Drift {
+        clouds: [std.f64.rem_euclid(d.clouds[0] + x, REPEATS), std.f64.rem_euclid(d.clouds[1] + z, REPEATS)], step: math.Vec2.new(x.to_f32(), z.to_f32())
+        smoke: [std.f64.rem_euclid(d.smoke[0] + x * 0.1, SMOKE_REPEATS), std.f64.rem_euclid(d.smoke[1] + 0.6 * seconds, SMOKE_REPEATS), std.f64.rem_euclid(d.smoke[2] + z * 0.1, SMOKE_REPEATS)]
+    }
+}
 
 /// The numbers of a frame in the order of `Frame` in `shaders/air.slang`.
 pub struct Frame {
@@ -94,8 +185,15 @@ pub struct Frame {
     pub daylight: Daylight
     /// What light is multiplied by before it is stored. Draw solid things with it too.
     pub exposure: f32
+    /// The same for all that is kept from frame to frame: never below `DARKEST`.
+    pub kept: f32
     pub cloudy: bool
     pub shadow: Option<gpu.Texture>
+    pub smoke: Option<Smoke>
+    pub lamp_buffer: Option<gpu.Buffer>
+    pub listed: Option<Listed>
+    /// The depth buffer, for a scene with `walls`.
+    pub solid: Option<gpu.Texture>
     /// The lamps and the bodies of fog, as the shaders read them.
     pub lamps: Vec<f32>
     pub bodies: Vec<f32>
@@ -118,23 +216,30 @@ fn put(mut out: Vec<f32>, v: math.Vec3, w: f32) {
 
 fn put4(mut out: Vec<f32>, x: f32, y: f32, z: f32, w: f32) { put(mut out, math.Vec3.new(x, y, z), w) }
 
-/// The share of the past that fog may keep when lamps went on or off, so that no light lingers.
+/// The share of the past that fog may keep when lamps went on or off or the hour jumped, so that no light lingers.
 fn steady(before: f32, now: f32) -> f32 { 1.0 - std.f32.min((now - before).abs() / std.f32.max(std.f32.max(now, before), 1.0e-6) * 2.0, 1.0) }
 
 /// Packs a frame. `day` is the light that `Weather.daylight` found for it.
-fn Frame.build(s: Scene, tables: Tables, day: Daylight, past: Option<Past>, number: u32) -> Frame {
+fn Frame.build(s: Scene, tables: Tables, day: Daylight, past: Option<Past>, number: u32, grain: Grain, shade_at: math.Vec2) -> Frame {
     let p = tables.planet
     let v = s.view
-    let exposure = s.exposure ?? day.exposure
+    let shown = std.f32.max(s.exposure ?? day.exposure, 0.0)
+    let exposure = std.f32.max(shown, DARKEST)
     let fog = s.ground_fog ?? s.weather.ground_fog()
     let clouds = s.cloud_layer ?? s.weather.cloud_layer()
-    let size = sizes(v.lens.width, v.lens.height)
+    let size = sizes(v.lens.width, v.lens.height, grain)
     let (tan_x, tan_y) = v.tangents()
-    let old = past ?? Past { view: v, exposure, seconds: s.seconds, lamps: 0.0 }
-    let (old_x, old_y) = old.view.tangents()
-    let known = past is .Some(_) && !s.cut
+    let old = past ?? Past { view: v, exposure, seconds: s.seconds, lamps: 0.0, light: 0.0, black: false }
+    let known = past is .Some(_) && !s.cut && !old.black
+    // After a cut the last camera may have been anywhere, or nowhere at all.
+    let from_ = if known { old.view } else { v }
+    let (old_x, old_y) = from_.tangents()
     let altitude = p.altitude(v.eye)
-    let lit = strength(s.lamps)
+    let lit = if s.lamp_buffer is .Some(b) { b.strength } else { strength(s.lamps) }
+    let lamps = if s.lamp_buffer is .Some(b) { std.num.min(b.count, MOST_LAMPS.to_u32()) } else { s.lamps.len().to_u32() }
+
+    let light = brightness(day.lux) * 0.0795775 + brightness(day.ambient.mean())
+    let drift = s.drift ?? Drift { step: clouds.wind.scale(s.seconds - old.seconds), ..Drift.at(clouds.wind, s.seconds.to_f64()) }
 
     let o: Vec<f32> = Vec.with_capacity(256)
     put4(mut o, p.radius, p.height, p.dust_forward, 0.004675)
@@ -152,44 +257,46 @@ fn Frame.build(s: Scene, tables: Tables, day: Daylight, past: Option<Past>, numb
     put(mut o, v.right, tan_x)
     put(mut o, v.up, tan_y)
     put(mut o, v.forward, HAZE_REACH)
-    put(mut o, old.view.eye, if known { 1.0 } else { 0.0 })
-    put(mut o, old.view.right, old_x)
-    put(mut o, old.view.up, old_y)
-    put(mut o, old.view.forward, s.seconds - old.seconds)
+    put(mut o, from_.eye, if known { 1.0 } else { 0.0 })
+    put(mut o, from_.right, old_x)
+    put(mut o, from_.up, old_y)
+    put(mut o, from_.forward, s.seconds - old.seconds)
     let (w, h) = (v.lens.width.to_f32(), v.lens.height.to_f32())
     put4(mut o, w, h, 1.0 / w, 1.0 / h)
     let (a, b, empty) = v.depth_numbers()
     put4(mut o, a, b, empty, (number % 1024).to_f32())
-    put(mut o, day.stars[0], exposure)
+    put(mut o, day.stars[0], exposure * day.night.stars)
     // The full moon's light over its disc.
     put(mut o, day.stars[1], brightness(MOONLIGHT) / (std.f32.PI * 0.00452 * 0.00452) * exposure)
     put(mut o, day.stars[2], clouds.gloom())
     for i in 0..9u64 { put(mut o, day.ambient.waves[i].scale(exposure), 0.0) }
     put4(mut o, fog.extinction, fog.base, fog.height, fog.forward)
     put(mut o, fog.color, s.fog_reach)
-    put(mut o, day.lux.scale(exposure), s.memory * steady(old.lamps, lit))
-    put4(mut o, size.fog[0].to_f32(), size.fog[1].to_f32(), size.fog[2].to_f32(), s.lamps.len().to_f32())
+    put(mut o, day.lux.scale(exposure), s.memory * steady(old.lamps, lit) * steady(old.light, light))
+    put4(mut o, size.fog[0].to_f32(), size.fog[1].to_f32(), size.fog[2].to_f32(), lamps.to_f32())
     let (cascades, bias): (u32, f32) = if s.shadow is .Some(m) { (m.cascades, m.bias) } else { (0, 0.0) }
     put4(mut o, s.bodies.len().to_f32(), cascades.to_f32(), bias, s.fog_open)
-    // Clouds wrap around after the least common length of their patterns, to keep the numbers small.
-    put4(mut o, clouds.wind.x * s.seconds, clouds.wind.y * s.seconds, clouds.wind.x * (s.seconds - old.seconds), clouds.wind.y * (s.seconds - old.seconds))
+    put4(mut o, drift.clouds[0].to_f32(), drift.clouds[1].to_f32(), drift.step.x, drift.step.y)
     put4(mut o, clouds.base, clouds.thickness, clouds.cover, clouds.extinction)
     let cloudy = clouds.cover > 0.0
-    put4(mut o, clouds.storm, 110.0, if cloudy { 1.0 } else { 0.0 }, s.memory)
-    let grain = SHADE_REACH * 2.0 / SHADE_TEXELS.to_f32()
+    put4(mut o, clouds.storm, 200.0, if cloudy { 1.0 } else { 0.0 }, s.memory)
     let (shut, _) = clouds.cast()
-    put4(mut o, std.f32.round(v.eye.x / grain) * grain, std.f32.round(v.eye.z / grain) * grain, SHADE_REACH, if cloudy { std.f32.max(1.0 - shut, 0.02) } else { 0.0 })
+    put4(mut o, shade_at.x, shade_at.y, SHADE_REACH, if cloudy { std.f32.max(1.0 - shut, 0.02) } else { 0.0 })
     put4(mut o, size.traced[0].to_f32(), size.traced[1].to_f32(), size.kept[0].to_f32(), size.kept[1].to_f32())
-    put(mut o, day.cloud_top.scale(exposure), std.f32.clamp(clouds.fine, 0.25, 16.0))
-    put(mut o, day.cloud_low.scale(exposure), 0.0)
+    put(mut o, day.cloud_top.scale(exposure), std.f32.clamp(clouds.fine * grain.steps, 0.25, 16.0))
+    put(mut o, day.cloud_low.scale(exposure), if s.smoke is .Some(m) { m.nits * exposure } else { 0.0 })
     put(mut o, day.toward, if day.toward.dot(day.sun.toward) > 0.999999 { 1.0 } else { 0.0 })
+    put(mut o, day.night.shown.scale(exposure), day.night.band)
+    put(mut o, math.Vec3.new(drift.smoke[0].to_f32(), drift.smoke[1].to_f32(), drift.smoke[2].to_f32()), if s.walls { 1.0 } else { 0.0 })
+    put4(mut o, shown / exposure, 0.0, 0.0, 0.0)
     let maps = if s.shadow is .Some(m) { m.to_map } else { [math.Mat4.IDENTITY; 4] }
     for m in maps { for x in gpu.matrix(m) { o.push(x) } }
     let bits: Vec<u32> = Vec.with_capacity(o.len())
     for x in o { bits.push(x.to_bits()) }
     Frame {
-        numbers: o, bits, daylight: Daylight { exposure, ..day }, exposure, cloudy, shadow: if s.shadow is .Some(m) { .Some(m.map) } else { .None }
-        lamps: pack_lamps(s.lamps, exposure), bodies: pack_bodies(s.bodies, v.eye, tan_y / size.fog[1].to_f32())
-        past: Past { view: v, exposure, seconds: s.seconds, lamps: lit }
+        numbers: o, bits, daylight: Daylight { exposure: shown, ..day }, exposure: shown, kept: exposure, cloudy, shadow: if s.shadow is .Some(m) { .Some(m.map) } else { .None }
+        smoke: s.smoke, lamp_buffer: if s.lamp_buffer is .Some(b) { .Some(b.buffer) } else { .None }, listed: s.listed, solid: .None
+        lamps: pack_lamps(s.lamps), bodies: pack_bodies(s.bodies, v.eye, tan_y / size.fog[1].to_f32())
+        past: Past { view: v, exposure, seconds: s.seconds, lamps: lit, light, black: shown < DARKEST }
     }
 }

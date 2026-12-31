@@ -1,0 +1,220 @@
+/// The sky of the 3D picture, and the time of day.
+///
+/// ```blood
+/// fn draw(w: Valley, mut cx: sack.Ctx) {
+///     cx.scene.day(19.5)              // half past seven in the evening. It comes first
+///     cx.scene.sky.fog = 0.3          // and single fields of the sky after it
+/// }
+/// ```
+///
+/// The time and the weather belong to `draw`: they change what a picture shows and nothing else, so a replay and a saved
+/// world know nothing of them. A game whose rules ask for the hour, such as a shop that closes, keeps it as a number of its own in
+/// the world and passes it on here. `engine/air` has a clock and a weather for that, `w.air`.
+///
+/// Every renderer shows this sky, in simple colours. The layer `air.Outdoors` shows a real one in its place, with clouds, haze
+/// and fog.
+namespace sack
+
+/// `Sky.light` for a sky that goes with the scene's sun.
+pub const FROM_SUN: f32 = -1.0
+
+/// The sky of a 3D picture: what is behind everything, and the light it sheds on it.
+@derive(Copy, Eq, Dump)
+pub struct Sky {
+    /// Straight up.
+    pub top: Color = Color { r: 0.46, g: 0.6, b: 0.82, a: 1.0 }
+    /// At the horizon.
+    pub side: Color = Color { r: 0.8, g: 0.87, b: 0.94, a: 1.0 }
+    /// The colour of the land below the horizon. The sun and the sky light it, and it sends light back up.
+    pub ground: Color = Color { r: 0.55, g: 0.53, b: 0.5, a: 1.0 }
+    /// How bright a white part of it is, in candela for each square metre. A clear day has 23,000, dusk 1, and a night
+    /// 0.02. `FROM_SUN` takes what goes with the scene's sun, so a moon makes a night. A scene without a sun has 0.7.
+    pub light: f32 = FROM_SUN
+    /// How much of the light of the sky gets to where the camera is, 0 to 1. A renderer lets it shine from all around and through
+    /// walls, so a cellar at noon is as bright as the street: set it to 0.02 while the camera is inside. The camera then adapts
+    /// to the lamps in there, and no longer to the sun and the sky outside. With the layer `light.Dynamic` walls keep the sky out by
+    /// themselves, and this only tells the camera.
+    pub open: f32 = 1.0
+    /// The hour that `Scene.day` showed. Without one the sky goes by the scene's own sun.
+    pub hour: Option<f32> = .None
+    pub almanac: Almanac = Almanac {}
+
+    // What `air.Outdoors` shows, and the small sky does not.
+    /// The part of the sky that clouds cover, 0 to 1.
+    pub clouds: f32 = 0.35
+    /// From fair weather at 0 to thunderclouds at 1.
+    pub storm: f32 = 0.0
+    /// How hazy the air is, from 0 for the clearest there is to 1, where hills a few kilometres away fade. Less haze makes a
+    /// deeper blue.
+    pub haze: f32 = 0.05
+    /// Fog on the ground, from 0 for none to 1. One sees about 2,000 metres through 0.3, 400 through 0.5, 80 through 0.7 and 8
+    /// through 1.
+    pub fog: f32 = 0.0
+    /// The height in metres over which the fog thins out. 5 lies in the hollows, and 40 hides houses.
+    pub fog_height: f32 = 40.0
+    /// The height of the ground that the fog lies on.
+    pub fog_base: f32 = 0.0
+    /// How fast the clouds drift, in metres a second along `X` and `Z`. They go by `Scene.now` and stand still in a pause.
+    pub wind: math.Vec2 = math.Vec2 { x: 9.0, y: 4.0 }
+}
+
+/// Where on Earth, on which day and under which moon, for `Scene.day`. The date and the moon are those of the hours from 0 to 24, and
+/// both go on with the hour: 30 is six in the morning of the next date. So a clock that counts on past 24 needs no more than
+/// that. One that begins at 0 again at midnight adds 1 to `date` and 1.0 / 29.53 to `moon`, or the stars and the moon jump back by a day.
+@derive(Copy, Eq, Show, Dump)
+pub struct Almanac {
+    /// Degrees north of the equator, or south when negative.
+    pub latitude: f32 = 45.0
+    /// The day of the year, 1 to 365. 172 is the longest in the north, and 355 the shortest. After 365 the year begins anew.
+    pub date: f32 = 172.0
+    /// The age of the moon at noon of that day: 0 is new, 0.5 is full and 1 is new again. A full moon rises when the sun sets.
+    pub moon: f32 = 0.5
+    /// How bright a night is shown. 1 is a night in a film, where one finds the way by the moon, and by the stars alone too. 0.17
+    /// has the moon as it really is, and 0 is black.
+    pub night: f32 = 1.0
+}
+
+/// Where the sun, the moon and the stars are. East is `+X`, up is `+Y` and north is `-Z`.
+@derive(Copy)
+pub struct Heavens {
+    /// Unit vectors to the sun and the moon.
+    pub sun: math.Vec3
+    pub moon: math.Vec3
+    /// How bright the moon is, as a share of the full moon.
+    pub moon_share: f32
+    /// Turns a direction in the world to one among the stars: one row for each axis.
+    pub stars: [math.Vec3; 3]
+}
+
+/// How far the axis of Earth leans, in radians.
+const LEAN: f32 = 0.40910518
+/// The moon goes around in 29.53 days.
+const MONTH: f32 = 29.53
+/// Without the quarter of a day that a real year has besides, so that nothing jumps when `date` goes from 365 to 1.
+const YEAR: f32 = 365.0
+
+/// A number that can be reckoned with: the default for one that is none.
+priv fn known(x: f32, otherwise: f32) -> f32 { if x.is_finite() { x } else { otherwise } }
+
+/// The heavens at an `hour` of sun time, so the sun is highest at 12. An hour past 24 is on the next day, so a game may count
+/// on: `hour: 30.0` is six in the morning after. A number that is none counts as the default.
+pub fn Almanac.heavens(a: Almanac, hour: f32) -> Heavens {
+    let hour = known(hour, 12.0)
+    let days = std.f32.floor(hour / 24.0)
+    // The moon and the year go on by the hour, or both would jump at midnight.
+    let since_noon = hour / 24.0 - 0.5
+    let moon = known(a.moon, 0.5) + since_noon / MONTH
+    let year = (known(a.date, 172.0) + since_noon + 10.0) / YEAR
+    let turn = (hour / 24.0 - days - 0.5) * std.f32.TAU
+    let place = std.f32.clamp(known(a.latitude, 45.0), -90.0, 90.0) * 0.017453292
+    // The stars gain a full turn on the sun each year.
+    let (s, c) = std.f32.sin_cos(turn + year * std.f32.TAU)
+    let (ps, pc) = std.f32.sin_cos(place)
+    // The celestial frame has its `y` at the north pole of the sky.
+    let pole = math.Vec3.new(0.0, ps, -pc)
+    let equator = math.Vec3.new(0.0, pc, ps)
+    let west = math.Vec3.NEG_X
+    let sun = wheel(turn, -LEAN * std.f32.cos(year * std.f32.TAU), place)
+    // The moon runs along nearly the same path as the sun, behind it by its age.
+    let other = wheel(turn - moon * std.f32.TAU, -LEAN * std.f32.cos((year + moon) * std.f32.TAU), place)
+    Heavens { sun, moon: other, moon_share: moon_share(sun, other), stars: [equator.scale(c).add(west.scale(-s)), pole, equator.scale(s).add(west.scale(c))] }
+}
+
+/// The direction of something `turn` past its highest point and `rise` radians north of the equator.
+priv fn wheel(turn: f32, rise: f32, latitude: f32) -> math.Vec3 {
+    let (ts, tc) = std.f32.sin_cos(turn)
+    let (rs, rc) = std.f32.sin_cos(rise)
+    let (ps, pc) = std.f32.sin_cos(latitude)
+    math.Vec3.new(-rc * ts, rs * ps + rc * tc * pc, -(rs * pc - rc * tc * ps))
+}
+
+/// How bright the moon is, as a share of the full moon, from the directions of both lights. The fit is the usual one for the
+/// magnitude of the moon by its phase (Allen, 1976).
+fn moon_share(sun: math.Vec3, moon: math.Vec3) -> f32 {
+    let away = 180.0 - std.f32.acos(std.f32.clamp(sun.dot(moon), -1.0, 1.0)) * 57.29578
+    std.f32.pow(10.0, -0.4 * (0.026 * away + 0.000000004 * away * away * away * away))
+}
+
+/// The light of the small sky while the sun is `up` degrees above the horizon.
+@derive(Copy)
+priv struct Hour { up: f32, lux: f32, sun: Color, light: f32, top: Color, side: Color }
+
+/// A clear day through the air of `engine/air`: `blood run --release air_check.main -- small` prints these lines. `sun` and `lux`
+/// are what the sun sends to the ground, and `light` is candela for each square metre.
+priv const HOURS: [Hour; 12] = [
+    Hour { up: -18.0, lux: 0.00000, sun: Color { r: 0.000, g: 0.000, b: 0.000, a: 1.0 }, light: 0.00038, top: Color { r: 0.229, g: 0.303, b: 0.624, a: 1.0 }, side: Color { r: 0.531, g: 0.643, b: 1.0, a: 1.0 } }
+    Hour { up: -12.0, lux: 0.00000, sun: Color { r: 0.000, g: 0.000, b: 0.000, a: 1.0 }, light: 0.03549, top: Color { r: 0.289, g: 0.374, b: 0.674, a: 1.0 }, side: Color { r: 0.680, g: 0.768, b: 1.0, a: 1.0 } }
+    Hour { up: -8.0, lux: 0.00000, sun: Color { r: 0.000, g: 0.000, b: 0.000, a: 1.0 }, light: 1.387, top: Color { r: 0.239, g: 0.308, b: 0.526, a: 1.0 }, side: Color { r: 0.792, g: 0.866, b: 1.0, a: 1.0 } }
+    Hour { up: -5.0, lux: 0.00000, sun: Color { r: 0.000, g: 0.000, b: 0.000, a: 1.0 }, light: 19.02, top: Color { r: 0.398, g: 0.468, b: 0.688, a: 1.0 }, side: Color { r: 0.835, g: 0.883, b: 1.0, a: 1.0 } }
+    Hour { up: -2.0, lux: 0.00000, sun: Color { r: 0.000, g: 0.000, b: 0.000, a: 1.0 }, light: 176.7, top: Color { r: 0.568, g: 0.624, b: 0.814, a: 1.0 }, side: Color { r: 0.986, g: 0.974, b: 1.0, a: 1.0 } }
+    Hour { up: 0.0, lux: 0.21797, sun: Color { r: 1.0, g: 0.320, b: 0.002, a: 1.0 }, light: 720.3, top: Color { r: 0.502, g: 0.552, b: 0.689, a: 1.0 }, side: Color { r: 1.0, g: 0.941, b: 0.875, a: 1.0 } }
+    Hour { up: 2.0, lux: 981.4, sun: Color { r: 1.0, g: 0.641, b: 0.175, a: 1.0 }, light: 2268.0, top: Color { r: 0.407, g: 0.452, b: 0.558, a: 1.0 }, side: Color { r: 1.0, g: 0.918, b: 0.779, a: 1.0 } }
+    Hour { up: 5.0, lux: 10691.0, sun: Color { r: 1.0, g: 0.800, b: 0.442, a: 1.0 }, light: 5413.0, top: Color { r: 0.347, g: 0.391, b: 0.491, a: 1.0 }, side: Color { r: 1.0, g: 0.949, b: 0.817, a: 1.0 } }
+    Hour { up: 10.0, lux: 33358.0, sun: Color { r: 1.0, g: 0.880, b: 0.651, a: 1.0 }, light: 9287.0, top: Color { r: 0.325, g: 0.370, b: 0.478, a: 1.0 }, side: Color { r: 1.0, g: 0.983, b: 0.921, a: 1.0 } }
+    Hour { up: 20.0, lux: 63420.0, sun: Color { r: 1.0, g: 0.926, b: 0.797, a: 1.0 }, light: 11073.0, top: Color { r: 0.361, g: 0.410, b: 0.535, a: 1.0 }, side: Color { r: 0.951, g: 0.969, b: 1.0, a: 1.0 } }
+    Hour { up: 40.0, lux: 87779.0, sun: Color { r: 1.0, g: 0.949, b: 0.879, a: 1.0 }, light: 10115.0, top: Color { r: 0.401, g: 0.459, b: 0.614, a: 1.0 }, side: Color { r: 0.832, g: 0.886, b: 1.0, a: 1.0 } }
+    Hour { up: 75.0, lux: 99495.0, sun: Color { r: 1.0, g: 0.957, b: 0.912, a: 1.0 }, light: 9192.0, top: Color { r: 0.543, g: 0.603, b: 0.771, a: 1.0 }, side: Color { r: 0.780, g: 0.848, b: 1.0, a: 1.0 } }
+]
+
+/// What the sun has above the air, and what a full moon has in a film. A real one has 0.25.
+const SUN_LUX: f32 = 128000.0
+const FILM_MOON: f32 = 1.5
+/// The sky of a film's night without a moon.
+const FILM_NIGHT: f32 = 0.4
+
+priv fn Color.toward(a: Color, b: Color, t: f32) -> Color { Color { r: std.f32.lerp(a.r, b.r, t), g: std.f32.lerp(a.g, b.g, t), b: std.f32.lerp(a.b, b.b, t), a: 1.0 } }
+
+/// The light changes by an even factor for each degree.
+priv fn between(a: f32, b: f32, t: f32) -> f32 { (a + 1e-5) * std.f32.pow((b + 1e-5) / (a + 1e-5), t) - 1e-5 }
+
+priv fn hour_at(up: f32) -> Hour {
+    let i: u64 = 0
+    while i + 2 < HOURS.len() && up > HOURS[i + 1].up { i += 1 }
+    let (a, b) = (HOURS[i], HOURS[i + 1])
+    let t = std.f32.clamp((up - a.up) / (b.up - a.up), 0.0, 1.0)
+    Hour { up, lux: between(a.lux, b.lux, t), sun: a.sun.toward(b.sun, t), light: between(a.light, b.light, t), top: a.top.toward(b.top, t), side: a.side.toward(b.side, t) }
+}
+
+/// Shows the sky at an hour from 0 to 24, with the sun or the moon in its place: `scene.day(6.5)` is a morning. For rooms see `Sky.open`.
+///
+/// Call it first, and set single fields of the sky after it: `scene.sky.fog = 0.3`. A whole new `Sky` would take the hour away
+/// again. It takes the place of a sun that the scene has, and a sun that comes after it is a second one. Both are lines in
+/// `Renderer.problems`.
+pub fn Scene.day(mut s: Scene, hour: f32, how: Almanac = Almanac {}) {
+    s.lights.retain { l => l.light.form != .Sun }
+    let hour = known(hour, 12.0)
+    s.sky.hour = .Some(hour)
+    s.sky.almanac = how
+    let h = how.heavens(hour)
+    let (by_sun, by_moon) = (hour_at(degrees_up(h.sun)), hour_at(degrees_up(h.moon)))
+    let night = std.f32.max(known(how.night, 1.0), 0.0)
+    // The moon lights the air as the sun does, only so much weaker.
+    let share = h.moon_share * FILM_MOON * night / SUN_LUX
+    let (moon_light, glow) = (by_moon.light * share, FILM_NIGHT * night)
+    let light = by_sun.light + moon_light + glow
+    if light > 0.0 {
+        let part = (moon_light + glow) / light
+        s.sky.top = by_sun.top.toward(if moon_light > glow { by_moon.top } else { HOURS[0].top }, part)
+        s.sky.side = by_sun.side.toward(if moon_light > glow { by_moon.side } else { HOURS[0].side }, part)
+    }
+    s.sky.light = light
+    let moon = by_moon.lux * share
+    if by_sun.lux >= moon && by_sun.lux > 0.0 { s.sun(h.sun.neg(), Light { color: by_sun.sun, intensity: by_sun.lux }) } else if moon > 0.0 { s.sun(h.moon.neg(), Light { color: MOON, intensity: moon }) }
+    s.day_suns = .Some(s.suns())
+}
+
+priv fn Scene.suns(s: Scene) -> u64 {
+    let n: u64 = 0
+    for l in s.lights { if l.light.form == .Sun { n += 1 } }
+    n
+}
+
+/// What the scene did to its own `day` afterwards, for a renderer to tell. `.None` when all is well.
+pub fn Scene.day_trouble(s: Scene) -> Option<str> {
+    let .Some(made) = s.day_suns else { return .None }
+    if s.sky.hour is .None { return .Some("`scene.sky` was set as a whole after `scene.day(..)`, so the hour is gone and the sky goes by the sun alone. Call `day` first, and set single fields after it: `scene.sky.fog = 0.3`") }
+    if s.suns() > made { return .Some("the scene got a sun of its own after `scene.day(..)`, which has the sun or the moon of its hour already. Leave one of the two out") }
+    .None
+}
+
+priv fn degrees_up(v: math.Vec3) -> f32 { std.f32.asin(std.f32.clamp(v.y, -1.0, 1.0)) * 57.29578 }
