@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 51 types and 144
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 150
 functions of the package, in the namespace `sound`.
 
 | File | What it holds |
@@ -30,6 +30,7 @@ functions of the package, in the namespace `sound`.
 | `captions` | Descriptions travel with the named sound, and leave the mixer when its voice first plays |
 | `load` | Sounds that the mixer reads itself, by the path of their file |
 | `small` | Small sounds from a few numbers, as clips for a mixer |
+| `walls` | Bounded, repeatable questions about what stands between a sound and each listener |
 
 ## `clip.blood`: Sounds in memory, and reading files
 
@@ -1208,4 +1209,43 @@ pub fn slide(how: sack.SlideHow) -> Clip
 
 /// Left and right in turn at 48000 frames a second, as a device wants them.
 pub fn Clip.for_device(c: Clip) -> Vec<f32>
+```
+
+## `walls.blood`: Bounded, repeatable questions about what stands between a sound and each listener
+
+```blood
+/// A line for the game's wall query. Return equivalent solid metres, zero for clear. Ignore the
+/// source's own body and the listener's body in the adapter, using physics layers or its filter.
+@derive(Copy)
+pub struct WallPath {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    pub source: Option<sack.Id> = .None
+    /// Index in `Mixer.listeners`, beginning with zero.
+    pub listener: u32
+}
+
+/// Samples the game's geometry before mixing. The borrowed callback is never stored, so it may
+/// capture a physics space or tile map. No pair is asked more often than four times a second.
+/// New paths go first, at most sixteen callbacks in one mixer frame. An unanswered new voice waits
+/// before its first sample. Steady refresh uses what remains of four calls. Call after following sources.
+/// A callback returns finite equivalent solid metres in 0..1000. Bad answers are in `problems()`.
+pub fn Mixer.muffled_by(mut m: Mixer, walls: (WallPath) -> f32) -> u32
+
+/// Turns off automatic walls, retaining manual `Place.occlusion`. The return to clear is smoothed
+/// by the voice's existing gain and cutoff slides. Ordinary `step2` and `step3` do this by themselves.
+pub fn Mixer.clear_muffling(mut m: Mixer)
+
+/// `step2` with a borrowed wall query. Replace one call in `fixed_update`, after the bodies move.
+/// `walls` gets XY-plane endpoints and returns equivalent solid metres; zero leaves a clear line unchanged.
+pub fn step2_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform2>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32)
+
+/// `step3` with a borrowed wall query. The mixer knows no physics package; the game chooses what blocks sound.
+pub fn step3_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32)
+
+/// `hear2` with walls, for a sound part outside a rollback world. Query the world that this picture hears.
+pub fn hear2_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform2>, source: sack.Store<Source>, ears: sack.Store<Ears>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32)
+
+/// `hear3` with walls and the sound part outside a rollback world.
+pub fn hear3_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform3>, source: sack.Store<Source>, ears: sack.Store<Ears>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32)
 ```

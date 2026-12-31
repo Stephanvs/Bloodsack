@@ -3786,10 +3786,12 @@ pub struct SoundCaption {
     /// A short line, or a key in the menus' texts.
     pub text: str
     pub side: SoundSide = .Center
+    /// The named sound was heard through a wall. It is a fact for the host, not part of the text key.
+    pub muffled: bool = false
 }
 
 /// Hands a mixer's description to the host without knowing whether the player wants captions. Empty descriptions cost nothing.
-pub fn Audio.caption(mut a: Audio, text: str, side: SoundSide = SoundSide.Center)
+pub fn Audio.caption(mut a: Audio, text: str, side: SoundSide = SoundSide.Center, muffled: bool = false)
 
 /// The side of a sound that has only a stereo pan.
 pub fn caption_side(pan: f32) -> SoundSide

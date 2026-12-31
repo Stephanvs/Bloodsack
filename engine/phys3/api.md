@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 151
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 152
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -23,6 +23,7 @@ functions of the package, in the namespace `phys3`.
 | `shape` | The shapes a body can have, and the store of hulls, meshes and height fields behind them |
 | `space` | A space of rigid bodies: what is in it, and how a game adds, moves and removes it |
 | `step` | One step of a space, from the forces to the touches |
+| `thickness` | Length inside solid colliders, including a line whose endpoints are inside them |
 
 ## `part.blood`: Physics as a module of a game: components, storage and the systems that run it
 
@@ -1265,4 +1266,14 @@ pub fn Space.step(mut s: Space, dt: f32)
 /// It is for programs that drive a space themselves, such as a server: `provide { std.tasks.PoolTasks }`.
 /// It pays off from about a thousand awake bodies.
 pub fn Space.step_on_threads(mut s: Space, dt: f32) needs { std.tasks.Tasks }
+```
+
+## `thickness.blood`: Length inside solid colliders, including a line whose endpoints are inside them
+
+```blood
+/// Metres of solid matter on the segment. Overlapping colliders count once and air gaps count zero.
+/// Includes endpoints inside a ball, capsule, box or convex hull. Triangle meshes and height fields
+/// describe surfaces, with no solid thickness. The usual layer, sensor and excluded-body filter applies.
+/// A zero-length or non-finite segment returns zero.
+pub fn Space.thickness(s: Space, from: math.Vec3, to: math.Vec3, filter: Filter = Filter {}) -> f32
 ```

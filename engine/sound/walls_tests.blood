@@ -1,0 +1,160 @@
+/// Silent known answers for wall queries and the existing per-voice filter.
+namespace sound
+
+test "a mixer moment retains the already spent wall budget in the current frame" {
+    let m = Mixer.new()
+    let c = m.add(Clip.mono(48000, Vec.filled(800, 0.001f32)))
+    for _ in 0..20 { let _ = m.play(c, loop_at: .Some(Loop {}), place: .Some(Place {})) }
+    assert m.muffled_by({ _ => 0.2 }) == 16
+    let point = m.moment()
+    assert m.muffled_by({ _ => 0.2 }) == 0
+    m.back_to(point)
+    assert m.muffled_by({ _ => 0.2 }) == 0
+}
+
+priv fn wall_voice(mut m: Mixer, pos: math.Vec3 = math.Vec3.new(0.0, 0.0, -2.0)) -> Voice {
+    let c = m.add(Clip.mono(48000, sine(3000.0, 0.02, 4800, 48000)))
+    m.play(c, loop_at: .Some(Loop {}), place: .Some(Place { pos, near: 10.0, far: 100.0, doppler: 0.0 }))
+}
+
+test "the low pass follows the bilinear Butterworth magnitude formula" {
+    for cutoff in [600.0f32, 2400.0, 8000.0] {
+        for hz in [80.0f64, 600.0, 2400.0, 10000.0] {
+            let f = Filter.new()
+            let xs = sine(hz, 0.1, 8192, 48000)
+            f.low_pass(mut xs, cutoff)
+            let measured = measure_tone(xs[4096..8192], hz, 48000).level.to_f64() / 0.1
+            let ratio = std.f64.tan(std.f64.PI * hz / 48000.0) / std.f64.tan(std.f64.PI * cutoff.to_f64() / 48000.0)
+            let expected = 1.0 / std.f64.sqrt(1.0 + ratio * ratio * ratio * ratio)
+            assert (measured - expected).abs() < 0.0001
+        }
+    }
+}
+
+test "a clear wall callback gives the same samples as the existing mixer and does not allocate paths until used" {
+    let plain = Mixer.new()
+    let _ = wall_voice(mut plain)
+    let queried = plain.clone()
+    assert plain.slots[0].walls.is_empty() && !plain.walls.active
+    for _ in 0..30 {
+        let _ = queried.muffled_by { _ => 0.0 }
+        assert plain.take(800) == queried.take(800)
+    }
+    assert plain.slots[0].walls.is_empty()
+}
+
+test "wall gain and cutoff fall monotonically with thickness and combine manual occlusion" {
+    let p = Place { near: 10.0, pos: math.Vec3.new(0.0, 0.0, -1.0) }
+    let who = Listener { rotation: INTO_PICTURE }
+    let gain: f32 = 1.0
+    let cutoff: f32 = OPEN
+    for depth in [0.0f32, 0.02, 0.1, 0.25, 0.5, 1.0, 10.0] {
+        let through = [ThroughWall { metres: depth, sampled: true }]
+        let h = hear(who, wall_place(p, through, 0))
+        assert h.gain <= gain && h.high_cut <= cutoff
+        let blocked = 1.0 - std.f64.exp(-4.0 * depth.to_f64())
+        assert (h.gain.to_f64() - (1.0 - 0.7 * blocked)).abs() < 0.000001
+        assert (h.high_cut.to_f64() / 20000.0 - std.f64.exp(-3.5 * blocked)).abs() < 0.000001
+        gain = h.gain
+        cutoff = h.high_cut
+        let manual = hear(who, wall_place(Place { occlusion: 0.3, ..p }, through, 0))
+        assert manual.gain <= h.gain && manual.high_cut <= h.high_cut
+    }
+}
+
+test "64 voices share a bounded fair query schedule that is saved in a mixer moment" {
+    let m = Mixer.new()
+    let clip = m.add(Clip.mono(48000, Vec.filled(800, 0.0001f32)))
+    for i in 0..64 { let _ = m.play(clip, loop_at: .Some(Loop {}), place: .Some(Place { pos: math.Vec3.new(i.to_f32(), 0.0, -2.0), falloff: .Flat })) }
+    let hits = Vec.filled(64, 0u32)
+    for _ in 0..4 {
+        let count = m.muffled_by { p => hits[p.to.x.to_u64()] += 1; 0.2 }
+        assert count == 16
+        assert m.muffled_by({ _ => 0.2 }) == 0
+        let _ = m.take(800)
+    }
+    for count in hits { assert count == 1 }
+    for _ in 0..30 { assert m.muffled_by({ _ => 0.2 }) <= 4; let _ = m.take(800) }
+    let point = m.moment()
+    let first: Vec<f32> = []
+    let queries: Vec<u32> = []
+    for _ in 0..20 { queries.push(m.muffled_by { p => p.to.x * 0.01 }); first.append_copy(m.take(800)) }
+    m.back_to(point)
+    let second: Vec<f32> = []
+    let again: Vec<u32> = []
+    for _ in 0..20 { again.push(m.muffled_by { p => p.to.x * 0.01 }); second.append_copy(m.take(800)) }
+    assert first == second && queries == again
+}
+
+test "a fifty millisecond burst is muffled from its first sample before a busy refresh queue" {
+    let m = Mixer.new()
+    let c = m.add(Clip.mono(48000, sine(9000.0, 0.02, 2400, 48000)))
+    for _ in 0..20 { let _ = m.play(c, loop_at: .Some(Loop {}), place: .Some(Place { near: 10.0 })) }
+    for _ in 0..16 { let _ = m.muffled_by { _ => 0.0 }; let _ = m.take(800) }
+    let pos = math.Vec3.new(0.0, 0.0, -1.0)
+    let v = m.play(c, place: .Some(Place { pos, near: 10.0 }))
+    let expected = m.clone()
+    // Compare every sample with the same mixer started with manual wall obstruction already set.
+    let occlusion = 1.0 - std.f32.exp(-1.0)
+    expected.set_place(v, Place { pos, near: 10.0, occlusion })
+    expected.clear_muffling()
+    let asked = m.muffled_by { p => if p.to.z == -1.0 { 0.25 } else { 0.0 } }
+    assert asked >= 1 && asked <= 4
+    assert m.take(64) == expected.take(64)
+    assert m.slots[v.slot.to_u64()].cut.octave == std.f32.log2(20000.0 * std.f32.exp(-3.5 * occlusion))
+}
+
+test "twenty bursts use at most sixteen onset queries and all start answered by the next frame" {
+    let m = Mixer.new()
+    let c = m.add(Clip.mono(48000, sine(9000.0, 0.02, 2400, 48000)))
+    for i in 0..20 { let _ = m.play(c, place: .Some(Place { pos: math.Vec3.new(i.to_f32(), 0.0, 0.0), near: 100.0 })) }
+    assert m.muffled_by({ _ => 0.25 }) == 16
+    let point = m.moment()
+    let first = m.take(800)
+    for i in 16..20 { assert m.slots[i].fresh && m.slots[i].whole == 0 }
+    assert m.muffled_by({ _ => 0.25 }) == 4
+    let second = m.take(800)
+    for i in 0..20 { assert m.slots[i].walls[0].sampled && !m.slots[i].fresh }
+    m.back_to(point)
+    assert m.take(800) == first
+    assert m.muffled_by({ _ => 0.25 }) == 4
+    assert m.take(800) == second
+}
+
+test "one pair is queried at most four times a second and invalid answers retain the last valid thickness" {
+    let m = Mixer.new()
+    let v = wall_voice(mut m)
+    let count: u32 = 0
+    for _ in 0..60 { count += m.muffled_by { _ => 0.25 }; let _ = m.take(800) }
+    assert count == 4
+    assert m.slots[v.slot.to_u64()].walls[0].metres == 0.25
+    let _ = m.take(12000)
+    let _ = m.muffled_by { _ => std.f32.NAN }
+    assert m.slots[v.slot.to_u64()].walls[0].metres == 0.25
+    assert !m.problems().is_empty()
+}
+
+test "each listener is ranked after its own obstruction" {
+    let m = Mixer.new()
+    m.set_listeners([Listener { pos: math.Vec3.new(0.0, 0.0, 4.0) }, Listener { pos: math.Vec3.new(1.0, 0.0, 9.0) }])
+    let v = wall_voice(mut m, math.Vec3.new(0.0, 0.0, 0.0))
+    let _ = m.muffled_by { p => if p.listener == 0 { 1.0 } else { 0.0 } }
+    let _ = m.take(800)
+    assert m.slots[v.slot.to_u64()].by == 1
+}
+
+test "a reused voice slot gets no old wall and returning to clear is smoothed" {
+    let m = Mixer.new()
+    let v = wall_voice(mut m)
+    let _ = m.muffled_by { _ => 0.5 }
+    let _ = m.take(24000)
+    let blocked = m.slots[v.slot.to_u64()].cut.octave
+    m.clear_muffling()
+    let _ = m.take(64)
+    assert m.slots[v.slot.to_u64()].cut.octave > blocked && m.slots[v.slot.to_u64()].cut.octave < std.f32.log2(OPEN)
+    m.stop(v)
+    let _ = m.take(4800)
+    let next = wall_voice(mut m)
+    assert next.slot == v.slot && next.gen != v.gen
+    assert m.slots[next.slot.to_u64()].walls.is_empty()
+}

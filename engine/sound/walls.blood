@@ -1,0 +1,141 @@
+/// Bounded, repeatable questions about what stands between a sound and each listener.
+namespace sound
+
+/// A line for the game's wall query. Return equivalent solid metres, zero for clear. Ignore the
+/// source's own body and the listener's body in the adapter, using physics layers or its filter.
+@derive(Copy)
+pub struct WallPath {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    pub source: Option<sack.Id> = .None
+    /// Index in `Mixer.listeners`, beginning with zero.
+    pub listener: u32
+}
+
+@derive(Copy, sack.Saved)
+priv struct ThroughWall { metres: f32 = 0.0, next: u64 = 0, sampled: bool = false }
+
+@derive(sack.Saved)
+priv struct WallQueries {
+    cursor: u64 = 0
+    last: Option<u64> = .None
+    active: bool = false
+    flat: bool = false
+}
+
+/// Samples the game's geometry before mixing. The borrowed callback is never stored, so it may
+/// capture a physics space or tile map. No pair is asked more often than four times a second.
+/// New paths go first, at most sixteen callbacks in one mixer frame. An unanswered new voice waits
+/// before its first sample. Steady refresh uses what remains of four calls. Call after following sources.
+/// A callback returns finite equivalent solid metres in 0..1000. Bad answers are in `problems()`.
+pub fn Mixer.muffled_by(mut m: Mixer, walls: (WallPath) -> f32) -> u32 { m.muffle(false, walls) }
+
+priv fn Mixer.muffle(mut m: Mixer, flat: bool, walls: (WallPath) -> f32) -> u32 {
+    let listeners = m.others.len() + 1
+    if listeners > 16 {
+        note(mut m, "`muffled_by` supports at most 16 listeners; reduce the listeners or leave walls out")
+        return 0
+    }
+    if m.walls.last is .Some(at) && at == m.clock { return 0 }
+    if m.walls.active && m.walls.flat != flat { m.clear_muffling() }
+    m.walls.active = true
+    m.walls.flat = flat
+    m.walls.last = .Some(m.clock)
+    let pairs = m.slots.len() * listeners
+    if pairs == 0 { return 0 }
+    let asked: u32 = 0
+    // Sample new paths before the round-robin. Stable slot/listener order is saved with the mixer.
+    for at in 0..m.slots.len() {
+        if !m.slots[at].live || !m.slots[at].placed || m.slots[at].ending { continue }
+        while m.slots[at].walls.len() < listeners { m.slots[at].walls.push(ThroughWall {}) }
+        m.slots[at].walls.truncate(listeners)
+        for ear in 0..listeners {
+            if asked >= 16 { break }
+            if m.slots[at].walls[ear].sampled || m.slots[at].walls[ear].next > m.clock { continue }
+            m.ask_wall(at, ear, walls)
+            asked += 1
+        }
+    }
+    let visited: u64 = 0
+    while visited < pairs && asked < 4 {
+        let pair = m.walls.cursor % pairs
+        m.walls.cursor = (pair + 1) % pairs
+        visited += 1
+        let at = pair / listeners
+        let ear = pair % listeners
+        if !m.slots[at].live || !m.slots[at].placed || m.slots[at].ending { continue }
+        if !m.slots[at].walls[ear].sampled || m.slots[at].walls[ear].next > m.clock { continue }
+        m.ask_wall(at, ear, walls)
+        asked += 1
+    }
+    asked
+}
+
+priv fn Mixer.ask_wall(mut m: Mixer, at: u64, ear: u64, walls: (WallPath) -> f32) {
+    let who = if ear == 0 { m.listener } else { m.others[ear - 1] }
+    let from = who.pos
+    let to = m.slots[at].place.pos
+    if m.walls.flat { from.z = 0.0; to.z = 0.0 }
+    m.slots[at].walls[ear].next = m.clock + RATE.to_u64() / 4
+    let depth = walls(WallPath { from, to, source: m.slots[at].owner, listener: ear.to_u32() })
+    if !(depth >= 0.0 && depth <= 1000.0 && depth.is_finite()) {
+        note(mut m, "`muffled_by` got invalid thickness; return finite solid metres in 0..1000, or zero for a clear line. The prior answer stays")
+        return
+    }
+    if !m.slots[at].walls[ear].sampled || depth != m.slots[at].walls[ear].metres { m.slots[at].stale = true }
+    m.slots[at].walls[ear].metres = depth
+    m.slots[at].walls[ear].sampled = true
+}
+
+/// Turns off automatic walls, retaining manual `Place.occlusion`. The return to clear is smoothed
+/// by the voice's existing gain and cutoff slides. Ordinary `step2` and `step3` do this by themselves.
+pub fn Mixer.clear_muffling(mut m: Mixer) {
+    if !m.walls.active { return }
+    for v in mut m.slots {
+        if !v.walls.is_empty() { v.walls.clear(); v.stale = true }
+    }
+    m.walls = WallQueries {}
+}
+
+priv fn wall_place(p: Place, walls: [ThroughWall], listener: u64) -> Place {
+    if listener >= walls.len() || walls[listener].metres == 0.0 { return p }
+    let blocked = 1.0 - (1.0 - within(p.occlusion, 0.0, 1.0)) * std.f32.exp(-4.0 * walls[listener].metres)
+    Place { occlusion: blocked, ..p }
+}
+
+/// `step2` with a borrowed wall query. Replace one call in `fixed_update`, after the bodies move.
+/// `walls` gets XY-plane endpoints and returns equivalent solid metres; zero leaves a clear line unchanged.
+pub fn step2_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform2>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32) {
+    part.mixer.fetch(mut cx)
+    Unbound_for_follow2(mut cx.run, transform, part.source, part.ears, mut part.sounding, mut part.hearing, mut part.mixer, mut part.events, cx.time)
+    let _ = part.mixer.muffle(true) { path => walls(geometry, path) }
+    System_for_mix(mut part, mut cx)
+    cx.problems.pass_on("sound", part.mixer.problems())
+}
+
+/// `step3` with a borrowed wall query. The mixer knows no physics package; the game chooses what blocks sound.
+pub fn step3_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32) {
+    part.mixer.fetch(mut cx)
+    Unbound_for_follow3(mut cx.run, transform, part.source, part.ears, mut part.sounding, mut part.hearing, mut part.mixer, mut part.events, cx.time)
+    let _ = part.mixer.muffled_by { path => walls(geometry, path) }
+    System_for_mix(mut part, mut cx)
+    cx.problems.pass_on("sound", part.mixer.problems())
+}
+
+/// `hear2` with walls, for a sound part outside a rollback world. Query the world that this picture hears.
+pub fn hear2_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform2>, source: sack.Store<Source>, ears: sack.Store<Ears>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32) {
+    part.mixer.fetch(mut cx)
+    follow2(transform, source, ears, mut part.sounding, mut part.hearing, mut part.mixer, mut part.events, cx.time)
+    let _ = part.mixer.muffle(true) { path => walls(geometry, path) }
+    mix(mut part.mixer, mut part.music, mut part.block, mut cx.audio, cx.time)
+    cx.problems.pass_on("sound", part.mixer.problems())
+}
+
+/// `hear3` with walls and the sound part outside a rollback world.
+pub fn hear3_with_walls<W>(mut part: Part, transform: sack.Store<sack.Transform3>, source: sack.Store<Source>, ears: sack.Store<Ears>, mut cx: sack.Ctx, geometry: W, walls: (W, WallPath) -> f32) {
+    part.mixer.fetch(mut cx)
+    follow3(transform, source, ears, mut part.sounding, mut part.hearing, mut part.mixer, mut part.events, cx.time)
+    let _ = part.mixer.muffled_by { path => walls(geometry, path) }
+    mix(mut part.mixer, mut part.music, mut part.block, mut cx.audio, cx.time)
+    cx.problems.pass_on("sound", part.mixer.problems())
+}

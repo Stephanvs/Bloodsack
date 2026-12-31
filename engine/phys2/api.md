@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 41 types and 140
+2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 41 types and 141
 functions of the package, in the namespace `phys2`.
 
 | File | What it holds |
@@ -19,6 +19,7 @@ functions of the package, in the namespace `phys2`.
 | `shape` | Shapes, in the frame of the body that carries them |
 | `solve` | One step: find pairs, touch, solve, move, and put what rests to sleep |
 | `space` | The space that bodies live in: adding, removing, reading and writing them |
+| `thickness` | Length inside solid colliders, including a line whose endpoints are inside them |
 
 ## `part.blood`: Physics as a module of a game: components, storage and the systems that run it
 
@@ -1087,4 +1088,13 @@ pub fn Space.take_touches(mut s: Space) -> Vec<Touch>
 /// A number that depends on every bit of the state of every body. Two runs that agree give the same
 /// one.
 pub fn Space.digest(s: Space) -> u64
+```
+
+## `thickness.blood`: Length inside solid colliders, including a line whose endpoints are inside them
+
+```blood
+/// Metres of solid matter on the segment. Overlapping colliders count once and air gaps count zero.
+/// Includes endpoints inside circles, capsules and convex polygons. Chain edges have no solid thickness.
+/// The usual layer, sensor and excluded-body filter applies. A zero-length or non-finite segment returns zero.
+pub fn Space.thickness(s: Space, from: math.Vec2, to: math.Vec2, filter: Filter = Filter {}) -> f32
 ```
