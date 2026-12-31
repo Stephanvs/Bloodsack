@@ -6,7 +6,7 @@
 
 ## What runs
 
-- One Linux job builds the pinned, checksum-verified SDL release and caches its static archive and headers for the other jobs. Ubuntu uses its development packages; mini uses the script's private `--bootstrap` installation.
+- One Linux job builds the pinned, checksum-verified SDL release and caches its static archive and headers for the other jobs. It also copies the system Vulkan loader into its private link folder. Ubuntu uses its development packages; mini uses the script's private `--bootstrap` installation. Every Linux lane restores both libraries, so compiler, tool and start checks need no separate package installation.
 - Four Linux root jobs check the workspace and run disjoint sets of tests. They read Blood's test inventory and use exact names: folder targets also select callers and are insufficient for excluding a native package. Packages stay together, with larger packages assigned first to the least populated shard. New packages are included by default.
 - Other Linux jobs check documentation, shader stamps, guide programs, sketches, compiler refusals, every example's start, and the tool's eleven independent proofs. `shaders -- check` compiles no shaders and needs no Slang compiler.
 - The software graphics job uses lavapipe with two workers and an Xvfb display. It runs the supported SDL tests, all WebGPU driver tests and the WebGPU picture comparisons against SDL Vulkan. It also checks rendered pixels, captures Swarm, Harbour and Cube, and presents two cube frames. Game captures check valid, nonempty pictures; they do not claim agreement with stored golden images.
