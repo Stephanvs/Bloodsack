@@ -1002,7 +1002,7 @@ Nobody can stop a thread that is at a job. So after the last picture no job begi
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 230 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 327 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1500,7 +1500,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,571 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,680 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 78 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1531,7 +1531,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Every example game can be started | `python3 tools/core/starts.py` | 44 games in 25 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 14 programs pass with 26 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 230 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 327 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 6
+Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 9
 functions of the package, in the namespace `headless`.
 
 | File | What it holds |
@@ -25,6 +25,8 @@ pub struct How {
     pub random: bool = false
     /// Runs the recording in this file, to its end.
     pub replay: str = ""
+    /// Ends the recording after so many frames. 0 runs all of it.
+    pub cut: u64 = 0
     /// Writes the state at the end here, as JSON.
     pub dump: str = ""
     /// Writes what each system cost here, for `profile.parse`. The build has to measure: see `sack.MEASURES`.
@@ -54,11 +56,34 @@ pub struct Left { pub frames: u64 = 0, pub costs: profile.Profile = profile.Prof
 /// Says it, once the run is over.
 pub service After { fn run() -> Left; }
 
+/// Plays by itself for `how.frames`, so that there is something in the world. Then it tries every field of every component on it,
+/// and prints what `sack run --inspect` cannot change: the component, a tab and the reason. `sack check` asks for it.
+pub fn show_edits<G: sack.Game + sack.World + std.Storable>(how: How) needs { std.sys.Fs, std.sys.Stdio }
+
 /// The switches, or nothing when they ask for help.
 pub fn read_arguments(args: Vec<str>) -> Option<How> fails { Error }
 
 /// The host: no window, no sound, one fixed step for each frame.
 pub layer NoWindow(how: How): sack.Host, After needs { std.sys.Fs, std.sys.Stdio } fails { Error }
+
+/// Everything in the asset folder, for a test: a test has no files unless it gets some.
+///
+/// ```blood
+/// test "stars fall" {
+/// let files = provide { std.sys.Host } { headless.files()? }
+/// let t = sack.headless<World>(files: files)
+/// }
+/// ```
+///
+/// `folder` is seen from the root of the workspace, wherever the test was started. The game finds in a test what it finds in a
+/// run, by the same names: a link that leads out of the folder is left out. A file that cannot be read fails the test, or the
+/// test would go on without it and nobody would know. So does a folder that is not there, but for `assets`: a game without a file
+/// has none once it comes out of git, which keeps no empty folder.
+pub fn files(folder: str = "assets") -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { Error }
+
+/// Where something is that is named from the root of the workspace, for a program that may have been started in a folder below:
+/// `blood test` runs in the folder in which somebody typed it. Outside of a workspace, and in its root, the path stays as it is.
+pub fn from_root(path: str) -> str needs { std.sys.Fs }
 
 /// Reads a file of the folder `root`: the baked form when there is one, else the file itself. A path or a link
 /// that leads out of the folder is refused.

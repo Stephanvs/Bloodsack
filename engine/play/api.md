@@ -76,7 +76,7 @@ pub struct Found {
 
 /// Tries to win the game, one seed after another, and stops at the first that does:
 ///
-/// `test "the level can be finished" { assert play.finish<Hopper>(files: files()).text() == "" }`
+/// `test "the level can be finished" { assert play.finish<Hopper>(files: headless.files()?).text() == "" }`
 ///
 /// It never says that a game cannot be won. It says for how long nobody has won it, how far they came, and what stopped them.
 /// A search changes nothing outside: no save, no sound and no window.

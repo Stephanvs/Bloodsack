@@ -12,7 +12,7 @@ sack pack
 
 [The guide](../../docs/guide.md#from-nothing-to-a-running-game) says what is in a new game, in 2D and with `--3d`. `new` copies the engine into the project, so the game builds the same next year. It finds the engine in the working folder or above it, above the program, or where `BLOODSACK` says. The project notes that place in the file `.sack`, so `sack add` finds it again. Git ignores the file. On another computer, set `BLOODSACK`. `BLOOD` names the compiler when it is not on the `PATH`.
 
-`run` and `pack` work on Windows only so far, because a window does. `check`, `test`, `profile` and `design` work on Linux too.
+`run` and `pack` work on Windows only so far, because a window does. `shot`, `check`, `test`, `profile` and `design` work on Linux too.
 
 ## Is the game in order?
 
@@ -33,11 +33,39 @@ sack: 2 things to correct
 - A game that loads its own files uses Blood's image reader, and four functions of that are beyond the proof. Somebody has read them, and the check names them.
 - A note is no failure. It lists the systems of a module that the game does not call.
 - A note also says what `sack run --inspect` cannot change in the components of the game, and why: a choice with values of its own, a value that a type refuses, or a `save` that does not say where a field is. For that the check builds the game once more and plays a second of it. `--quick` leaves it out.
+- A note says `nothing shows` when the game plays for a moment without a window and its picture has one colour, or shows none of its models. It names the place of the camera and of the first thing, because one of the two is mostly wrong. The check looks once, and three times more, a second apart, when it saw nothing. It is a note and no failure, because a game may want to begin in the dark. `--quick` leaves it out, and so does a project without `engine/shot`.
 - A game may be split into packages. Those that `workspace.blood` names, wherever they are, and that the game uses count as the game's own. A system that nobody calls is found in them too. Blood says which packages these are, so it does not matter how a manifest is written.
 - Each `sack.Image`, `sack.Sound` and `sack.Model` that the source names must be in the asset folder. No test finds a missing one, because a test without files has no asset folder.
 - `--quick` runs only the tests that play the game. They prove that two runs are equal, so they cannot be left out. `sack check FOLDER` checks another package of the workspace.
 
 On a small game it takes about a second when little has changed, and some seconds the first time.
+
+## What does it look like?
+
+`sack shot` saves a picture of the game as `game.png`, on every system, without a window and without a graphics card.
+
+```
+game.png: 1280 by 720 pixels, 2.0 seconds after the start
+not drawn: 3 cards
+```
+
+| Switch | What it does |
+|---|---|
+| `--png FILE` | Where the picture goes |
+| `--frames N`, `--at SECONDS` | When it is taken. Without one of them it is after 120 frames |
+| `--replay FILE` | Plays a recording, and takes the picture at its end, or where `--frames` or `--at` says |
+| `--size 1920x1080` | The size of the window that the game sees |
+| `--random`, `--seed N` | Somebody who tries every button plays. A recording has its own player and its own seed |
+| `--assets DIR` | The asset folder, when `main` does not say it in a way that this tool reads |
+| `--dump FILE` | Writes the state at the same moment |
+
+- 2D and menus look as in a window. 3D is a sketch, and a line names what it leaves out. [`engine/shot/package.blood`](../../engine/shot/package.blood) says what to expect, and how a test keeps a picture.
+- It shows the menus that `main` hands over in `screen.show(w.front.ui)`, and reads that line to find them. What `main` hands to another layer, such as `scenery.show`, is named as missing. A picture without menus says so, and so does one whose asset folder is a guess. When `main` shows one UI or the other, the picture has the last one that stands there, and a line names both. Menus in a field that is `priv` are missing with a line too, because the program that draws is not in the package of the game.
+- It says `nothing shows` when the picture has one colour or none of the models is in it, as `sack check` does.
+- When players have parts of the window, the picture has all of them, each through the camera of its player.
+- `sack add shot` names the package in the `test_deps` of the game, and prints a test that keeps a picture.
+- Like the profiler it plays a copy of the project, in `build/.shot`, where each game of a project has a folder of its own. The first picture waits up to a minute for the build. After that it takes some seconds when the game has changed.
+- `sack shot FOLDER` takes a picture of another package of the workspace, such as `examples/hopper`, with the assets in its own folder.
 
 ## Where does the time go?
 
@@ -62,7 +90,7 @@ Counted once a second, this run had at most 214 entities. `--replay FILE` measur
 - What `heavy(mut w)` in `heavy_update` took has a row of its own, which says how many threads could work on it. The memory in the table is what the thread of the game asked for, and not the others.
 - `sack profile FOLDER` measures another package of the workspace that has a game. `sack run FOLDER` takes one too, with all its switches.
 - The run ends in the same state as without the profiler. The numbers are nowhere in the game, and what the measuring itself takes is left out of them.
-- A game must not read a clock. So `sack` builds the game from a copy in `build/.profile`, in which the engine has one. The project and every other build stay without it, and pay nothing. The copy is built for release, which takes a minute or two the first time.
+- A game must not read a clock. So `sack` builds the game from a copy in `build/.profile/NAME`, in which the engine has one. The project and every other build stay without it, and pay nothing. The copy is built for release, which takes a minute or two the first time.
 - `build/NAME-profile.txt` has the numbers for another program, or the file that you name after `--profile`, with the least time of each system. That is the one to compare two versions by, because other programs on the computer only ever add to a time.
 - The time of the graphics card is not measured yet.
 
@@ -95,7 +123,7 @@ What the engine and the packages said about the entity stands above that. When i
 - A click finds what is drawn there, in 2D and in 3D, and a second click the thing behind it. The game says nothing about whose a draw is, and need not. The inspector draws the picture again from copies in which some entities are missing, and sees with which one the thing is gone. A floor is nobody's. Something without a look or a place is in the list of all things.
 - With several players in one window, a click looks through the camera of the part that it is in, and finds only what that player sees. The frame around the thing is in every part that shows it.
 - `sack run FOLDER --inspect` looks into another package of the workspace, such as `examples/harbour`.
-- Like the profiler it runs a copy of the project, in `build/.inspect`. No other build has anything of it.
+- Like the profiler it runs a copy of the project, in `build/.inspect/NAME`. No other build has anything of it.
 
 ## Where does the engine think that something is?
 

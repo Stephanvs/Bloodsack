@@ -15,7 +15,7 @@ blood run sack_tool.main -- run
 blood run sack_tool.main -- check
 ```
 
-That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window, on Windows. On Linux `check` proves that `main` compiles, and it links on Windows only so far. `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
+That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window, on Windows. Everywhere else `shot` saves a picture of it: see [below](#see-a-game-without-a-window). On Linux `check` proves that `main` compiles, and it links on Windows only so far. `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
 
 **Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../engine/pages/package.blood) says how to change them.
 
@@ -25,6 +25,7 @@ That is a small game with a picture, a sound and tests, and with a copy of the e
 |---|---|
 | To begin | `sack new FOLDER`, `sack run`, `sack check`, `sack add phys3` |
 | Something is wrong | `sack run --inspect`, `sack profile`, `sack design` |
+| To see it without a window | `sack shot`, `sack shot --replay play.txt` |
 | To repeat a run | `sack run --record FILE`, `sack run --replay FILE` |
 | To give it away | `sack pack`, on Windows |
 | To look something up | `blood map --sig engine/phys3`, `blood show sack.Store.edit` |
@@ -1266,7 +1267,7 @@ When a game begins anew, give the new world the files of the old one. In the fun
 
 While you work on the file, start the game with `--watch`: `blood run stroll.cli.main -- --watch`. The mesh, the pictures and the clips are then new as soon as you save them. A run in which a file changed cannot be played back with `--replay`, because no folder holds both forms of the file.
 
-The model here is `examples/walkers/assets/rogue.glb`, which is in the public domain. A test gives it to the game as bytes, because a test reads no asset folder: `provide { std.sys.Host } { sack.headless<Stroll>(files: files()?) }`. The helper `files()` is in `game/game_tests.blood` of every game from `sack new`, and reads the folder `assets`. `main` is the one of program 10, in a package of its own: [`examples/stroll_cli`](../examples/stroll_cli/).
+The model here is `examples/walkers/assets/rogue.glb`, which is in the public domain. A test gives it to the game as bytes, because a test reads no asset folder by itself: `provide { std.sys.Host } { sack.headless<Stroll>(files: headless.files()?) }`. `headless.files()` reads the folder `assets`, and `headless.files("examples/walkers/assets")` another one. A game from `sack new` has it in its first test. `main` is the one of program 10, in a package of its own: [`examples/stroll_cli`](../examples/stroll_cli/).
 
 ## 12. A level from a file
 
@@ -1471,6 +1472,73 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | `the integer literal has no type` | Write `[30u64, 60]` or `let n: u64 = 30` |
 | `sack.try_game` says that a field cannot be saved | Its type writes `sack.Dump` by hand. Add `save`, `load` and `shape`, or call `sack.try_game<G>(snapshots: false)` until it has them |
 
+## See a game without a window
+
+A window opens on Windows only so far. On Linux, on a build server, and for an agent that writes a game, this saves a picture:
+
+```sh
+sack shot                                  # game.png after two seconds
+sack shot --frames 600 --png wave.png      # after ten, in a file of your choice
+sack shot --replay play.txt --at 12.5      # a moment of a recording
+```
+
+A new game stands still behind its title until somebody presses a button, so `sack shot` shows the title. `sack shot --replay play.txt` presses Play first. A recording can be written by hand: `down D`, `step 60`, `up D`. `sack shot --help` lists the other switches.
+
+2D and menus look as they do in a window. 3D is a sketch: everything stands in its place and has its size, its colour, its light and its shadow. There are no reflections, no fog and no smooth edges. A line on the console names what is missing, such as `not drawn: 3 cards, fog`, menus that it did not find, and a picture in which nothing shows. A pink square stands in for a file that is not there.
+
+A test can keep such a picture, and then it notices when the game looks different. This is one, with its game:
+
+<!-- file: engine/shot/shop_tests.blood -->
+```blood
+/// A shop over a small meadow, and a test that knows how it looks. The guide shows this file.
+namespace shop
+
+@derive(sack.World)
+pub struct Shop {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub ui: gui.Ui = gui.Ui.new()
+}
+
+impl sack.Game for Shop {
+    fn start(mut cx: sack.Ctx) -> Shop { Shop {} }
+
+    fn update(mut w: Shop, mut cx: sack.Ctx) {
+        let _ = w.ui.show<str>(mut cx) { mut v =>
+            v.col(at: .Center, w: .Px(320.0), surface: .Panel, gap: 8.0) { mut v =>
+                v.heading("Seeds")
+                for name in ["Wheat 3", "Carrot 5", "Pumpkin 9"] { v.button(name, name.clone()) }
+            }
+        }
+    }
+
+    fn draw(w: Shop, mut cx: sack.Ctx) {
+        cx.scene.background = sack.Color.rgb(0.35, 0.6, 0.3)
+        cx.scene.shape(sack.Shape2.circle(math.Vec2.new(-420.0, 180.0), 60.0), color: sack.Color.YELLOW)
+    }
+}
+
+test "the shop looks as it did" {
+    let t: sack.Sim<Shop> = sack.headless()
+    t.step(60)
+    let told = provide { std.sys.Host } { shot.of(t, t.world.ui).check("engine/shot/shots/shop.png") }
+    assert told == ""
+}
+```
+
+The first run writes `shop.png` and fails, so that somebody looks at it. When the game looks different later, the message says how many pixels differ and where. `shop.new.png` beside it is the new picture, and `shop.diff.png` shows the places in red. If the new one is right, rename it to `shop.png`. A game without a `gui.Ui` writes `shot.plain(t)`.
+
+In a project of your own, `sack add shot` names the package in `game/package.blood` and prints such a test for your game. Two things are different there. **A game with pages stands still behind its title, so the test presses Play first**, and its UI is `t.world.front.ui`. And a test has no files unless you give it some, so without `files` every picture from a file is pink:
+
+```text
+let t = sack.headless<World>(files: headless.files()?)
+t.step(5)
+t.tap(.Enter)        // Play
+t.step(60)
+assert shot.of(t, t.world.front.ui).check("game/shots/play.png") == ""
+```
+
+Both `headless.files` and `shot` read the disk, so these lines stand in `provide { std.sys.Host } { .. }`. `blood test --show-output` prints a long answer whole.
+
 ## Find out what a game does
 
 | Question | Answer |
@@ -1513,6 +1581,7 @@ ok: all is well
 | `4 tests pass` | `blood test` ran them, with `sack.try_game` among them. `sack check --quick` runs only those that play the game |
 | `a hook calls every system` | No function with `@derive(System)` is forgotten. For a module that the game names in its `package.blood`, a note lists the systems that it does not call |
 | `1 file that the source names ..` | Every picture, sound, model and other `sack.Asset` that the game names lies in `assets` |
+| `note: in .. nothing shows` | Somebody has played the game for a moment without a window, and the picture has one colour, or none of the models is in it. The line says where the camera is and where the first thing is |
 | `note: in ..` | What the inspector cannot change in a component, and why. That is no mistake |
 | `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one. It names what it cannot prove and a person has read, as here for a game that loads pictures itself |
 

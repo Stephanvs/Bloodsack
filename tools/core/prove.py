@@ -19,10 +19,13 @@ Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer
 - `sack profile` must name two planted slow systems first, count their memory exactly, find that one does three
   times the work of the other, and leave the state at the end of the run as it is without the profiler.
 
+- `sack shot` must answer a mistyped switch and `--help` without a build, and take the pictures of four games of a project
+  at the same time, each its own. The test that `sack add shot` prints must keep a picture, also when somebody runs it from inside of `game`.
+
 - `sack run --inspect` must make a copy that compiles, and in that copy, where the engine measures, the tests of
   `engine/inspect` must find out which system changed what.
 
-The nine parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
+The eleven parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
 """
 import os
 import re
@@ -120,6 +123,15 @@ fn haunt(mut problems: sack.Problems) {
         for text in want:
             if code != 1 or text not in out:
                 wrong.append(f"`sack check` must fail and say: {text}\nIt ended with {code}:\n{out}")
+    # A camera that looks elsewhere is no mistake that a test finds, and the check says that nobody sees the game.
+    aim = "cx.window.pause_unfocused = true\n"
+    if game.count(aim) != 1:
+        return wrong + [f"the new game has no `{aim.strip()}` any more, so this script needs another place to turn the camera away"]
+    write(f"{folder}/game/game.blood", game.replace(aim, aim + "        cx.camera.target = math.Vec2.new(9000.0, 0.0)\n"))
+    write(f"{folder}/game/game_tests.blood", tests)
+    code, out = sack(program, folder, "check")
+    if code != 0 or "note: in `World` nothing shows. The game draws" not in out or "units around (9000, 0), and the first thing is at (" not in out:
+        wrong.append(f"`sack check` must say that nothing of a game shows whose camera looks elsewhere. It ended with {code}:\n{out}")
     if not wrong:
         print("prove: a new game passes `sack check`, and five mistakes in it are answered")
     return wrong
@@ -135,9 +147,27 @@ def in_3d(program, tmp):
     code, out = sack(program, folder, "check")
     if code != 0 or "ok: all is well" not in out or "note:" in out:
         return [f"`sack check` must pass on a new game in 3D without a note. It ended with {code}:\n{out}"]
+    # It has no file, and git keeps no empty folder. So whoever clones the game has no `assets`.
+    os.rmdir(f"{folder}/assets")
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: all is well" not in out or "note:" in out:
+        return [f"`sack check` must pass on a new game in 3D that came out of git, without the folder `assets`. It ended with {code}:\n{out}"]
     code, out = sack(program, folder, "profile", "--frames", "60")
     if code != 0 or "stars.drop_stars in fixed_update" not in out:
         return [f"`sack profile` must measure the new game in 3D. It ended with {code}:\n{out}"]
+    # A picture without a window: of a game that is played, twice the same, and with its menus.
+    pictures = []
+    for name in ("one", "two"):
+        code, out = sack(program, folder, "shot", "--replay", "play.txt", "--at", "2", "--png", f"{name}.png")
+        if code != 0 or f"{name}.png: 1280 by 720 pixels, 2.0 seconds after the start" not in out or "not drawn" in out:
+            return [f"`sack shot` must save a picture of the new game in 3D that lacks nothing. It ended with {code}:\n{out}"]
+        with open(f"{folder}/{name}.png", "rb") as f:
+            pictures.append(f.read())
+    if pictures[0] != pictures[1] or not pictures[0].startswith(b"\x89PNG"):
+        return ["two pictures of the same moment must have the same bytes"]
+    code, out = sack(program, folder, "shot", "--pgn", "x.png")
+    if code != 2 or "there is no switch `--pgn`" not in out:
+        return [f"`sack shot --pgn` must end with 2 and name the switch. It ended with {code}:\n{out}"]
     # A game that calls `phys3.step` has called all there is, and one that has the part and calls nothing hears of it.
     sack(program, folder, "add", "phys3")
     game = read(f"{folder}/game/game.blood")
@@ -150,7 +180,107 @@ def in_3d(program, tmp):
         code, out = sack(program, folder, "check", "--quick")
         if code != 0 or ("note: no hook of game calls `phys3." in out) != told:
             return [f"`sack check` must {'say that no hook calls' if told else 'not speak of'} the systems of phys3 here. It ended with {code}:\n{out}"]
-    print("prove: a new game in 3D passes `sack check` and is measured, and only a forgotten package has a note")
+    print("prove: a new game in 3D passes `sack check`, is measured, has its picture taken, and only a forgotten package has a note")
+    return []
+
+
+def pictures(program, tmp):
+    """Four games of a project have their pictures taken at once, each its own, and a test keeps one."""
+    os.makedirs(f"{tmp}/pictured")
+    _, out = sack(program, f"{tmp}/pictured", "new", "stars")
+    folder = f"{tmp}/pictured/stars"
+    # Whoever asks or mistypes does not wait for a build.
+    code, out = sack(program, folder, "shot", "--siez", "640x360")
+    if code != 2 or "there is no switch `--siez`" not in out:
+        return [f"`sack shot --siez` must end with 2 and name the switch. It ended with {code}:\n{out}"]
+    code, out = sack(program, folder, "shot", "--help")
+    known = re.findall(r"^\| `(--\w+)", read(f"{ROOT}/tools/sack/README.md").split("## What does it look like?")[1].split("## ")[0], re.M)
+    if code != 0 or len(known) < 5 or any(f"  {switch} " not in out for switch in known):
+        return [f"`sack shot --help` must list the switches of the README, {known}. It ended with {code}:\n{out}"]
+    if os.path.exists(f"{folder}/build"):
+        return ["`sack shot --help` and a mistyped switch must not build anything"]
+    # Three more games with a night of another colour each. One has another form of `main` and another asset folder too.
+    names = ["stars", "moons", "suns", "dust"]
+    shutil.copytree(f"{folder}/assets", f"{folder}/art")
+    game, manifest = read(f"{folder}/game/game.blood"), read(f"{folder}/game/package.blood")
+    call = 'platform.play_with<World>("stars", platform.DesktopOptions {}) { w => screen.show(w.front.ui) }'
+    night = "scene.background = sack.Color.rgb(0.04, 0.05, 0.12)"
+    if game.count(call) != 1 or game.count(night) != 1:
+        return [f"the new game has no `{call}` or no `{night}` any more, so this script needs other places for its games"]
+    for i, name in enumerate(names[1:]):
+        os.makedirs(f"{folder}/{name}")
+        text = game.replace(night, night.replace("0.04", f"0.{i + 2}")).replace("namespace stars", f"namespace {name}").replace("drop_stars", f"drop_{name}")
+        if name == "moons":
+            text = text.replace(call, 'platform.play_with("moons", platform.DesktopOptions { assets: "art" }, { w: World => screen.show(w.front.ui) })')
+        write(f"{folder}/{name}/game.blood", text)
+        write(f"{folder}/{name}/package.blood", manifest.replace('"stars', f'"{name}'))
+    members = read(f"{folder}/workspace.blood")
+    write(f"{folder}/workspace.blood", members.replace('"game"', '"game", "moons", "suns", "dust"'))
+
+    def taken(name, file):
+        code, out = sack(program, folder, "shot", *([] if name == "stars" else [name]), "--replay", "play.txt", "--png", file)
+        if code != 0 or any(word in out for word in ("not drawn", "no menus", "a guess", "pink", "nothing shows")):
+            return f"it ended with {code}:\n{out}".encode()
+        with open(f"{folder}/{file}", "rb") as f:
+            return f.read()
+
+    # All at once, and then one after the other, when nobody can be in the way.
+    with ThreadPoolExecutor(4) as pool:
+        together = list(pool.map(lambda name: taken(name, f"{name}-together.png"), names))
+    alone = [taken(name, f"{name}-alone.png") for name in names]
+    for name, one, other in zip(names, together, alone):
+        for picture in (one, other):
+            if not picture.startswith(b"\x89PNG"):
+                return [f"`sack shot` must save a picture of `{name}` with its menus and its files, also beside three others. {picture.decode(errors='replace')}"]
+        if one != other:
+            return [f"`sack shot` of `{name}` beside three other games saved another picture than it does alone{', that of `' + names[alone.index(one)] + '`' if one in alone else ''}"]
+    if len(set(alone)) != 4:
+        return ["the four games must look different, or this proof says nothing"]
+    with ThreadPoolExecutor(4) as pool:
+        designs = list(pool.map(lambda name: sack(program, folder, "design", "game" if name == "stars" else name), names))
+    for name, (code, out) in zip(names, designs):
+        if code != 0 or f"`drop_{name}`" not in out or any(f"`drop_{other}`" in out for other in names if other != name):
+            return [f"`sack design` of `{name}` beside three other games must describe that game. It ended with {code}:\n{out}"]
+    # Somebody does what `sack add` says: the lines between the text, without the two spaces before each.
+    code, out = sack(program, folder, "add", "shot")
+    manifest = read(f"{folder}/game/package.blood")
+    if code != 0 or "for its tests" not in out or 'name: "shot"' not in manifest.split("test_deps")[1]:
+        return [f"`sack add shot` must name it in `test_deps`. It ended with {code}:\n{out}\n{manifest}"]
+    lines = [line[2:] for line in out.split("\n") if line.startswith("  ")]
+    write(f"{folder}/game/look_tests.blood", "namespace stars\n\n" + "\n".join(lines) + "\n")
+    kept = f"{folder}/game/shots/play.png"
+    for place, passes in ((folder, False), (folder, True), (f"{folder}/game", True)):
+        run = subprocess.run(["blood", "test", "-k", "looks as it did"], cwd=place, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        if (run.returncode == 0) != passes or not os.path.exists(kept) or os.path.exists(f"{folder}/game/game") or (not passes and "is new, because there was none" not in run.stdout):
+            return [f"the test that `sack add shot` prints must {'pass' if passes else 'fail once'} in {place}. It ended with {run.returncode}:\n{run.stdout[-3000:]}"]
+    print("prove: four games at once have their own pictures, and a test keeps one, from whichever folder it is run")
+    return []
+
+
+def second_game(program, tmp):
+    """A package with two games, one of which keeps its pages to itself: nobody hears of a file that they did not write."""
+    os.makedirs(f"{tmp}/twins")
+    sack(program, f"{tmp}/twins", "new", "stars")
+    folder = f"{tmp}/twins/stars"
+    game, tests = read(f"{folder}/game/game.blood"), read(f"{folder}/game/game_tests.blood")
+    if game.count("    pub front: ") != 1:
+        return ["the new game has its pages elsewhere, so this script needs another place for `priv`"]
+    game = game.replace("    pub front: ", "    priv front: ")
+    write(f"{folder}/game/game.blood", game)
+    code, out = sack(program, folder, "shot", "--replay", "play.txt")
+    if code != 0 or "not drawn: the menus, because the program that draws does not build with `w.front.ui`" not in out or "rejected" in out:
+        return [f"`sack shot` must save a picture without the menus when their field is `priv`, and say so. It ended with {code}:\n{out}"]
+    write(f"{folder}/game/cave.blood", "namespace stars\n\n@derive(sack.World)\npub struct Cave { pub ids: sack.Entities = sack.Entities.new() }\n\nimpl sack.Game for Cave { fn start(mut cx: sack.Ctx) -> Cave { Cave {} } }\n")
+    write(f"{folder}/game/game_tests.blood", tests + '\ntest "the cave holds together" { assert sack.try_game<Cave>() == "" }\n')
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: all is well" not in out or "rejected" in out or "nobody looked" in out:
+        return [f"`sack check` must look at both games of a package. It ended with {code}:\n{out}"]
+    # What `headless.files` has to say about a folder that is not there reaches whoever runs the test.
+    write(f"{folder}/game/lost_tests.blood", 'namespace stars\n\ntest "a wrong folder" { let _ = provide { std.sys.Host } { headless.files("asets")? } }\n')
+    run = subprocess.run(["blood", "test", "-k", "a wrong folder"], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    if run.returncode == 0 or "could not read the folder `asets`: there is no such folder" not in run.stdout:
+        return [f"a test that names a wrong folder must fail and say why. It ended with {run.returncode}:\n{run.stdout[-2000:]}"]
+    print("prove: two games of one package, and one that keeps its pages to itself, are checked without a word about other files")
     return []
 
 
@@ -623,9 +753,9 @@ def profiler(program, tmp):
     if read(f"{folder}/engine/sack/costs.blood") != costs or "= false // sack profile" not in costs:
         wrong.append("`sack profile` changed the engine of the project")
     # The same program without the clock. This one draws for debugging, and the other has no code for that.
-    write(f"{folder}/build/.profile/engine/sack/costs.blood", costs)
-    write(f"{folder}/build/.profile/engine/sack/debug.blood", read(f"{folder}/engine/sack/debug.blood"))
-    build = subprocess.run(["blood", "build", "sack_probe.main", "--release", "-o", "../plain.exe"], cwd=f"{folder}/build/.profile",
+    write(f"{folder}/build/.profile/stars/engine/sack/costs.blood", costs)
+    write(f"{folder}/build/.profile/stars/engine/sack/debug.blood", read(f"{folder}/engine/sack/debug.blood"))
+    build = subprocess.run(["blood", "build", "sack_probe.main", "--release", "-o", "../../plain.exe"], cwd=f"{folder}/build/.profile/stars",
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     plain = [f"{folder}/build/plain.exe", *run, "--random"]
     if build.returncode != 0 or subprocess.run([*plain, "--dump", "plain.json"], cwd=folder).returncode != 0:
@@ -658,7 +788,7 @@ def inspector(program, tmp):
         return [f"`sack run --inspect --profile` must end with 2. It ended with {code}:\n{both}"]
     # A window needs Windows, so elsewhere the last step, the linker, fails. The copy is complete by then.
     _, out = sack(program, folder, "run", "--inspect", "--offscreen", "--frames", "2")
-    copy = f"{folder}/build/.inspect"
+    copy = f"{folder}/build/.inspect/stars"
     if not os.path.exists(f"{copy}/engine/platform/begin.blood"):
         return [f"`sack run --inspect` made no copy:\n{out}"]
     for name in os.listdir(f"{ROOT}/engine/inspect"):
@@ -679,8 +809,8 @@ def main():
         print(__doc__)
         sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
     program = os.path.abspath(sys.argv[1])
-    parts = [f for f in (planted, new_game, in_3d, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(9) as pool:
+    parts = [f for f in (planted, new_game, in_3d, pictures, second_game, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(11) as pool:
         wrong = [w for part in pool.map(lambda f: f(program, tmp), parts) for w in part]
     for w in wrong:
         print(f"prove: {w}")

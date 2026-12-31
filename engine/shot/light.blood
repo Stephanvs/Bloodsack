@@ -1,0 +1,357 @@
+/// The light on what the eye sees, by a simple rule: every surface is dull and takes light from the suns, the lamps and the sky
+/// as white paper of its colour would. One shadow map holds the shadow of the brightest sun. The amounts, the exposure and the
+/// film curve are those of the engine, so a scene is about as bright here as in a window.
+namespace shot
+
+/// The sun with the shadow, and what lies in its light. `near` in the map is larger the nearer a thing is to the sun.
+struct Shade {
+    toward: math.Vec3
+    x: math.Vec3
+    y: math.Vec3
+    /// Where the map begins across the light, and how far along the light it ends.
+    left: f32
+    top: f32
+    end: f32
+    /// Texels in a metre, along each side.
+    fine_x: f32
+    fine_y: f32
+    map: Layer
+}
+
+/// Texels along a side of the shadow map.
+const MAP: u32 = 1536
+/// Farther from the eye than this nothing gets a shadow, as in a window.
+const SHADOWS_END: f32 = 80.0
+
+/// A lamp with its light as numbers.
+@derive(Copy)
+struct Bulb { at: math.Vec3, toward: math.Vec3, right: math.Vec3, light: math.Vec3, form: sack.LightForm, range: f32 }
+
+priv fn light_of(l: sack.Light) -> math.Vec3 { math.Vec3.new(render.linear(l.color.r), render.linear(l.color.g), render.linear(l.color.b)).scale(l.intensity) }
+
+/// The sky and the ground, as light.
+@derive(Copy)
+struct Around { top: math.Vec3, side: math.Vec3, ground: math.Vec3, open: f32 }
+
+fn Around.of(scene: sack.Scene, sun: math.Vec3) -> Around {
+    let s = scene.sky
+    let (light, usual) = (scene.sky_light(), sack.Sky {})
+    if !light.is_finite() { light = 0.0 }
+    let (top, side) = (light_in(s.top, usual.top).scale(light), light_in(s.side, usual.side).scale(light))
+    // The land sends back a part of the light that falls on it.
+    Around { top, side, ground: light_in(s.ground, usual.ground).mul(top.lerp(side, 0.4).add(sun)), open: if s.open.is_finite() { std.num.clamp(s.open, 0.0, 1.0) } else { 1.0 } }
+}
+
+/// A colour as light, or the usual one when it is no number.
+priv fn light_in(c: sack.Color, usual: sack.Color) -> math.Vec3 {
+    let x = if (c.r + c.g + c.b).is_finite() { c } else { usual }
+    math.Vec3.new(render.linear(x.r), render.linear(x.g), render.linear(x.b))
+}
+
+/// What the eye sees of the sky in a direction.
+@inline
+fn Around.sky(a: Around, way: math.Vec3) -> math.Vec3 {
+    let above = a.side.lerp(a.top, std.f32.sqrt(std.num.clamp(way.y, 0.0, 1.0)))
+    a.ground.lerp(above, std.f32.smoothstep(-0.08, 0.02, way.y))
+}
+
+/// The light from all around on a surface that faces this way: the mean of `sky` over the half of all directions in front of
+/// it, weighed by how steeply it falls in.
+@inline
+fn Around.on(a: Around, normal: math.Vec3) -> math.Vec3 {
+    let up = std.num.max(normal.y, 0.0)
+    a.ground.lerp(a.side.lerp(a.top, 0.61 + 0.19 * up), 0.5 + 0.5 * normal.y).scale(a.open)
+}
+
+/// The curve of the film as a table, by `x / (1 + x)`.
+priv fn film() -> Vec<f32> {
+    [lens.curve(t / (1.0 - t)) for t in [std.num.min(i.to_f32() / 1024.0, 0.99999) for i in 0..1026u64]]
+}
+
+/// The curve at a brightness, out of its table.
+@inline
+priv fn on_film(curve: Vec<f32>, x: f32) -> f32 {
+    if !(x > 0.0) { return 0.0 }
+    let at = x / (1.0 + x) * 1024.0
+    let i = at.to_u64()
+    curve[i] + (curve[i + 1] - curve[i]) * (at - i.to_f32())
+}
+
+/// What the screen shows of some light: `lens.Grade.develop`, with the curve out of a table. The strongest channel goes by the
+/// curve and the others go with it, so the colour stays. A bright colour lets each channel go its own way a little, and turns
+/// pale far above white.
+fn developed(curve: Vec<f32>, c: math.Vec3) -> math.Vec3 {
+    let most = std.num.max(c.x, std.num.max(c.y, c.z))
+    if !(most > 1.0e-6) || !most.is_finite() { return math.Vec3.ZERO }
+    let kept = c.scale(on_film(curve, most) / most)
+    let own = math.Vec3.new(on_film(curve, c.x), on_film(curve, c.y), on_film(curve, c.z))
+    let far = if most > 1.0 { std.f32.smoothstep(0.0, lens.FAR, std.f32.log2(most)) } else { 0.0 }
+    let over = std.num.max(most - lens.PALE_FROM, 0.0)
+    let pale = 1.0 - 1.0 / (lens.PALE * over * over / (over + 2.0) + 1.0)
+    kept.lerp(own, lens.OWN_WAY + (lens.OWN_WAY_FAR - lens.OWN_WAY) * far).lerp(math.Vec3.ONE, pale).min(math.Vec3.ONE)
+}
+
+/// Draws the 3D half of a scene over the whole picture, as this player sees it, and says how many pixels show a model.
+fn Picture.space(mut p: Picture, scene: sack.Scene, v: sack.SceneView, shelf: Shelf) -> u64 {
+    if !scene.has_space() { return 0 }
+    let lens = Lens.of(v.eye, p.width, p.height)
+    if !(lens.at.is_finite() && lens.ahead.is_finite()) {
+        p.leave_out("everything in 3D, because the eye is at a place that is no number")
+        return 0
+    }
+    let g = Stage { lens, seen: Layer.new(p.width, p.height, true) }
+    let (nowhere, solid): (u64, u64) = (0, 0)
+    let who: u32 = if v.player is .Some(x) && x.number < 8 { 1u32 << x.number.to_u32() } else { 0 }
+    for d in scene.draws3 {
+        // The head of whoever looks. Its shadow stays.
+        if d.hidden_from.to_u32() & who != 0 { continue }
+        if !is_somewhere(d) { nowhere += 1 }
+        let path: view str = scene.models[d.model.to_u64()].path
+        let f = shelf.figure(path)
+        let lacks = f.lacks.clone()
+        for x in lacks { p.leave_out(x) }
+        g.add(f, d, if shelf.has_figure(path) { d.color } else { PINK }, scene.joints, shelf.pictures)
+    }
+    if nowhere > 0 { p.leave_out("${many(nowhere, "model")} with a place, a turn or a size that is no number") }
+    if !scene.cards.is_empty() { p.leave_out(many(scene.cards.len(), "card")) }
+    if !scene.bands.is_empty() { p.leave_out("bands") }
+    if !scene.puffs.is_empty() { p.leave_out(many(scene.puffs.len(), "puff")) }
+    if scene.sky.fog > 0.0 { p.leave_out("fog") }
+
+    // The brightest sun has the shadow. The others only light.
+    let (best, suns, bulbs): (f32, Vec<Bulb>, Vec<Bulb>) = (0.0, [], [])
+    let first: u64 = 0
+    let down = math.Vec3.ZERO
+    for l in scene.lights {
+        let b = Bulb { at: l.pos, toward: l.toward.try_normalize() ?? math.Vec3.NEG_Y, right: l.right, light: light_of(l.light), form: l.light.form, range: std.num.min(l.light.range, 1.0e6) }
+        if !(l.light.intensity > 0.0) || !b.light.is_finite() || !b.at.is_finite() { continue }
+        if l.light.form != .Sun {
+            if b.range > 0.0 { bulbs.push(b) }
+            continue
+        }
+        down = down.add(b.light.scale(std.num.max(-b.toward.y, 0.0) / std.f32.PI))
+        if l.light.intensity > best {
+            best = l.light.intensity
+            first = suns.len()
+        }
+        suns.push(b)
+    }
+    if first > 0 {
+        let b = suns[first]
+        suns[first] = suns[0]
+        suns[0] = b
+    }
+    let shade: Option<Shade> = if suns.is_empty() { .None } else { g.shade(scene, shelf, suns[0].toward) }
+    let exposure = scene.exposed()
+    let e = Exposed { around: Around.of(scene, down), exposure: if exposure.is_finite() { exposure } else { 1.0 }, glow: if scene.exposure.is_finite() { scene.exposure } else { 1.0 } }
+    let light: Vec<math.Vec3> = Vec.filled(p.width.to_u64() * p.height.to_u64(), math.Vec3.ZERO)
+    // Few lamps reach a small piece of the picture, so each piece asks only those that do.
+    for ty in 0..(p.height + PIECE - 1) / PIECE {
+        for tx in 0..(p.width + PIECE - 1) / PIECE { g.piece(e, suns, bulbs, shade, shelf.pictures, p.tones, tx * PIECE, ty * PIECE, mut light) }
+    }
+    // The scene's own exposure has closed the camera this far for bright light.
+    let closed = if e.glow > 0.0 && e.exposure > 0.0 { std.num.max(std.f32.log2(e.glow / e.exposure), 0.0) } else { 0.0 }
+    let (open, curve) = (if scene.adapts { std.f32.exp2(stops_to_open(light, p.width, p.height, closed)) } else { 1.0 }, film())
+    for i in 0..light.len() {
+        if g.seen.near[i] > 0.0 { solid += 1 }
+        let c = developed(curve, light[i].scale(open))
+        p.rgba[i * 4] = p.tones.byte(c.x)
+        p.rgba[i * 4 + 1] = p.tones.byte(c.y)
+        p.rgba[i * 4 + 2] = p.tones.byte(c.z)
+    }
+    solid
+}
+
+/// What the meter of the camera takes for an ordinary brightness, how many stops around it change nothing, how much of the rest
+/// it takes out, and how far it closes. They are the numbers of `engine/lens`, whose camera every window has.
+priv const AIM: f32 = 0.3
+priv const CALM: f32 = 1.75
+priv const TAKES: f32 = 0.5
+priv const MOST_CLOSED: f32 = 3.0
+
+/// How many stops the camera opens for a picture that is mostly dark, or closes for a bright one, by the rule of `meter.slang`:
+/// the mean of the brightness in stops, without the darkest tenth and the brightest twentieth. The middle of the picture counts
+/// four times as much as its corners. It opens half a stop more than the camera has `closed` and no further, so a night stays one.
+fn stops_to_open(light: Vec<math.Vec3>, width: u32, height: u32, closed: f32) -> f32 {
+    let counts: Vec<u32> = Vec.filled(128, 0)
+    // One pixel of every sixteen is enough.
+    for y in 0..(height + 3) / 4 {
+        for x in 0..(width + 3) / 4 {
+            let c = light[(y * 4 * width + x * 4).to_u64()]
+            let l = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722
+            let (dx, dy) = (((x * 4).to_f32() + 0.5) / width.to_f32() * 2.0 - 1.0, ((y * 4).to_f32() + 0.5) / height.to_f32() * 2.0 - 1.0)
+            let share = (4.5 - 3.0 * std.num.clamp((dx * dx + dy * dy) * 0.5, 0.0, 1.0)).to_u32()
+            counts[std.num.clamp((std.f32.log2(if l > 1.0e-6 { l } else { 1.0e-6 }) + 14.0) * 4.0, 0.0, 127.0).to_u64()] += share
+        }
+    }
+    let all: u32 = 0
+    for n in counts { all += n }
+    let (skip, end) = (all.to_f32() * 0.1, all.to_f32() * 0.95)
+    let (seen, sum, weight): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..128u64 {
+        let from_ = std.num.max(seen, skip)
+        seen += counts[i].to_f32()
+        let w = std.num.max(std.num.min(seen, end) - from_, 0.0)
+        sum += w * ((i.to_f32() + 0.5) / 4.0 - 14.0)
+        weight += w
+    }
+    let off = std.f32.log2(AIM) - if weight > 0.0 { sum / weight } else { std.f32.log2(AIM) }
+    let much = std.num.max(off.abs() - CALM, 0.0) * TAKES
+    std.num.clamp(if off < 0.0 { -much } else { much }, -MOST_CLOSED, closed + 0.5)
+}
+
+priv const PINK: sack.Color = sack.Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }
+priv const PIECE: u32 = 32
+
+@derive(Copy)
+struct Exposed { around: Around, exposure: f32, glow: f32 }
+
+/// The light in the pixels of one piece of the picture, before the film.
+fn Stage.piece(g: Stage, e: Exposed, suns: Vec<Bulb>, bulbs: Vec<Bulb>, shade: Option<Shade>, pictures: Vec<Scaled>, tones: Tones, left: u32, top: u32, mut light: Vec<math.Vec3>) {
+    let (width, height) = (g.seen.width, g.seen.height)
+    let (right, low) = (std.num.min(left + PIECE, width), std.num.min(top + PIECE, height))
+    let box = math.Aabb.EMPTY
+    if !bulbs.is_empty() {
+        for y in top..low { for x in left..right {
+            let near = g.seen.near[(y * width + x).to_u64()]
+            if near > 0.0 { box = box.expand(g.lens.at.add(g.lens.through(x, y).scale(1.0 / near))) }
+        } }
+    }
+    let here = bulbs.filter { b => b.at.clamp(box.min, box.max).distance_sq(b.at) < b.range * b.range }
+    for y in top..low {
+        for x in left..right {
+            let i = (y * width + x).to_u64()
+            let (near, way) = (g.seen.near[i], g.lens.through(x, y))
+            light[i] = if near <= 0.0 { e.around.sky(way.normalize_or_zero()).scale(e.exposure) } else {
+                let at = g.lens.at.add(way.scale(1.0 / near))
+                g.lit(e, g.faces[g.seen.who[i].to_u64() - 1], at, 1.0 / near, suns, here, shade, pictures, tones)
+            }
+        }
+    }
+}
+
+/// The light that comes from a place on a face.
+fn Stage.lit(g: Stage, e: Exposed, f: Face, at: math.Vec3, far: f32, suns: Vec<Bulb>, bulbs: Vec<Bulb>, shade: Option<Shade>, pictures: Vec<Scaled>, tones: Tones) -> math.Vec3 {
+    let (a, b, c) = (g.corners[f.a.to_u64()], g.corners[f.b.to_u64()], g.corners[f.c.to_u64()])
+    // How near the place is to each corner, by the areas of the three triangles that it makes with the sides.
+    let q = g.lens.eyed(at)
+    let (u, v, w) = (b.eyed.sub(a.eyed), c.eyed.sub(a.eyed), q.sub(a.eyed))
+    let n = u.cross(v)
+    let whole = std.num.max(n.dot(n), 1.0e-30)
+    let (pb, pc) = (std.num.clamp(w.cross(v).dot(n) / whole, 0.0, 1.0), std.num.clamp(u.cross(w).dot(n) / whole, 0.0, 1.0))
+    let pa = std.num.max(1.0 - pb - pc, 0.0)
+    let coat = g.coats[f.coat.to_u64()]
+    let color = coat.color
+    if coat.picture is .Some(k) {
+        // How many of its pixels lie under one here, along a side of the area that a leaning face spreads them over.
+        let lean = std.num.max(n.dot(q).abs() / std.f32.sqrt(whole * std.num.max(q.dot(q), 1.0e-30)), 0.05)
+        let under = f.fine * far * g.lens.tall * 2.0 / g.lens.height / std.f32.sqrt(lean)
+        color = color.mul(pictures[k].at(tones, a.uv.scale(pa).add(b.uv.scale(pb)).add(c.uv.scale(pc)), if under > 1.0 { std.f32.log2(under) + 0.5 } else { 0.0 }))
+    }
+    // Shown as it was painted: neither the light nor the exposure of the scene changes it.
+    if coat.flat { return color.add(coat.glow.scale(e.glow)) }
+    let normal = a.normal.scale(pa).add(b.normal.scale(pb)).add(c.normal.scale(pc)).normalize_or_zero()
+    if coat.two_sided && normal.dot(at.sub(g.lens.at)) > 0.0 { normal = normal.neg() }
+    let sum = math.Vec3.ZERO
+    for i in 0..suns.len() {
+        let steep = -suns[i].toward.dot(normal)
+        if steep <= 0.0 { continue }
+        let left = if i == 0 && far < SHADOWS_END && shade is .Some(s) { s.left_at(at, normal) } else { 1.0 }
+        sum = sum.add(suns[i].light.scale(steep * left))
+    }
+    for l in bulbs { sum = sum.add(l.light.scale(l.share_at(at, normal))) }
+    // A dull surface spreads what it gets over the half of all directions, which divides it by pi.
+    color.mul(sum.scale(1.0 / std.f32.PI).add(e.around.on(normal))).scale(e.exposure).add(coat.glow.scale(e.glow))
+}
+
+/// How much of a lamp's light a surface gets, by the rules of `lighting.slangh`: the square law, faded to nothing at its range,
+/// inside of its cone. A panel is dark behind.
+fn Bulb.share_at(l: Bulb, at: math.Vec3, normal: math.Vec3) -> f32 {
+    let way = l.at.sub(at)
+    let d2 = std.num.max(way.dot(way), 1.0e-4)
+    if d2 >= l.range * l.range { return 0.0 }
+    let toward = way.scale(1.0 / std.f32.sqrt(d2))
+    let steep = toward.dot(normal)
+    if steep <= 0.0 { return 0.0 }
+    let r2 = d2 / (l.range * l.range)
+    let fade = (1.0 - r2 * r2) * (1.0 - r2 * r2)
+    let ahead = -toward.dot(l.toward)
+    let part: f32 = match l.form {
+        .Spot { cone } => {
+            let half = std.num.min(cone, 179.0) * std.f32.PI / 360.0
+            let (outer, inner) = (std.f32.cos(half), std.f32.cos(half * 0.8))
+            let c = std.num.clamp((ahead - outer) / std.num.max(inner - outer, 0.0001), 0.0, 1.0)
+            c * c / d2
+        }
+        .Ball { radius } => 1.0 / std.num.max(d2, radius * radius)
+        .Tube { length, .. } => {
+            let along = toward.dot(l.right.try_normalize() ?? math.Vec3.X)
+            std.f32.sqrt(std.num.max(1.0 - along * along, 0.0)) / (d2 + length * length * 0.25)
+        }
+        .Panel { width, .. } => std.num.max(ahead, 0.0) / (d2 + width * width * 0.25)
+        _ => 1.0 / d2
+    }
+    if part.is_finite() { steep * fade * part } else { 0.0 }
+}
+
+/// Draws what stands in the light of the sun, as far as it can throw a shadow on something that the eye sees.
+fn Stage.shade(g: Stage, scene: sack.Scene, shelf: Shelf, toward: math.Vec3) -> Option<Shade> {
+    let x = toward.cross(sack.upward(toward)).normalize_or_zero()
+    let y = x.cross(toward)
+    // The rectangle across the light with all that is seen. Every fourth pixel is enough to find it.
+    let (low, high) = (math.Vec3.splat(1.0e30), math.Vec3.splat(-1.0e30))
+    for row in 0..(g.seen.height + 3) / 4 {
+        for column in 0..(g.seen.width + 3) / 4 {
+            let near = g.seen.near[(row * 4 * g.seen.width + column * 4).to_u64()]
+            if near * SHADOWS_END <= 1.0 { continue }
+            let at = g.lens.at.add(g.lens.through(column * 4, row * 4).scale(1.0 / near))
+            let q = math.Vec3.new(at.dot(x), at.dot(y), at.dot(toward))
+            low = low.min(q)
+            high = high.max(q)
+        }
+    }
+    if low.x > high.x { return .None }
+    let side = MAP.to_f32()
+    // A rim of some texels, for what lies between the pixels that were asked.
+    let (wide, tall) = (std.num.max((high.x - low.x) * 1.02, 0.5), std.num.max((high.y - low.y) * 1.02, 0.5))
+    let s = Shade { toward, x, y, left: (low.x + high.x - wide) * 0.5, top: (low.y + high.y - tall) * 0.5, end: high.z + 1.0, fine_x: side / wide, fine_y: side / tall, map: Layer.new(MAP, MAP, false) }
+    for d in scene.draws3 {
+        let f = shelf.figure(scene.models[d.model.to_u64()].path)
+        if !is_somewhere(d) { continue }
+        let stand = Stand.of(d)
+        let rows = joints_of(f, d, scene.joints)
+        for k in f.skins {
+            // What one can look through throws no shadow, as in a window. Leaves throw that of what is there of them.
+            if k.cover is .Fade | .Glass { .. } { continue }
+            let .Some(dress) = k.dress(d.color.a) else { continue }
+            let spots = [s.spot(p) for p in k.placed(stand, rows)]
+            for t in 0..k.corners.len() / 3 {
+                let (i, j, m) = (k.corners[t * 3].to_u64(), k.corners[t * 3 + 1].to_u64(), k.corners[t * 3 + 2].to_u64())
+                let veil: Option<Veil> = if dress.picture.is_some() { Veil.over(spots[i], spots[j], spots[m], [k.uvs[i], k.uvs[j], k.uvs[m]], [1.0; 3], dress, 0.0) } else { .None }
+                s.map.triangle(spots[i], spots[j], spots[m], 1, dress.cover, veil, shelf.pictures)
+            }
+        }
+    }
+    .Some(move s)
+}
+
+@inline
+fn Shade.spot(s: Shade, p: math.Vec3) -> Spot { Spot { x: (p.dot(s.x) - s.left) * s.fine_x, y: (p.dot(s.y) - s.top) * s.fine_y, near: s.end - p.dot(s.toward) } }
+
+/// How much of the sun gets to a place, as the mean of four texels.
+fn Shade.left_at(s: Shade, at: math.Vec3, normal: math.Vec3) -> f32 {
+    // A little off the surface, or it would throw a shadow on itself.
+    let texel = std.num.max(1.0 / s.fine_x, 1.0 / s.fine_y)
+    let q = s.spot(at.add(normal.scale(texel * 1.5)))
+    let (x, y) = (q.x - 0.5, q.y - 0.5)
+    if !(x >= 0.0 && y >= 0.0 && x < (MAP - 1).to_f32() && y < (MAP - 1).to_f32()) { return 1.0 }
+    let (x0, y0) = (x.to_u64(), y.to_u64())
+    let (fx, fy) = (x - x0.to_f32(), y - y0.to_f32())
+    let i = y0 * MAP.to_u64() + x0
+    let limit = q.near + texel * 0.5
+    let below = i + MAP.to_u64()
+    (s.open(i, limit) * (1.0 - fx) + s.open(i + 1, limit) * fx) * (1.0 - fy) + (s.open(below, limit) * (1.0 - fx) + s.open(below + 1, limit) * fx) * fy
+}
+
+@inline
+fn Shade.open(s: Shade, texel: u64, limit: f32) -> f32 { if s.map.near[texel] > limit { 0.0 } else { 1.0 } }

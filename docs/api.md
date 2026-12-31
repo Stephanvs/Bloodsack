@@ -39,6 +39,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`replay`](../engine/replay/package.blood) | Goes back and forth in a recorded run, compares two runs, and films one | [list](../engine/replay/api.md) |
 | [`scenery`](../engine/scenery/package.blood) | Shows what a game has besides models and sprites, in the same frame | [list](../engine/scenery/api.md) |
 | [`screen`](../engine/screen/package.blood) | Shows a game's menus: it draws what `engine/gui` built, over the engine's picture | [list](../engine/screen/api.md) |
+| [`shot`](../engine/shot/package.blood) | A picture of a game without a graphics card and without a window, on any system that Blood runs on | [list](../engine/shot/api.md) |
 | [`soft`](../engine/soft/package.blood) | Cloth, ropes and soft bodies in 3D: flags, capes, rope bridges, jelly and tyres | [list](../engine/soft/api.md) |
 | [`sound`](../engine/sound/package.blood) | Bloodsack's sound | [list](../engine/sound/api.md) |
 | [`vfx`](../engine/vfx/package.blood) | Plays and draws the effects of `engine/fx` on the graphics card | [list](../engine/vfx/api.md) |
@@ -68,7 +69,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 170 types and 469 functions, in the namespace `sack`.
+Every game has it. These are its 170 types and 471 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2598,7 +2599,7 @@ pub fn Scene.light(mut s: Scene, light: Light, place: Transform3)
 /// Adds a sun that shines this way: `scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))`. The brightest one casts shadows.
 pub fn Scene.sun(mut s: Scene, toward: math.Vec3, light: Light = Light { intensity: 3.0 })
 
-/// Puts the 3D camera at `from_`, looking at `target`.
+/// Puts the 3D camera at `from_`, looking at `target`. One that looks straight down has `-Z` at the top of its picture.
 pub fn Scene.look(mut s: Scene, from_: math.Vec3, target: math.Vec3)
 
 /// `look` for one player: their part of the window, or the whole picture while nobody has one. For a game without a `sack.Camera3`.
@@ -2825,8 +2826,20 @@ pub fn Plane.lift(p: Plane, at: math.Vec2) -> math.Vec3
 /// The place in the plane that a point in space is above or below.
 pub fn Plane.lay(p: Plane, at: math.Vec3) -> math.Vec2
 
-/// The three directions of the eye: ahead, to the right and up.
+/// The three directions of the eye: ahead, to the right and up. Whatever has to do with the 3D picture asks here: the renderer,
+/// marks, labels over things, and a picture without a window.
+///
+/// An eye that looks at its own place looks along `-Z`. One that looks straight down has the `-Z` of the world at the top of its
+/// picture: see `upward`.
 pub fn Eye3.axes(e: Eye3) -> (math.Vec3, math.Vec3, math.Vec3)
+
+/// What is up in the world for an eye that looks this way: `+Y`. One that looks straight down or up, to within two and a half
+/// degrees, has no sideways of its own. It gets what a camera has that looks along `-Z` and is then tilted until there, so nothing
+/// turns around on the way: `-Z` for one that looks down, where a game has "up" on the screen, and `+Z` for one that looks up.
+pub fn upward(ahead: math.Vec3) -> math.Vec3
+
+/// How much the eye sees from the bottom to the top of the picture, in radians. `fov` counts from 1 to 170 degrees.
+pub fn Eye3.angle(e: Eye3) -> f32
 
 /// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye. A picture of several players has
 /// a place for each of them: see `SceneView.pixel_of`.

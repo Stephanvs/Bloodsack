@@ -1,0 +1,295 @@
+/// The 2D half of a scene: sprites, shapes, text in the engine's own font, and the lines of `sack.Ui`. The rules are those of
+/// `Flat.lay_out` in `engine/render`, and each pixel gets what `flat.slang` there works out for it.
+namespace shot
+
+/// Half the width of a stroke of text, in units of the font.
+const WEIGHT: f32 = 1.7
+/// The most samples along each side of a pixel for an image that is drawn small.
+const MOST_SAMPLES: f32 = 8.0
+/// Empty pixels between the lines of `sack.Ui` and the edge of the picture.
+const MARGIN: f32 = 16.0
+
+/// A rectangle that may be turned about its middle, in pixels from the top left. `half` is half its size and never below 0.
+@derive(Copy)
+struct Place { at: math.Vec2, half: math.Vec2, sin: f32, cos: f32 }
+
+/// `turn` is clockwise on the screen, in radians.
+fn Place.of(at: math.Vec2, half: math.Vec2, turn: f32) -> Place {
+    if turn == 0.0 { Place { at, half, sin: 0.0, cos: 1.0 } } else { Place { at, half, sin: std.f32.sin(turn), cos: std.f32.cos(turn) } }
+}
+
+/// The pixels that it can touch with an edge that is `more` pixels wide: the first column and the one after the last, and the
+/// same for the rows.
+fn Place.reach(q: Place, p: Picture, more: f32) -> ((u64, u64), (u64, u64)) {
+    let (w, h) = (q.half.x + more, q.half.y + more)
+    let (wide, high) = (q.cos.abs() * w + q.sin.abs() * h, q.sin.abs() * w + q.cos.abs() * h)
+    (pixels_in(q.at.x - wide, q.at.x + wide, p.width), pixels_in(q.at.y - high, q.at.y + high, p.height))
+}
+
+/// Where the middle of a pixel is, seen from the middle of the rectangle and before the turn.
+@inline
+fn Place.local(q: Place, x: u64, y: u64) -> math.Vec2 {
+    let (dx, dy) = (x.to_f32() + 0.5 - q.at.x, y.to_f32() + 0.5 - q.at.y)
+    math.Vec2.new(dx * q.cos + dy * q.sin, dy * q.cos - dx * q.sin)
+}
+
+/// The pixels whose middle lies between two edges, as the first one and the one after the last. A graphics card rounds an edge to
+/// 1/256 of a pixel, and a middle on the edge belongs to what is to the right of it or below. So whatever the last digits of two
+/// neighbours say, the edge between them is one line, and no pixel there stays empty.
+fn middles_between(low: f32, high: f32, size: u32) -> (u64, u64) {
+    let (first, end) = (std.f32.ceil(std.f32.floor(low * 256.0 + 0.5) / 256.0 - 0.5), std.f32.ceil(std.f32.floor(high * 256.0 + 0.5) / 256.0 - 0.5))
+    if !(end > first) || !(end > 0.0) || !(first < size.to_f32()) { return (0, 0) }
+    (std.num.max(first, 0.0).to_u64(), std.num.min(end, size.to_f32()).to_u64())
+}
+
+/// How much of a pixel a stripe covers whose edge is `outside` pixels away, and which is `half_wide` wide on each side of its
+/// middle. One that is thinner than a pixel gets fainter, and not less thin.
+@inline
+priv fn covered(outside: f32, half_wide: f32) -> f32 {
+    std.num.clamp(0.5 - outside, 0.0, 1.0) * if half_wide < 0.5 { 2.0 * half_wide / ((0.5 + half_wide) * (0.5 + half_wide)) } else { 1.0 }
+}
+
+/// A filled box whose corners are rounded by `radius` pixels. A square with a radius of half its side is a circle.
+fn Picture.block(mut p: Picture, at: math.Vec2, half: math.Vec2, turn: f32, radius: f32, color: sack.Color, blend: sack.Blend) {
+    let q = Place.of(at, half, turn)
+    let ink = Ink.of(color)
+    let least = std.num.min(half.x, half.y)
+    if !(least > 0.0) || !(ink.a > 0.0) || !radius.is_finite() { return }
+    let ((x0, x1), (y0, y1)) = q.reach(p, 1.0)
+    let (whole, wide) = (ink.a >= 1.0 && blend == .Cover && !p.lit && least >= 0.5, p.width.to_u64())
+    for y in y0..y1 {
+        // The pixels of an upright box that lie so far inside that no edge is near are all alike.
+        let (from_, to) = if whole && turn == 0.0 && (y.to_f32() + 0.5 - at.y).abs() <= half.y - std.num.max(radius, 0.5) {
+            let inside = pixels_in(at.x - half.x + 1.0, at.x + half.x - 1.0, p.width)
+            if inside.1 > inside.0 { inside } else { (x1, x1) }
+        } else { (x1, x1) }
+        if to > from_ { p.fill(y, from_, to, ink) }
+        let x = x0
+        while x < x1 {
+            if x == from_ && to > from_ {
+                x = to
+                continue
+            }
+            let l = q.local(x, y)
+            let (qx, qy) = (l.x.abs() - half.x + radius, l.y.abs() - half.y + radius)
+            let (ox, oy) = (std.num.max(qx, 0.0), std.num.max(qy, 0.0))
+            let outside = (if ox > 0.0 && oy > 0.0 { std.f32.sqrt(ox * ox + oy * oy) } else { ox + oy }) + std.num.min(std.num.max(qx, qy), 0.0) - radius
+            let a = ink.a * covered(outside, least)
+            if a > 0.0 { p.mix_at((y * wide + x) * 4, ink.r * a, ink.g * a, ink.b * a, a, blend, p.square(x, y)) }
+            x += 1
+        }
+    }
+}
+
+/// The middle of the square that a pixel lies in, which is as large as a pixel of the art. Its own middle when nobody knows that size.
+@inline
+priv fn Picture.square(p: Picture, x: u64, y: u64) -> math.Vec2 {
+    if !(p.grid > 1.0) { return math.Vec2.new(x.to_f32() + 0.5, y.to_f32() + 0.5) }
+    math.Vec2.new((std.f32.floor((x.to_f32() + 0.5 - p.zero.x) / p.grid) + 0.5) * p.grid + p.zero.x, (std.f32.floor((y.to_f32() + 0.5 - p.zero.y) / p.grid) + 0.5) * p.grid + p.zero.y)
+}
+
+/// Where a mask reads an image of whole pixels: where two of them meet in a pixel here, between the two by their shares of it.
+priv fn shared(at: f32, wide: f32) -> f32 {
+    let border = std.f32.floor(at + 0.5)
+    border + std.num.clamp((at - border) / std.num.max(wide, 0.000001), -0.5, 0.5)
+}
+
+/// An image. `at` is its middle in pixels, and `half` is half its size there. A negative `half` mirrors it. `part` is what shows
+/// of it, as places from 0 to 1: left, top, right, bottom.
+fn Picture.sprite(mut p: Picture, b: Bitmap, at: math.Vec2, half: math.Vec2, turn: f32, part: [f32; 4], color: sack.Color, blend: sack.Blend) {
+    let (w, h) = (b.width.to_f32(), b.height.to_f32())
+    let q = Place.of(at, half.abs(), turn)
+    let tint = Ink.of(color)
+    if !(q.half.x > 0.0 && q.half.y > 0.0) || !(tint.a > 0.0) { return }
+    // Pixels of the image for each pixel here, along the side where there are more.
+    let (across, down) = ((part[2] - part[0]).abs() * w / std.num.max(q.half.x * 2.0, 0.001), (part[3] - part[1]).abs() * h / std.num.max(q.half.y * 2.0, 0.001))
+    let n = std.num.clamp(std.f32.ceil(std.num.max(across, down) - 0.01), 1.0, MOST_SAMPLES).to_u64()
+    // The rim of one that is turned is smooth. One that stands straight keeps a sharp rim, so that the tiles of a map meet
+    // without a gap.
+    let straight = std.f32.sin(turn * 2.0).abs() < 0.0001 && !p.mask
+    // Whole texels have edges of their own, which show when they are turned.
+    let texels = p.blocky && p.mask && n == 1
+    if p.blocky && !straight && !texels { n = std.num.max(n, 4) }
+    let ((x0, x1), (y0, y1)) = if straight {
+        // A quarter turn swaps its width and its height.
+        let (w, h) = if std.f32.sin(turn).abs() > 0.5 { (q.half.y, q.half.x) } else { (q.half.x, q.half.y) }
+        (middles_between(at.x - w, at.x + w, p.width), middles_between(at.y - h, at.y + h, p.height))
+    } else { q.reach(p, 1.0) }
+    let (u0, u1) = if half.x < 0.0 { (part[2] * w, part[0] * w) } else { (part[0] * w, part[2] * w) }
+    let (v0, v1) = if half.y < 0.0 { (part[3] * h, part[1] * h) } else { (part[1] * h, part[3] * h) }
+    // On a side where the part has a neighbour in the sheet, half a pixel inside of it, as `flat.slangh` has it.
+    let (low_u, high_u) = (part[0] * w + (if part[0] > 0.0 { 0.5 } else { 0.0 }), part[2] * w - (if part[2] < 1.0 { 0.5 } else { 0.0 }))
+    let (low_v, high_v) = (part[1] * h + (if part[1] > 0.0 { 0.5 } else { 0.0 }), part[3] * h - (if part[3] < 1.0 { 0.5 } else { 0.0 }))
+    // How far one step to the right and one step down lead in the image.
+    let (su, sv) = ((u1 - u0) / (q.half.x * 2.0), (v1 - v0) / (q.half.y * 2.0))
+    let share = 1.0 / n.to_f32()
+    let wide = p.width.to_u64()
+    // Pixels of the image that one here is wide and high, however it is turned.
+    let (wide_u, wide_v) = ((q.cos.abs() + q.sin.abs()) * su.abs(), (q.cos.abs() + q.sin.abs()) * sv.abs())
+    if n == 1 && turn == 0.0 && !p.blocky && !p.mask {
+        // One that stands upright and is not made smaller: its columns are the same in every row.
+        let columns: Vec<(u64, Step)> = []
+        for x in x0..x1 {
+            columns.push((x * 4, Step.of(std.num.clamp(u0 + (x.to_f32() + 0.5 - at.x + q.half.x) * su, low_u, high_u), b.width, 4)))
+        }
+        for y in y0..y1 {
+            let row = Step.of(std.num.clamp(v0 + (y.to_f32() + 0.5 - at.y + q.half.y) * sv, low_v, high_v), b.height, b.width.to_u64() * 4)
+            for c in columns {
+                let t = b.mixed(p.tones, c.1, row)
+                let k = t.a * tint.a
+                if k > 0.0 { p.mix(y * wide * 4 + c.0, t.r * k * tint.r, t.g * k * tint.g, t.b * k * tint.b, k, blend) }
+            }
+        }
+        return
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let l = q.local(x, y)
+            let rim = if straight { 1.0 } else { covered(l.x.abs() - q.half.x, q.half.x) * covered(l.y.abs() - q.half.y, q.half.y) }
+            if rim <= 0.0 { continue }
+            let (u, v) = (u0 + (l.x + q.half.x) * su, v0 + (l.y + q.half.y) * sv)
+            // Colours weigh as much as they cover.
+            let s = Ink { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            for k in 0..n * n {
+                let (ox, oy) = (((k % n).to_f32() + 0.5) * share - 0.5, ((k / n).to_f32() + 0.5) * share - 0.5)
+                // Never from beside the part, where another one may be.
+                let (a, c) = (std.num.clamp(u + (ox * q.cos + oy * q.sin) * su, low_u, high_u), std.num.clamp(v + (oy * q.cos - ox * q.sin) * sv, low_v, high_v))
+                let t = if texels { b.between(p.tones, shared(u, wide_u), shared(v, wide_v)) } else if p.blocky { b.between(p.tones, std.f32.floor(a) + 0.5, std.f32.floor(c) + 0.5) } else { b.between(p.tones, a, c) }
+                s = Ink { r: s.r + t.r * t.a, g: s.g + t.g * t.a, b: s.b + t.b * t.a, a: s.a + t.a }
+            }
+            if s.a <= 0.0 { continue }
+            let k = share * share * rim * tint.a
+            // From here to the middle of the pixel of the image that shows.
+            let (mx, my) = ((std.f32.floor(u) + 0.5 - u) / su, (std.f32.floor(v) + 0.5 - v) / sv)
+            let middle = math.Vec2.new(x.to_f32() + 0.5 + mx * q.cos - my * q.sin, y.to_f32() + 0.5 + mx * q.sin + my * q.cos)
+            p.mix_at((y * wide + x) * 4, s.r * k * tint.r, s.g * k * tint.g, s.b * k * tint.b, s.a * k, blend, middle)
+        }
+    }
+}
+
+/// One line of text in the engine's font, from its top left corner and `size` pixels high. `turn` is clockwise about that corner.
+fn Picture.write(mut p: Picture, font: render.Font, text: str, at: math.Vec2, size: f32, color: sack.Color, turn: f32 = 0.0) {
+    let ink = Ink.of(color)
+    if !(size > 0.0) || !size.is_finite() || !(ink.a > 0.0) { return }
+    let placed: Vec<render.Glyph> = []
+    font.layout(text, size, mut placed)
+    let (s, c) = (std.f32.sin(turn), std.f32.cos(turn))
+    let (w, h, wide) = (font.width.to_f32(), font.height.to_f32(), p.width.to_u64())
+    for g in placed {
+        let q = Place.of(at.add(math.Vec2.new(g.center.x * c - g.center.y * s, g.center.x * s + g.center.y * c)), g.half, turn)
+        let ((x0, x1), (y0, y1)) = q.reach(p, 0.0)
+        // A cell of the font is 34 units wide, so its size here says how many pixels a unit is.
+        let pixels = g.half.x * 2.0 / 34.0
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let l = q.local(x, y)
+                if l.x.abs() > g.half.x || l.y.abs() > g.half.y { continue }
+                let (u, v) = (l.x / g.half.x * 0.5 + 0.5, l.y / g.half.y * 0.5 + 0.5)
+                let near = far_from_stroke(font, (g.uv[0] + (g.uv[2] - g.uv[0]) * u) * w, (g.uv[1] + (g.uv[3] - g.uv[1]) * v) * h)
+                let a = ink.a * covered((1.0 - near) * 8.0 * pixels - WEIGHT * pixels, WEIGHT * pixels)
+                if a > 0.0 { p.lay((y * wide + x) * 4, ink.r * a, ink.g * a, ink.b * a, a) }
+            }
+        }
+    }
+}
+
+/// What the font holds between four of its texels, from 1 on a stroke to 0 at 8 units from it.
+@inline
+priv fn far_from_stroke(f: render.Font, u: f32, v: f32) -> f32 {
+    let (x, y) = (std.num.clamp(u - 0.5, 0.0, (f.width - 1).to_f32()), std.num.clamp(v - 0.5, 0.0, (f.height - 1).to_f32()))
+    let (x0, y0) = (x.to_u64(), y.to_u64())
+    let (fx, fy) = (x - x0.to_f32(), y - y0.to_f32())
+    let wide = f.width.to_u64()
+    let right: u64 = if x0 + 1 < wide { 1 } else { 0 }
+    let below: u64 = if y0 + 1 < f.height.to_u64() { wide } else { 0 }
+    let at = y0 * wide + x0
+    let top = f.texels[at].to_f32() * (1.0 - fx) + f.texels[at + right].to_f32() * fx
+    let low = f.texels[at + below].to_f32() * (1.0 - fx) + f.texels[at + below + right].to_f32() * fx
+    (top * (1.0 - fy) + low * fy) / 255.0
+}
+
+/// Whether anything in the scene is written in the engine's own font. It takes a moment to make.
+fn has_words(scene: sack.Scene) -> bool {
+    !scene.ui.labels.is_empty() || scene.draws2.any { d => d.look is .Text(_) } || scene.views.any { v => v.over.any { d => d.look is .Text(_) } }
+}
+
+/// Draws 2D things of a scene over the picture, in their order and as this camera sees them.
+fn Picture.flat(mut p: Picture, scene: sack.Scene, draws: [sack.Draw2], camera: sack.Camera2, shelf: Shelf, font: Option<render.Font>) {
+    let camera = camera
+    camera.view = math.Vec2.new(p.width.to_f32(), p.height.to_f32())
+    let nowhere: u64 = 0
+    p.blocky = scene.pixel_art
+    p.grid = if p.blocky { render.art_pixel(scene) * camera.zoom.abs() } else { 0.0 }
+    p.zero = camera.to_view(math.Vec2.ZERO)
+    // Once for each picture, with the first of its things.
+    if p.light.is_empty() { p.light_up(scene, camera, shelf) }
+    let dusky = !p.light.is_empty()
+    for d in draws {
+        p.lit = dusky && !d.glows && !(d.look is .Text(_))
+        let at = camera.to_view(d.pos)
+        if !(at.x + at.y + d.rotation + d.scale.x + d.scale.y + camera.zoom).is_finite() {
+            nowhere += 1
+            continue
+        }
+        match d.look {
+            .Image(i) => {
+                let b = shelf.image(scene.images[i.to_u64()].path)
+                let (w, h) = if d.area.w > 0 && d.area.h > 0 { (d.area.w, d.area.h) } else { (b.width, b.height) }
+                // A pixel of the image is one unit of the world. The engine turns anticlockwise with `+Y` up.
+                let half = math.Vec2.new(w.to_f32() * d.scale.x, h.to_f32() * d.scale.y).scale(camera.zoom * 0.5)
+                p.sprite(b, at, half, -d.rotation, part_of(d.area, b), d.color, d.blend)
+            }
+            .Shape(shape) => {
+                let half = math.Vec2.new(shape.half.x * d.scale.x.abs(), shape.half.y * d.scale.y.abs()).scale(camera.zoom)
+                p.block(at, half, -d.rotation, if shape.round { half.x } else { 0.0 }, d.color, d.blend)
+            }
+            .Text(i) => {
+                let .Some(f) = font else { continue }
+                let words = scene.texts[i.to_u64()]
+                let size = words.size * camera.zoom
+                let half = math.Vec2.new(f.measure(words.text, size) * 0.5, size * 0.5)
+                let (s, c) = (std.f32.sin(-d.rotation), std.f32.cos(-d.rotation))
+                p.write(f, words.text, math.Vec2.new(at.x - half.x * c + half.y * s, at.y - half.x * s - half.y * c), size, d.color, -d.rotation)
+            }
+        }
+    }
+    p.lit = false
+    p.blocky = false
+    if nowhere > 0 { p.leave_out("${many(nowhere, "thing")} with a place, a turn or a size that is no number") }
+}
+
+/// The lines of `sack.Ui`. Those that share an anchor stand below each other.
+fn Picture.labels(mut p: Picture, labels: Vec<sack.Label>, font: render.Font) {
+    let (w, h) = (p.width.to_f32(), p.height.to_f32())
+    for i in 0..labels.len() {
+        let how = labels[i].how
+        let (above, total): (f32, f32) = (0.0, 0.0)
+        for k in 0..labels.len() {
+            if labels[k].how.at != how.at { continue }
+            if k < i { above += labels[k].how.size * 1.25 }
+            total += labels[k].how.size * 1.25
+        }
+        let long = font.measure(labels[i].text, how.size)
+        let x = match how.at {
+            .TopLeft | .Left | .BottomLeft => MARGIN
+            .Top | .Center | .Bottom => (w - long) * 0.5
+            .TopRight | .Right | .BottomRight => w - MARGIN - long
+        }
+        let y = match how.at {
+            .TopLeft | .Top | .TopRight => MARGIN
+            .Left | .Center | .Right => (h - total) * 0.5
+            .BottomLeft | .Bottom | .BottomRight => h - MARGIN - total
+        }
+        p.write(font, labels[i].text, math.Vec2.new(x, y + above), how.size, how.color)
+    }
+}
+
+/// A part of an image as places from 0 to 1: left, top, right, bottom.
+fn part_of(a: sack.Area, b: Bitmap) -> [f32; 4] {
+    if a.w == 0 || a.h == 0 { return [0.0, 0.0, 1.0, 1.0] }
+    let (w, h) = (b.width.to_f32(), b.height.to_f32())
+    [a.x.to_f32() / w, a.y.to_f32() / h, (a.x + a.w).to_f32() / w, (a.y + a.h).to_f32() / h]
+}
+
+/// `1 thing`, `2 things`.
+fn many(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }

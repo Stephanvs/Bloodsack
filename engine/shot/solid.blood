@@ -1,0 +1,360 @@
+/// Triangles in space: which one each pixel shows, and how far away it is.
+namespace shot
+
+/// The rows of a picture with the nearest thing in each pixel. `near` is larger the nearer it is, and 0 where nothing is.
+struct Layer {
+    width: u32
+    height: u32
+    near: Vec<f32>
+    /// The number of the face, counted from 1. Empty in a layer that needs only the distance.
+    who: Vec<u32>
+}
+
+fn Layer.new(width: u32, height: u32, faces: bool) -> Layer {
+    let n = width.to_u64() * height.to_u64()
+    Layer { width, height, near: Vec.filled(n, 0.0f32), who: if faces { Vec.filled(n, 0u32) } else { [] } }
+}
+
+/// A corner on a layer: columns, rows down, and how near it is.
+@derive(Copy)
+struct Spot { x: f32, y: f32, near: f32 }
+
+/// Where a line between two corners crosses the middle of a row. It is the same number for both triangles that share the line,
+/// whichever way round they go, so between them no pixel stays empty and none is drawn twice.
+@inline
+priv fn crossing(a: Spot, b: Spot, y: f64) -> f64 {
+    let (p, q) = if a.y < b.y || (a.y == b.y && a.x < b.x) { (a, b) } else { (b, a) }
+    p.x.to_f64() + (y - p.y.to_f64()) * (q.x.to_f64() - p.x.to_f64()) / (q.y.to_f64() - p.y.to_f64())
+}
+
+/// What says for each pixel of a face how much of it is there: the opacity of its picture. The places in the picture change
+/// evenly over a face, and over what one sees of it only after they are divided by the distance. So three planes are laid over
+/// the pixels, and the third one is what the first two are divided by.
+@derive(Copy)
+struct Veil {
+    picture: u64
+    /// The opacity from which on a leaf or a fence is there. 0 is for what fades, which is a grid of dots.
+    from_: f32
+    /// Pixels of the picture for each pixel here, at a distance of one metre. 0 takes the largest picture everywhere.
+    under: f32
+    u: math.Vec3
+    v: math.Vec3
+    w: math.Vec3
+}
+
+/// A plane over the pixels that has these values at the three corners: its value at the first corner, and how much it changes from
+/// one column and from one row to the next.
+priv fn plane(a: Spot, b: Spot, c: Spot, at: [f32; 3]) -> math.Vec3 {
+    let (bx, by, cx, cy) = ((b.x - a.x).to_f64(), (b.y - a.y).to_f64(), (c.x - a.x).to_f64(), (c.y - a.y).to_f64())
+    let area = bx * cy - cx * by
+    if area == 0.0 { return math.Vec3.new(at[0], 0.0, 0.0) }
+    let (p, q) = ((at[1] - at[0]).to_f64(), (at[2] - at[0]).to_f64())
+    math.Vec3.new(at[0], ((p * cy - q * by) / area).to_f32(), ((q * bx - p * cx) / area).to_f32())
+}
+
+/// The veil of a face whose corners have these places in the picture. `near` is what each is divided by: how near the corner is
+/// to the eye, or 1 for a sun, from where nothing looks smaller far away.
+fn Veil.over(a: Spot, b: Spot, c: Spot, uv: [math.Vec2; 3], near: [f32; 3], dress: Dress, under: f32) -> Option<Veil> {
+    let .Some(picture) = dress.picture else { return .None }
+    .Some(Veil {
+        picture, from_: dress.from_, under
+        u: plane(a, b, c, [uv[0].x * near[0], uv[1].x * near[1], uv[2].x * near[2]])
+        v: plane(a, b, c, [uv[0].y * near[0], uv[1].y * near[1], uv[2].y * near[2]])
+        w: plane(a, b, c, near)
+    })
+}
+
+/// How much of the picture is there at a pixel, `x` columns and `y` rows from the first corner.
+@inline
+priv fn Veil.opacity(q: Veil, pictures: Vec<Scaled>, x: f32, y: f32) -> f32 {
+    let w = std.num.max(q.w.x + q.w.y * x + q.w.z * y, 1.0e-12)
+    let level = if q.under > w { std.f32.log2(q.under / w) + 0.5 } else { 0.0 }
+    pictures[q.picture].opacity(math.Vec2.new((q.u.x + q.u.y * x + q.u.z * y) / w, (q.v.x + q.v.y * x + q.v.z * y) / w), level)
+}
+
+/// How a face covers what is behind it.
+@derive(Copy)
+struct Dress {
+    /// How much of it is there, from 0 to 1. The picture multiplies it.
+    cover: f32 = 1.0
+    /// See `Veil.from_`.
+    from_: f32 = 0.0
+    /// The picture that has a say in it.
+    picture: Option<u64> = .None
+}
+
+/// How a part of a thing covers what is behind it, when the thing has this opacity, or `.None` when nothing of it is there.
+fn Skin.dress(s: Skin, alpha: f32) -> Option<Dress> {
+    let part = std.num.clamp(s.opacity, 0.0, 1.0) * if alpha.is_finite() { std.num.clamp(alpha, 0.0, 1.0) } else { 0.0 }
+    match s.cover {
+        .Solid => .Some(Dress {})
+        .Cut { from_ } => {
+            if part <= 0.0 || part < from_ { return .None }
+            // Without a picture there are no holes.
+            .Some(if from_ > 0.0 && s.picture.is_some() { Dress { cover: part, from_, picture: s.picture } } else { Dress {} })
+        }
+        .Fade => if part > 0.0 { .Some(Dress { cover: part, picture: s.picture }) } else { .None }
+        .Glass { clear } => {
+            let cover = (1.0 - std.num.clamp(clear, 0.0, 0.75)) * if alpha.is_finite() { std.num.clamp(alpha, 0.0, 1.0) } else { 0.0 }
+            if cover > 0.0 { .Some(Dress { cover }) } else { .None }
+        }
+    }
+}
+
+/// How much is let through at a place, in sixteen steps, for things that one can look through. (Bayer, 1973.)
+priv const DOTS: [f32; 16] = [0.03125, 0.53125, 0.15625, 0.65625, 0.78125, 0.28125, 0.90625, 0.40625, 0.21875, 0.71875, 0.09375, 0.59375, 0.96875, 0.46875, 0.84375, 0.34375]
+
+/// Draws a triangle wherever it is as near as what is there, or nearer: of two in one place the last one shows, as in a window. A
+/// pixel belongs to it when the middle of the pixel does. `cover` is the share of its pixels that are there, and `veil` says it
+/// for each of them.
+fn Layer.triangle(mut l: Layer, a: Spot, b: Spot, c: Spot, id: u32, cover: f32, veil: Option<Veil>, pictures: Vec<Scaled>) {
+    let (low, high) = (std.num.min(a.y, std.num.min(b.y, c.y)), std.num.max(a.y, std.num.max(b.y, c.y)))
+    if !(high > 0.5) || !(low < l.height.to_f32()) { return }
+    let (ax, ay, bx, by, cx, cy) = (a.x.to_f64(), a.y.to_f64(), b.x.to_f64(), b.y.to_f64(), c.x.to_f64(), c.y.to_f64())
+    let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+    if area == 0.0 || !area.is_finite() { return }
+    // Nearness changes evenly over the picture.
+    let (nb, nc) = ((b.near - a.near).to_f64(), (c.near - a.near).to_f64())
+    let (across, down) = ((nb * (cy - ay) - nc * (by - ay)) / area, (nc * (bx - ax) - nb * (cx - ax)) / area)
+    let first = std.f32.ceil(std.num.max(low - 0.5, 0.0)).to_u64()
+    let end = std.f32.ceil(std.num.min(high, l.height.to_f32()) - 0.5).to_u64()
+    let faces = !l.who.is_empty()
+    for y in first..end {
+        let middle = y.to_f64() + 0.5
+        let (left, right): (f64, f64) = (1.0e30, -1.0e30)
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            let (up, lo) = (std.num.min(p.y, q.y).to_f64(), std.num.max(p.y, q.y).to_f64())
+            if !(up <= middle && middle < lo) { continue }
+            let x = crossing(p, q, middle)
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+        }
+        if left >= right || right <= 0.5 { continue }
+        let from_ = std.f64.ceil(std.num.max(left - 0.5, 0.0)).to_u64()
+        let to = std.num.min(std.f64.ceil(right - 0.5).to_u64(), l.width.to_u64())
+        if from_ >= to { continue }
+        let row = y * l.width.to_u64()
+        let start = a.near.to_f64() + (from_.to_f64() + 0.5 - ax) * across + (middle - ay) * down
+        let (near, step) = (start.to_f32(), across.to_f32())
+        for x in from_..to {
+            let n = near + (x - from_).to_f32() * step
+            if !(n >= l.near[row + x]) || n <= 0.0 { continue }
+            if cover < 1.0 || veil.is_some() {
+                let part = cover * if veil is .Some(q) { q.opacity(pictures, x.to_f32() + 0.5 - a.x, y.to_f32() + 0.5 - a.y) } else { 1.0 }
+                let there = if veil is .Some(q) && q.from_ > 0.0 { part >= q.from_ } else { DOTS[(y % 4) * 4 + x % 4] >= 1.0 - part }
+                if !there { continue }
+            }
+            l.near[row + x] = n
+            if faces { l.who[row + x] = id }
+        }
+    }
+}
+
+/// A corner of a face: where it is as the eye has it, to the right, up and ahead, the way its surface faces in the world, and
+/// its place in the picture of its material.
+@derive(Copy)
+struct Corner { eyed: math.Vec3, normal: math.Vec3, uv: math.Vec2 }
+
+@derive(Copy)
+struct Face {
+    a: u32
+    b: u32
+    c: u32
+    coat: u32
+    /// Pixels of the picture for each metre of the face.
+    fine: f32 = 0.0
+}
+
+/// What the corners of a thing have in common.
+@derive(Copy)
+struct Coat { color: math.Vec3, picture: Option<u64>, glow: math.Vec3, flat: bool, two_sided: bool }
+
+/// Everything in space that the eye sees.
+struct Stage {
+    lens: Lens
+    seen: Layer
+    corners: Vec<Corner> = []
+    faces: Vec<Face> = []
+    coats: Vec<Coat> = []
+}
+
+/// The nearest that the picture shows, in metres. The renderer has the same.
+const CLOSE: f32 = render.NEAR
+
+/// The eye: where it is, its three directions, and how much it sees.
+@derive(Copy)
+struct Lens {
+    at: math.Vec3
+    right: math.Vec3
+    up: math.Vec3
+    ahead: math.Vec3
+    /// Half the width and half the height of what it sees at a distance of 1.
+    wide: f32
+    tall: f32
+    width: f32
+    height: f32
+}
+
+fn Lens.of(e: sack.Eye3, width: u32, height: u32) -> Lens {
+    let (ahead, right, up) = e.axes()
+    let tall = std.f32.tan(e.angle() * 0.5)
+    Lens { at: e.pos, right, up, ahead, wide: tall * width.to_f32() / height.to_f32(), tall, width: width.to_f32(), height: height.to_f32() }
+}
+
+@inline
+fn Lens.eyed(l: Lens, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(l.at)
+    math.Vec3.new(d.dot(l.right), d.dot(l.up), d.dot(l.ahead))
+}
+
+/// The way from the eye through the middle of a pixel, as long as it takes to get 1 metre ahead.
+@inline
+fn Lens.through(l: Lens, x: u32, y: u32) -> math.Vec3 {
+    let (u, v) = (((x.to_f32() + 0.5) / l.width * 2.0 - 1.0) * l.wide, (1.0 - (y.to_f32() + 0.5) / l.height * 2.0) * l.tall)
+    l.ahead.add(l.right.scale(u)).add(l.up.scale(v))
+}
+
+@inline
+fn Lens.spot(l: Lens, v: math.Vec3) -> Spot { Spot { x: (v.x / (v.z * l.wide) + 1.0) * 0.5 * l.width, y: (1.0 - v.y / (v.z * l.tall)) * 0.5 * l.height, near: 1.0 / v.z } }
+
+/// How far inside of one side of the view a place is: the near side, the right, the left, the upper and the lower one.
+@inline
+fn Lens.inside(l: Lens, side: u64, v: math.Vec3) -> f32 {
+    match side { 0 => v.z - CLOSE, 1 => v.z * l.wide - v.x, 2 => v.z * l.wide + v.x, 3 => v.z * l.tall - v.y, _ => v.z * l.tall + v.y }
+}
+
+/// How a thing stands: three columns for its own axes with its size in them, and its place.
+@derive(Copy)
+struct Stand { x: math.Vec3, y: math.Vec3, z: math.Vec3, at: math.Vec3 }
+
+/// Whether its place, its turn and its size are numbers. In a window nothing of any other one shows.
+fn is_somewhere(d: sack.Draw3) -> bool { d.pos.is_finite() && d.stretch.is_finite() && (d.scale + d.rotation.x + d.rotation.y + d.rotation.z + d.rotation.w).is_finite() }
+
+fn Stand.of(d: sack.Draw3) -> Stand {
+    let s = d.stretch.scale(d.scale)
+    Stand { x: d.rotation.mul_vec3(math.Vec3.X).scale(s.x), y: d.rotation.mul_vec3(math.Vec3.Y).scale(s.y), z: d.rotation.mul_vec3(math.Vec3.Z).scale(s.z), at: d.pos }
+}
+
+@inline
+fn Stand.put(s: Stand, p: math.Vec3) -> math.Vec3 { s.at.add(s.x.scale(p.x)).add(s.y.scale(p.y)).add(s.z.scale(p.z)) }
+
+/// Whether it is turned inside out, as a left shoe becomes a right one.
+fn Stand.mirrored(s: Stand) -> bool { s.x.cross(s.y).dot(s.z) < 0.0 }
+
+/// The joints that bend a drawn thing: its own when it has some for this model, else those of the model at rest.
+priv fn joints_of(f: Figure, d: sack.Draw3, all: Vec<math.Vec4>) -> [math.Vec4] {
+    let (from_, n) = (d.first_joint.to_u64(), d.joint_rows.to_u64())
+    let fits = n > 0 && n >= f.rest.len() && from_ + n <= all.len() && (f.skeleton == 0 || d.skeleton == 0 || f.skeleton == d.skeleton)
+    if fits { all.view_of()[from_..from_ + n] } else { f.rest.view_of()[0..f.rest.len()] }
+}
+
+/// Moves a place by up to four joints, or a direction when `whole` is 0.
+priv fn bent(rows: [math.Vec4], joints: [u16; 4], shares: math.Vec4, at: math.Vec3, whole: f32) -> math.Vec3 {
+    let (out, sum, p) = (math.Vec3.ZERO, 0.0f32, at.extend(whole))
+    let parts: [f32; 4] = [shares.x, shares.y, shares.z, shares.w]
+    for k in 0..4u64 {
+        let row = joints[k].to_u64() * 3
+        if parts[k] <= 0.0 || row + 2 >= rows.len() { continue }
+        out = out.add(math.Vec3.new(rows[row].dot(p), rows[row + 1].dot(p), rows[row + 2].dot(p)).scale(parts[k]))
+        sum += parts[k]
+    }
+    if sum > 0.0 { out.scale(1.0 / sum) } else { at }
+}
+
+/// Where the corners of a part are in the world.
+fn Skin.placed(s: Skin, stand: Stand, rows: [math.Vec4]) -> Vec<math.Vec3> {
+    if s.joints.is_empty() || rows.is_empty() { return [stand.put(p) for p in s.places] }
+    [stand.put(bent(rows, s.joints[i], s.weights[i], s.places[i], 1.0)) for i in 0..s.places.len()]
+}
+
+/// Puts a thing before the eye. Its colour is multiplied by `color`.
+fn Stage.add(mut g: Stage, f: Figure, d: sack.Draw3, color: sack.Color, joints: Vec<math.Vec4>, pictures: Vec<Scaled>) {
+    if !is_somewhere(d) { return }
+    let stand = Stand.of(d)
+    let tint = math.Vec3.new(render.linear(color.r), render.linear(color.g), render.linear(color.b))
+    let rows = joints_of(f, d, joints)
+    // A normal goes by the area that the two other axes span, so a flattened ball has steeper sides.
+    let hand: f32 = if stand.mirrored() { -1.0 } else { 1.0 }
+    let (nx, ny, nz) = (stand.y.cross(stand.z).scale(hand), stand.z.cross(stand.x).scale(hand), stand.x.cross(stand.y).scale(hand))
+    for s in f.skins {
+        let .Some(dress) = s.dress(color.a) else { continue }
+        let first = g.corners.len()
+        let eyed = [g.lens.eyed(p) for p in s.placed(stand, rows)]
+        // A side of the view that all corners lie behind hides the whole part.
+        let hidden = false
+        for side in 0..5u64 { if !eyed.any({ v => g.lens.inside(side, v) > 0.0 }) { hidden = true; break } }
+        if hidden { continue }
+        let coat = g.coats.len().to_u32()
+        g.coats.push(Coat { color: s.color.mul(tint), picture: s.picture, glow: s.glow, flat: s.flat, two_sided: s.two_sided })
+        g.corners.reserve(eyed.len())
+        for i in 0..eyed.len() {
+            let n = s.normals[i]
+            if !s.joints.is_empty() && !rows.is_empty() { n = bent(rows, s.joints[i], s.weights[i], n, 0.0) }
+            g.corners.push(Corner { eyed: eyed[i], normal: nx.scale(n.x).add(ny.scale(n.y)).add(nz.scale(n.z)).normalize_or_zero(), uv: if s.uvs.is_empty() { math.Vec2.ZERO } else { s.uvs[i] } })
+        }
+        // The pixels of the largest picture, as an area.
+        let whole: f32 = if s.picture is .Some(k) && !pictures[k].levels.is_empty() { pictures[k].levels[0].width.to_f32() * pictures[k].levels[0].height.to_f32() } else { 0.0 }
+        for t in 0..s.corners.len() / 3 {
+            let face = Face { a: s.corners[t * 3] + first.to_u32(), b: s.corners[t * 3 + 1] + first.to_u32(), c: s.corners[t * 3 + 2] + first.to_u32(), coat }
+            if whole > 0.0 { face.fine = g.fineness(face, whole) }
+            g.face(face, hand, dress, pictures)
+        }
+    }
+}
+
+/// How many pixels of its picture a face shows in a metre, by the areas that it has in both.
+priv fn Stage.fineness(g: Stage, f: Face, whole: f32) -> f32 {
+    let (a, b, c) = (g.corners[f.a.to_u64()], g.corners[f.b.to_u64()], g.corners[f.c.to_u64()])
+    let (u, v) = (b.uv.sub(a.uv), c.uv.sub(a.uv))
+    let (there, here) = ((u.x * v.y - u.y * v.x).abs() * whole, b.eyed.sub(a.eyed).cross(c.eyed.sub(a.eyed)).length())
+    if here > 0.0 { std.f32.sqrt(there / here) } else { 0.0 }
+}
+
+/// Draws a face, or what is left of it inside the view.
+fn Stage.face(mut g: Stage, f: Face, hand: f32, dress: Dress, pictures: Vec<Scaled>) {
+    let three: [math.Vec3; 3] = [g.corners[f.a.to_u64()].eyed, g.corners[f.b.to_u64()].eyed, g.corners[f.c.to_u64()].eyed]
+    let cut = false
+    for side in 0..5u64 {
+        let out: u64 = 0
+        for v in three { if !(g.lens.inside(side, v) > 0.0) { out += 1 } }
+        if out == 3 { return }
+        // A little past the edge of the picture does no harm. Behind the eye there is no place on it.
+        if out > 0 && (side == 0 || three.any({ v => v.z < CLOSE || v.x.abs() > v.z * g.lens.wide * 4.0 || v.y.abs() > v.z * g.lens.tall * 4.0 })) { cut = true }
+    }
+    if !cut {
+        g.flat_face(f, hand, dress, pictures)
+        return
+    }
+    // Cuts it at one side after the other (Sutherland and Hodgman, 1974). The new corners lie on its edges.
+    let shape: Vec<Corner> = [g.corners[f.a.to_u64()], g.corners[f.b.to_u64()], g.corners[f.c.to_u64()]]
+    for side in 0..5u64 {
+        let next: Vec<Corner> = []
+        for i in 0..shape.len() {
+            let (p, q) = (shape[i], shape[(i + 1) % shape.len()])
+            let (a, b) = (g.lens.inside(side, p.eyed), g.lens.inside(side, q.eyed))
+            if a >= 0.0 { next.push(p) }
+            if (a >= 0.0) != (b >= 0.0) {
+                let t = a / (a - b)
+                next.push(Corner { eyed: p.eyed.lerp(q.eyed, t), normal: p.normal.lerp(q.normal, t), uv: p.uv.lerp(q.uv, t) })
+            }
+        }
+        shape = move next
+        if shape.len() < 3 { return }
+    }
+    let first = g.corners.len().to_u32()
+    for c in shape { g.corners.push(c) }
+    for i in 1..(shape.len() - 1).to_u32() { g.flat_face(Face { a: first, b: first + i, c: first + i + 1, coat: f.coat, fine: f.fine }, hand, dress, pictures) }
+}
+
+/// Draws a face that lies in the view, when it shows its front.
+fn Stage.flat_face(mut g: Stage, f: Face, hand: f32, dress: Dress, pictures: Vec<Scaled>) {
+    let (a, b, c) = (g.lens.spot(g.corners[f.a.to_u64()].eyed), g.lens.spot(g.corners[f.b.to_u64()].eyed), g.lens.spot(g.corners[f.c.to_u64()].eyed))
+    // Rows go down, so what runs anticlockwise has an area below 0.
+    let area = (b.x - a.x).to_f64() * (c.y - a.y).to_f64() - (c.x - a.x).to_f64() * (b.y - a.y).to_f64()
+    if area * hand.to_f64() >= 0.0 && !g.coats[f.coat.to_u64()].two_sided { return }
+    g.faces.push(f)
+    // Leaves keep the holes of the largest picture. In a smaller one they would melt away.
+    let under = if dress.from_ > 0.0 { 0.0 } else { f.fine * g.lens.tall * 2.0 / g.lens.height }
+    let veil = Veil.over(a, b, c, [g.corners[f.a.to_u64()].uv, g.corners[f.b.to_u64()].uv, g.corners[f.c.to_u64()].uv], [a.near, b.near, c.near], dress, under)
+    g.seen.triangle(a, b, c, g.faces.len().to_u32(), dress.cover, veil, pictures)
+}
