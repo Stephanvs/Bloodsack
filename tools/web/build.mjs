@@ -13,7 +13,7 @@ mkdirSync(out, { recursive: true });
 const result = spawnSync(process.env.BLOOD || 'blood', ['build', entry, '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', ...(options.includes('--dev') ? ['--dev'] : []), '-o', join(out, 'game.wasm')], { cwd: root, stdio: 'inherit', windowsHide: true });
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status || 1);
-for (const name of ['host.mjs', 'simple2d.mjs', 'index.html']) copyFileSync(join(root, 'engine/web', name), join(out, name));
+for (const name of ['host.mjs', 'simple2d.mjs', 'wgpu.mjs', 'index.html']) copyFileSync(join(root, 'engine/web', name), join(out, name));
 copyFileSync(join(root, 'THIRD_PARTY.md'), join(out, 'THIRD_PARTY.md'));
 writeFileSync(join(out, 'index.html'), readFileSync(join(out, 'index.html'), 'utf8').replace("name: 'swarm'", `name: '${entry.split('.')[0]}'`));
 function size(folder) { return readdirSync(folder).reduce((sum, name) => { const p = join(folder, name), st = statSync(p); return sum + (st.isDirectory() ? size(p) : st.size); }, 0); }

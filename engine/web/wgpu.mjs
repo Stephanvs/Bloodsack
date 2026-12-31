@@ -1,0 +1,228 @@
+// Browser implementation of engine/wgpu/ABI.md. All borrowed wasm ranges are consumed synchronously.
+const formats = ['r8unorm','rg8unorm','rgba8unorm','rgba8unorm-srgb','bgra8unorm','bgra8unorm-srgb','rgb10a2unorm','r16float','rg16float','rgba16float','r32float','rg32float','rgba32float','rg11b10ufloat','r32uint','rg32uint','bc1-rgba-unorm-srgb','bc3-rgba-unorm-srgb','bc4-r-unorm','bc5-rg-unorm','bc6h-rgb-ufloat','bc7-rgba-unorm','bc7-rgba-unorm-srgb','depth16unorm','depth32float','depth24plus-stencil8','depth32float-stencil8'];
+const texelBytes = [1,2,4,4,4,4,4,2,4,8,4,8,16,4,4,8,8,16,8,16,16,16,16,2,4,4,8];
+const attrs = ['float32','float32x2','float32x3','float32x4','uint32','uint32x2','uint32x4','uint8x4','unorm8x4','snorm16x2','snorm16x4','float16x2','float16x4'];
+const attrBytes = [4,8,12,16,4,8,16,4,4,4,8,4,8];
+const compare = [undefined,'never','less','equal','less-equal','greater','not-equal','greater-equal','always'];
+const decoder = new TextDecoder(), encoder = new TextEncoder();
+const bits = new DataView(new ArrayBuffer(4));
+const f32 = n => { bits.setUint32(0, n, true); return bits.getFloat32(0, true); };
+const aligned = (n, to = 4) => Math.ceil(n / to) * to;
+const block = format => format >= 16 && format <= 22 ? 4 : 1;
+
+export function shaderBindings(code) {
+  const groups = new Map();
+  for (const match of code.matchAll(/((?:@\w+\([^)]*\)\s*)+)var(?:<[^>]*>)?\s+\w+\s*:/g)) {
+    const group = /@group\((\d+)\)/.exec(match[1]), binding = /@binding\((\d+)\)/.exec(match[1]);
+    if (group && binding) { const g = Number(group[1]), list = groups.get(g) || []; list.push(Number(binding[1])); groups.set(g, list); }
+  }
+  return groups;
+}
+
+export class WebGPUHost {
+  static async open(canvas, memory) {
+    if (!navigator.gpu) throw Error('This game needs WebGPU');
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw Error('No WebGPU adapter is available');
+    const optional = ['shader-f16','float32-filterable','texture-compression-bc','depth32float-stencil8','indirect-first-instance','rg11b10ufloat-renderable'];
+    const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)) });
+    const host = new WebGPUHost();
+    Object.assign(host, { canvas, adapter, device, memory, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
+    host.context = canvas.getContext('webgpu'); host.format = navigator.gpu.getPreferredCanvasFormat();
+    host.context.configure({ device, format: host.format, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    device.addEventListener('uncapturederror', e => host.fail(e.error.message));
+    device.lost.then(info => { if (!host.closed) { host.lost = true; host.fail(`device lost: ${info.message}`); } });
+    return host;
+  }
+  fail(message) { this.errors.push(String(message)); }
+  bytes(p, n) { return new Uint8Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
+  words(p, n) { return new Uint32Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
+  keep(kind, value) { const id = ++this.next; this.objects.set(id, { kind, ...value }); return id; }
+  object(id, kind) { const o = this.objects.get(id); if (!o || o.kind !== kind) throw Error(`invalid WebGPU object ${id}, kind ${kind}`); return o; }
+  guard(fn, fallback = 0) { try { return fn(); } catch (e) { this.fail(e.message); return fallback; } }
+  imports() {
+    return {
+      sack_wgpu_open: () => { if (this.closed || this.opened) return 0; this.opened = true; return 1; },
+      sack_wgpu_info: (_, p, n) => { const l = this.device.limits; this.words(p, Math.min(n, 10)).set([0, this.lost ? 1 : 0, l.maxSamplersPerShaderStage, l.maxStorageTexturesPerShaderStage, l.maxStorageBuffersPerShaderStage, l.maxUniformBuffersPerShaderStage, l.maxColorAttachments, l.maxColorAttachmentBytesPerSample || 32, l.minUniformBufferOffsetAlignment, this.errors.length].slice(0, n)); return this.closed || this.lost ? -1 : 1; },
+      sack_wgpu_error: (_, p, n) => { const b = encoder.encode(this.errors.at(-1) || ''); this.bytes(p, Math.min(n, b.length)).set(b.subarray(0, n)); return BigInt(b.length); },
+      sack_wgpu_create: (_, kind, p, n, data, count) => this.guard(() => this.create(kind, this.words(p, n), this.bytes(data, count))),
+      sack_wgpu_drop: (_, kind, id) => this.guard(() => this.drop(kind, id)),
+      sack_wgpu_submit: (_, p, n, data, count) => this.guard(() => this.submit(this.words(p, n), this.bytes(data, count))),
+      sack_wgpu_read: (_, kind, id, p, n) => this.guard(() => this.read(kind, id, this.words(p, n))),
+      sack_wgpu_poll: (_, id) => this.guard(() => this.object(id, 8).state, -1),
+      sack_wgpu_take: (_, id, p, n) => this.guard(() => this.take(id, this.bytes(p, n)), -1),
+      sack_wgpu_acquire: (_, id, p, n) => this.guard(() => { const value = this.acquire(id); if (!value) return 0; this.words(p, Math.min(n, 4)).set(value.slice(0, n)); return 1; }),
+      sack_wgpu_address: p => BigInt(p >>> 0),
+      sack_wgpu_put: (at, p, n) => { this.bytes(at, n).set(this.bytes(p, n)); },
+      sack_wgpu_now: () => BigInt(Math.floor(performance.now() * 1e6)),
+      sack_wgpu_yield: () => { throw Error('WebGPU cannot wait in a browser frame'); },
+    };
+  }
+  view(t, mip = 0, layer = 0, single = false) {
+    return t.texture.createView({ dimension: t.words[3] === 2 ? '3d' : single || t.words[3] === 0 ? '2d' : t.words[3] === 3 ? 'cube' : '2d-array', baseMipLevel: mip, mipLevelCount: single ? 1 : t.words[5] - mip, ...(t.words[3] === 2 ? {} : { baseArrayLayer: layer, arrayLayerCount: single ? 1 : t.words[4] }) });
+  }
+  create(kind, words, data) {
+    const w = Array.from(words), d = this.device;
+    if (kind === 1) {
+      let usage = GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+      if (w[1] & 1) usage |= GPUBufferUsage.VERTEX; if (w[1] & 2) usage |= GPUBufferUsage.INDEX;
+      if (w[1] & 4) usage |= GPUBufferUsage.INDIRECT; if (w[1] & 56) usage |= GPUBufferUsage.STORAGE;
+      return this.keep(kind, { buffer: d.createBuffer({ size: aligned(w[0]), usage }), size: w[0] });
+    }
+    if (kind === 2) {
+      let usage = GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
+      if (w[7] & 1 || w[7] & 8) usage |= GPUTextureUsage.TEXTURE_BINDING;
+      if (w[7] & 2) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
+      if (w[7] & 52) usage |= GPUTextureUsage.STORAGE_BINDING;
+      if (w[6] > 1) usage = GPUTextureUsage.RENDER_ATTACHMENT;
+      const texture = d.createTexture({ size: [w[0], w[1], w[4]], format: formats[w[2]], dimension: w[3] === 2 ? '3d' : '2d', mipLevelCount: w[5], sampleCount: w[6], usage });
+      const t = { texture, words: w }; t.view = this.view(t); return this.keep(kind, t);
+    }
+    if (kind === 3) return this.keep(kind, { sampler: d.createSampler({ addressModeU: w[1] ? 'repeat' : 'clamp-to-edge', addressModeV: w[1] ? 'repeat' : 'clamp-to-edge', addressModeW: w[1] ? 'repeat' : 'clamp-to-edge', magFilter: w[0] ? 'linear' : 'nearest', minFilter: w[0] ? 'linear' : 'nearest', mipmapFilter: w[0] ? 'linear' : 'nearest', maxAnisotropy: w[2], ...(w[3] ? { compare: compare[w[3]] } : {}) }) });
+    if (kind === 4) {
+      if (w.length !== 8 || w[7] >= data.length || data[w[7]] !== 0) throw Error('invalid shader descriptor');
+      const entry = decoder.decode(data.subarray(0, w[7])), code = decoder.decode(data.subarray(w[7] + 1));
+      const module = d.createShaderModule({ code, label: entry });
+      void module.getCompilationInfo().then(info => { for (const m of info.messages) if (m.type === 'error') this.fail(`${entry}:${m.lineNum}: ${m.message}`); });
+      return this.keep(kind, { module, entry, words: w, bindings: shaderBindings(code) });
+    }
+    if (kind === 5) {
+      const vs = this.object(w[0], 4), fs = this.object(w[1], 4), buffers = [], targets = []; let at = 14, location = 0;
+      for (let i = 0; i < w[2]; i++) {
+        const instance = w[at++], count = w[at++], attributes = []; let offset = 0;
+        for (let j = 0; j < count; j++) { const type = w[at++]; if (!attrs[type]) throw Error('invalid vertex attribute'); attributes.push({ format: attrs[type], offset, shaderLocation: location++ }); offset += attrBytes[type]; }
+        buffers.push({ arrayStride: offset, stepMode: instance ? 'instance' : 'vertex', attributes });
+      }
+      for (let i = 0; i < w[3]; i++) { const format = formats[w[at++]], blend = w[at++]; targets.push({ format, ...(blend ? { blend: this.blend(blend) } : {}) }); }
+      if (w[11]) throw Error('WebGPU does not support wireframe');
+      const pipeline = d.createRenderPipeline({ layout: 'auto', vertex: { module: vs.module, entryPoint: vs.entry, buffers }, ...(targets.length ? { fragment: { module: fs.module, entryPoint: fs.entry, targets } } : {}), primitive: { topology: ['triangle-list','triangle-strip','line-list','line-strip','point-list'][w[7]], cullMode: ['none','front','back'][w[8]], frontFace: w[9] ? 'cw' : 'ccw' }, multisample: { count: w[10] }, ...(w[4] ? { depthStencil: { format: formats[w[4] - 1], depthCompare: compare[w[5]], depthWriteEnabled: !!w[6], depthBias: Math.trunc(f32(w[12])), depthBiasSlopeScale: f32(w[13]) } } : {}) });
+      return this.keep(kind, { pipeline, vs, fs });
+    }
+    if (kind === 6) { const vs = this.object(w[0], 4); return this.keep(kind, { pipeline: d.createComputePipeline({ layout: 'auto', compute: { module: vs.module, entryPoint: vs.entry } }), vs }); }
+    if (kind === 7) return this.keep(kind, { current: 0 });
+    throw Error(`unknown create kind ${kind}`);
+  }
+  blend(mode) {
+    return { color: { operation: 'add', srcFactor: mode === 1 ? 'src-alpha' : mode === 4 ? 'dst' : 'one', dstFactor: mode === 3 ? 'one' : mode === 4 ? 'zero' : mode === 5 ? 'one-minus-src' : 'one-minus-src-alpha' }, alpha: { operation: 'add', srcFactor: mode === 4 ? 'dst-alpha' : 'one', dstFactor: mode === 3 ? 'one' : mode === 4 ? 'zero' : 'one-minus-src-alpha' } };
+  }
+  drop(kind, id) {
+    if (!kind && !id) { this.close(); return; }
+    const o = this.object(id, kind); if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.delete(id);
+  }
+  acquire(id) {
+    const surface = this.object(id, 7), { width, height } = this.canvas;
+    if (!width || !height) return null;
+    if (surface.current) this.objects.delete(surface.current);
+    const texture = this.context.getCurrentTexture(), format = formats.indexOf(this.format);
+    surface.current = this.keep(2, { texture, view: texture.createView(), words: [width,height,format,0,1,1,1,2], borrowed: true });
+    return [surface.current, width, height, format];
+  }
+  upload(bytes, usage) {
+    const buffer = this.device.createBuffer({ size: Math.max(4, aligned(bytes.length)), usage, mappedAtCreation: true });
+    new Uint8Array(buffer.getMappedRange()).set(bytes); buffer.unmap(); return buffer;
+  }
+  submit(words, bytes) {
+    // Both are copied now. No pending promise retains a wasm view after this function returns.
+    const stream = Uint32Array.from(words), data = Uint8Array.from(bytes), resources = [];
+    const encoder = this.device.createCommandEncoder();
+    const upload = this.upload(data, GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM); resources.push(upload);
+    const state = { encoder, upload, stages: Array.from({ length: 3 }, () => ({ uniforms: new Map(), sampled: [], textures: [], buffers: [] })), writes: [], writeBuffers: [], pass: null, compute: false, pipeline: null, width: 0, height: 0 };
+    for (let offset = 0; offset < stream.length;) {
+      if (offset + 2 > stream.length) throw Error('truncated command header');
+      const op = stream[offset++], n = stream[offset++]; if (offset + n > stream.length) throw Error('truncated command');
+      const w = stream.subarray(offset, offset + n); offset += n;
+      if (op === 1) { const b = this.object(w[0], 1); encoder.copyBufferToBuffer(upload, w[2], b.buffer, w[1], w[3]); }
+      else if (op === 2) {
+        const t = this.object(w[0], 2), width = Math.max(1, t.words[0] >> w[1]), format = t.words[2], rows = Math.ceil(w[4] / block(format)), row = Math.ceil(width / block(format)) * texelBytes[format], pitch = aligned(row, 256);
+        if (row * rows > w[6] || w[5] + w[6] > data.length) throw Error('invalid texture upload');
+        const padded = new Uint8Array(pitch * rows); for (let i = 0; i < rows; i++) padded.set(data.subarray(w[5] + i * row, w[5] + (i + 1) * row), i * pitch);
+        const buffer = this.upload(padded, GPUBufferUsage.COPY_SRC); resources.push(buffer);
+        encoder.copyBufferToTexture({ buffer, bytesPerRow: pitch, rowsPerImage: rows }, { texture: t.texture, mipLevel: w[1], origin: [0,w[3],w[2]] }, [width,w[4],1]);
+      } else if (op === 3) encoder.copyBufferToBuffer(this.object(w[0], 1).buffer, w[1], this.object(w[2], 1).buffer, w[3], w[4]);
+      else if (op === 4) { if (w[0] > 2 || w[2] % 256 || w[2] + w[3] > data.length) throw Error('invalid uniform snapshot'); state.stages[w[0]].uniforms.set(w[1], { offset: w[2], size: w[3] }); }
+      else if (op === 5) {
+        if (state.pass) throw Error('nested pass'); const colors = [];
+        for (let i = 0; i < w[0]; i++) { const a = w.subarray(6 + i * 9, 15 + i * 9), t = this.object(a[0], 2); state.surface = state.surface || t.borrowed; state.width = Math.max(1, t.words[0] >> a[1]); state.height = Math.max(1, t.words[1] >> a[1]); colors.push({ view: this.view(t, a[1], a[2], true), loadOp: a[3] ? 'clear' : 'load', storeOp: 'store', clearValue: { r: f32(a[4]), g: f32(a[5]), b: f32(a[6]), a: f32(a[7]) }, ...(a[8] ? { resolveTarget: this.view(this.object(a[8], 2), 0, 0, true) } : {}) }); }
+        const depth = w[1] ? this.object(w[1], 2) : null;
+        state.pass = encoder.beginRenderPass({ colorAttachments: colors, ...(depth ? { depthStencilAttachment: { view: this.view(depth, 0, w[5], true), depthLoadOp: w[2] ? 'clear' : 'load', depthStoreOp: w[4] ? 'store' : 'discard', depthClearValue: f32(w[3]) } } : {}) }); state.compute = false; state.pipeline = null;
+      } else if (op === 6 || op === 22) { if (!state.pass) throw Error('no open pass'); state.pass.end(); state.pass = null; }
+      else if (op === 7 || op === 19) { state.pipeline = this.object(w[0], op === 7 ? 5 : 6); state.pass.setPipeline(state.pipeline.pipeline); }
+      else if (op === 8) state.pass.setViewport(f32(w[0]), f32(w[1]), f32(w[2]), f32(w[3]), 0, 1);
+      else if (op === 9) { const x = Math.max(0, Math.min(state.width, w[0] | 0)), y = Math.max(0, Math.min(state.height, w[1] | 0)), right = Math.min(state.width, (w[0] | 0) + (w[2] | 0)), bottom = Math.min(state.height, (w[1] | 0) + (w[3] | 0)); state.pass.setScissorRect(x, y, Math.max(0, right - x), Math.max(0, bottom - y)); }
+      else if (op === 10) { for (let i = 0; i < w[0]; i++) state.pass.setVertexBuffer(i, this.object(w[1 + i], 1).buffer); }
+      else if (op === 11) state.pass.setIndexBuffer(this.object(w[0], 1).buffer, w[1] ? 'uint32' : 'uint16');
+      else if (op === 12) { const s = state.stages[w[0]]; s.sampled = []; for (let i = 0; i < w[1]; i++) s.sampled.push([w[2 + i * 2], w[3 + i * 2]]); }
+      else if (op === 13 || op === 14) state.stages[w[0]][op === 13 ? 'textures' : 'buffers'] = Array.from(w.subarray(2, 2 + w[1]));
+      else if (op === 15) { this.groups(state); state.pass.draw(...w); }
+      else if (op === 16) { this.groups(state); state.pass.drawIndexed(w[0], w[1], w[2], w[3] | 0, w[4]); }
+      else if (op === 17) { this.groups(state); const buffer = this.object(w[0], 1).buffer; for (let i = 0; i < w[2]; i++) w[1] ? state.pass.drawIndexedIndirect(buffer, w[3] + i * 20) : state.pass.drawIndirect(buffer, w[3] + i * 16); }
+      else if (op === 18) { if (state.pass) throw Error('nested compute pass'); state.writes = []; for (let i = 0; i < w[0]; i++) state.writes.push(Array.from(w.subarray(2 + i * 3, 5 + i * 3))); state.writeBuffers = Array.from(w.subarray(2 + w[0] * 3)); state.pass = encoder.beginComputePass(); state.compute = true; state.pipeline = null; }
+      else if (op === 20) { this.groups(state); state.pass.dispatchWorkgroups(...w); }
+      else if (op === 21) { this.groups(state); state.pass.dispatchWorkgroupsIndirect(this.object(w[0], 1).buffer, w[1]); }
+      else if (op === 23) { const t = this.object(w[0], 2); for (let mip = 1; mip < t.words[5]; mip++) this.stretch(encoder, t, t, mip - 1, mip); }
+      else if (op === 24) this.stretch(encoder, this.object(w[0], 2), this.object(w[1], 2), 0, 0);
+      else if (op !== 25 && op !== 26) throw Error(`unknown WebGPU command ${op}`);
+    }
+    if (state.pass) throw Error('pass was not ended');
+    this.device.queue.submit([encoder.finish()]);
+    const ticket = this.keep(8, { state: 0, bytes: new Uint8Array() }), held = this.object(ticket, 8);
+    const finished = this.device.queue.onSubmittedWorkDone().then(() => { held.state = 1; if (state.surface && !this.firstPictureMs) this.firstPictureMs = performance.now(); }, e => { held.state = -1; this.fail(e.message); }).finally(() => resources.forEach(b => b.destroy()));
+    if (state.surface && !this.firstPicture) this.firstPicture = finished;
+    return ticket;
+  }
+  groups(s) {
+    const p = s.pipeline; if (!p) throw Error('draw has no pipeline');
+    const groups = new Map();
+    const stage = (shader, number, readGroup, uniformGroup) => {
+      const state = s.stages[number], resources = new Map();
+      for (let i = 0; i < shader.words[1]; i++) { const pair = state.sampled[i]; if (pair) { resources.set(i * 2, this.object(pair[0], 2).view); resources.set(i * 2 + 1, this.object(pair[1], 3).sampler); } }
+      for (let i = 0; i < shader.words[2]; i++) if (state.textures[i]) resources.set((shader.words[1] + i) * 2, this.object(state.textures[i], 2).view);
+      for (let i = 0; i < shader.words[3]; i++) if (state.buffers[i]) resources.set((shader.words[1] + shader.words[2] + i) * 2, { buffer: this.object(state.buffers[i], 1).buffer });
+      for (const group of shader.bindings.keys()) if (group === readGroup || group === uniformGroup) {
+        const entries = [];
+        for (const binding of shader.bindings.get(group)) {
+          let resource;
+          if (group === uniformGroup) { const u = state.uniforms.get(binding); if (u) resource = { buffer: s.upload, offset: u.offset, size: u.size }; }
+          else resource = resources.get(binding);
+          if (!resource) throw Error(`missing WebGPU group ${group} binding ${binding}`);
+          entries.push({ binding, resource });
+        }
+        groups.set(group, entries);
+      }
+    };
+    if (s.compute) {
+      stage(p.vs, 2, 0, 2);
+      const resources = new Map(), shader = p.vs;
+      for (let i = 0; i < shader.words[4]; i++) { const w = s.writes[i]; if (w) resources.set(i * 2, this.view(this.object(w[0], 2), w[1], w[2], true)); }
+      for (let i = 0; i < shader.words[5]; i++) if (s.writeBuffers[i]) resources.set((shader.words[4] + i) * 2, { buffer: this.object(s.writeBuffers[i], 1).buffer });
+      if (shader.bindings.has(1)) groups.set(1, shader.bindings.get(1).map(binding => { const resource = resources.get(binding); if (!resource) throw Error(`missing compute output ${binding}`); return { binding, resource }; }));
+    } else { stage(p.vs, 0, 0, 1); stage(p.fs, 1, 2, 3); }
+    const highest = Math.max(-1, ...p.vs.bindings.keys(), ...(s.compute ? [] : p.fs.bindings.keys()));
+    for (let group = 0; group <= highest; group++) s.pass.setBindGroup(group, this.device.createBindGroup({ layout: p.pipeline.getBindGroupLayout(group), entries: groups.get(group) || [] }));
+  }
+  read(kind, id, w) {
+    const encoder = this.device.createCommandEncoder(); let size, row = 0, pitch = 0, height = 0, source;
+    if (kind === 1) { source = this.object(id, 1); size = w[1]; }
+    else if (kind === 2) { source = this.object(id, 2); const width = Math.max(1, source.words[0] >> w[0]), b = block(source.words[2]); height = Math.ceil(Math.max(1, source.words[1] >> w[0]) / b); row = Math.ceil(width / b) * texelBytes[source.words[2]]; pitch = aligned(row, 256); size = pitch * height; }
+    else throw Error('unknown readback kind');
+    const buffer = this.device.createBuffer({ size: Math.max(4, aligned(size)), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    if (kind === 1) encoder.copyBufferToBuffer(source.buffer, w[0], buffer, 0, size);
+    else encoder.copyTextureToBuffer({ texture: source.texture, mipLevel: w[0], origin: [0,0,w[1]] }, { buffer, bytesPerRow: pitch, rowsPerImage: height }, [Math.max(1, source.words[0] >> w[0]), Math.max(1, source.words[1] >> w[0]), 1]);
+    this.device.queue.submit([encoder.finish()]); const idOut = this.keep(8, { state: 0, bytes: null }), ticket = this.object(idOut, 8);
+    buffer.mapAsync(GPUMapMode.READ).then(() => { const mapped = new Uint8Array(buffer.getMappedRange()); if (!row) ticket.bytes = mapped.slice(0, size); else { ticket.bytes = new Uint8Array(row * height); for (let i = 0; i < height; i++) ticket.bytes.set(mapped.subarray(i * pitch, i * pitch + row), i * row); } buffer.unmap(); ticket.state = 1; }, e => { ticket.state = -1; this.fail(e.message); }).finally(() => buffer.destroy());
+    return idOut;
+  }
+  take(id, out) { const t = this.object(id, 8); if (t.state !== 1) throw Error('readback is not ready'); if (out.length < t.bytes.length) throw Error('readback output is too small'); out.set(t.bytes); this.objects.delete(id); return t.bytes.length; }
+  stretch(encoder, source, target, fromMip, toMip) {
+    if (source.words[3] !== 0 || target.words[3] !== 0) throw Error('browser mipmaps and blit currently require 2D textures');
+    const format = formats[target.words[2]]; let pipeline = this.stretchPipelines.get(format);
+    if (!pipeline) {
+      const code = `@group(0) @binding(0) var t:texture_2d<f32>; @group(0) @binding(1) var s:sampler; struct O{@builtin(position) p:vec4f,@location(0) uv:vec2f} @vertex fn v(@builtin(vertex_index) i:u32)->O{let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));var o:O;o.p=vec4f(p[i],0.,1.);o.uv=vec2f((p[i].x+1.)*.5,(1.-p[i].y)*.5);return o;} @fragment fn f(i:O)->@location(0) vec4f{return textureSample(t,s,i.uv);}`;
+      const module = this.device.createShaderModule({ code }); pipeline = this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'v' }, fragment: { module, entryPoint: 'f', targets: [{ format }] } }); this.stretchPipelines.set(format, pipeline);
+    }
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.view(target, toMip, 0, true), loadOp: 'clear', storeOp: 'store' }] });
+    const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: this.view(source, fromMip, 0, true) }, { binding: 1, resource: this.device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }] });
+    pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
+  }
+  close() { if (this.closed) return; this.closed = true; for (const o of this.objects.values()) if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.clear(); this.context.unconfigure(); this.device.destroy(); }
+}

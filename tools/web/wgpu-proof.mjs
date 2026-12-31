@@ -1,0 +1,39 @@
+// Executed inside the isolated test browser, against the same flat ABI used by Blood.
+import { WebGPUHost } from '/wgpu.mjs';
+const bits = new DataView(new ArrayBuffer(4));
+const f = value => { bits.setFloat32(0, value, true); return bits.getUint32(0, true); };
+const check = (condition, text) => { if (!condition) throw Error(text); };
+export async function prove() {
+  const canvas = document.createElement('canvas'); canvas.width = canvas.height = 4;
+  const memory = new WebAssembly.Memory({ initial: 1 }), h = await WebGPUHost.open(canvas, () => memory);
+  try {
+    const a = h.create(1, [4,0], []), b = h.create(1, [4,0], []), c = h.create(1, [4,0], []);
+    const bytes = new Uint8Array([1,0,0,0,2,0,0,0]);
+    h.submit([1,4,a,0,0,4,3,5,a,0,b,0,4,1,4,a,0,4,4,3,5,a,0,c,0,4], bytes);
+    bytes.fill(99);
+    async function read(kind, object, words, expected) {
+      const id = h.read(kind, object, words); check(h.object(id,8).state === 0, 'readback must return pending');
+      let refused = false; try { h.take(id, new Uint8Array(64)); } catch { refused = true; } check(refused, 'premature readback was accepted');
+      const until = performance.now() + 5000;
+      while (h.object(id,8).state === 0 && performance.now() < until) await new Promise(r=>setTimeout(r,5));
+      check(h.object(id,8).state === 1, 'readback did not complete');
+      const out = new Uint8Array(h.object(id,8).bytes.length); h.take(id,out);
+      check(expected.every((n,i)=>out[i]===n), `readback differs: ${out.slice(0,16)}`); return out;
+    }
+    await read(1,b,[0,4],[1,0,0,0]); await read(1,c,[0,4],[2,0,0,0]);
+    const shader = (stage, name, code, uniforms = 0) => { const n = new TextEncoder().encode(name), b = new TextEncoder().encode(`${name}\0${code}`); return h.create(4,[stage,0,0,0,0,0,uniforms,n.length],b); };
+    const vs = shader(0,'v','@vertex fn v(@builtin(vertex_index) i:u32)->@builtin(position) vec4f{let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));return vec4f(p[i],0.,1.);}');
+    const fs = shader(1,'f','@group(3) @binding(0) var<uniform> color:vec4f; @fragment fn f()->@location(0) vec4f{return color;}',1);
+    const pipe = h.create(5,[vs,fs,0,1,0,0,0,0,0,0,1,0,0,0,2,0],[]);
+    const red = h.create(2,[4,4,2,0,1,1,1,3],[]), green = h.create(2,[4,4,2,0,1,1,1,3],[]);
+    const commands = [], push = (op,args=[])=>commands.push(op,args.length,...args);
+    const pass = (target,uniform) => { push(4,[1,0,uniform,16]); push(5,[1,0,0,f(1),0,0,target,0,0,1,0,0,0,f(1),0]); push(7,[pipe]); push(15,[3,1,0,0]); push(6); };
+    pass(red,0); pass(green,256);
+    const data = new Uint8Array(272); new Float32Array(data.buffer,0,4).set([1,0,0,1]); new Float32Array(data.buffer,256,4).set([0,1,0,1]);
+    h.submit(commands,data); data.fill(0);
+    await read(2,red,[0,0],[255,0,0,255]); await read(2,green,[0,0],[0,255,0,255]);
+    await h.device.queue.onSubmittedWorkDone(); await new Promise(r=>setTimeout(r,0));
+    check(h.errors.length === 0, h.errors.join('\n'));
+    return { orderedUploads:true, distinctUniformSnapshots:true, asynchronousPackedReadback:true, errors:h.errors };
+  } finally { h.close(); }
+}

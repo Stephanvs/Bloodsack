@@ -12,11 +12,13 @@ const [delivery, state, sampleArg = '3'] = process.argv.slice(2);
 assert(delivery && state, 'usage: node tools/web/prove.mjs DELIVERY NATIVE_STATE [SAMPLES=3]');
 const root = resolve(delivery), expected = JSON.parse(readFileSync(state, 'utf8').split('\n')[0]);
 const samples = Number(sampleArg); assert(Number.isInteger(samples) && samples > 0 && samples <= 10);
+const graphicsProof = process.argv.includes('--gpu');
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 let download = 0;
 const server = createServer((req, res) => {
   try {
     if (new URL(req.url, 'http://localhost').pathname === '/assets/proof.txt') { res.writeHead(200).end('fetch works\n'); return; }
+    if (new URL(req.url, 'http://localhost').pathname === '/__test/wgpu-proof.mjs') { res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(readFileSync(new URL('./wgpu-proof.mjs', import.meta.url))); return; }
     const url = new URL(req.url, 'http://localhost'), name = decodeURIComponent(url.pathname) === '/' ? 'index.html' : decodeURIComponent(url.pathname).slice(1), path = resolve(root, name);
     if (!path.startsWith(root + sep)) { res.writeHead(403).end(); return; }
     const bytes = readFileSync(path); download += bytes.length;
@@ -67,7 +69,9 @@ const results = [];
 try {
   for (let sample = 0; sample < samples; sample++) {
     const profile = mkdtempSync(join(tmpdir(), 'sack-edge-')), beforeBytes = download;
-    const browser = spawn(process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--mute-audio', '--enable-unsafe-webgpu', '--use-angle=d3d11', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+    const executable = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+    if (!existsSync(executable)) throw Error('Headless browser not found. Set EDGE to the absolute path of Microsoft Edge or Chrome.');
+    const browser = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--mute-audio', '--enable-unsafe-webgpu', ...(process.platform === 'win32' ? ['--use-angle=d3d11'] : []), 'about:blank'], { windowsHide: true, stdio: 'ignore' });
     let cdp, browserCdp;
     try {
       const active = join(profile, 'DevToolsActivePort'), deadline = Date.now() + 15000;
@@ -108,6 +112,7 @@ try {
       assert(await cdp.evaluate("JSON.parse(localStorage.getItem(sack.storageKey)).some(x=>x.key==='web-proof'&&x.text==='7')"), 'save did not persist');
       const measured = await cdp.evaluate('({firstPictureMs:sack.renderer.firstPictureMs,frames:sack.frames,inputCount:sack.inputCount,problems:sack.problems,gpuErrors:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
       assert.deepEqual(measured.problems, []); assert.deepEqual(measured.gpuErrors, []); assert.deepEqual(cdp.errors, []);
+      if (graphicsProof) measured.bridge = await cdp.evaluate("import('/__test/wgpu-proof.mjs').then(m=>m.prove())");
       results.push({ ...measured, downloadBytes: pictureDownload, sample: sample + 1 });
       await cdp.evaluate('sack.close()');
     } finally {
