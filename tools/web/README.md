@@ -14,6 +14,12 @@ to the page and game. Web Audio starts on the first key or pointer press and
 drops samples until then, so it cannot build a backlog before a gesture.
 File requests use fetch inside `assets/` and arrive as later-frame input.
 
+The build asks Blood which generated shader factories reach the browser's
+renderer, and writes only those registry entries into its private copy. Swarm
+needs four entries: its startup is 1,408,435 bytes as served without compression.
+Per-response gzip level 6 is 503,177 bytes and Brotli quality 6 is 409,747 bytes,
+leaving PNGs unchanged. `node tools/web/sizes.mjs FOLDER` repeats this calculation.
+
 `render.Flat` draws sprites, shapes, world text and the HUD through the shared
 `wgpu.Driver` and the engine's Slang/WGSL shaders. There is no separate browser
 painter. PNG/JPEG/WebP images load before the first frame when listed in the
