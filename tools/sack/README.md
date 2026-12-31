@@ -198,7 +198,7 @@ The first lines of [`engine/play/package.blood`](../../engine/play/package.blood
 
 ## What `pack` puts in the folder
 
-The program built for release, `SDL3.dll` with its licence, and the assets with the baked form of every model and picture. The program also needs Microsoft's `VCRUNTIME140.dll`, which a new Windows does not have. `sack pack --with-vcruntime` copies it from this computer. Without the switch, `pack` says that the player has to install it. Read Microsoft's terms for redistributing it before you use the switch. It then starts the program once from another folder.
+The program built for release, SDL's licence, and the assets with the baked form of every model and picture. Windows packs also contain `SDL3.dll`. The desktop host links Microsoft's VC runtime statically and uses the Universal CRT supplied by Windows 10 and 11, so the player needs no Visual C++ Redistributable. `pack` refuses an older engine or SDL library that still imports the optional runtime, before replacing the output. It then starts the program once from another folder.
 
 It also writes `sack-pack.txt`, a list of the files that it has put there. The next pack replaces the files on that list and nothing else, so what you add to the folder stays. `pack` refuses a folder that has something in it and no such list, a folder that holds the project, and one that holds or lies in `game`, `assets`, `engine`, `tools` or `build/assets`. A pack from before this list has none, so delete that folder yourself before you pack again.
 
@@ -208,11 +208,7 @@ It also writes `sack-pack.txt`, a list of the files that it has put there. The n
 
 In the asset folder, a name counts as it is written, capitals too, because a game asks for the same. A baked file that you put beside its source stays as it is while the source is the same. When it is older, it is left out and made anew. One without a source goes into the pack as it is. Links, and names that start with a point, are not packed.
 
-`pack` works on Windows only so far. The other systems need this first:
-
-- **Linux.** The engine's own build of `libSDL3.so.0` in `engine/platform/vendor`, and a `linux` link entry in `engine/platform/package.blood`. Blood refuses `$ORIGIN` in link flags, so the folder needs a start script that sets `LD_LIBRARY_PATH`. The program must be built on an old enough system, because it uses the C library of the player's.
-- **macOS.** `libSDL3.dylib` beside the program, found through `-Wl,-rpath,@loader_path`, and a `macos` link entry. A game that others can open also needs an `.app` folder, a signature and Apple's notarization.
-- **Both.** `platform.start` loads the library through `LoadLibraryA`, so it needs a branch for each system. The shaders for Vulkan exist, and the ones for Metal do not.
+Linux packs link SDL into the executable. Build SDL and the game on the oldest supported Linux system; the player still needs a Vulkan loader and driver. See [Linux setup](../../docs/linux.md). macOS packs put the executable and resources inside an unsigned `.app` bundle; distribution still needs signing and notarization. See [macOS setup](../../docs/macos.md).
 
 ## Checks
 

@@ -1,0 +1,195 @@
+name: Packed game portability
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portability-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_NO_VERDICT_CACHE: '1'
+  BLOOD_CPU: generic
+  BLOOD_JOBS: '2'
+  BLOOD_THREADS: '2'
+  JOBS: '2'
+
+jobs:
+  windows:
+    name: Windows / no Visual C++ Redistributable
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the exact public commit
+        shell: bash
+        env:
+          COMMIT: ${{ github.sha }}
+          FROM: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "$FROM"
+          git fetch -q --no-tags --depth=1 origin "$COMMIT"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Set private compiler caches
+        id: host
+        shell: pwsh
+        run: |
+          "image=$env:ImageOS-$env:ImageVersion" >> $env:GITHUB_OUTPUT
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP/blood-build" >> $env:GITHUB_ENV
+          "BLOOD_PKG_CACHE=$env:RUNNER_TEMP/blood-packages" >> $env:GITHUB_ENV
+          clang --version
+      - name: Cache checksum-verified archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/downloads
+          key: portability-archives-v1-${{ runner.os }}-${{ hashFiles('.github/scripts/install_blood.py', '.github/scripts/windows_vulkan.py', 'engine/wgpu/fetch.py') }}
+      - name: Install pinned Blood and WebGPU
+        run: |
+          python .github/scripts/install_blood.py
+          python engine/wgpu/fetch.py --archive .ci-cache/downloads/wgpu-windows-x86_64-msvc-release.zip
+      - name: Prepare checksum-verified software Vulkan on this disposable runner
+        run: python .github/scripts/windows_vulkan.py "$env:RUNNER_TEMP/software-vulkan" --register
+      - name: Cache compiled objects with verdict reuse disabled
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_PKG_CACHE }}
+          key: portability-build-v1-${{ runner.os }}-${{ steps.host.outputs.image }}-${{ hashFiles('**/workspace.blood', '**/package.blood', '**/package.lock', 'engine/**', 'tools/**', '.github/**', '!**/*.blood') }}-${{ hashFiles('**/*.blood') }}
+          restore-keys: |
+            portability-build-v1-${{ runner.os }}-${{ steps.host.outputs.image }}-${{ hashFiles('**/workspace.blood', '**/package.blood', '**/package.lock', 'engine/**', 'tools/**', '.github/**', '!**/*.blood') }}-
+      - name: Build a newcomer 3D game for development and pack it for release
+        run: python .github/scripts/pack_game.py "$env:RUNNER_TEMP/packed-proof"
+      - name: Block VC runtime lookup and render without a card or window in both profiles
+        run: |
+          python .github/scripts/windows_runtime.py "$env:RUNNER_TEMP/packed-proof/dev/runtime_trial.exe" --loader "$env:WINDOWS_VULKAN_LOADER" --icd "$env:WINDOWS_VULKAN_ICD" --work "$env:RUNNER_TEMP/runtime-dev-proof"
+          python .github/scripts/windows_runtime.py "$env:RUNNER_TEMP/packed-proof/runtime_trial/release/runtime_trial.exe" --loader "$env:WINDOWS_VULKAN_LOADER" --icd "$env:WINDOWS_VULKAN_ICD" --work "$env:RUNNER_TEMP/runtime-release-proof"
+          "Checked development/release PE imports, app-local VC runtime blockers with a failing negative control, two three-frame native-Vulkan 3D renders per profile through lavapipe, both optional backend initializations, and Blood assertion traces. Windows 10/11's system Universal CRT remains required. Direct3D/WARP pictures, physical device loss and hardware ray baselines are outside this proof." >> $env:GITHUB_STEP_SUMMARY
+
+  linux-build:
+    name: Linux / build against Ubuntu 22.04 glibc
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - name: Fetch the exact public commit
+        env:
+          COMMIT: ${{ github.sha }}
+          FROM: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "$FROM"
+          git fetch -q --no-tags --depth=1 origin "$COMMIT"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install SDL build dependencies and the software driver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake make pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxrender-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1
+      - name: Identify the actual build tools and SDK inputs
+        id: host
+        run: |
+          cc=$(command -v clang-18 || command -v clang-17 || command -v clang-16)
+          test -n "$cc"
+          echo "BLOOD_CC=$cc" >> "$GITHUB_ENV"
+          echo "CC=$cc" >> "$GITHUB_ENV"
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-build" >> "$GITHUB_ENV"
+          echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-packages" >> "$GITHUB_ENV"
+          "$cc" --version
+          dpkg-query -W -f='${Package}=${Version}\n' | sort > "$RUNNER_TEMP/packages.txt"
+          echo "sdk=$(sha256sum "$RUNNER_TEMP/packages.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+      - name: Cache verified compiler archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/downloads
+          key: portability-archives-v1-${{ runner.os }}-${{ hashFiles('.github/scripts/install_blood.py') }}
+      - name: Install pinned checksum-verified Blood
+        run: python3 .github/scripts/install_blood.py
+      - name: Cache the old-glibc SDL archive
+        id: sdl
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine/platform/vendor/sdl3/linux-static
+          key: portability-sdl-v1-${{ steps.host.outputs.image }}-${{ steps.host.outputs.sdk }}-${{ hashFiles('tools/platform/build-sdl.sh') }}
+      - name: Build SDL against Ubuntu 22.04 headers and libraries
+        if: steps.sdl.outputs.cache-hit != 'true'
+        run: sh tools/platform/build-sdl.sh "$RUNNER_TEMP/sdl"
+      - name: Cache compiled objects for the exact compiler and SDK
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_PKG_CACHE }}
+          key: portability-build-v1-${{ runner.os }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.sdk }}-${{ hashFiles('**/workspace.blood', '**/package.blood', '**/package.lock', 'engine/**', 'tools/**', '.github/**', '!**/*.blood') }}-${{ hashFiles('**/*.blood') }}
+          restore-keys: |
+            portability-build-v1-${{ runner.os }}-${{ steps.host.outputs.image }}-${{ steps.host.outputs.sdk }}-${{ hashFiles('**/workspace.blood', '**/package.blood', '**/package.lock', 'engine/**', 'tools/**', '.github/**', '!**/*.blood') }}-
+      - name: Pack a newcomer 3D game for generic x86-64
+        env:
+          SDL_AUDIO_DRIVER: dummy
+          LP_NUM_THREADS: '2'
+        run: python3 .github/scripts/pack_game.py "$RUNNER_TEMP/packed-proof"
+      - name: Refuse a glibc requirement newer than Ubuntu 22.04
+        run: |
+          exe="$RUNNER_TEMP/packed-proof/runtime_trial/release/runtime_trial"
+          objdump -T "$exe" | grep GLIBC_ | tee "$RUNNER_TEMP/glibc-imports.txt"
+          floor=$(grep -o 'GLIBC_[0-9.]*' "$RUNNER_TEMP/glibc-imports.txt" | sort -Vu | tail -1)
+          echo "Packed executable glibc floor: $floor" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(printf '%s\n' "$floor" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35
+          tar -czf "$RUNNER_TEMP/packed-linux.tar.gz" -C "$RUNNER_TEMP/packed-proof/runtime_trial" release
+      - name: Transfer the unchanged pack to fresh runtime-only containers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packed-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/packed-linux.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  linux-runtime:
+    name: Linux / run unchanged pack in ${{ matrix.image }}
+    needs: [linux-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:12']
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install only the Vulkan loader and software driver
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          for tool in cc gcc clang cmake blood; do
+            if command -v "$tool"; then echo "unexpected development tool: $tool" >&2; exit 1; fi
+          done
+          getconf GNU_LIBC_VERSION
+      - name: Download the exact same pack from the build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packed-linux-${{ github.sha }}
+      - name: Run twice without a compiler, SDK or development packages
+        env:
+          SDL_AUDIO_DRIVER: dummy
+          LP_NUM_THREADS: '2'
+        run: |
+          tar -xzf packed-linux.tar.gz
+          mkdir empty
+          cd empty
+          ../release/runtime_trial --offscreen --frames 3 --png first.png
+          ../release/runtime_trial --offscreen --frames 3 --png second.png
+          test -s first.png && test -s second.png
+          echo "PASS $(getconf GNU_LIBC_VERSION): unchanged generic x86-64 pack, two three-frame offscreen 3D runs through software Vulkan; only runtime graphics packages installed, no compiler or SDK. Window presentation, sound devices and physical GPU behavior are outside this proof." | tee -a "$GITHUB_STEP_SUMMARY"
