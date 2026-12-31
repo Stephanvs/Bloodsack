@@ -156,6 +156,11 @@ pub struct Look {
     /// What a player loses who leaves a game in the middle: `lost: "The lanterns of this trip are lost."`. The pause
     /// then asks with this sentence before `Start again` and before `To the title`. Without it nothing asks.
     pub lost: str = ""
+    /// The game goes on where it was, as a farm or an idle game does. The title then says `Go on` once somebody has played, with
+    /// `Start again` below it, and the pause has no `Start again`. Neither Play nor Go on makes anything new: `front.begins()` is
+    /// true only after `Start again`, which always asks first, with the words of `lost`. Save the game yourself, with `cx.save.write`
+    /// or `cx.save.keep_run`, and read it in `start`.
+    pub keeps: bool = false
     /// The player can choose other buttons for these in the settings. `pause` and `full_screen` come with them.
     pub actions: Vec<sack.Action> = []
     pub pause: sack.Action = sack.Action { name: "pause", buttons: [.Escape, .PadStart] }
@@ -237,6 +242,9 @@ pub struct Settings {
 
 /// Where the settings are in the save data. The buttons that the player chose are in `gui.SAVED_BUTTONS`.
 pub const SAVED: str = "pages.settings"
+
+/// Where a game with `keeps` remembers that somebody has played it, so that the title says `Go on`.
+pub const BEGUN: str = "pages.begun"
 ```
 
 ## `views.blood`: The pages
@@ -246,6 +254,8 @@ pub const SAVED: str = "pages.settings"
 pub struct Seen {
     pub look: Look
     pub settings: Settings
+    /// There is a game to go on with, in one with `look.keeps`.
+    pub goes_on: bool
     /// What `front.end` was given.
     pub words: str
     pub note: str
@@ -302,7 +312,7 @@ pub enum Ask {
     Language(u64)
 }
 
-/// The name of the game, and Play.
+/// The name of the game, and Play. A game that goes on where it was has `Go on`, and asks before it starts again.
 pub fn title(s: Seen, mut v: gui.View<Ask>)
 
 /// Who plays. Each presses a button on what they play with. It lies where the title was.

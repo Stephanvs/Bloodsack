@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Cameras and cutscenes for 2D and 3D. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 112
+Cameras and cutscenes for 2D and 3D. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 113
 functions of the package, in the namespace `cine`.
 
 | File | What it holds |
@@ -176,6 +176,18 @@ pub fn step3(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sac
 ///
 /// @derive(System)
 /// fn see(mut sight: cine.Sight, walls: Walls) { sight.answer { ask => cine.Answer.wall(walls.cast(ask.from, ask.way())) } }
+/// ```
+///
+/// With `phys3` a ball finds the walls, and a mask leaves out the hero, in whom it begins:
+///
+/// ```blood
+/// @derive(System)
+/// fn see(mut sight: cine.Sight, space: phys3.Space) {
+/// sight.answer { ask =>
+/// let hit = space.cast(phys3.Shape.ball(ask.radius), phys3.Pose.at(ask.from), ask.to, phys3.Filter { mask: LEVEL })
+/// if hit is .Some(h) { cine.Answer.ball(h.distance, ask) } else { cine.Answer.open() }
+/// }
+/// }
 /// ```
 pub fn aim3(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx)
 ```
@@ -668,10 +680,15 @@ pub struct Cam3 {
     pub state: State3 = State3 {}
 }
 
-/// Behind the subject, over its right shoulder.
+/// Behind the subject, over its right shoulder. It swings behind a subject that moves, in about 1.2 seconds. With `orbit` only the
+/// player turns the camera.
+///
+/// It begins behind the subject, and a subject faces along `+Z`. For a level that goes another way turn the subject there before the
+/// first step: `transform.look_at(goal)`.
 pub fn Cam3.follow(distance: f32 = 4.0) -> Cam3
 
-/// Around the subject, turned only by the game: `cam.turn(right, up)`.
+/// Around the subject, and never by itself: only `cam.turn(right, up)` turns it, with what the mouse or the stick says. For a game in
+/// which the player looks around. It begins behind the subject, as `follow` does.
 pub fn Cam3.orbit(distance: f32 = 5.0) -> Cam3
 
 /// Through the eyes of the subject. Nothing trails behind, so aiming feels direct.
@@ -989,12 +1006,14 @@ pub fn aim_at(d: math.Vec3, screen: math.Vec2, fov: f32, aspect: f32) -> (f32, f
 ## `walls.blood`: Walls between the camera and its subject
 
 ```blood
-/// A question for the game: how far can a small ball go from `from` towards `to`?
+/// A question for the game: how far is it from `from` towards `to` to the first wall? The answer goes to the wall itself. The module
+/// then keeps the camera `radius` away from there.
 @derive(Copy, sack.Saved)
 pub struct Ask {
     pub from: math.Vec3
     pub to: math.Vec3
-    /// The size of the ball. A game that can only cast rays may ignore it.
+    /// The room that the camera needs around itself. A game that casts a ball of this size answers with `Answer.ball`, and one that
+    /// casts a ray with `Answer.wall`.
     pub radius: f32
     /// Its place in the fan. 0 is the straight line to the camera.
     pub ray: u32
@@ -1017,8 +1036,12 @@ pub struct Answer {
 /// Nothing is in the way.
 pub fn Answer.open() -> Answer
 
-/// A wall is `away` units from the start.
+/// A wall is `away` units from the start, as a ray finds it.
 pub fn Answer.wall(away: f32) -> Answer
+
+/// A ball of the size `ask.radius` went `away` units and met a wall there: `cine.Answer.ball(hit.distance, ask)`. The middle of a ball
+/// stops its radius before the wall.
+pub fn Answer.ball(away: f32, ask: Ask) -> Answer
 
 /// How much of one thing is shown.
 @derive(Copy, Eq, sack.Dump, sack.Saved)

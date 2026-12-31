@@ -70,11 +70,13 @@ pub fn saved_buttons_of(p: sack.Player) -> str
 pub struct Whose { pub player: sack.Player = sack.EVERYBODY }
 
 /// How `v.controls` judges what the player chooses.
-@derive(Copy)
 pub struct Controls {
     /// The game shows its buttons all the time, as a farm or a card game does. A key that works the menus then
     /// does nothing else, and the page says so.
     pub in_menus: bool = false
+    /// The actions that the game asks for with `ui.action_anywhere`, such as its pause. Escape, and B on a pad, do these beside the
+    /// menus too, so the page does not say that they do nothing else.
+    pub anywhere: Vec<sack.Action> = []
     /// When several play: whose buttons these are. The page has only the column for what they play on, and a row that
     /// waits for a button hears nobody else.
     pub player: sack.Player = sack.EVERYBODY
@@ -101,7 +103,7 @@ pub fn View.hint<Msg>(v: View<Msg>, a: sack.Action, whose: Whose = Whose {}) -> 
 ```blood
 /// What a box is for a player, and for a program that reads the screen aloud.
 @derive(Copy, Eq, Show)
-pub enum Role { None, Text, Button, Toggle, Slider, Choice, Field, Tab, Option, Progress, Slot, KeyField, Dialog, Scroll, Image }
+pub enum Role { None, Text, Button, Toggle, Slider, Choice, Field, Tab, Option, Progress, Slot, KeyField, Dialog, Scroll, Image, Toast }
 
 /// What a colour is for. The theme says which colour that is.
 @derive(Copy, Eq, Show)
@@ -700,11 +702,11 @@ pub struct Reading {
     pub off: bool
     /// Its box in pixels.
     pub rect: Rect
-    /// The part of it that is in sight. It is empty for what is scrolled away.
+    /// The part of it that is in sight. It is empty for what is scrolled away, and for a toast, which nobody can press.
     pub shown: Rect
 }
 
-/// Every widget and every text of the top layer, in reading order. A platform hands this to the
+/// Every widget and every text of the top layer, in reading order, and then the toasts. A platform hands this to the
 /// system's screen reader.
 pub fn Ui.read(u: Ui) -> Vec<Reading>
 
@@ -718,15 +720,16 @@ pub fn Ui.read(u: Ui) -> Vec<Reading>
 /// Slider "Music" 70%
 /// KeyField "Jump, key" Space
 /// Button "Bed 1" Wheat, ripe
+/// Toast "Your game is saved"
 /// ```
 pub fn Ui.outline(u: Ui) -> str
 
 /// The widget with this label on the top layer, or `.None`. The label is what the player reads.
 pub fn Ui.find(u: Ui, label: str) -> Option<Reading>
 
-/// The middle of the widget with this label, in pixels, to point at in a test:
-/// `t.send(.Pointer(t.world.ui.place("Play")))`. Far outside the screen when there is none, and
-/// `problems` then says what there is.
+/// The middle of the widget with this label, in pixels, for a finger or a pointer in a test. `t.click("Play")` is the short way to
+/// press it, and also scrolls. Far outside the screen when there is none, and `problems` then says what there is, and also when it
+/// is scrolled out of sight.
 pub fn Ui.place(mut u: Ui, label: str) -> math.Vec2
 
 /// What went wrong so far, one line each, oldest first, each line once, and at most 32: two widgets of one
@@ -1145,6 +1148,8 @@ pub struct Box {
     pub surface: Surface = Surface.None
     /// Everything inside shows, pale, and cannot be used.
     pub off: bool = false
+    /// When the page opens, the focus goes to this box, or to the first thing in it that can have it.
+    pub first: bool = false
 }
 
 /// Children below each other.
@@ -1212,7 +1217,10 @@ pub fn View.theme<Msg>(v: View<Msg>) -> Theme
 pub fn View.language_number<Msg>(v: View<Msg>) -> u64
 
 /// A whole number for the middle of a text, with the marks of the language in use:
-/// `v.fill("buy", [("price", v.number_text(price))])` gives `Buy for 25,600`. `v.number` shows one by itself.
+/// `v.text(v.fill("coins", [("n", v.number_text(coins))]))` shows `25,600 coins`. `v.number` shows one by itself.
+///
+/// A button with a price says it below its name, and is easy to find for a test and for somebody who hears the screen:
+/// `v.button_of("compost", .Buy(x)) { mut v => v.text(v.number_text(price)) }`.
 pub fn View.number_text<Msg>(v: View<Msg>, n: i64) -> str
 
 /// The text of a key for an amount, in the right plural: `v.text(v.count("bag.items", n))`.
@@ -1307,6 +1315,9 @@ pub fn View.button<Msg>(mut v: View<Msg>, name: str, move msg: Msg, how: Button 
 
 /// A button with anything inside: a picture, two lines, a price. `name` is what a screen reader says, and the
 /// texts inside after it. What lies inside belongs to this button, so ten of them can each hold a meter `grown`.
+///
+/// What lies inside stands in a row, in the middle and no wider than it has to be. A meter with `w: .Fill` is as wide as the button.
+/// With `first: true` this button has the focus when the page opens.
 pub fn View.button_of<Msg>(mut v: View<Msg>, name: str, move msg: Msg, how: Box = Box {}, body: (mut View<Msg>) -> ())
 
 /// Whether a widget can be used.

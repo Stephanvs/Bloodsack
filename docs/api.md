@@ -65,7 +65,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 153 types and 418 functions, in the namespace `sack`.
+Every game has it. These are its 157 types and 422 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -110,6 +110,7 @@ Every game has it. These are its 153 types and 418 functions, in the namespace `
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `framing` | The rules by which a camera shows several at once |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
+| `on_screen` | What a player reads and presses, for a test |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sky` | The sky of the 3D picture, and the time of day |
 | `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
@@ -1419,6 +1420,8 @@ pub struct Ctx {
     pub debug: Debug = Debug {}
     /// The picture of this frame. Systems in `draw` fill it.
     pub scene: Scene = Scene {}
+    /// What the UIs of this frame show, for a test: see `t.click` and `t.shows`.
+    pub on_screen: OnScreen = OnScreen {}
     /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
     pub spare: Spare = Spare {}
     /// What the engine needs for the pictures between two steps.
@@ -2490,7 +2493,7 @@ pub fn Scene.has_space(s: Scene) -> bool
 /// How many times `image` is drawn.
 pub fn Scene.count(s: Scene, image: Image) -> u64
 
-/// Whether `text` appears in the HUD.
+/// Whether `text` appears in the HUD that `sack.Ui` draws. `t.shows(text)` also asks the buttons and pages of `gui`.
 pub fn Scene.shows(s: Scene, text: str) -> bool
 @derive(Copy, Eq, Show)
 pub enum Anchor { TopLeft, Top, TopRight, Left, Center, Right, BottomLeft, Bottom, BottomRight }
@@ -3545,6 +3548,76 @@ pub struct Salvage {
 /// list the later one counts. What stands behind the end of the list only fills in what is missing: a shorter file over a
 /// longer one leaves the end of the old one there. The host keeps a copy of such a file before it writes a new one.
 pub fn salvage(bytes: [u8]) -> Salvage
+```
+
+## `on_screen.blood`: What a player reads and presses, for a test
+
+```blood
+/// One thing on the screen, as the UI describes it that shows it.
+pub struct Widget {
+    /// `Button`, `Text` or `Toast`, as in the lines of `t.outline()`.
+    pub kind: str
+    /// What it is called, in the language in use.
+    pub label: str
+    /// `on`, `70%`, or what a button says besides its name.
+    pub value: str = ""
+    pub focused: bool = false
+    /// Its middle, in pixels.
+    pub at: math.Vec2 = math.Vec2.ZERO
+    pub reach: Reach = Reach.Here
+}
+
+/// Whether a click gets there.
+@derive(Copy, Eq)
+pub enum Reach {
+    Here
+    /// Nobody presses it: a text, a meter.
+    Never
+    /// It is pale now.
+    Off
+    /// A dialog is open above it.
+    Below
+    /// It is scrolled out of sight. With the pointer on `over`, a wheel that turns by `way` brings it into sight.
+    Away { over: math.Vec2, way: f32 }
+}
+
+/// What the UIs of one frame have shown.
+pub struct OnScreen {
+    /// Somebody will ask. A UI looks at this first, because the answer costs time.
+    pub wanted: bool = false
+    pub widgets: Vec<Widget> = []
+    /// The page that is open, for a game with pages.
+    pub page: str = ""
+    /// What the mouse has pressed in this frame.
+    pub clicked: Vec<str> = []
+    /// There is a long list, which builds only the rows near what is in sight.
+    pub lists: bool = false
+}
+
+/// Which one of several with the same label.
+@derive(Copy)
+pub struct Which {
+    /// Counted from 1, from top to bottom. 0 says that there is only one.
+    pub nth: u64 = 0
+}
+
+/// Clicks on what has this label, on any UI, and runs the few frames that a hand needs. What is scrolled out of sight is
+/// scrolled into it first. When there is nothing to click on, the test fails and says why.
+///
+/// `t.click("Delete", nth: 2)` is the second of several.
+pub fn Sim.click<G: Game + World>(mut t: Sim<G>, label: str, which: Which = Which {}) needs { std.test.Asserts }
+
+/// `click` for a bot: it answers why nothing was clicked on, or nothing when all went well.
+pub fn Sim.try_click<G: Game + World>(mut t: Sim<G>, label: str, which: Which = Which {}) -> str
+
+/// Whether the player can read this anywhere: in a text, on a button or in a toast of any UI, in the HUD, or in a text that lies in
+/// the world. What is scrolled out of sight counts too. `t.outline()` shows all of it.
+pub fn Sim.shows<G>(t: Sim<G>, text: str) -> bool
+
+/// Everything on the screen that can be read or pressed, one line each: `Button "Play" (focus)`. The HUD of the engine comes first, and
+/// then what is written in the world.
+/// `assert t.outline() == ""` prints it.
+pub fn Sim.outline<G>(t: Sim<G>) -> str
 ```
 
 ## `seats.blood`: Several players at one computer: who sits where, and the input of each one
