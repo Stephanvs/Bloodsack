@@ -85,7 +85,7 @@ pub enum Ask {
     Draft(str), Set, Leave
     /// Shows or hides what one package knows, by its place in `Board.views`, or all that was shown last.
     View(u64), Views
-    EffectStage(u64), Effect(u64), Emitter(u64), Loop(bool), RevertEffect, CopyEffect, SaveEffect
+    EffectStage(u64), Effect(u64), Emitter(u64), Loop(bool), RevertNumbers(Vec<str>), RevertEffect, CopyEffect, SaveEffect
 }
 
 /// More fields than any component has.
@@ -171,7 +171,7 @@ pub struct Board {
 }
 
 /// How wide the panel is, in units of the UI.
-pub const WIDE: f32 = 400.0
+pub const WIDE: f32 = 440.0
 
 /// The look: the theme `night` with small letters, because this is for reading and not for playing.
 pub fn look() -> gui.Theme

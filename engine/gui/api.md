@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 160
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 67 types and 161
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -1426,6 +1426,19 @@ pub struct Field {
 /// A line of text the player types. `send` gets the whole new text:
 /// `v.field("Name", s.name, Msg.Name, hint: "Type a name", most: 12)`.
 pub fn View.field<Msg>(mut v: View<Msg>, name: str, text: str, send: fn(move str) -> Msg, how: Field = Field {})
+
+/// A standalone text box. Its name is read aloud; build any visible label alongside it.
+pub struct Input {
+    pub w: Size = Size.Fill
+    pub hint: str = ""
+    pub most: u64 = 200
+    pub off: bool = false
+    /// Above 0, Up/Down and a sideways drag step a number. See `Field.step`.
+    pub step: f32 = 0.0
+}
+
+/// A text box without a visible label, for aligned forms, ranges and tables. Its accessible name stays `name`.
+pub fn View.input<Msg>(mut v: View<Msg>, name: str, text: str, send: fn(move str) -> Msg, how: Input = Input {})
 
 /// A field that waits six seconds for the next button and sends it. Escape leaves it as it was. The text while it waits has
 /// the key `gui.press_a_button`. For the actions of a game, `v.controls` is the whole page. Ask
