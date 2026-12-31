@@ -156,8 +156,13 @@ def main():
         return 0
     policy = policies[host]
     if host == "windows":
-        policy, packages = windows_scope(policy, policies["linux"]["packages"], sys.argv[2] if len(sys.argv) > 2 else "all")
-        return windows(policy, packages)
+        portable = policies["linux"]
+        optional = set(portable.get("optional_packages", []))
+        policy, packages = windows_scope(policy, [path for path in portable["packages"] if path not in optional], sys.argv[2] if len(sys.argv) > 2 else "all")
+        try:
+            return windows(policy, packages)
+        finally:
+            report(names(sorted(optional & set(members()))), portable["optional_reason"])
     if host == "linux-native":
         return filtered(policy, policy["packages"], "Linux SDL")
     excluded = set(policy["packages"])
