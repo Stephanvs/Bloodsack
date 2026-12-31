@@ -26,7 +26,7 @@ The first line makes a small game that already runs, with a copy of the engine i
 
 ## Status
 
-The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, four example games, two example modules, and a tool that prints a game's design. The package `platform` opens a window on Windows. The package `render` draws what is in it: 2D games, and 3D scenes with materials, lamps, a sun with shadows, and a sky. Virtual geometry, air and GPU effects run on the same GPU contract. They do not share one frame with the renderer yet.
+Games in 2D and 3D run in a window on Windows, and without a window on Windows and Linux. The engine is a set of packages around a core, and a game takes the ones that it needs: physics, animation, sound, menus, effects, a sky, light that bounces, navigation, levels. A game from `sack new` has a title, a pause, settings and an end from its first minute. Two things are not there yet: virtual geometry in the same picture as everything else, and real sockets for games over a network. [`docs/implementation-plan.md`](docs/implementation-plan.md) says for every part what works, what is missing and what comes next.
 
 The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
 
