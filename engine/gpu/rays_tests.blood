@@ -1,0 +1,454 @@
+/// Every wrong use of ray shapes and ray scenes, in memory. Each is refused before a card could see it.
+namespace gpu
+
+const STAND: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+/// A shader that asks a ray scene as its first storage buffer, and reads another one.
+fn shadows_cs() -> Shader { Shader { name: "shadows_cs", stage: .Compute, dxil: [], spirv: [], rays: [1], buffers: 2, write_buffers: 1 } }
+fn trees_cs() -> Shader { Shader { name: "trees_cs", stage: .Compute, dxil: [], spirv: [], buffers: 2, write_buffers: 1 } }
+fn late_cs() -> Shader { Shader { name: "late_cs", stage: .Compute, dxil: [], spirv: [], rays: [1], ray_slot: 1, buffers: 2, write_buffers: 1 } }
+
+/// What a frame with rays needs.
+struct Yard { corners: Buffer, out: Buffer, shape: RayShape, leaf: RayShape, scene: Buffer, shadows: ComputePipeline }
+
+fn yard(mut g: Gpu) -> Yard needs { Driver } fails { Error } {
+    let corners = g.buffer(10 * RAY_TRIANGLE, compute_read: true, ray_corners: true)?
+    let staging = g.staging(1024)?
+    let c = g.commands()?
+    staging.f32s(g, corners, 0, Vec.filled(120, 1.0f32))
+    staging.flush(g, mut c)
+    g.release_staging(move staging)
+    c.submit()?
+    Yard {
+        corners, out: g.buffer(64, compute_write: true)?, shape: g.ray_shape(solid: 4)?, leaf: g.ray_shape(solid: 1, asks: 5, bends: true)?
+        scene: g.ray_scene(2)?, shadows: g.compute(shadows_cs())?
+    }
+}
+
+fn thing(shape: RayShape, number: u32 = 0) -> RayThing { RayThing { shape, rows: STAND, number } }
+
+fn scaled(shape: RayShape, a: f32, b: f32, c: f32) -> RayThing { RayThing { rows: [a, 0.0, 0.0, 5.0, 0.0, b, 0.0, 6.0, 0.0, 0.0, c, 7.0], ..thing(shape) } }
+
+/// Casts rays into a scene.
+fn cast(mut c: Commands, y: Yard, x: ComputePipeline, buffers: [Buffer]) needs { Driver } {
+    let pass = c.compute([], [y.out])
+    pass.bind(x)
+    pass.buffers(buffers)
+    pass.dispatch(1)
+    pass.end()
+}
+
+/// What `submit` says. Empty when nothing is wrong.
+fn sent(move c: Commands) -> str needs { Driver } { if (try c.submit()) is .Err(e) { "${e.what}: ${e.why}" } else { "" } }
+
+test "a frame with rays goes through, and the next one bends, moves and hides things" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        assert g.caps().rays
+        let y = yard(mut g)?
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        c.build_rays(y.leaf, y.corners, 4)
+        c.place_rays(y.scene, [thing(y.shape), thing(y.leaf, 7)])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+        // Nothing changed, so the scene can be asked again.
+        let c = g.commands()?
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+        let c = g.commands()?
+        c.bend_rays(y.leaf, y.corners, 2)
+        c.place_rays(y.scene, [RayThing { meets: 0, ..thing(y.leaf, 7) }])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+        // Rays meet nothing in an empty scene. The same shader takes trees where no scene is bound.
+        let c = g.commands()?
+        c.place_rays(y.scene, [])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        cast(mut c, y, y.shadows, [y.corners, y.corners])
+        assert sent(move c) == ""
+    }
+}
+
+test "a shape without triangles and a scene without things are fine" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let (none, small) = (g.ray_shape(RayShapeSpec {})?, g.ray_scene(0)?)
+        let c = g.commands()?
+        c.build_rays(none, y.corners, 0)
+        c.place_rays(y.scene, [thing(none)])
+        c.place_rays(small, [])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        cast(mut c, y, y.shadows, [small, y.corners])
+        assert sent(move c) == "" && !thing(none).is_there()
+    }
+}
+
+/// Things grow from nothing, and a flat one has no surface that faces a ray. The card asks for rows that it can turn round.
+test "a thing that is flat, hidden or nowhere is not there, and no mistake" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let x = y.shape
+        assert scaled(x, 1.0, 1.0, 1.0).is_there() && scaled(x, -2.0, 0.001, 300.0).is_there() && scaled(x, 1e-9, 1e-9, 1e-9).is_there() && scaled(x, 1e15, 1e15, 1e15).is_there()
+        for t in [scaled(x, 0.0, 0.0, 0.0), scaled(x, 1.0, 0.0, 1.0), scaled(x, 1e-20, 1e-20, 1e-20), scaled(x, std.f32.NAN, 1.0, 1.0), RayThing { meets: 0x100, ..thing(x) }] { assert !t.is_there() }
+        // Three sides in one plane, although each has a length.
+        assert !(RayThing { rows: [1.0, 2.0, 3.0, 0.0, 1.0, 1.0, 1.0, 0.0, 2.0, 3.0, 4.0, 0.0], ..thing(y.shape) }).is_there()
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        c.place_rays(y.scene, [scaled(x, 0.0, 0.0, 0.0), scaled(x, 1.0, 0.0, 1.0)])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+    }
+}
+
+test "a card without rays says where the trees are" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        assert !g.caps().rays
+        assert (try g.ray_shape(solid: 1)).err() == .Some(Error { what: "make a ray shape", why: NO_RAYS })
+        assert (try g.ray_scene(1)).err() == .Some(Error { what: "make a ray scene", why: NO_RAYS })
+    }
+}
+
+test "a shape or a scene of an impossible size is not made" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        assert (try g.ray_shape(solid: MOST_RAY_TRIANGLES, asks: 1)).err() is .Some(e) && e.why == "it has 16777217 triangles, and a ray shape holds 16777216. Split the model"
+        // The sum does not fit 32 bits.
+        assert (try g.ray_shape(solid: std.u32.MAX, asks: 2)).err() is .Some(e) && e.why.starts_with("it has 4294967297 triangles")
+        assert (try g.ray_scene(MOST_RAY_THINGS + 1)).err() is .Some(e) && e.why == "it has room for 16777216 things. It takes 16777215 at most"
+    }
+}
+
+test "a build reads only corners that are there, written and meant for it" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let plain = g.buffer(480, compute_read: true, compute_write: true)?
+        let empty = g.buffer(480, ray_corners: true)?
+        g.name_buffer(plain, "plain")
+        g.name_buffer(empty, "empty")
+        for (k, want) in [
+            (0u32, "build a ray shape: it reads triangles 7 to 10, and the buffer holds 10. A triangle takes 48 bytes")
+            (1, "build a ray shape: it reads triangles 4294967295 to 4294967298, and the buffer holds 10. A triangle takes 48 bytes")
+            (2, "build a ray shape: buffer `plain` was made without `ray_corners: true`. Add it where the buffer is made")
+            (3, "build a ray shape: buffer `empty` has nothing in it yet. Upload to it, or run the pass that writes it, before this")
+            (4, "build a ray shape: a pass is still open in these commands. Call `end` on it first")
+            (5, "build a ray shape: it is a ray scene. Only `place_rays` fills one, and only `pass.buffers` of a compute pass takes it")
+        ] {
+            let c = g.commands()?
+            if k == 4 {
+                let pass = c.compute([], [y.out])
+                c.build_rays(y.shape, y.corners, 0)
+                pass.end()
+            } else {
+                let first: u32 = if k == 0 { 7 } else if k == 1 { std.u32.MAX } else { 0 }
+                c.build_rays(y.shape, match k { 2 => plain, 3 => empty, 5 => y.scene, _ => y.corners }, first)
+            }
+            assert sent(move c) == want
+        }
+        // The last triangles just fit.
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 6)
+        assert sent(move c) == ""
+    }
+}
+
+test "only a shape that bends and was built can be bent" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        c.bend_rays(y.shape, y.corners, 0)
+        assert sent(move c) == "bend a ray shape: it was made without `bends: true`. Add it where the shape is made"
+        let c = g.commands()?
+        c.bend_rays(y.leaf, y.corners, 0)
+        assert sent(move c) == "bend a ray shape: it was never built. Call `build_rays` first, and `bend_rays` once its corners have moved"
+    }
+}
+
+test "a scene takes only what is built, stands somewhere and has room" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        assert sent(move c) == ""
+        let astray = STAND
+        astray[3] = std.f32.NAN
+        for (k, want) in [
+            (0u32, "fill a ray scene: the shape of thing 1 was never built. Call `build_rays` before this, or leave the thing out until then")
+            (1, "fill a ray scene: it has room for 2 things, and there are 3. Make a larger one with `g.ray_scene`")
+            (2, "fill a ray scene: thing 0 has the number 16777215. It must be below 16777215")
+            (3, "fill a ray scene: thing 0 stands nowhere: one of its `rows` is not a finite number")
+        ] {
+            let c = g.commands()?
+            if k == 0 { c.place_rays(y.scene, [thing(y.shape), thing(y.leaf)]) }
+            if k == 1 { c.place_rays(y.scene, [thing(y.shape), thing(y.shape), thing(y.shape)]) }
+            if k == 2 { c.place_rays(y.scene, [thing(y.shape, MOST_RAY_THINGS)]) }
+            if k == 3 { c.place_rays(y.scene, [RayThing { rows: astray, ..thing(y.shape) }]) }
+            assert sent(move c) == want
+        }
+        let c = g.commands()?
+        c.place_rays(y.out, [])
+        assert sent(move c).contains("is an ordinary buffer. Make a ray scene with `g.ray_scene`")
+    }
+}
+
+/// The card would read memory that is gone or half written.
+test "a scene is not asked before it is filled, nor after a shape in it changed or went" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let c = g.commands()?
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == "dispatch 1 by 1 by 1 groups: the ray scene has nothing in it yet. Call `place_rays` before the pass"
+
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        c.build_rays(y.leaf, y.corners, 0)
+        c.place_rays(y.scene, [thing(y.shape), thing(y.leaf)])
+        // Each scene is asked with success before a shape changes, because the answer is remembered.
+        for _ in 0..2 { cast(mut c, y, y.shadows, [y.scene, y.corners]) }
+        assert sent(move c) == ""
+        for bend in [false, true] {
+            let c = g.commands()?
+            if bend { c.bend_rays(y.leaf, y.corners, 1) } else { c.build_rays(y.leaf, y.corners, 1) }
+            cast(mut c, y, y.shadows, [y.scene, y.corners])
+            assert sent(move c).contains("was built or bent since `place_rays`, and it is thing 1 of the ray scene. Call `place_rays` after that, before the pass")
+        }
+        let c = g.commands()?
+        c.place_rays(y.scene, [thing(y.shape), thing(y.leaf)])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+        // Also when it goes in the middle of the pass.
+        let c = g.commands()?
+        let pass = c.compute([], [y.out])
+        pass.bind(y.shadows)
+        pass.buffers([y.scene, y.corners])
+        pass.dispatch(1)
+        g.release_ray_shape(y.shape)
+        pass.dispatch(1)
+        pass.end()
+        assert sent(move c).contains("was released, and the ray scene still has it as thing 0. Call `place_rays` without it before the pass")
+        let c = g.commands()?
+        c.place_rays(y.scene, [thing(y.shape)])
+        assert sent(move c).contains("was released. Release it after the last frame that uses it")
+        let c = g.commands()?
+        c.place_rays(y.scene, [thing(y.leaf)])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+    }
+}
+
+/// Lists run in the order in which they are submitted, not in which they are recorded.
+test "what is built or filled in commands that are still open is not used by others" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let a = g.commands()?
+        a.build_rays(y.leaf, y.corners, 0)
+        let said: Vec<str> = []
+        match move try g.commands() {
+            .Ok(c) => {
+                c.place_rays(y.scene, [thing(y.leaf)])
+                said.push(sent(move c))
+            }
+            .Err(_) => {}
+        }
+        match move try g.commands() {
+            .Ok(c) => {
+                c.bend_rays(y.leaf, y.corners, 0)
+                said.push(sent(move c))
+            }
+            .Err(_) => {}
+        }
+        a.place_rays(y.scene, [thing(y.leaf)])
+        cast(mut a, y, y.shadows, [y.scene, y.corners])
+        match move try g.commands() {
+            .Ok(c) => {
+                cast(mut c, y, y.shadows, [y.scene, y.corners])
+                said.push(sent(move c))
+            }
+            .Err(_) => {}
+        }
+        assert sent(move a) == ""
+        assert said == [
+            "fill a ray scene: the shape of thing 0 is built in other commands that were not submitted yet. Submit those first, or do both in the same ones"
+            "bend a ray shape: it is built in other commands that were not submitted yet. Submit those first, or do both in the same ones"
+            "dispatch 1 by 1 by 1 groups: the ray scene is filled in other commands that were not submitted yet. Submit those first, or do both in the same ones"
+        ]
+        let c = g.commands()?
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+    }
+}
+
+test "a scene is bound where the shader asks it, and nowhere else" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let (trees, late) = (g.compute(trees_cs())?, g.compute(late_cs())?)
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        c.place_rays(y.scene, [thing(y.shape)])
+        cast(mut c, y, late, [y.corners, y.scene])
+        assert sent(move c) == ""
+        for (k, want) in [
+            (0u32, "dispatch 1 by 1 by 1 groups: a ray scene is bound as storage buffer 0, and trees_cs was not compiled to ask one. Include `rays.slangh`, or bind the buffer that it reads")
+            (1, "dispatch 1 by 1 by 1 groups: late_cs asks the ray scene as storage buffer 1, and it is bound as number 0. Bind the buffers in the order of the shader")
+            (2, "bind storage buffers: there are two ray scenes among them. A shader asks one")
+        ] {
+            let c = g.commands()?
+            if k == 0 { cast(mut c, y, trees, [y.scene, y.corners]) }
+            if k == 1 { cast(mut c, y, late, [y.scene, y.corners]) }
+            if k == 2 { cast(mut c, y, late, [y.scene, y.scene]) }
+            assert sent(move c) == want
+        }
+        let c = g.commands()?
+        c.compute([], [y.scene]).end()
+        assert sent(move c) == "start a compute pass: it is a ray scene. Only `place_rays` fills one, and only `pass.buffers` of a compute pass takes it"
+        let c = g.commands()?
+        c.copy_buffer(y.scene, y.out, 0)
+        assert sent(move c).contains("it is a ray scene")
+        let target = g.texture(TextureSpec { width: 4, height: 4, uses: TextureUse { target: true } })?
+        let c = g.commands()?
+        let pass = c.render([ColorTarget { texture: target, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+        pass.buffers([y.scene])
+        pass.end()
+        assert sent(move c) == "bind storage buffers: it is a ray scene. Only `place_rays` fills one, and only `pass.buffers` of a compute pass takes it"
+    }
+}
+
+test "shapes and scenes of another GPU are refused, also of one that is closed" {
+    provide { Sim } {
+        let a = simulated_with_rays()
+        let old = try yard(mut a)
+        a.close()
+        let y = old?
+        let b = simulated_with_rays()
+        defer b.close()
+        let mine = yard(mut b)?
+        for k in 0..3u32 {
+            let c = b.commands()?
+            if k == 0 { c.build_rays(y.shape, mine.corners, 0) }
+            if k == 1 { c.build_rays(mine.shape, y.corners, 0) }
+            if k == 2 { c.place_rays(y.scene, []) }
+            assert sent(move c).ends_with("can not be used: $CLOSED")
+        }
+    }
+}
+
+/// Records two lists at once: one that asks the scene, and one that bends a shape in it. It gives what each of them said.
+fn asked_and_bent(mut g: Gpu, y: Yard, bent_first: bool) -> (str, str) needs { Driver } fails { Error } {
+    let asks = g.commands()?
+    match move try g.commands() {
+        .Ok(bends) => {
+            bends.bend_rays(y.leaf, y.corners, 1)
+            cast(mut asks, y, y.shadows, [y.scene, y.corners])
+            if bent_first {
+                let bent = sent(move bends)
+                (sent(move asks), bent)
+            } else {
+                let asked = sent(move asks)
+                (asked, sent(move bends))
+            }
+        }
+        .Err(e) => {
+            let _ = sent(move asks)
+            fail e
+        }
+    }
+}
+
+/// A card gets lists in the order in which they are submitted, whatever was recorded first.
+test "a scene is asked as it is when the commands are submitted, not when they are recorded" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        for bent_first in [false, true] {
+            let c = g.commands()?
+            c.build_rays(y.leaf, y.corners, 0)
+            c.place_rays(y.scene, [thing(y.leaf)])
+            assert sent(move c) == ""
+            let (asked, bent) = asked_and_bent(mut g, y, bent_first)?
+            assert bent == "" && (if bent_first { asked.contains("was built or bent since `place_rays`, and it is thing 0") } else { asked == "" })
+        }
+    }
+}
+
+test "refused commands build nothing, and nothing in them fills a scene" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let c = g.commands()?
+        c.build_rays(y.shape, y.corners, 0)
+        c.place_rays(y.scene, [thing(y.shape)])
+        // This is not made to be bent, so none of it happens.
+        c.bend_rays(y.shape, y.corners, 0)
+        assert sent(move c) != ""
+        let c = g.commands()?
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c).contains("the ray scene has nothing in it yet")
+        let c = g.commands()?
+        c.place_rays(y.scene, [thing(y.shape)])
+        assert sent(move c).contains("the shape of thing 0 was never built")
+    }
+}
+
+test "a thing that no ray meets may wait for its shape, and a shape without triangles for its corners" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let (none, blank, plain_) = (g.ray_shape(RayShapeSpec {})?, g.buffer(480, ray_corners: true)?, g.buffer(480, compute_read: true)?)
+        let c = g.commands()?
+        c.build_rays(none, blank, 0)
+        c.place_rays(y.scene, [thing(none), RayThing { meets: 0, ..thing(y.shape) }])
+        cast(mut c, y, y.shadows, [y.scene, y.corners])
+        assert sent(move c) == ""
+        let c = g.commands()?
+        c.build_rays(y.shape, blank, 0)
+        assert sent(move c).contains("has nothing in it yet")
+        let c = g.commands()?
+        c.build_rays(none, plain_, 0)
+        assert sent(move c).contains("was made without `ray_corners: true`")
+    }
+}
+
+test "a shape whose fields somebody changed is refused" {
+    provide { Sim } {
+        let g = simulated_with_rays()
+        defer g.close()
+        let y = yard(mut g)?
+        let (more, bends) = (y.shape, y.shape)
+        more.solid = 5
+        bends.bends = true
+        for k in 0..3 {
+            let c = g.commands()?
+            c.build_rays(y.shape, y.corners, 0)
+            match k {
+                0 => c.build_rays(more, y.corners, 0)
+                1 => c.bend_rays(bends, y.corners, 0)
+                _ => c.place_rays(y.scene, [thing(more)])
+            }
+            assert sent(move c).contains("was made for 4 solid and 0 asked triangles, and somebody changed its fields since")
+        }
+    }
+}

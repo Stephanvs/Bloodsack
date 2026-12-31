@@ -1,0 +1,131 @@
+/// Rays that the card itself answers.
+///
+/// A ray needs the scene in a form of the card's own. It has two parts. A **ray shape** is the triangles of one model. A
+/// **ray scene** says where the shapes stand, and a compute shader asks it.
+///
+/// ```
+/// if g.caps().rays {
+///     let box = g.ray_shape(solid: 12)?
+///     let scene = g.ray_scene(1024)?
+///     // In a frame, outside of any pass and in this order:
+///     c.build_rays(box, corners, 0)
+///     c.place_rays(scene, [gpu.RayThing { shape: box, rows, number: 0 }])
+///     let pass = c.compute([], [out])
+///     pass.bind(shadows)
+///     pass.buffers([scene, corners, facts])     // the scene lies where a shader without the card's rays has its trees
+/// }
+/// ```
+///
+/// `engine/rays` does not use it yet: it has trees that compute shaders walk, on every card. Once it does, a pass or a game
+/// never calls any of this.
+///
+/// - **Corners.** Three rows of 16 bytes for each triangle, in a buffer with `ray_corners: true`. The first three floats
+///   of a row are the place, and the fourth word is the caller's. A place must be a finite number. The card cannot tell,
+///   so this is the duty of whoever writes corners. A shader that moves them, such as `bend.slang`, checks each triangle
+///   with `isfinite` and puts all three corners of a broken one at the origin, where nothing hits it. It must not write
+///   NaN instead: the card takes that for a triangle that went, and `bend_rays` may not make one go.
+/// - **Solid and asked.** The first `solid` triangles stop every ray. For the `asks` after them the shader decides, such
+///   as for leaves with holes.
+/// - **Front and back.** The front of a triangle is the side from which its corners run counter-clockwise, as in a draw.
+///   That is meant in the shape's own space, so a thing whose `rows` mirror it keeps its fronts. A ray meets both sides,
+///   and the shader learns which one it was.
+/// - **Nothing.** A shape without triangles and a scene without things are fine, and no ray hits them. The same goes for
+///   a thing that its `rows` flatten, such as one that grows from size 0: it has no surface, so it is left out without a
+///   word. `RayThing.is_there` says which those are, for trees that must give the same answer.
+/// - **Moving.** A thing that moves, turns or stretches only needs `place_rays`. A shape whose corners moved needs
+///   `bend_rays` and then `place_rays`.
+/// - **What a scene holds is as it was.** When a shape in it is built again, bent or released, the scene is out of date.
+///   `submit` refuses work that asks such a scene, on every backend and also without `gpu.Checked`, because a card could
+///   be lost over it.
+namespace gpu
+
+/// The most triangles of one ray shape, solid and asked together.
+pub const MOST_RAY_TRIANGLES: u32 = 1 << 24
+/// The most things of one ray scene. `RayThing.number` is below it. Vulkan promises no more on any card.
+pub const MOST_RAY_THINGS: u32 = (1 << 24) - 1
+/// Why a ray shape or scene cannot be made.
+pub const NO_RAYS: str = "this GPU answers no rays itself. Ask `g.caps().rays` first. `engine/rays` has trees in compute shaders, which every card can walk"
+/// Bytes of one triangle in a buffer of corners.
+pub const RAY_TRIANGLE: u32 = 48
+
+/// How many triangles a ray shape has room for.
+@derive(Copy)
+pub struct RayShapeSpec {
+    /// Triangles that stop every ray.
+    pub solid: u32 = 0
+    /// Triangles behind them that a shader is asked about.
+    pub asks: u32 = 0
+    /// Its corners move, so `bend_rays` may follow `build_rays`. A shape that does not bend is quicker to ask.
+    pub bends: bool = false
+}
+
+/// The triangles of one model. `Gpu.close` releases it.
+@derive(Copy, Eq)
+pub struct RayShape {
+    priv raw: u64
+    pub solid: u32
+    pub asks: u32
+    pub bends: bool
+}
+
+/// One thing in a ray scene.
+@derive(Copy)
+pub struct RayThing {
+    pub shape: RayShape
+    /// From the shape's own space to the world: three rows of four, as in `x' = rows[0..4] . (x, y, z, 1)`.
+    pub rows: [f32; 12]
+    /// What the shader gets back for a hit.
+    pub number: u32
+    /// A ray meets the thing when it shares a bit with the mask of the ray. Only the low 8 bits count. 0 hides it.
+    pub meets: u32 = 0xFF
+}
+
+/// Whether a ray can hit the thing: its mask is not 0, its shape has triangles, and its `rows` can be turned round. A card
+/// needs the last for every thing. A side of less than a billionth of a millimetre counts as none.
+pub fn RayThing.is_there(x: RayThing) -> bool {
+    if x.meets & 0xFF == 0 || x.shape.triangles() == 0 { return false }
+    let (a, b, c) = (x.side(0), x.side(1), x.side(2))
+    let size = length(a) * length(b) * length(c)
+    let volume = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1])
+    // The first also turns away what is no number. The second is for sides that lie in one plane.
+    length(a) > 1e-12 && length(b) > 1e-12 && length(c) > 1e-12 && volume.abs() > 1e-6 * size
+}
+
+/// Where the shape's own axis `i` points in the world.
+priv fn RayThing.side(x: RayThing, i: u64) -> [f64; 3] { [x.rows[i].to_f64(), x.rows[4 + i].to_f64(), x.rows[8 + i].to_f64()] }
+priv fn length(v: [f64; 3]) -> f64 { std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) }
+
+/// Makes room for a ray shape. It fails where `caps().rays` is false.
+pub fn Gpu.ray_shape(mut g: Gpu, spec: RayShapeSpec) -> RayShape needs { Driver } fails { Error } {
+    let raw = Driver.make_ray_shape(g.device, spec)?
+    g.owned.push((.RayShape, raw))
+    RayShape { raw, solid: spec.solid, asks: spec.asks, bends: spec.bends }
+}
+
+/// Makes a ray scene with room for `most` things. It is a buffer that only `place_rays` fills and only a shader for the
+/// card's rays reads.
+pub fn Gpu.ray_scene(mut g: Gpu, most: u32) -> Buffer needs { Driver } fails { Error } {
+    let raw = Driver.make_ray_scene(g.device, most)?
+    g.owned.push((.Buffer, raw))
+    Buffer { raw, bytes: 0 }
+}
+
+/// Frees a ray shape once the GPU is done with it. A scene that still has it is out of date.
+pub fn Gpu.release_ray_shape(mut g: Gpu, x: RayShape) needs { Driver } { g.release(.RayShape, x.raw) }
+
+/// The number of a ray shape for a backend.
+pub fn RayShape.id(x: RayShape) -> u64 { x.raw }
+/// All its triangles.
+pub fn RayShape.triangles(x: RayShape) -> u32 { x.solid + x.asks }
+
+/// Builds a ray shape from its triangles in `corners`, of which the first is triangle `first`. The solid ones come first.
+/// Call it outside of a pass, after what writes the corners. It can be built again with other corners at any time.
+pub fn Commands.build_rays(mut c: Commands, x: RayShape, corners: Buffer, first: u32) needs { Driver } { Driver.build_rays(c.raw, x, corners, first, false) }
+
+/// Fits a ray shape to corners that have moved. It is much quicker than to build it again. After many of them, or when
+/// triangles went far from where they were, rays get slower, and `build_rays` helps.
+pub fn Commands.bend_rays(mut c: Commands, x: RayShape, corners: Buffer, first: u32) needs { Driver } { Driver.build_rays(c.raw, x, corners, first, true) }
+
+/// Says what stands in a ray scene, in the place of what stood there before. Call it outside of a pass, after the shapes
+/// are built and before the pass that casts rays.
+pub fn Commands.place_rays(mut c: Commands, scene: Buffer, things: [RayThing]) needs { Driver } { Driver.place_rays(c.raw, scene, things) }

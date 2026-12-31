@@ -1,0 +1,111 @@
+/// What rays of the card's own cost: to build a shape, to bend it, and to fill a scene.
+///
+/// ```sh
+/// ./speed.exe rays 5 100000
+/// ```
+///
+/// The first number is how many rounds, the second the most triangles of one shape. It begins with 1,000 and takes ten
+/// times as many until it is there. All times are of the card's own clock, but for the last column. Each piece of work
+/// goes to the card alone and is waited for, and every round does all of them, so other programs hit all alike.
+namespace speed
+
+const SMALLEST: u32 = 1000
+
+/// A hilly ground of `n` triangles on a square of 100 metres. `lift` moves the hills.
+priv fn ground(n: u32, lift: f32) -> Vec<f32> {
+    let side = (std.f64.sqrt(n.to_f64() / 2.0) + 1.0).to_u32()
+    let step = 100.0f32 / side.to_f32()
+    let out: Vec<f32> = Vec.with_capacity(n.to_u64() * 12)
+    for i in 0..n {
+        let (x, y) = ((i / 2) % side, (i / 2) / side)
+        let odd = i % 2 == 1
+        for (dx, dy) in (if odd { [(1u32, 0u32), (1, 1), (0, 1)] } else { [(0u32, 0u32), (1, 0), (0, 1)] }) {
+            let (u, v) = ((x + dx).to_f32() * step, (y + dy).to_f32() * step)
+            out.push(u)
+            out.push(v)
+            out.push(std.f32.sin(u * 0.7 + lift) * std.f32.cos(v * 0.9) * 2.0)
+            out.push(0.0)
+        }
+    }
+    out
+}
+
+/// One line of the table: what it is, and every time that it took.
+struct Line { name: str, ms: Vec<f64> = [], cpu: Vec<f64> = [] }
+
+/// One piece of work for the card.
+priv enum Work { Build { shape: gpu.RayShape, corners: gpu.Buffer, bend: bool }, Place { room: gpu.Buffer, things: Vec<gpu.RayThing> } }
+
+/// Submits one piece of work alone, and notes how long the card had it.
+priv fn alone(mut g: gpu.Gpu, mut to: Line, work: Work) needs { gpu.Driver } fails { gpu.Error } {
+    let c = g.commands()?
+    let begun = g.now_ns()
+    c.group(FRAME)
+    match work {
+        .Build { shape, corners, bend } => if bend { c.bend_rays(shape, corners, 0) } else { c.build_rays(shape, corners, 0) }
+        .Place { room, things } => c.place_rays(room, things)
+    }
+    c.end_group()
+    let cpu = g.now_ns() - begun
+    c.submit_and_wait(g)?
+    for x in g.group_times() { if x.name == FRAME { to.ms.push(x.ms.to_f64()) } }
+    to.cpu.push(cpu.to_f64() / 1.0e6)
+}
+
+/// Measures all sizes up to `most`.
+fn time_rays(mut g: gpu.Gpu, rounds: u64, most: u32) -> str needs { gpu.Driver } fails { gpu.Error } {
+    g.time_groups(true)
+    let out = "rays, $rounds rounds, in ms: median, and lowest to highest\n"
+    let n = SMALLEST
+    while n <= most {
+        let corners = g.buffer(n * gpu.RAY_TRIANGLE, ray_corners: true)?
+        let (still, bends) = (g.ray_shape(solid: n)?, g.ray_shape(solid: n, bends: true)?)
+        let lines: Vec<Line> = [Line { name: "build, a shape that stays" }, Line { name: "build, a shape that bends" }, Line { name: "bend" }]
+        let s = g.staging(n * gpu.RAY_TRIANGLE)?
+        defer g.release_staging(move s)
+        // The first round fills memory.
+        for round in 0..rounds + 1 {
+            for (k, lift) in [(0u64, 0.0f32), (1, 0.0), (2, 0.3 + round.to_f32() * 0.1)] {
+                if k != 1 {
+                    let c = g.commands()?
+                    s.f32s(g, corners, 0, ground(n, lift))
+                    s.flush(g, mut c)
+                    c.submit_and_wait(g)?
+                }
+                alone(mut g, mut lines[k], .Build { shape: if k == 0 { still } else { bends }, corners, bend: k == 2 })?
+            }
+        }
+        out.push("  $n triangles\n")
+        for l in lines { out.push(l.text()) }
+        g.release_ray_shape(still)
+        g.release_ray_shape(bends)
+        g.release_buffer(corners)
+        n *= 10
+    }
+    // A scene is filled anew in each frame.
+    let corners = g.buffer(SMALLEST * gpu.RAY_TRIANGLE, ray_corners: true)?
+    let shape = g.ray_shape(solid: SMALLEST)?
+    let s = g.staging(SMALLEST * gpu.RAY_TRIANGLE)?
+    defer g.release_staging(move s)
+    let c = g.commands()?
+    s.f32s(g, corners, 0, ground(SMALLEST, 0.0))
+    s.flush(g, mut c)
+    c.build_rays(shape, corners, 0)
+    c.submit_and_wait(g)?
+    for count in [100u32, 1000, 8192] {
+        let room = g.ray_scene(count)?
+        let things: Vec<gpu.RayThing> = [gpu.RayThing { shape, rows: [1.0, 0.0, 0.0, (i % 90).to_f32() * 100.0, 0.0, 1.0, 0.0, (i / 90).to_f32() * 100.0, 0.0, 0.0, 1.0, 0.0], number: i } for i in 0..count]
+        let work: Work = .Place { room, things: move things }
+        let line = Line { name: "place" }
+        for _ in 0..rounds + 1 { alone(mut g, mut line, work)? }
+        out.push("  $count things\n${line.text()}")
+    }
+    g.time_groups(false)
+    out
+}
+
+/// Without the first round.
+priv fn Line.text(l: Line) -> str {
+    let (ms, cpu) = (l.ms[1..l.ms.len()], l.cpu[1..l.cpu.len()])
+    "    ${l.name}: ${three(median(ms.to_vec()))} (${three(at_share(ms.to_vec(), 0.0))} to ${three(at_share(ms.to_vec(), 1.0))}), on the processor ${three(median(cpu.to_vec()))}\n"
+}

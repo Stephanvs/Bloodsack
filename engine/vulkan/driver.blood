@@ -5,11 +5,11 @@ namespace vulkan
 pub bundle Backend = { Libraries, Beside }
 
 /// The C functions of the loader, of C's own library and of Windows.
-pub bundle Libraries = { System, Exports, Loaded, Guarded }
+pub bundle Libraries = { System, Exports, Loaded, Guarded, RaysByAddress }
 
 /// Takes every call whose number is of this backend and hands the others to the driver below. So one
 /// program can open the card through Vulkan or through SDL, and no pass knows which.
-pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded } {
+pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded, RayCalls } {
     let held: std.sync.Shared<std.sync.Mutex<State>> = new_state();
     defer drop_state(move held);
 
@@ -48,7 +48,7 @@ pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards,
         if !is_ours(device) { return gpu.Driver.caps(device) }
         std.sync.Shared.with_mutex(held) { mut s =>
             let i = card_of(s, device)
-            gpu.Caps { driver: platform.NATIVE_VULKAN, card: fixed_text(s.cards[i].o.name), timestamps: s.cards[i].o.clock_bits > 0 && !s.cards[i].step }
+            gpu.Caps { driver: platform.NATIVE_VULKAN, card: fixed_text(s.cards[i].o.name), timestamps: s.cards[i].o.clock_bits > 0 && !s.cards[i].step, rays: s.cards[i].o.rays != 0 }
         }
     }
     fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool {
@@ -144,6 +144,34 @@ pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards,
         std.sync.Shared.with_mutex(held) { mut s =>
             let i = card_of(s, device)
             make_staging(mut s.cards[i], bytes)?
+        }
+    }
+    fn make_ray_shape(device: u64, spec: gpu.RayShapeSpec) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_ray_shape(device, spec)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_ray_shape(mut s.cards[i], spec)?
+        }
+    }
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_ray_scene(device, most)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_ray_scene(mut s.cards[i], most)?
+        }
+    }
+    fn build_rays(c: u64, x: gpu.RayShape, corners: gpu.Buffer, first: u32, bend: bool) {
+        if !is_ours(c) { return gpu.Driver.build_rays(c, x, corners, first, bend) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark(mut s.cards[card_in(c)], c, "a build of a ray shape")
+            build_rays(mut s.cards[card_in(c)], c, x, corners, first, bend)
+        }
+    }
+    fn place_rays(c: u64, scene: gpu.Buffer, things: [gpu.RayThing]) {
+        if !is_ours(c) { return gpu.Driver.place_rays(c, scene, things) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark(mut s.cards[card_in(c)], c, "a build of a ray scene")
+            place_rays(mut s.cards[card_in(c)], c, scene.id(), things)
         }
     }
     fn label(device: u64, kind: gpu.Kind, id: u64, name: str) {
@@ -406,7 +434,7 @@ pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards,
     }
 }
 
-priv fn open_in(held: std.sync.Shared<std.sync.Mutex<State>>, how: platform.GpuOptions) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+priv fn open_in(held: std.sync.Shared<std.sync.Mutex<State>>, how: platform.GpuOptions) -> u64 needs { System, Vk, Guarded, RayCalls } fails { gpu.Error } {
     std.sync.Shared.with_mutex(held) { mut s => open_card(mut s, how)? }
 }
 
@@ -476,7 +504,7 @@ priv fn records(mut s: State, p: u64, args: u64, offset: u32, count: u32, stride
     .None
 }
 
-priv fn submit(mut c: Card, id: u64, wait: bool) needs { System, Vk } fails { gpu.Error } {
+priv fn submit(mut c: Card, id: u64, wait: bool) needs { System, Vk, RayCalls } fails { gpu.Error } {
     let .Some(at) = list_of(c, id) else { fail gpu.Error { what: "submit work", why: "this command list was submitted already" } }
     if !(c.lists[at].inside is .Nothing) {
         end_pass(mut c, id)
@@ -526,7 +554,7 @@ priv fn end_group(mut c: Card, id: u64) needs { Vk, Guarded } {
 }
 
 /// Destroys everything of a device. It works on a lost one too.
-priv fn close_card(mut c: Card) needs { System, Vk, Guarded } {
+priv fn close_card(mut c: Card) needs { System, Vk, Guarded, RayCalls } {
     let d = c.o.device
     if d == 0 {
         // It was closed before.
@@ -541,6 +569,9 @@ priv fn close_card(mut c: Card) needs { System, Vk, Guarded } {
     for i in 0..c.images.rows.len() { if c.images.rows[i].alive { drop_thing(mut c, .Texture, row_number(c.images, i)) } }
     for i in 0..c.buffers.rows.len() { if c.buffers.rows[i].alive { drop_thing(mut c, .Buffer, row_number(c.buffers, i)) } }
     for i in 0..c.samplers.rows.len() { if c.samplers.rows[i].alive { drop_thing(mut c, .Sampler, row_number(c.samplers, i)) } }
+    for i in 0..c.bodies.rows.len() { if c.bodies.rows[i].alive { drop_thing(mut c, .RayShape, row_number(c.bodies, i)) } }
+    if c.scratch is .Some(m) { discard(mut c, .Buffer(m)) }
+    c.scratch = .None
     for i in 0..c.pipes.rows.len() { if c.pipes.rows[i].alive { drop_thing(mut c, .Pipeline, row_number(c.pipes, i)) } }
     for i in 0..c.stagers.rows.len() { if c.stagers.rows[i].alive { drop_thing(mut c, .Staging, row_number(c.stagers, i)) } }
     for i in 0..c.reads.rows.len() { if c.reads.rows[i].alive { discard(mut c, .Buffer(c.reads.rows[i].value)) } }

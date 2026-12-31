@@ -77,6 +77,11 @@ priv struct List {
     doing: str = ""
     /// The pictures of windows that it draws into, one for each window.
     showing: Vec<Showing> = []
+    /// What it did with rays since the last submission, and the ray scene that is bound: which buffer, and its number.
+    rays: Vec<RayEvent> = []
+    scene: Option<(u32, u64)> = .None
+    /// The pipeline that is really bound. A compute shader may have a second one, for a ray scene.
+    bound_pipe: u64 = 0
     /// It recorded something that is gone since. It must not reach the GPU.
     dead: bool = false
 }
@@ -98,7 +103,7 @@ priv fn live_list(c: Card, id: u64) -> Option<u64> { if list_of(c, id) is .Some(
 priv fn spoil(mut l: List, what: str, why: str) { if l.failed is .None { l.failed = .Some(gpu.Error { what: what.clone(), why: why.clone() }) } }
 
 /// Starts a list and gives its place. It takes one that the GPU is done with, or makes one.
-priv fn begin_list(mut c: Card) -> u64 needs { System, Vk } fails { gpu.Error } {
+priv fn begin_list(mut c: Card) -> u64 needs { System, Vk, RayCalls } fails { gpu.Error } {
     let what = "start a command list"
     alive(c, what)?
     refresh(mut c)
@@ -143,7 +148,10 @@ priv fn begin_list(mut c: Card) -> u64 needs { System, Vk } fails { gpu.Error } 
     c.lists[at].uniform_bytes = [0; 12]
     c.lists[at].inside = .Nothing
     c.lists[at].pipe = .None
+    c.lists[at].bound_pipe = 0
     c.lists[at].showing.clear()
+    c.lists[at].rays.clear()
+    c.lists[at].scene = .None
     c.lists[at].dead = false
     c.lists[at].title = ""
     c.lists[at].doing = ""
@@ -209,10 +217,10 @@ priv fn ready_for(mut c: Card, at: u64, images: [Want], buffers: [Wet]) needs { 
 }
 
 priv fn rest_of_image(c: Card, id: u64) -> Rest { if last_of(c.images, id) is .Some(i) { c.images.rows[i].value.facts.rest } else { Rest { layout: GENERAL, touch: Touch {}, read: false } } }
-priv fn rest_of_buffer(c: Card, id: u64) -> Touch { if last_of(c.buffers, id) is .Some(i) { c.buffers.rows[i].value.rest } else { Touch {} } }
+priv fn rest_of_buffer(c: Card, id: u64) -> Touch { if id == ALL_RAYS { RAYS_REST } else if last_of(c.buffers, id) is .Some(i) { c.buffers.rows[i].value.rest } else { Touch {} } }
 
 /// Submits a list. Its number is no longer valid afterwards, also when this fails.
-priv fn send_list(mut c: Card, at: u64) needs { System, Vk } fails { gpu.Error } {
+priv fn send_list(mut c: Card, at: u64) needs { System, Vk, RayCalls } fails { gpu.Error } {
     // It counts as open until the end, so the list for new images cannot be this one.
     let sent = try send_open(mut c, at)
     c.lists[at].open = false
@@ -229,7 +237,7 @@ priv fn send_list(mut c: Card, at: u64) needs { System, Vk } fails { gpu.Error }
     sent?
 }
 
-priv fn send_open(mut c: Card, at: u64) needs { System, Vk } fails { gpu.Error } {
+priv fn send_open(mut c: Card, at: u64) needs { System, Vk, RayCalls } fails { gpu.Error } {
     let what = "submit work"
     if c.lists[at].dead { fail c.lists[at].failed.clone() ?? gpu.Error { what, why: "it uses something that is gone" } }
     rest_all(mut c, at)
@@ -251,11 +259,17 @@ priv fn rest_all(mut c: Card, at: u64) needs { System, Vk } {
 }
 
 /// Hands what a list has recorded so far to the card. With `last` that is all of it, and a window's picture may show.
-priv fn send_part(mut c: Card, at: u64, last: bool) needs { System, Vk } fails { gpu.Error } {
+priv fn send_part(mut c: Card, at: u64, last: bool) needs { System, Vk, RayCalls } fails { gpu.Error } {
     let what = "submit work"
     let ended = Vk.end(c.lists[at].raw)
     alive(c, what)?
     heed(mut c, ended, what)?
+
+    let news = check_rays(c, at)
+    if news.wrong != "" {
+        spoil(mut c.lists[at], "ask a ray scene", news.wrong)
+        fail c.lists[at].failed.clone() ?? gpu.Error { what, why: news.wrong.clone() }
+    }
 
     // New images come to rest and new buffers get their zeros in a list of their own that runs first, so it
     // does not matter which of the open lists uses them.
@@ -305,13 +319,14 @@ priv fn send_part(mut c: Card, at: u64, last: bool) needs { System, Vk } fails {
     c.births.clear()
     c.blanks.clear()
     c.sent = serial
+    keep_rays(mut c, at, news)
     c.lists[at].serial = serial
     if birth is .Some(b) { c.lists[b].serial = serial }
     for s in mut c.lists[at].showing { s.taken = true }
 }
 
 /// Submits what a list has recorded, waits for it, and lets the list go on.
-priv fn step_on(mut c: Card, at: u64) needs { System, Vk } {
+priv fn step_on(mut c: Card, at: u64) needs { System, Vk, RayCalls } {
     let doing = c.lists[at].doing.clone()
     let went = try {
         rest_all(mut c, at)

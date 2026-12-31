@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 100
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 111
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -13,6 +13,7 @@ functions of the package, in the namespace `gpu`.
 | `driver` | What a backend implements |
 | `losing` | Pretending that the card is lost, to test what comes after |
 | `memory` | A GPU that draws nothing |
+| `rays` | Rays that the card itself answers |
 | `readback` | Reading from the GPU in every frame, a few frames late and without waiting |
 | `shaders` | `shaders` |
 | `staging` | Moving data to the GPU |
@@ -96,6 +97,21 @@ pub fn Commands.submit(move c: Commands) needs { Driver } fails { Error }
 
 /// Hands the work to the GPU and waits until it is done.
 pub fn Commands.submit_and_wait(move c: Commands, _g: Gpu) needs { Driver } fails { Error }
+
+/// Hands what is recorded so far to the GPU and goes on in a new list, so that long work reaches the card in pieces. Windows
+/// resets the driver when one piece keeps the card busy for about two seconds. Between two pieces other programs get their
+/// turn.
+///
+/// ```
+/// for piece in rays.tiles(size, budget) {
+/// trace(mut c, piece)
+/// c.hand_in()
+/// }
+/// ```
+///
+/// Call it outside of a pass. Uniforms must be set again after it, and a window's picture is shown and gone. An error
+/// comes with `submit`, as always. `Gpu.group_times` tells of the last piece alone.
+pub fn Commands.hand_in(mut c: Commands) needs { Driver }
 
 /// Makes `submit` fail with this, unless something went wrong before it. A helper that records work
 /// reports through it, so its caller need not check every step.
@@ -461,7 +477,8 @@ pub struct Caps {
     pub atomics64: bool = false
     pub subgroups: bool = false
     pub mesh_shaders: bool = false
-    pub ray_tracing: bool = false
+    /// Answers rays itself: `Gpu.ray_shape` and `Gpu.ray_scene`. `engine/rays` has trees for every card.
+    pub rays: bool = false
     /// Runs compute beside drawing on a queue of its own.
     pub async_compute: bool = false
 }
@@ -478,7 +495,7 @@ pub struct GroupTime {
 
 /// The things a GPU owns.
 @derive(Copy, Eq, Show)
-pub enum Kind { Buffer, Texture, Sampler, Pipeline, Compute, Staging }
+pub enum Kind { Buffer, Texture, Sampler, Pipeline, Compute, Staging, RayShape }
 
 /// One copy from staging memory to a buffer.
 @derive(Copy)
@@ -539,6 +556,9 @@ pub service Driver {
     fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error };
     fn make_compute(device: u64, shader: Shader) -> u64 fails { Error };
     fn make_staging(device: u64, bytes: u32) -> u64 fails { Error };
+    /// These two fail where `Caps.rays` is false. A ray scene is a buffer, also for `drop`.
+    fn make_ray_shape(device: u64, spec: RayShapeSpec) -> u64 fails { Error };
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { Error };
     /// Names a buffer or a texture for error messages and frame debuggers.
     fn label(device: u64, kind: Kind, id: u64, name: str);
     /// Frees it once the GPU is done with it.
@@ -566,6 +586,11 @@ pub service Driver {
     fn lend_picture(c: u64, surface: u64) -> Option<Lent> fails { Error };
     fn copy_in(c: u64, staging: u64, buffers: [BufferCopy], textures: [TextureCopy]);
     fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32);
+    /// `bend` fits a shape that was built before to its moved corners. A backend checks for itself whatever could lose
+    /// the card: that the corners are inside their buffer, that a scene holds only shapes that are built, and that a
+    /// shader asks no scene whose shapes changed or went since.
+    fn build_rays(c: u64, x: RayShape, corners: Buffer, first: u32, bend: bool);
+    fn place_rays(c: u64, scene: Buffer, things: [RayThing]);
     fn make_mips(c: u64, t: Texture);
     fn blit(c: u64, from_: Texture, to: Texture);
     fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]);
@@ -644,6 +669,9 @@ pub bundle Sim = { Memory, Checked }
 /// A new device of the simulator. Its number comes from the simulator's own clock, which counts calls and nothing else.
 pub fn simulated() -> Gpu needs { Driver }
 
+/// The same with `caps().rays`, for tests of a layer that builds ray shapes. No ray is answered, as no shader runs.
+pub fn simulated_with_rays() -> Gpu needs { Driver }
+
 /// The number of a weak card in the simulator: `gpu.Gpu.adopt(gpu.WEAK_CARD)`. It has 1 GB for textures, and draws
 /// edges with 2 or 4 samples and not with 8. As with SDL, a dropped texture keeps its memory until work is submitted or
 /// waited for.
@@ -656,6 +684,86 @@ pub fn simulated_surface(format: Format = Format.Bgra8Srgb) -> Surface
 /// uploaded or copied to it. The clock moves a microsecond each time it is read. A download is ready once
 /// another list of work was submitted, so a test can see it on its way. Use it through `Sim`.
 pub layer Memory: Driver
+```
+
+## `rays.blood`: Rays that the card itself answers
+
+```blood
+/// The most triangles of one ray shape, solid and asked together.
+pub const MOST_RAY_TRIANGLES: u32 = 1 << 24
+
+/// The most things of one ray scene. `RayThing.number` is below it. Vulkan promises no more on any card.
+pub const MOST_RAY_THINGS: u32 = (1 << 24) - 1
+
+/// Why a ray shape or scene cannot be made.
+pub const NO_RAYS: str = "this GPU answers no rays itself. Ask `g.caps().rays` first. `engine/rays` has trees in compute shaders, which every card can walk"
+
+/// Bytes of one triangle in a buffer of corners.
+pub const RAY_TRIANGLE: u32 = 48
+
+/// How many triangles a ray shape has room for.
+@derive(Copy)
+pub struct RayShapeSpec {
+    /// Triangles that stop every ray.
+    pub solid: u32 = 0
+    /// Triangles behind them that a shader is asked about.
+    pub asks: u32 = 0
+    /// Its corners move, so `bend_rays` may follow `build_rays`. A shape that does not bend is quicker to ask.
+    pub bends: bool = false
+}
+
+/// The triangles of one model. `Gpu.close` releases it.
+@derive(Copy, Eq)
+pub struct RayShape {
+    pub solid: u32
+    pub asks: u32
+    pub bends: bool
+    // private state
+}
+
+/// One thing in a ray scene.
+@derive(Copy)
+pub struct RayThing {
+    pub shape: RayShape
+    /// From the shape's own space to the world: three rows of four, as in `x' = rows[0..4] . (x, y, z, 1)`.
+    pub rows: [f32; 12]
+    /// What the shader gets back for a hit.
+    pub number: u32
+    /// A ray meets the thing when it shares a bit with the mask of the ray. Only the low 8 bits count. 0 hides it.
+    pub meets: u32 = 0xFF
+}
+
+/// Whether a ray can hit the thing: its mask is not 0, its shape has triangles, and its `rows` can be turned round. A card
+/// needs the last for every thing. A side of less than a billionth of a millimetre counts as none.
+pub fn RayThing.is_there(x: RayThing) -> bool
+
+/// Makes room for a ray shape. It fails where `caps().rays` is false.
+pub fn Gpu.ray_shape(mut g: Gpu, spec: RayShapeSpec) -> RayShape needs { Driver } fails { Error }
+
+/// Makes a ray scene with room for `most` things. It is a buffer that only `place_rays` fills and only a shader for the
+/// card's rays reads.
+pub fn Gpu.ray_scene(mut g: Gpu, most: u32) -> Buffer needs { Driver } fails { Error }
+
+/// Frees a ray shape once the GPU is done with it. A scene that still has it is out of date.
+pub fn Gpu.release_ray_shape(mut g: Gpu, x: RayShape) needs { Driver }
+
+/// The number of a ray shape for a backend.
+pub fn RayShape.id(x: RayShape) -> u64
+
+/// All its triangles.
+pub fn RayShape.triangles(x: RayShape) -> u32
+
+/// Builds a ray shape from its triangles in `corners`, of which the first is triangle `first`. The solid ones come first.
+/// Call it outside of a pass, after what writes the corners. It can be built again with other corners at any time.
+pub fn Commands.build_rays(mut c: Commands, x: RayShape, corners: Buffer, first: u32) needs { Driver }
+
+/// Fits a ray shape to corners that have moved. It is much quicker than to build it again. After many of them, or when
+/// triangles went far from where they were, rays get slower, and `build_rays` helps.
+pub fn Commands.bend_rays(mut c: Commands, x: RayShape, corners: Buffer, first: u32) needs { Driver }
+
+/// Says what stands in a ray scene, in the place of what stood there before. Call it outside of a pass, after the shapes
+/// are built and before the pass that casts rays.
+pub fn Commands.place_rays(mut c: Commands, scene: Buffer, things: [RayThing]) needs { Driver }
 ```
 
 ## `readback.blood`: Reading from the GPU in every frame, a few frames late and without waiting
@@ -788,6 +896,8 @@ pub struct BufferUse {
     pub storage: bool = false
     pub compute_read: bool = false
     pub compute_write: bool = false
+    /// Holds triangles for `Commands.build_rays`.
+    pub ray_corners: bool = false
 }
 
 /// What a texture is for.
@@ -915,6 +1025,10 @@ pub struct Shader {
     pub write_textures: u32 = 0
     pub write_buffers: u32 = 0
     pub uniforms: u32 = 0
+    /// The same shader for a card that answers rays itself, for Vulkan. It is used when a ray scene is bound as storage
+    /// buffer `ray_slot`, and `spirv` when an ordinary buffer is. Empty for a shader that casts no rays.
+    pub rays: Vec<u8> = []
+    pub ray_slot: u32 = 0
     /// The size of one compute workgroup.
     pub threads: [u32; 3] = [1, 1, 1]
 }

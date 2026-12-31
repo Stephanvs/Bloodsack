@@ -4,15 +4,17 @@
 /// reaches the driver below. The first one is remembered, and `submit` fails with it.
 namespace gpu
 
-priv struct KnownBuffer {
+struct KnownBuffer {
     name: str = ""
     bytes: u32
     uses: BufferUse
     alive: bool = true
     written: bool = false
+    /// A ray scene, which only `place_rays` fills and only rays read.
+    scene: bool = false
 }
 
-priv struct KnownTexture {
+struct KnownTexture {
     name: str = ""
     spec: TextureSpec
     alive: bool = true
@@ -22,7 +24,7 @@ priv struct KnownTexture {
 }
 
 /// What the draws with a pipeline must bring.
-priv struct KnownPipeline {
+struct KnownPipeline {
     name: str
     /// Samplers, storage textures, storage buffers and uniforms of the vertex, fragment and compute stage.
     wants: [[u32; 4]; 3]
@@ -33,9 +35,11 @@ priv struct KnownPipeline {
     samples: u32 = 1
     write_textures: u32 = 0
     write_buffers: u32 = 0
+    /// Where it asks a ray scene, when it was compiled for that too.
+    ray_slot: Option<u32> = .None
 }
 
-priv struct List {
+struct List {
     id: u64
     device: u64
     failed: Option<Error> = .None
@@ -43,9 +47,11 @@ priv struct List {
     open: u64 = 0
     /// One bit per uniform slot that has data, for each stage.
     pushed: [u32; 3] = [0, 0, 0]
+    /// What it did with rays, in its order.
+    rays: Vec<RayDeed> = []
 }
 
-priv struct Open {
+struct Open {
     id: u64
     list: u64
     compute: bool
@@ -59,9 +65,11 @@ priv struct Open {
     vertices: Vec<Buffer> = []
     indices: Option<(Buffer, bool)> = .None
     bound: [[u32; 3]; 3] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    /// The ray scene that is bound: which storage buffer it is, and its number.
+    scene: Option<(u32, u64)> = .None
 }
 
-priv struct Ledger {
+struct Ledger {
     buffers: Map<u64, KnownBuffer> = Map.new()
     textures: Map<u64, KnownTexture> = Map.new()
     pipelines: Map<u64, KnownPipeline> = Map.new()
@@ -71,6 +79,10 @@ priv struct Ledger {
     closed: Vec<u64> = []
     lists: Vec<List> = []
     passes: Vec<Open> = []
+    shapes: Map<u64, KnownShape> = Map.new()
+    scenes: Map<u64, KnownScene> = Map.new()
+    /// How many ray shapes were released, which dates what the lists ask.
+    releases: u64 = 0
 }
 
 priv fn drop_ledger(move held: std.sync.Shared<std.sync.Mutex<Ledger>>) { std.sync.Shared.release_mutex(move held) }
@@ -92,7 +104,7 @@ priv fn uniform_call(stage: u64) -> str { if stage == 0 { "vertex_uniform" } els
 priv fn called(name: str, id: u64, kind: str) -> str { if name.is_empty() { "$kind $id" } else { "$kind `$name`" } }
 
 /// Whether something of another GPU is about to be used. A driver would take its number for one of its own and crash.
-priv fn Ledger.foreign(mut s: Ledger, list: u64, id: u64, what: str, name: str) -> bool {
+fn Ledger.foreign(mut s: Ledger, list: u64, id: u64, what: str, name: str) -> bool {
     let owner = if s.owners.lookup(id) is .Some(d) { d } else { return false }
     for l in s.lists {
         if l.id == list && l.device != owner { return !s.bad(list, what, if s.closed.contains(owner) { "$name can not be used: $CLOSED" } else { "$name belongs to another GPU that this program opened. Make it on the GPU whose commands use it" }) }
@@ -101,7 +113,7 @@ priv fn Ledger.foreign(mut s: Ledger, list: u64, id: u64, what: str, name: str) 
 }
 
 /// Remembers the first mistake of a list. It gives false, so a check can end with it.
-priv fn Ledger.bad(mut s: Ledger, list: u64, what: str, why: str) -> bool {
+fn Ledger.bad(mut s: Ledger, list: u64, what: str, why: str) -> bool {
     for l in mut s.lists { if l.id == list && l.failed is .None { l.failed = .Some(Error { what: what.clone(), why: why.clone() }) } }
     false
 }
@@ -114,17 +126,17 @@ priv fn Ledger.list_of(s: Ledger, pass: u64) -> u64 {
 priv fn Ledger.pass_at(s: Ledger, pass: u64) -> Option<u64> { s.passes.find_index { p => p.id == pass } }
 
 /// Whether work may start on the list itself: no pass is open in it.
-priv fn Ledger.between(mut s: Ledger, list: u64, what: str) -> bool {
+fn Ledger.between(mut s: Ledger, list: u64, what: str) -> bool {
     for l in s.lists {
         if l.id == list && l.open != 0 { return s.bad(list, what, "a pass is still open in these commands. Call `end` on it first") }
     }
     true
 }
 
-/// How a buffer is about to be used.
-priv enum Need { Vertex, Index, Indirect, Storage, ComputeRead, ComputeWrite, Any }
+/// How a buffer is about to be used. `RayRoom` is for corners that a shape without triangles does not read.
+enum Need { Vertex, Index, Indirect, Storage, ComputeRead, ComputeWrite, RayCorners, RayRoom, RayScene, Any }
 
-priv fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: str) -> bool {
+fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: str) -> bool {
     let name = "buffer ${b.raw}"
     let u = BufferUse {}
     let written = false
@@ -133,6 +145,11 @@ priv fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: 
         // Closing a GPU releases everything, so this case comes first.
         if s.foreign(list, b.raw, what, name) { return false }
         if !k.alive { return s.bad(list, what, "$name was released. Release it after the last frame that uses it") }
+        if need is .RayScene {
+            if k.scene { return true }
+            return s.bad(list, what, "$name is an ordinary buffer. Make a ray scene with `g.ray_scene`")
+        }
+        if k.scene { return s.bad(list, what, "it is a ray scene. Only `place_rays` fills one, and only `pass.buffers` of a compute pass takes it") }
         u = k.uses
         written = k.written
     } else { return s.bad(list, what, "$name does not belong to this GPU") }
@@ -143,10 +160,11 @@ priv fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: 
         .Storage => (u.storage, "storage")
         .ComputeRead => (u.compute_read, "compute_read")
         .ComputeWrite => (u.compute_write, "compute_write")
-        .Any => (true, "")
+        .RayCorners | .RayRoom => (u.ray_corners, "ray_corners")
+        .Any | .RayScene => (true, "")
     }
     if !has { return s.bad(list, what, "$name was made without `$field: true`. Add it where the buffer is made") }
-    if !written && !(need is .ComputeWrite) { return s.bad(list, what, "$name has nothing in it yet. Upload to it, or run the pass that writes it, before this") }
+    if !written && !(need is .ComputeWrite | .RayRoom) { return s.bad(list, what, "$name has nothing in it yet. Upload to it, or run the pass that writes it, before this") }
     true
 }
 
@@ -286,8 +304,10 @@ priv fn Ledger.ready(mut s: Ledger, at: u64, what: str) -> bool {
     let name = ""
     let wants: [[u32; 4]; 3] = [[0; 4]; 3]
     let writes: (u32, u32) = (0, 0)
+    let slot: Option<u32> = .None
     if s.pipelines.get_view(id) is .Some(k) {
         name = k.name.clone()
+        slot = k.ray_slot
         wants = k.wants
         writes = (k.write_textures, k.write_buffers)
     }
@@ -306,6 +326,8 @@ priv fn Ledger.ready(mut s: Ledger, at: u64, what: str) -> bool {
     }
     if s.passes[at].compute {
         let got = (s.passes[at].textures.len().to_u32(), s.passes[at].buffers.len().to_u32())
+        let scene = s.passes[at].scene
+        if !s.asks_scene(list, name, slot, scene, what) { return false }
         if got != writes { return s.bad(list, what, "$name writes ${writes.0} textures and ${writes.1} buffers, and the pass was started with ${got.0} and ${got.1}. Give `c.compute` exactly the ones it writes") }
     }
     true
@@ -358,7 +380,17 @@ priv fn Ledger.bind_buffers(mut s: Ledger, pass: u64, stage: Stage, xs: [Buffer]
     let what = "bind storage buffers"
     let .Some(at) = s.pass_at(pass) else { return false }
     let list = s.passes[at].list
-    for x in xs { if !s.buffer_ok(list, x, if stage == .Compute { .ComputeRead } else { .Storage }, what) || !s.not_written_here(at, x.raw, false, what) { return false } }
+    let scene: Option<(u32, u64)> = .None
+    for i in 0..xs.len() {
+        let x = xs[i]
+        if stage == .Compute && s.scenes.contains(x.raw) && s.buffer_ok(list, x, .RayScene, what) {
+            if scene is .Some(_) { return s.bad(list, what, "there are two ray scenes among them. A shader asks one") }
+            scene = .Some((i.to_u32(), x.raw))
+            continue
+        }
+        if !s.buffer_ok(list, x, if stage == .Compute { .ComputeRead } else { .Storage }, what) || !s.not_written_here(at, x.raw, false, what) { return false }
+    }
+    if stage == .Compute { s.passes[at].scene = scene }
     s.passes[at].bound[stage_at(stage)][2] = xs.len().to_u32()
     true
 }
@@ -460,16 +492,18 @@ priv fn Ledger.blit(mut s: Ledger, list: u64, from_: Texture, to: Texture) -> bo
     true
 }
 
-/// Takes the list off the books and gives its first mistake.
-priv fn Ledger.submit(mut s: Ledger, list: u64) -> Option<Error> {
+/// Takes the list off the books and gives its first mistake, or what it changes for rays.
+priv fn Ledger.submit(mut s: Ledger, list: u64) -> (Option<Error>, RayNews) {
     let _ = s.between(list, "submit")
     let found: Option<Error> = .None
     for l in s.lists { if l.id == list { found = l.failed.clone() } }
+    // The order of submission is that of the card, so only now it is known what the lists before this one did with rays.
+    let (news, wrong) = if found is .None { s.judge_rays(list) } else { (RayNews {}, move found) }
     s.lists.retain { l => l.id != list }
     s.passes.retain { p => p.list != list }
     // The window takes its picture back.
     for id in s.textures.keys_view().to_vec() { if s.textures.get_view(id) is .Some(k) && k.lent { let _ = s.textures.remove(id) } }
-    found
+    (move wrong, move news)
 }
 
 priv fn too_many(shader: Shader) -> Option<Error> {
@@ -503,7 +537,7 @@ pub layer Checked: Driver needs { Driver } {
     fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } {
         let what = "make a buffer"
         if bytes == 0 { fail Error { what, why: "it has 0 bytes" } }
-        if !(uses.vertex || uses.index || uses.indirect || uses.storage || uses.compute_read || uses.compute_write) { fail Error { what, why: "it has no use. Name one, such as `vertex: true`" } }
+        if !(uses.vertex || uses.index || uses.indirect || uses.storage || uses.compute_read || uses.compute_write || uses.ray_corners) { fail Error { what, why: "it has no use. Name one, such as `vertex: true`" } }
         let id = Driver.make_buffer(device, bytes, uses)?
         std.sync.Shared.with_mutex(held) { mut s =>
             s.buffers.insert(id, KnownBuffer { bytes, uses })
@@ -555,7 +589,7 @@ pub layer Checked: Driver needs { Driver } {
     fn make_compute(device: u64, shader: Shader) -> u64 fails { Error } {
         if too_many(shader) is .Some(e) { fail e.clone() }
         let id = Driver.make_compute(device, shader)?
-        let known = KnownPipeline { name: shader.name.clone(), wants: [[0; 4], [0; 4], wants_of(shader)], write_textures: shader.write_textures, write_buffers: shader.write_buffers }
+        let known = KnownPipeline { name: shader.name.clone(), wants: [[0; 4], [0; 4], wants_of(shader)], write_textures: shader.write_textures, write_buffers: shader.write_buffers, ray_slot: if shader.rays.is_empty() { .None } else { .Some(shader.ray_slot) } }
         std.sync.Shared.with_mutex(held) { mut s =>
             s.pipelines.insert(id, known.clone())
             s.owners.insert(id, device)
@@ -563,6 +597,25 @@ pub layer Checked: Driver needs { Driver } {
         id
     }
     fn make_staging(device: u64, bytes: u32) -> u64 fails { Error } { Driver.make_staging(device, bytes)? }
+    fn make_ray_shape(device: u64, spec: RayShapeSpec) -> u64 fails { Error } {
+        if spec.problem() is .Some(why) { fail Error { what: "make a ray shape", why } }
+        let id = Driver.make_ray_shape(device, spec)?
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.shapes.insert(id, KnownShape { spec })
+            s.owners.insert(id, device)
+        }
+        id
+    }
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { Error } {
+        if most > MOST_RAY_THINGS { fail Error { what: "make a ray scene", why: "it has room for $most things. It takes $MOST_RAY_THINGS at most" } }
+        let id = Driver.make_ray_scene(device, most)?
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.buffers.insert(id, KnownBuffer { bytes: 0, uses: BufferUse {}, scene: true })
+            s.scenes.insert(id, KnownScene { most })
+            s.owners.insert(id, device)
+        }
+        id
+    }
     fn label(device: u64, kind: Kind, id: u64, name: str) {
         std.sync.Shared.with_mutex(held) { mut s =>
             if kind == .Buffer { let _ = s.buffers.modify(id) { mut k => k.name = name.clone() } }
@@ -584,6 +637,14 @@ pub layer Checked: Driver needs { Driver } {
                     was = k.alive
                     k.alive = false
                 }
+            }
+            if kind == .RayShape {
+                let released = s.releases + 1
+                let _ = s.shapes.modify(id) { mut k =>
+                    was = k.released == std.u64.MAX
+                    if was { k.released = released }
+                }
+                s.releases = released
             }
             was
         }
@@ -629,10 +690,12 @@ pub layer Checked: Driver needs { Driver } {
         id
     }
     fn submit(device: u64, c: u64, wait: bool) fails { Error } {
-        let found = std.sync.Shared.with_mutex(held) { mut s => s.submit(c) }
+        let (found, news) = std.sync.Shared.with_mutex(held) { mut s => s.submit(c) }
         let sent = try Driver.submit(device, c, wait)
         if found is .Some(e) { fail e.clone() }
         sent?
+        // Refused commands change nothing.
+        std.sync.Shared.with_mutex(held) { mut s => s.keep_rays(news) }
     }
     fn lend_picture(c: u64, surface: u64) -> Option<Lent> fails { Error } {
         let got = Driver.lend_picture(c, surface)?
@@ -651,6 +714,12 @@ pub layer Checked: Driver needs { Driver } {
     }
     fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) {
         if (std.sync.Shared.with_mutex(held) { mut s => s.copy_buffer(c, from_, from_at, to, to_at, bytes) }) { Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
+    }
+    fn build_rays(c: u64, x: RayShape, corners: Buffer, first: u32, bend: bool) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.build_rays(c, x, corners, first, bend) }) { Driver.build_rays(c, x, corners, first, bend) }
+    }
+    fn place_rays(c: u64, scene: Buffer, things: [RayThing]) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.place_rays(c, scene, things) }) { Driver.place_rays(c, scene, things) }
     }
     fn make_mips(c: u64, t: Texture) { if (std.sync.Shared.with_mutex(held) { mut s => s.make_mips(c, t) }) { Driver.make_mips(c, t) } }
     fn blit(c: u64, from_: Texture, to: Texture) { if (std.sync.Shared.with_mutex(held) { mut s => s.blit(c, from_, to) }) { Driver.blit(c, from_, to) } }

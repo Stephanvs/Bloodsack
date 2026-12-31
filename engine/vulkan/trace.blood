@@ -14,24 +14,28 @@
 /// as they lie in memory.
 namespace vulkan
 
+/// The file, and a book of where the processor finds what the card has by address: where memory is mapped, in which memory a
+/// buffer lies and how far into it, and which buffer is at an address of the card.
+priv struct Trace { file: Address, mapped: Map<u64, u64> = Map.new(), lies: Map<u64, (u64, u64)> = Map.new(), places: Map<u64, u64> = Map.new() }
+
 /// Opens the first file of the folder that nobody has yet. Another program may ask at the same moment. A trace that cannot
 /// be written ends the program, because a judge without a trace would find nothing wrong.
-priv fn open_trace(folder: str) -> std.sync.Shared<std.sync.Mutex<Address>> needs { System } {
+priv fn open_trace(folder: str) -> std.sync.Shared<std.sync.Mutex<Trace>> needs { System } {
     let file = for k in 0..100000u64 {
         let got = provide { std.mem.Arena } { System.open_file(std.ffi.CStr.from_str("$folder/$k.trace") ?? c"", c"wbx") }
         if got is .Some(f) { break f.raw }
     } else { 0 }
     assert file != 0
-    std.sync.Shared.new_mutex(Address { raw: file })
+    std.sync.Shared.new_mutex(Trace { file: Address { raw: file } })
 }
 
-priv fn close_trace(move held: std.sync.Shared<std.sync.Mutex<Address>>) needs { System } {
-    std.sync.Shared.with_mutex(held) { mut f => { let _ = System.close_file(f) } }
+priv fn close_trace(move held: std.sync.Shared<std.sync.Mutex<Trace>>) needs { System } {
+    std.sync.Shared.with_mutex(held) { mut t => { let _ = System.close_file(t.file) } }
     std.sync.Shared.release_mutex(move held)
 }
 
-priv fn note(held: std.sync.Shared<std.sync.Mutex<Address>>, line: str) needs { System } {
-    std.sync.Shared.with_mutex(held) { mut f => { let _ = System.write_file(std.bytes.of_str("$line\n"), size(1), size(line.len() + 1), f) } }
+priv fn note(held: std.sync.Shared<std.sync.Mutex<Trace>>, line: str) needs { System } {
+    std.sync.Shared.with_mutex(held) { mut t => { let _ = System.write_file(std.bytes.of_str("$line\n"), size(1), size(line.len() + 1), t.file) } }
 }
 
 /// 8-byte words of C memory.
@@ -56,9 +60,35 @@ priv fn row(xs: [u64]) -> str { std.text.join(["$x" for x in xs], " ") }
 priv fn piece_text(p: ImageCopy) -> str { "${p.offset} ${p.aspect} ${p.mip} ${p.layer} ${p.layers} ${p.at[0]} ${p.at[1]} ${p.at[2]} ${p.w} ${p.h} ${p.d}" }
 priv fn box_text(part: [u32; 4], box: [i32; 6]) -> str { "${part[0]} ${part[1]} ${part[2]} ${part[3]} ${box[3]} ${box[4]} ${box[5]}" }
 
+/// Whether a device is opened with rays: a chain of features that has those of `RayFeatures`, and they are on.
+priv fn asks_rays(chain: u64) -> bool needs { System } {
+    let at = chain
+    while at != 0 {
+        let x = words_at(at, 3)
+        if x[0] & 0xFFFF_FFFF == (RayFeatures {}).kind.to_u64() { return x[2] & 0xFFFF_FFFF != 0 }
+        at = x[1]
+    }
+    false
+}
+
+/// The things of a room as the processor wrote them: for each its flags, and the address of its body.
+priv fn things_at(held: std.sync.Shared<std.sync.Mutex<Trace>>, address: u64, n: u64) -> Vec<u64> needs { System } {
+    let at = std.sync.Shared.with_mutex(held) { mut t =>
+        let (memory, offset) = t.lies.lookup(t.places.lookup(address) ?? 0) ?? (0, 0)
+        if t.mapped.lookup(memory) is .Some(start) { start + offset } else { 0 }
+    }
+    let all = words_at(at, n * 8)
+    let out: Vec<u64> = []
+    for i in 0..all.len() / 8 {
+        out.push(all[i * 8 + 6] >> 56)
+        out.push(all[i * 8 + 7])
+    }
+    out
+}
+
 /// Hands every call on and writes it down. The folder must be there.
-pub layer Traced(folder: str): Vk needs { Vk, System } {
-    let held: std.sync.Shared<std.sync.Mutex<Address>> = open_trace(folder);
+pub layer Traced(folder: str): Vk, RayCalls needs { Vk, RayCalls, System } {
+    let held: std.sync.Shared<std.sync.Mutex<Trace>> = open_trace(folder);
     defer close_trace(move held);
 
     fn instance_version(mut out: u32) -> i32 { Vk.instance_version(mut out) }
@@ -75,6 +105,10 @@ pub layer Traced(folder: str): Vk needs { Vk, System } {
         Vk.card_properties(card, mut out)
         note(held, "limits ${out.limits[40]}")
     }
+    fn card_properties2(card: u64, mut out: Properties2) {
+        Vk.card_properties2(card, mut out)
+        note(held, "raylimits ${words_at(out.next, 8)[7] & 0xFFFF_FFFF}")
+    }
     fn card_features(card: u64, mut out: Features2) { Vk.card_features(card, mut out) }
     fn card_memory(card: u64, mut out: MemoryProperties) { Vk.card_memory(card, mut out) }
     fn card_queues(card: u64, mut n: u32, mut out: [QueueFamily]) { Vk.card_queues(card, mut n, mut out) }
@@ -82,7 +116,11 @@ pub layer Traced(folder: str): Vk needs { Vk, System } {
     fn card_image(card: u64, format: u32, shape: u32, tiling: u32, usage: u32, flags: u32, mut out: ImageProperties) -> i32 { Vk.card_image(card, format, shape, tiling, usage, flags, mut out) }
     fn count_extensions(card: u64, layer: u64, mut n: u32, none: u64) -> i32 { Vk.count_extensions(card, layer, mut n, none) }
     fn list_extensions(card: u64, layer: u64, mut n: u32, mut out: [Extension]) -> i32 { Vk.list_extensions(card, layer, mut n, mut out) }
-    fn create_device(card: u64, info: DeviceInfo, allocator: u64, mut out: u64) -> i32 { Vk.create_device(card, info, allocator, mut out) }
+    fn create_device(card: u64, info: DeviceInfo, allocator: u64, mut out: u64) -> i32 {
+        let result = Vk.create_device(card, info, allocator, mut out)
+        if result >= 0 { note(held, "device ${if asks_rays(info.next) { 1u64 } else { 0 }}") }
+        result
+    }
     fn destroy_device(x: u64, allocator: u64) { Vk.destroy_device(x, allocator) }
     fn get_queue(device: u64, family: u32, index: u32, mut out: u64) { Vk.get_queue(device, family, index, mut out) }
     fn wait_idle(device: u64) -> i32 { Vk.wait_idle(device) }
@@ -95,8 +133,18 @@ pub layer Traced(folder: str): Vk needs { Vk, System } {
         note(held, "destroy $x")
         Vk.destroy_buffer(device, x, allocator)
     }
+    fn buffer_address(device: u64, info: BufferAddress) -> u64 {
+        let result = Vk.buffer_address(device, info)
+        std.sync.Shared.with_mutex(held) { mut t => t.places.insert(result, info.buffer) }
+        note(held, "address ${info.buffer} $result")
+        result
+    }
     fn buffer_needs(device: u64, x: u64, mut out: Requirements) { Vk.buffer_needs(device, x, mut out) }
-    fn bind_buffer_memory(device: u64, x: u64, memory: u64, offset: u64) -> i32 { Vk.bind_buffer_memory(device, x, memory, offset) }
+    fn bind_buffer_memory(device: u64, x: u64, memory: u64, offset: u64) -> i32 {
+        let result = Vk.bind_buffer_memory(device, x, memory, offset)
+        std.sync.Shared.with_mutex(held) { mut t => t.lies.insert(x, (memory, offset)) }
+        result
+    }
     fn create_image(device: u64, info: ImageInfo, allocator: u64, mut out: u64) -> i32 {
         let result = Vk.create_image(device, info, allocator, mut out)
         if result >= 0 { note(held, "image $out ${info.flags} ${info.shape} ${info.format} ${info.w} ${info.h} ${info.d} ${info.mips} ${info.layers} ${info.samples} ${info.usage}") }
@@ -121,7 +169,11 @@ pub layer Traced(folder: str): Vk needs { Vk, System } {
     fn destroy_sampler(device: u64, x: u64, allocator: u64) { Vk.destroy_sampler(device, x, allocator) }
     fn allocate(device: u64, info: MemoryInfo, allocator: u64, mut out: u64) -> i32 { Vk.allocate(device, info, allocator, mut out) }
     fn free_memory(device: u64, x: u64, allocator: u64) { Vk.free_memory(device, x, allocator) }
-    fn map(device: u64, memory: u64, offset: u64, bytes: u64, flags: u32, mut out: Option<Address>) -> i32 { Vk.map(device, memory, offset, bytes, flags, mut out) }
+    fn map(device: u64, memory: u64, offset: u64, bytes: u64, flags: u32, mut out: Option<Address>) -> i32 {
+        let result = Vk.map(device, memory, offset, bytes, flags, mut out)
+        if out is .Some(a) { std.sync.Shared.with_mutex(held) { mut t => t.mapped.insert(memory, a.raw) } }
+        result
+    }
     fn create_module(device: u64, info: ModuleInfo, allocator: u64, mut out: u64) -> i32 { Vk.create_module(device, info, allocator, mut out) }
     fn destroy_module(device: u64, x: u64, allocator: u64) { Vk.destroy_module(device, x, allocator) }
     fn create_set_layout(device: u64, info: SetLayoutInfo, allocator: u64, mut out: u64) -> i32 {
@@ -320,5 +372,34 @@ pub layer Traced(folder: str): Vk needs { Vk, System } {
     fn present(queue: u64, info: PresentInfo) -> i32 {
         note(held, "present ${words_at(info.chains, 1)[0]} ${words_at(info.indices, 1)[0] & 0xFFFF_FFFF}")
         Vk.present(queue, info)
+    }
+
+    fn make_rays(o: Opened, info: RaysInfo, mut out: u64) -> i32 {
+        let result = RayCalls.make_rays(o, info, mut out)
+        if result >= 0 { note(held, "rays $out ${info.buffer} ${info.offset} ${info.bytes} ${info.type_}") }
+        result
+    }
+    fn drop_rays(o: Opened, x: u64) {
+        note(held, "destroy $x")
+        RayCalls.drop_rays(o, x)
+    }
+    fn size_rays(o: Opened, info: RaysBuild, counts: u64, mut out: RaysSizes) {
+        RayCalls.size_rays(o, info, counts, mut out)
+        let asked: Vec<u32> = Vec.filled(info.count.to_u64(), 0)
+        let _ = System.get_u32(mut asked, Address { raw: counts }, size(info.count.to_u64() * 4))
+        note(held, "raysizes ${out.bytes} ${out.build} ${out.bend} : ${info.type_} ${info.flags} : ${row([n.to_u64() for n in asked])}")
+    }
+    fn find_rays(o: Opened, what: u64) -> u64 {
+        let result = RayCalls.find_rays(o, what)
+        note(held, "raysat $what $result")
+        result
+    }
+    fn build_rays(o: Opened, c: u64, info: RaysBuild, ranges: u64) {
+        let parts = words_at(info.parts, info.count.to_u64() * 12)
+        let all = words_at(words_at(ranges, 1)[0], info.count.to_u64() * 2)
+        let counts: Vec<u64> = [all[k * 2] & 0xFFFF_FFFF for k in 0..info.count.to_u64()]
+        let things: Vec<u64> = if info.type_ == 0 { things_at(held, parts[6], counts[0]) } else { [] }
+        note(held, "c $c raybuild ${info.type_} ${info.flags} ${info.mode} ${info.from_} ${info.to} ${info.scratch} : ${row(counts)} : ${row(parts)} : ${row(things)}")
+        RayCalls.build_rays(o, c, info, ranges)
     }
 }

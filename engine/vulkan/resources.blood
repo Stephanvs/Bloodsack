@@ -11,7 +11,7 @@ priv fn make_memory(mut c: Card, bytes: u64, usage: u32, w: Wish) -> Memory need
     errdefer Vk.destroy_buffer(c.o.device, raw, 0)
     let need = Requirements {}
     Vk.buffer_needs(c.o.device, raw, mut need)
-    let place = claim(mut c.blocks, c.o.device, c.o.memory, need, w, false)?
+    let place = claim(mut c.blocks, c.o.device, c.o.memory, need, w, false, c.o.memory_flags)?
     let block = c.blocks[place.block.to_u64()]
     let at = if block.mapped != 0 { block.mapped + place.at } else { 0 }
     let bound = Vk.bind_buffer_memory(c.o.device, raw, block.memory, place.at)
@@ -29,8 +29,11 @@ priv fn make_buffer(mut c: Card, bytes: u32, u: gpu.BufferUse) -> u64 needs { Vk
     if u.index { usage |= 0x40 }
     if u.indirect { usage |= 0x100 }
     if u.storage || u.compute_read || u.compute_write { usage |= 0x20 }
+    // On a card without rays it is a buffer like any other, and Vulkan forbids to name builds there, also in a barrier.
+    let corners = u.ray_corners && c.o.rays != 0
+    if corners { usage |= BUILT_FROM | BY_ADDRESS }
     let m = make_memory(mut c, bytes.to_u64(), usage, ON_CARD)?
-    m.rest = buffer_rest(u)
+    m.rest = buffer_rest(gpu.BufferUse { ray_corners: corners, ..u })
     c.blanks.push(m.raw)
     add_row(mut c.buffers, m)
 }
@@ -64,7 +67,7 @@ priv fn make_image(mut c: Card, spec: gpu.TextureSpec) -> u64 needs { Vk } fails
     errdefer Vk.destroy_image(c.o.device, raw, 0)
     let need = Requirements {}
     Vk.image_needs(c.o.device, raw, mut need)
-    let place = claim(mut c.blocks, c.o.device, c.o.memory, need, ON_CARD, true)?
+    let place = claim(mut c.blocks, c.o.device, c.o.memory, need, ON_CARD, true, c.o.memory_flags)?
     let bound = Vk.bind_image_memory(c.o.device, raw, c.blocks[place.block.to_u64()].memory, place.at)
     if bound < 0 { release(mut c.blocks, c.o.device, place) }
     heed(mut c, bound, what)?
@@ -169,15 +172,24 @@ priv fn map_staging(mut c: Card, id: u64) -> u64 needs { Vk } fails { gpu.Error 
 /// Frees something once the GPU is done with it. Dropping it twice does nothing.
 priv fn drop_thing(mut c: Card, kind: gpu.Kind, id: u64) needs { Vk } {
     match kind {
-        .Buffer => if retire_row(mut c.buffers, id) is .Some(i) { discard(mut c, .Buffer(c.buffers.rows[i].value), .Some(i)) }
+        .Buffer => if retire_row(mut c.buffers, id) is .Some(i) { drop_buffer(mut c, id, i) }
         .Texture => if retire_row(mut c.images, id) is .Some(i) {
             let x = c.images.rows[i].value.facts
             let views = views_of(c.images.rows[i].value)
             let place = c.images.rows[i].value.place
-            discard(mut c, .Image { raw: x.raw, place, views }, .Some(i))
+            discard(mut c, .Image { raw: x.raw, place, views }, .Some((.Images, i)))
         }
         .Sampler => if drop_row(mut c.samplers, id) is .Some(i) { discard(mut c, .Sampler(c.samplers.rows[i].value)) }
-        .Pipeline | .Compute => if drop_row(mut c.pipes, id) is .Some(i) { discard(mut c, .Pipeline(c.pipes.rows[i].value.raw)) }
+        .Pipeline | .Compute => if drop_row(mut c.pipes, id) is .Some(i) {
+            let p = c.pipes.rows[i].value
+            discard(mut c, .Pipeline(p.raw))
+            if p.ray_raw != 0 { discard(mut c, .Pipeline(p.ray_raw)) }
+        }
+        .RayShape => if retire_row(mut c.bodies, id) is .Some(i) {
+            let b = c.bodies.rows[i].value
+            discard(mut c, .Rays { raw: b.raw, memory: b.memory }, .Some((.Bodies, i)))
+            c.bodies.rows[i].value.dropped = c.clock
+        }
         .Staging => if drop_row(mut c.stagers, id) is .Some(i) {
             let blocks = c.stagers.rows[i].value.blocks.clone()
             for b in blocks { discard(mut c, .Buffer(b.memory)) }
@@ -185,8 +197,18 @@ priv fn drop_thing(mut c: Card, kind: gpu.Kind, id: u64) needs { Vk } {
     }
 }
 
+/// A ray scene is a buffer too.
+priv fn drop_buffer(mut c: Card, id: u64, row: u64) {
+    let memory = c.buffers.rows[row].value
+    if room_of(c, id) is .Some(k) {
+        let raw = c.rooms[k].raw
+        return discard(mut c, .Rays { raw, memory }, .Some((.Buffers, row)))
+    }
+    discard(mut c, .Buffer(memory), .Some((.Buffers, row)))
+}
+
 /// Copies a part of a buffer or an image to memory the CPU reads, in a list of its own.
-priv fn start_copy_out(mut c: Card, bytes: u64, from_: CopyOut) -> gpu.Reading needs { System, Vk } fails { gpu.Error } {
+priv fn start_copy_out(mut c: Card, bytes: u64, from_: CopyOut) -> gpu.Reading needs { System, Vk, RayCalls } fails { gpu.Error } {
     let what = "read back $bytes bytes"
     if bytes == 0 { fail gpu.Error { what, why: "there is nothing to read" } }
     let memory = make_memory(mut c, bytes, 2, DOWNLOAD)?

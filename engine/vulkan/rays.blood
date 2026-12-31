@@ -1,0 +1,296 @@
+/// Rays that the card answers: the triangles of a model as a body, and the things that stand in a room.
+///
+/// Vulkan calls both an acceleration structure. Each lies in a buffer of its own. A build also needs scratch memory, and
+/// one buffer serves all builds, one after another.
+///
+/// The backend's barriers see all bodies, rooms and scratch memory as one buffer, `ALL_RAYS`. So a build waits for the
+/// builds and the passes before it, and a pass waits for the builds before it.
+///
+/// A card can be lost over a room whose bodies changed since it was filled. So every list writes down what it builds,
+/// fills and asks, and `check_rays` goes through that when the list is submitted, in the order in which the card gets the
+/// lists. What does not fit is refused and never reaches the card.
+namespace vulkan
+
+/// The number that stands for the memory of all rays in `List.wet`. No resource has it, because it is not ours.
+const ALL_RAYS: u64 = 1
+
+/// `VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR`, and reading and writing such a structure.
+const RAY_BUILDS: u64 = 0x200_0000
+const READ_RAYS: u64 = 0x20_0000
+const WRITE_RAYS: u64 = 0x40_0000
+/// How a build reads corners and things.
+const READ_SHADER: u64 = 0x20
+
+const BUILDING: Touch = Touch { stage: RAY_BUILDS, access: READ_RAYS | WRITE_RAYS }
+/// Between lists every build and every pass may read all of it, and the next build may write.
+const RAYS_REST: Touch = Touch { stage: RAY_BUILDS | COMPUTE, access: READ_RAYS | WRITE_RAYS }
+
+/// Uses of a buffer: its address is asked for, a build reads it, and it holds a body or a room.
+const BY_ADDRESS: u32 = 0x2_0000
+const BUILT_FROM: u32 = 0x8_0000
+const HOLDS_RAYS: u32 = 0x10_0000
+
+/// The triangles of one model.
+@derive(Copy)
+priv struct RayBody {
+    raw: u64
+    memory: Memory
+    address: u64
+    solid: u32
+    asks: u32
+    bends: bool
+    /// Scratch bytes to build and to bend it.
+    build: u64
+    bend: u64
+    /// How often lists that were submitted built or bent it.
+    version: u64 = 0
+    /// When it was dropped, on the clock that also dates lists.
+    dropped: u64 = std.u64.MAX
+}
+
+/// What stands in a ray scene. Its number is that of its buffer. It stays until the card is done with the buffer.
+priv struct RayRoom {
+    id: u64
+    raw: u64
+    most: u32
+    build: u64
+    /// The bodies in it, each once, as they were when it was filled.
+    holds: Vec<(u64, u64)> = []
+    placed: bool = false
+}
+
+/// What a list did with rays, in its order. `at` is the clock when a room was asked.
+priv enum RayEvent { Built(u64), Bent(u64), Placed { room: u64, bodies: Vec<u64> }, Asked { room: u64, at: u64 } }
+
+/// Writes down that a room is asked. Once is enough until the list builds, bends or fills something, however many
+/// dispatches ask it, because `check_rays` looks at every body of the room each time.
+priv fn note_asked(mut events: Vec<RayEvent>, id: u64, clock: u64) {
+    let i = events.len()
+    while i > 0 && events[i - 1] is .Asked { room, at } {
+        if room == id && at == clock { return }
+        i -= 1
+    }
+    events.push(.Asked { room: id, at: clock })
+}
+
+priv fn room_of(c: Card, id: u64) -> Option<u64> { for i in 0..c.rooms.len() { if c.rooms[i].id == id { return .Some(i) } } else { .None } }
+
+priv fn last_corner(triangles: u32) -> u32 { if triangles == 0 { 0 } else { triangles * 3 - 1 } }
+
+/// The two parts of a body, solid triangles and those that a shader is asked about. They are always both there, so a
+/// shader tells them apart by the number of the part. `corners` is an address of the card. It gives the address of the parts.
+priv fn body_parts(mut c: Card, corners: u64, solid: u32, asks: u32) -> u64 needs { System } {
+    let behind = if asks == 0 { corners } else { corners + solid.to_u64() * gpu.RAY_TRIANGLE.to_u64() }
+    let parts = [RayTriangles { corners, last: last_corner(solid), flags: 1 }, RayTriangles { corners: behind, last: last_corner(asks), flags: 0 }]
+    System.put_ray_triangles(room(mut c.pad, 192), parts, size(192)).raw
+}
+
+/// Best to ask, and for a body that bends the right to be bent.
+priv fn body_flags(bends: bool) -> u32 { if bends { 5 } else { 4 } }
+
+priv fn can_ray(c: Card, what: str) fails { gpu.Error } {
+    alive(c, what)?
+    if c.o.rays == 0 { fail gpu.Error { what: what.clone(), why: gpu.NO_RAYS } }
+}
+
+/// A buffer for a body or a room, and the structure in it.
+priv fn hold_rays(mut c: Card, bytes: u64, type_: u32) -> (u64, Memory) needs { Vk, RayCalls } fails { gpu.Error } {
+    let memory = make_memory(mut c, bytes, HOLDS_RAYS | BY_ADDRESS, ON_CARD)?
+    let raw: u64 = 0
+    let made = RayCalls.make_rays(c.o, RaysInfo { buffer: memory.raw, bytes, type_ }, mut raw)
+    if made < 0 { destroy_trash(mut c.blocks, c.o, .Buffer(memory)) }
+    heed(mut c, made, "make room for rays")?
+    (raw, memory)
+}
+
+priv fn make_ray_shape(mut c: Card, spec: gpu.RayShapeSpec) -> u64 needs { System, Vk, RayCalls } fails { gpu.Error } {
+    let what = "make a ray shape"
+    can_ray(c, what)?
+    if spec.solid > gpu.MOST_RAY_TRIANGLES || spec.asks > gpu.MOST_RAY_TRIANGLES - spec.solid { fail gpu.Error { what, why: "it has more than ${gpu.MOST_RAY_TRIANGLES} triangles" } }
+    pad_reset(mut c.pad)
+    let parts = body_parts(mut c, 0, spec.solid, spec.asks)
+    let counts = System.put_u32(room(mut c.pad, 8), [spec.solid, spec.asks], size(8))
+    let sizes = RaysSizes {}
+    RayCalls.size_rays(c.o, RaysBuild { type_: 1, flags: body_flags(spec.bends), count: 2, parts }, counts.raw, mut sizes)
+    let (raw, memory) = hold_rays(mut c, sizes.bytes, 1)?
+    let address = RayCalls.find_rays(c.o, raw)
+    add_row(mut c.bodies, RayBody { raw, memory, address, solid: spec.solid, asks: spec.asks, bends: spec.bends, build: sizes.build, bend: sizes.bend })
+}
+
+/// A buffer of the contract without bytes, so nothing can copy from it or write to it.
+priv fn make_ray_scene(mut c: Card, most: u32) -> u64 needs { System, Vk, RayCalls } fails { gpu.Error } {
+    let what = "make a ray scene"
+    can_ray(c, what)?
+    if most > gpu.MOST_RAY_THINGS { fail gpu.Error { what, why: "it has room for $most things. It takes ${gpu.MOST_RAY_THINGS} at most" } }
+    pad_reset(mut c.pad)
+    let parts = System.put_ray_things(room(mut c.pad, 96), RayThings { things: 0 }, size(96)).raw
+    let counts = System.put_u32(room(mut c.pad, 4), [most], size(4))
+    let sizes = RaysSizes {}
+    RayCalls.size_rays(c.o, RaysBuild { type_: 0, flags: 4, count: 1, parts }, counts.raw, mut sizes)
+    let (raw, memory) = hold_rays(mut c, sizes.bytes, 0)?
+    memory.bytes = 0
+    memory.rest = Touch { stage: COMPUTE, access: READ_RAYS }
+    let id = add_row(mut c.buffers, memory)
+    c.rooms.push(RayRoom { id, raw, most, build: sizes.build })
+    id
+}
+
+/// The address of scratch memory of so many bytes. A larger buffer takes the place of the last one.
+priv fn scratch_for(mut c: Card, bytes: u64) -> u64 needs { Vk } fails { gpu.Error } {
+    let align = std.num.max(c.o.scratch_align.to_u64(), 1)
+    if c.scratch is .None || (c.scratch is .Some(m) && m.bytes < bytes + align) {
+        // Half as much again, so that a scene that grows does not make a new one each time.
+        let larger = make_memory(mut c, bytes + bytes / 2 + align, 0x20 | BY_ADDRESS, ON_CARD)?
+        if c.scratch is .Some(old) { discard(mut c, .Buffer(old)) }
+        c.scratch = .Some(larger)
+    }
+    let .Some(m) = c.scratch else { return 0 }
+    (Vk.buffer_address(c.o.device, BufferAddress { buffer: m.raw }) + align - 1) / align * align
+}
+
+priv fn build_rays(mut c: Card, id: u64, x: gpu.RayShape, corners: gpu.Buffer, first: u32, bend: bool) needs { System, Vk, RayCalls } {
+    let what = if bend { "bend a ray shape" } else { "build a ray shape" }
+    let .Some(at) = idle_list(mut c, id, what) else { return }
+    let .Some(i) = row_of(c.bodies, x.id()) else { return miss(mut c, at, what, x.id(), "it was released") }
+    let .Some(b) = buffer_of(c, corners.id()) else { return miss(mut c, at, what, corners.id(), "the buffer of its corners was released") }
+    let body = c.bodies.rows[i].value
+    if b.rest.stage & RAY_BUILDS == 0 { return spoil(mut c.lists[at], what, "the buffer of its corners lacks the use `ray_corners`") }
+    let end = (first.to_u64() + body.solid.to_u64() + body.asks.to_u64()) * gpu.RAY_TRIANGLE.to_u64()
+    if end > b.bytes { return spoil(mut c.lists[at], what, "its corners end at byte $end, and their buffer has ${b.bytes}") }
+    if bend && !body.bends { return spoil(mut c.lists[at], what, "it was made without `bends: true`") }
+    // Whether it was ever built is known only when the list is submitted.
+    let event: RayEvent = if bend { .Bent(x.id()) } else { .Built(x.id()) }
+    if body.solid + body.asks > 0 {
+        let place = Vk.buffer_address(c.o.device, BufferAddress { buffer: b.raw }) + first.to_u64() * gpu.RAY_TRIANGLE.to_u64()
+        let info = RaysBuild { type_: 1, flags: body_flags(body.bends), mode: yes(bend), from_: if bend { body.raw } else { 0 }, to: body.raw, count: 2, parts: 0 }
+        if !build_from(mut c, at, info, if bend { body.bend } else { body.build }, [body.solid, body.asks], what, .Corners(place)) { return }
+    }
+    c.lists[at].rays.push(event)
+}
+
+/// What a build reads.
+priv enum BuiltFrom { Corners(u64), Things(u64) }
+
+/// Records one build, after the barrier that it needs. False when there is no memory for it.
+priv fn build_from(mut c: Card, at: u64, info: RaysBuild, scratch: u64, counts: [u32], what: str, from_: BuiltFrom) -> bool needs { System, Vk, RayCalls } {
+    let there = match try scratch_for(mut c, scratch) {
+        .Ok(x) => x
+        .Err(e) => {
+            spoil(mut c.lists[at], what, e.why)
+            return false
+        }
+    }
+    ready_for(mut c, at, [], [Wet { id: ALL_RAYS, touch: BUILDING }])
+    pad_reset(mut c.pad)
+    let parts = match from_ {
+        .Corners(place) => body_parts(mut c, place, counts[0], counts[1])
+        .Things(place) => System.put_ray_things(room(mut c.pad, 96), RayThings { things: place }, size(96)).raw
+    }
+    let ranges: Vec<RayRange> = [RayRange { count: n } for n in counts]
+    let list = System.put_ray_ranges(room(mut c.pad, 32), ranges, size(ranges.len() * 16))
+    let lists = System.put_u64(room(mut c.pad, 8), [list.raw], size(8))
+    RayCalls.build_rays(c.o, c.lists[at].raw, RaysBuild { scratch: there, parts, ..info }, lists.raw)
+    true
+}
+
+priv fn place_rays(mut c: Card, id: u64, scene: u64, things: [gpu.RayThing]) needs { System, Vk, RayCalls } {
+    let what = "fill a ray scene"
+    let .Some(at) = idle_list(mut c, id, what) else { return }
+    if buffer_of(c, scene) is .None { return miss(mut c, at, what, scene, "it was released") }
+    let .Some(k) = room_of(c, scene) else { return spoil(mut c.lists[at], what, "this buffer was not made by `ray_scene`") }
+    if things.len() > c.rooms[k].most.to_u64() { return spoil(mut c.lists[at], what, "it has room for ${c.rooms[k].most} things, and there are ${things.len()}") }
+    let rows: Vec<RayRow> = Vec.with_capacity(things.len())
+    let bodies: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..things.len() {
+        let x = things[i]
+        // Its place in the world is not part of what `is_there` looks at.
+        if x.number >= gpu.MOST_RAY_THINGS || !(x.rows[3].is_finite() && x.rows[7].is_finite() && x.rows[11].is_finite()) { return spoil(mut c.lists[at], what, "thing $i has the number ${x.number}, or stands nowhere") }
+        let .Some(b) = row_of(c.bodies, x.shape.id()) else { return miss(mut c, at, what, x.shape.id(), "the shape of thing $i was released") }
+        // Its triangles are those of the body, whatever the caller made of the fields: one without any was never built.
+        let body = c.bodies.rows[b].value
+        x.shape.solid = body.solid
+        x.shape.asks = body.asks
+        if !x.is_there() { continue }
+        if seen.insert(x.shape.id()) { bodies.push(x.shape.id()) }
+        rows.push(RayRow { rows: x.rows, number: x.number | ((x.meets & 0xFF) << 24), shape: body.address })
+    }
+    let bytes = std.num.max(rows.len(), 1) * 64
+    let lent = match try make_memory(mut c, bytes, BUILT_FROM | BY_ADDRESS, UPLOAD) {
+        .Ok(m) => m
+        .Err(e) => return spoil(mut c.lists[at], what, e.why)
+    }
+    // It goes when the list is done.
+    discard(mut c, .Buffer(lent))
+    if !rows.is_empty() { let _ = System.put_ray_rows(Address { raw: lent.at }, rows, size(rows.len() * 64)) }
+    let place = Vk.buffer_address(c.o.device, BufferAddress { buffer: lent.raw })
+    let info = RaysBuild { type_: 0, flags: 4, to: c.rooms[k].raw, count: 1, parts: 0 }
+    let scratch = c.rooms[k].build
+    if build_from(mut c, at, info, scratch, [rows.len().to_u32()], what, .Things(place)) { c.lists[at].rays.push(.Placed { room: scene, bodies: move bodies }) }
+}
+
+/// Whether the card may get what a list did with rays, after everything that was submitted before. It gives what is wrong,
+/// or what `keep_rays` takes over once the list is on its way.
+priv fn check_rays(c: Card, at: u64) -> RayNews {
+    let news = RayNews {}
+    for e in c.lists[at].rays {
+        match e {
+            .Built(id) => { let _ = news.versions.insert(id, version_of(c, news, id) + 1) }
+            .Placed { room, bodies } => {
+                let holds: Vec<(u64, u64)> = Vec.with_capacity(bodies.len())
+                for id in bodies {
+                    let v = version_of(c, news, id)
+                    if v == 0 {
+                        news.wrong = "a shape in it was never built. Call `build_rays` first, and submit that first"
+                        return news
+                    }
+                    holds.push((id, v))
+                }
+                let _ = news.rooms.insert(room, holds)
+            }
+            .Bent(id) => {
+                let v = version_of(c, news, id)
+                if v == 0 {
+                    news.wrong = "a shape was bent that was never built. Call `build_rays` first"
+                    return news
+                }
+                let _ = news.versions.insert(id, v + 1)
+            }
+            .Asked { room: id, at: clock } => {
+                let holds: Vec<(u64, u64)> = if news.rooms.get_view(id) is .Some(h) { h.to_owned() } else if room_of(c, id) is .Some(k) && c.rooms[k].placed { c.rooms[k].holds.clone() } else {
+                    news.wrong = "nothing was placed in it yet"
+                    return news
+                }
+                for (body, version) in holds {
+                    // One that was dropped later stays until this list is done.
+                    let there = if last_of(c.bodies, body) is .Some(i) { c.bodies.rows[i].value.dropped > clock } else { false }
+                    if !there || version_of(c, news, body) != version {
+                        news.wrong = "a shape in it was built, bent or released since `place_rays`. Call `place_rays` again before the pass"
+                        return news
+                    }
+                }
+            }
+        }
+    }
+    news
+}
+
+/// What changes when a list with rays is submitted.
+priv struct RayNews { wrong: str = "", versions: Map<u64, u64> = Map.new(), rooms: Map<u64, Vec<(u64, u64)>> = Map.new() }
+
+priv fn version_of(c: Card, news: RayNews, id: u64) -> u64 {
+    if news.versions.lookup(id) is .Some(v) { return v }
+    if last_of(c.bodies, id) is .Some(i) { c.bodies.rows[i].value.version } else { 0 }
+}
+
+/// The list is on its way.
+priv fn keep_rays(mut c: Card, at: u64, news: RayNews) {
+    c.lists[at].rays.clear()
+    for id in news.versions.keys() { if last_of(c.bodies, id) is .Some(i) { c.bodies.rows[i].value.version = news.versions.lookup(id) ?? 0 } }
+    for id in news.rooms.keys() {
+        if room_of(c, id) is .Some(k) && news.rooms.get_view(id) is .Some(h) {
+            c.rooms[k].holds = h.to_owned()
+            c.rooms[k].placed = true
+        }
+    }
+}

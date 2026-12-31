@@ -32,6 +32,23 @@ It works only in the workspace of the game, which is where `sack add` puts it. B
 - A game goes on when the driver gives up on the card. `Platform.complaints` then lists what the driver knows about the loss. With `debug: true` or `BLOODSACK_GPU=vulkan-step` an NVIDIA card also names the shader that it had begun.
 - `BLOODSACK_GPU=vulkan-step` or `debug: true` submits every pass by itself and waits for it. It is slow. A pass that loses the card is then known by its name.
 
+## Rays that the card answers
+
+Where the card can, `Gpu.caps().rays` is true, and `gpu.RayShape` and `Gpu.ray_scene` work. `engine/rays` does not use them yet. It walks its trees in compute shaders on every card. The doc of `engine/gpu/rays.blood` has the rules.
+
+What it costs, measured with `speed.exe rays 9 1000000` on an RTX 3090, driver 621.47, on 2026-12-30, in milliseconds by the card's own clock. Other programs kept the card busy all the time. So the first number is the lowest of all, which is about what the card needs alone, and the others are the range of the medians of six runs.
+
+| Triangles | Build a shape that stays | Build a shape that bends | Bend it |
+|---|---|---|---|
+| 1,000 | 0.17, 0.18 to 0.20 | 0.16, 0.16 to 0.18 | 0.04, 0.04 to 0.05 |
+| 10,000 | 0.27, 0.27 to 0.31 | 0.26, 0.26 to 0.29 | 0.09, 0.09 to 0.10 |
+| 100,000 | 1.2, 1.5 to 2.9 | 1.1, 1.5 to 2.5 | 0.11, 0.11 to 0.12 |
+| 1,000,000 | 4.9, 7.3 to 11.9 | 4.1, 4.9 to 7.9 | 0.39, 0.4 to 3.1 |
+
+To fill a scene takes 0.07 for 100 things, 0.14 for 1,000 and 0.2 for 8,192. To record 8,192 things takes up to 0.45 on the processor.
+
+A card can be lost over a scene whose shapes changed. So the backend notes what each list builds, fills and asks, and `submit` refuses a list that asks such a scene.
+
 ## What it gains
 
 Time on the processor. The card takes the same time either way. Measured with `tools/speed` on an RTX 3090 and a Ryzen 9 5950X, driver 621.47, on 2026-12-30, while other programs used about half of the processor. The times are medians of nine rounds in which the ways took turns, in milliseconds. The share compares the native backend with Direct3D 12 in the same round.
@@ -46,10 +63,11 @@ Vulkan through SDL is as fast as Direct3D 12 through SDL in all of them, as far 
 
 ## How it is checked
 
-- `pretend_tests.blood` is a Vulkan in memory that draws nothing. The head of the file lists the rules that it knows, such as that nothing goes while the card may use it. `chance_tests.blood` plays 1,750 sequences of chance against it, also with a lost card and with a driver that refuses calls for want of memory. They need no card.
-- `judge.py` goes through every Vulkan call of 100 such games in the order in which the card would get them, and checks what each barrier waits for and makes visible, and many of the rules that the validation layer has. It also spoils good games to show that it notices. It needs no card. Run it after a change to the backend.
+- `pretend_tests.blood` is a Vulkan in memory that draws nothing. The head of the file lists the rules that it knows, such as that nothing goes while the card may use it. `chance_tests.blood` plays 1,750 sequences of chance against it, also with a lost card, with a driver that refuses calls for want of memory, and on a card without rays. They need no card.
+- `rays_tests.blood` plays 400 games of chance with rays, each on this backend and in `gpu.Sim`. Both must refuse the same commands, so a frame that passes in a test is not lost on the card.
+- `judge.py` goes through every Vulkan call of 100 such games in the order in which the card would get them, and checks what each barrier waits for and makes visible, and many of the rules that the validation layer has. It follows ray shapes and scenes too: what builds them, what they read, and what waits for that. It also spoils good games to show that it notices. It needs no card. Run it after a change to the backend.
 - `everywhere.py` runs the engine's tests of pictures and shaders on the real card through this backend, one at a time. It stops at the first line in the log of the graphics driver. `--step` does it with a wait after every pass, and `--judge` lets the judge look at every call that was made.
-- `tools/speed` compares pictures and times with the two ways through SDL.
+- `tools/speed` compares pictures and times with the two ways through SDL. `speed.exe uploads 7 10000` times many small uploads, and `speed.exe rays 9 1000000` the rays.
 
 The judge is no validation layer. It knows the rules that somebody wrote into it, and its own head says what it does not see. Nobody can take a Vulkan device away on purpose without harm to other programs, so the tests pretend that loss.
 
@@ -64,6 +82,7 @@ The judge is no validation layer. It knows the rules that somebody wrote into it
 | `lists.blood`, `passes.blood`, `barriers.blood` | Recording and submitting |
 | `pipelines.blood` | Shaders, and the shapes of what they read |
 | `window.blood` | Showing pictures |
+| `rays.blood` | Shapes and scenes for rays |
 | `clock.blood`, `fault.blood` | The card's clock, and what is known about a loss |
 | `calls.blood`, `structs.blood`, `codes.blood`, `system.blood` | Vulkan and C as Blood sees them |
 | `trace.blood` | A layer that writes down every call, for the judge. No game names it |

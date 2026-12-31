@@ -1,0 +1,175 @@
+/// What `Checked` knows of rays that the card answers. A mistake here can lose a real card, so nothing is left to it.
+///
+/// Several commands may be open at once, and the card gets them in the order in which they are submitted. So each list
+/// writes down what it builds, fills and asks, and `judge_rays` goes through that in `submit`. `engine/vulkan` does the same,
+/// and a test there plays games of chance on both to see that they refuse the same commands.
+namespace gpu
+
+struct KnownShape {
+    spec: RayShapeSpec
+    /// `Ledger.releases` when it was released.
+    released: u64 = std.u64.MAX
+    /// How often commands that were submitted built or bent it. A scene remembers it for each shape that it holds.
+    version: u64 = 0
+}
+
+struct KnownScene {
+    most: u32
+    /// The shapes in it: the first thing that has it, the shape, and its version then.
+    holds: Vec<(u64, u64, u64)> = []
+    placed: bool = false
+}
+
+/// What commands did with rays.
+enum RayDeed {
+    Built(u64)
+    Bent(u64)
+    /// The shapes of the things that are there, each once, with the first thing that has it.
+    Placed { scene: u64, shapes: Vec<(u64, u64)> }
+    /// `at` is `Ledger.releases` at that moment, and `what` the call that asked.
+    Asked { scene: u64, at: u64, what: str }
+}
+
+/// What changes when commands with rays are submitted.
+struct RayNews { versions: Map<u64, u64> = Map.new(), scenes: Map<u64, Vec<(u64, u64, u64)>> = Map.new() }
+
+const ELSEWHERE: str = "in other commands that were not submitted yet. Submit those first, or do both in the same ones"
+
+/// Whether a ray shape may be used. Its name is its number.
+fn Ledger.shape_ok(mut s: Ledger, list: u64, x: RayShape, what: str) -> bool {
+    let name = "ray shape ${x.raw}"
+    let (alive, spec) = if s.shapes.get_view(x.raw) is .Some(k) { (k.released == std.u64.MAX, k.spec) } else { return s.bad(list, what, "$name does not belong to this GPU") }
+    if s.foreign(list, x.raw, what, name) { return false }
+    if !alive { return s.bad(list, what, "$name was released. Release it after the last frame that uses it") }
+    if (x.solid, x.asks, x.bends) == (spec.solid, spec.asks, spec.bends) { return true }
+    s.bad(list, what, "$name was made for ${spec.solid} solid and ${spec.asks} asked triangles, and somebody changed its fields since. They are only for reading. Make another one with `g.ray_shape`")
+}
+
+fn Ledger.note(mut s: Ledger, list: u64, move deed: RayDeed) {
+    for i in 0..s.lists.len() { if s.lists[i].id == list { return s.lists[i].rays.push(deed) } }
+}
+
+fn Ledger.build_rays(mut s: Ledger, list: u64, x: RayShape, corners: Buffer, first: u32, bend: bool) -> bool {
+    let what = if bend { "bend a ray shape" } else { "build a ray shape" }
+    if !s.between(list, what) || !s.shape_ok(list, x, what) { return false }
+    if bend && !x.bends { return s.bad(list, what, "it was made without `bends: true`. Add it where the shape is made") }
+    // One without triangles reads no corner, so nobody has to write any.
+    if !s.buffer_ok(list, corners, if x.triangles() == 0 { .RayRoom } else { .RayCorners }, what) { return false }
+    let end = first.to_u64() + x.solid.to_u64() + x.asks.to_u64()
+    let there = corners.bytes.to_u64() / RAY_TRIANGLE.to_u64()
+    if end > there { return s.bad(list, what, "it reads triangles $first to ${std.num.max(end, 1) - 1}, and the buffer holds $there. A triangle takes $RAY_TRIANGLE bytes") }
+    s.note(list, if bend { .Bent(x.raw) } else { .Built(x.raw) })
+    true
+}
+
+fn Ledger.place_rays(mut s: Ledger, list: u64, scene: Buffer, things: [RayThing]) -> bool {
+    let what = "fill a ray scene"
+    if !s.between(list, what) || !s.buffer_ok(list, scene, .RayScene, what) { return false }
+    let most = if s.scenes.get_view(scene.raw) is .Some(k) { k.most } else { return false }
+    if things.len() > most.to_u64() { return s.bad(list, what, "it has room for $most things, and there are ${things.len()}. Make a larger one with `g.ray_scene`") }
+    let shapes: Vec<(u64, u64)> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..things.len() {
+        let x = things[i]
+        if !s.shape_ok(list, x.shape, what) { return false }
+        if x.number >= MOST_RAY_THINGS { return s.bad(list, what, "thing $i has the number ${x.number}. It must be below $MOST_RAY_THINGS") }
+        for v in x.rows { if !v.is_finite() { return s.bad(list, what, "thing $i stands nowhere: one of its `rows` is not a finite number") } }
+        // What no ray can hit is left out, so its shape may wait to be built.
+        if x.is_there() && seen.insert(x.shape.raw) { shapes.push((i, x.shape.raw)) }
+    }
+    s.note(list, .Placed { scene: scene.raw, shapes: move shapes })
+    true
+}
+
+/// Goes through what commands did with rays, after everything that was submitted before. It gives what changes when they
+/// are submitted, and their first mistake.
+fn Ledger.judge_rays(s: Ledger, list: u64) -> (RayNews, Option<Error>) {
+    let news = RayNews {}
+    for l in s.lists {
+        if l.id != list { continue }
+        for deed in l.rays {
+            let wrong: Option<Error> = match deed {
+                .Built(x) => {
+                    let _ = news.versions.insert(x, s.version_of(news, x) + 1)
+                    .None
+                }
+                .Bent(x) => {
+                    let version = s.version_of(news, x)
+                    let _ = news.versions.insert(x, version + 1)
+                    if version > 0 { .None } else { .Some(Error { what: "bend a ray shape", why: if s.built_elsewhere(list, x) { "it is built $ELSEWHERE" } else { "it was never built. Call `build_rays` first, and `bend_rays` once its corners have moved" } }) }
+                }
+                .Placed { scene, shapes } => {
+                    let holds: Vec<(u64, u64, u64)> = Vec.with_capacity(shapes.len())
+                    let missing: Option<(u64, u64)> = .None
+                    for (thing, x) in shapes {
+                        let version = s.version_of(news, x)
+                        if version == 0 && missing is .None { missing = .Some((thing, x)) }
+                        holds.push((thing, x, version))
+                    }
+                    let _ = news.scenes.insert(scene, holds)
+                    if missing is .Some(m) { .Some(Error { what: "fill a ray scene", why: if s.built_elsewhere(list, m.1) { "the shape of thing ${m.0} is built $ELSEWHERE" } else { "the shape of thing ${m.0} was never built. Call `build_rays` before this, or leave the thing out until then" } }) } else { .None }
+                }
+                .Asked { scene, at, what } => if s.out_of_date(news, list, scene, at) is .Some(why) { .Some(Error { what: what.clone(), why }) } else { .None }
+            }
+            if wrong is .Some(_) { return (move news, move wrong) }
+        }
+    }
+    (move news, .None)
+}
+
+/// Why a scene may not be asked: it was not filled, or a shape in it is not as it was then.
+fn Ledger.out_of_date(s: Ledger, news: RayNews, list: u64, scene: u64, at: u64) -> Option<str> {
+    let holds: Vec<(u64, u64, u64)> = if news.scenes.get_view(scene) is .Some(h) { h.to_owned() } else if s.scenes.get_view(scene) is .Some(k) && k.placed { k.holds.clone() } else {
+        let filled = s.lists.any({ l => l.id != list && l.rays.any({ d => d is .Placed { scene: x, .. } && x == scene }) })
+        return .Some(if filled { "the ray scene is filled $ELSEWHERE" } else { "the ray scene has nothing in it yet. Call `place_rays` before the pass" })
+    }
+    for (thing, x, version) in holds {
+        let released = if s.shapes.get_view(x) is .Some(k) { k.released } else { 0 }
+        if released <= at { return .Some("ray shape $x was released, and the ray scene still has it as thing $thing. Call `place_rays` without it before the pass") }
+        if s.version_of(news, x) != version { return .Some("ray shape $x was built or bent since `place_rays`, and it is thing $thing of the ray scene. Call `place_rays` after that, before the pass") }
+    }
+    .None
+}
+
+fn Ledger.version_of(s: Ledger, news: RayNews, x: u64) -> u64 { news.versions.lookup(x) ?? (if s.shapes.get_view(x) is .Some(k) { k.version } else { 0 }) }
+
+/// Whether other commands that are still open build a shape.
+fn Ledger.built_elsewhere(s: Ledger, list: u64, x: u64) -> bool { s.lists.any({ l => l.id != list && l.rays.any({ d => d is .Built(y) && y == x }) }) }
+
+/// The commands are on their way, so others may build on them.
+fn Ledger.keep_rays(mut s: Ledger, news: RayNews) {
+    for x in news.versions.keys() { let _ = s.shapes.modify(x) { mut k => k.version = news.versions.lookup(x) ?? 0 } }
+    for x in news.scenes.keys() {
+        let holds: Vec<(u64, u64, u64)> = if news.scenes.get_view(x) is .Some(h) { h.to_owned() } else { [] }
+        let _ = s.scenes.modify(x) { mut k =>
+            k.holds = holds.clone()
+            k.placed = true
+        }
+    }
+}
+
+/// Whether the shader that is about to run asks the scene that is bound.
+fn Ledger.asks_scene(mut s: Ledger, list: u64, name: str, slot: Option<u32>, bound: Option<(u32, u64)>, what: str) -> bool {
+    let .Some(scene) = bound else { return true }
+    let .Some(want) = slot else { return s.bad(list, what, "a ray scene is bound as storage buffer ${scene.0}, and $name was not compiled to ask one. Include `rays.slangh`, or bind the buffer that it reads") }
+    if want != scene.0 { return s.bad(list, what, "$name asks the ray scene as storage buffer $want, and it is bound as number ${scene.0}. Bind the buffers in the order of the shader") }
+    // Once is enough until the list does something else with rays, however many dispatches ask it.
+    let at = s.releases
+    for l in s.lists {
+        if l.id != list { continue }
+        let i = l.rays.len()
+        while i > 0 && l.rays[i - 1] is .Asked { scene: x, at: then, .. } {
+            if x == scene.1 && then == at { return true }
+            i -= 1
+        }
+    }
+    s.note(list, .Asked { scene: scene.1, at, what: what.clone() })
+    true
+}
+
+/// What is wrong with a ray shape before it is made.
+fn RayShapeSpec.problem(x: RayShapeSpec) -> Option<str> {
+    let n = x.solid.to_u64() + x.asks.to_u64()
+    if n > MOST_RAY_TRIANGLES.to_u64() { return .Some("it has $n triangles, and a ray shape holds $MOST_RAY_TRIANGLES. Split the model") }
+    .None
+}

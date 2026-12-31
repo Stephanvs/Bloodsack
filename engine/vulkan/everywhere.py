@@ -21,7 +21,9 @@ import judge
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEP = '        Dep { name: "vulkan", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }\n'
-SKIPPED = {".git", ".scratch", ".blood", "target", "website", "art"}
+SKIPPED = {".git", ".scratch", ".blood", "target"}
+# Large, and needed by no test. Only at the root, because a game may have a folder of that name.
+SKIPPED_AT_THE_ROOT = {"website", "art"}
 
 
 def named(text, layers):
@@ -39,7 +41,7 @@ def named(text, layers):
 
 def copy(to, layers):
     """The workspace with the backend in it. Gives the packages that got it, and those of them whose tests open the card."""
-    shutil.copytree(ROOT, to, ignore=lambda folder, names: [x for x in names if x in SKIPPED])
+    shutil.copytree(ROOT, to, ignore=lambda folder, names: [x for x in names if x in SKIPPED or folder == ROOT and x in SKIPPED_AT_THE_ROOT])
     changed, tested = [], []
     for folder, _, names in os.walk(os.path.join(to, "examples")):
         if "package.blood" not in names: continue
@@ -106,7 +108,7 @@ def main():
         if missing: sys.exit("everywhere.py: these never open a card with the platform: " + ", ".join(missing))
         # The cache of verdicts would skip what passed before.
         env = dict(os.environ, BLOODSACK_GPU="vulkan-step" if step else "vulkan", BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS="1")
-        store = ["--db", os.environ["BLOOD_DB"]] if "BLOOD_DB" in os.environ else []
+        store = judge.store_of()
         # Compiles with all workers first. No backend has that name, so every test that wants the card fails at once.
         ready = dict(os.environ, BLOODSACK_GPU="none", BLOOD_NO_VERDICT_CACHE="1")
         for package in wanted: subprocess.run(["blood", *store, "test", package, *only], cwd=to, env=ready, capture_output=True)
@@ -129,7 +131,7 @@ def main():
         print("all passed on the native backend" + (", one pass at a time" if step else ""))
     finally:
         if keep: print("the copy is in " + to)
-        else: shutil.rmtree(base, ignore_errors=True)
+        else: judge.remove(base)
 
 
 if __name__ == "__main__":

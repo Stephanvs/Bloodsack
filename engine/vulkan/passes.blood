@@ -71,27 +71,27 @@ priv fn copy_in(mut c: Card, id: u64, staging: u64, buffers: [gpu.BufferCopy], t
 /// Where copies went since the last barrier: bytes of a buffer, or rows of a slice of a mip.
 priv struct Copied { id: u64, part: u64, low: u64, high: u64, ranges: Vec<(u64, u64)> }
 
-/// Whether a copy goes where one went before, and notes it. Copies of one list have no order of their own, so the second
-/// one has to wait, or either of them might win.
+/// So many targets, and so many ranges of each, are looked through. Beyond that a copy waits when it might clash. A barrier
+/// too many costs less than the search, which would grow with the square of the uploads.
+const REMEMBERED: u64 = 64
+
+/// Whether a copy goes where one went before, or may do so, and notes it. Copies of one list have no order of their own, so
+/// the second one has to wait, or either of them might win.
 priv fn again(mut done: Vec<Copied>, id: u64, part: u64, from_: u64, to: u64) -> bool {
-    for k in 0..done.len() {
-        if done[k].id != id || done[k].part != part { continue }
+    let known: Option<u64> = for k in 0..done.len() { if done[k].id == id && done[k].part == part { break .Some(k) } } else { .None }
+    let waits = if known is .Some(k) {
         // Most uploads go behind the last one.
-        let clash = from_ < done[k].high && to > done[k].low && done[k].ranges.any({ r => from_ < r.1 && to > r.0 })
-        if clash { break } else {
-            done[k].low = std.num.min(done[k].low, from_)
-            done[k].high = std.num.max(done[k].high, to)
-            done[k].ranges.push((from_, to))
-            return false
-        }
-    } else {
-        done.push(Copied { id, part, low: from_, high: to, ranges: [(from_, to)] })
-        return false
-    }
+        from_ < done[k].high && to > done[k].low && (done[k].ranges.len() == REMEMBERED || done[k].ranges.any({ r => from_ < r.1 && to > r.0 }))
+    } else { done.len() == REMEMBERED }
     // The barrier is for all of them.
-    done.clear()
-    done.push(Copied { id, part, low: from_, high: to, ranges: [(from_, to)] })
-    true
+    if waits { done.clear() }
+    if known is .Some(k) && !waits {
+        done[k].low = std.num.min(done[k].low, from_)
+        done[k].high = std.num.max(done[k].high, to)
+        // Past the limit the span from the lowest to the highest stands for all.
+        if done[k].ranges.len() < REMEMBERED { done[k].ranges.push((from_, to)) }
+    } else { done.push(Copied { id, part, low: from_, high: to, ranges: [(from_, to)] }) }
+    waits
 }
 
 priv fn wait_for_copies(mut c: Card, raw: u64) needs { System, Vk } {
@@ -270,6 +270,7 @@ priv fn begin_render(mut c: Card, id: u64, colors: [gpu.ColorTarget], depth: Opt
 priv fn start_pass(mut l: List, move inside: Inside) {
     l.inside = move inside
     l.pipe = .None
+    l.scene = .None
     l.counts = [0; 9]
     l.stale = 0xFF
     l.vertex_buffers = 0
@@ -314,7 +315,7 @@ priv fn begin_compute(mut c: Card, id: u64, textures: [gpu.TextureWrite], buffer
             miss(mut c, at, what, b.id(), "a buffer it writes was released")
             return 0
         }
-        if m.rest.stage & COMPUTE == 0 {
+        if m.rest.stage & COMPUTE == 0 || room_of(c, b.id()) is .Some(_) {
             spoil(mut c.lists[at], what, "a buffer it writes lacks the use `compute_write`")
             return 0
         }
@@ -329,7 +330,7 @@ priv fn begin_compute(mut c: Card, id: u64, textures: [gpu.TextureWrite], buffer
 }
 
 /// Ends either kind of pass.
-priv fn end_pass(mut c: Card, id: u64) needs { System, Vk } {
+priv fn end_pass(mut c: Card, id: u64) needs { System, Vk, RayCalls } {
     let .Some(at) = list_of(c, id) else { return }
     let was_open = !(c.lists[at].inside is .Nothing)
     if c.lists[at].inside is .Render { Vk.end_rendering(c.lists[at].raw) }
@@ -345,9 +346,10 @@ priv fn bind_pipe(mut c: Card, id: u64, pipeline: u64) needs { Vk } {
     Vk.bind_pipeline(c.lists[at].raw, yes(p.compute), p.raw)
     // Sets stay bound up to the first one that has another shape.
     let same: u64 = 0
-    if c.lists[at].pipe is .Some(old) { while same < p.sets && old.uses[same].shape == p.uses[same].shape { same += 1 } }
+    if c.lists[at].pipe is .Some(old) && c.lists[at].bound_pipe == old.raw { while same < p.sets && old.uses[same].shape == p.uses[same].shape { same += 1 } }
     for k in same..p.sets { c.lists[at].stale |= 1 << k.to_u32() }
     c.lists[at].pipe = .Some(p)
+    c.lists[at].bound_pipe = p.raw
 }
 
 /// The set that holds what a stage reads.
@@ -387,12 +389,18 @@ priv fn bind_storage_textures(mut c: Card, id: u64, stage: gpu.Stage, xs: [gpu.T
 priv fn bind_buffers(mut c: Card, id: u64, stage: gpu.Stage, xs: [gpu.Buffer]) {
     let .Some(at) = list_of(c, id) else { return }
     let k = stage_place(stage) * 3 + 2
+    if stage == .Compute { c.lists[at].scene = .None }
     for i in 0..xs.len() {
         let .Some(m) = buffer_of(c, xs[i].id()) else { return miss(mut c, at, "bind buffers", xs[i].id(), "buffer $i was released") }
         let readers = if stage == .Compute { COMPUTE } else { VERTEX | FRAGMENT }
         if m.rest.stage & readers == 0 { return spoil(mut c.lists[at], "bind buffers", "buffer $i lacks the use ${if stage == .Compute { "`compute_read`" } else { "`storage`" }}") }
         let to = (k * 16 + i) * 3
         c.lists[at].bound[to] = m.raw
+        if stage == .Compute && room_of(c, xs[i].id()) is .Some(r) {
+            if c.lists[at].scene is .Some(_) { return spoil(mut c.lists[at], "bind buffers", "two of them are ray scenes, and a shader asks one") }
+            c.lists[at].bound[to] = c.rooms[r].raw
+            c.lists[at].scene = .Some((i.to_u32(), xs[i].id()))
+        }
         c.lists[at].bound[to + 1] = 0
         c.lists[at].bound[to + 2] = m.bytes
     }
@@ -429,9 +437,9 @@ priv fn new_set(mut c: Card, at: u64, use_: SetUse) -> Option<u64> needs { Syste
     while !fresh {
         if c.lists[at].set_pool == c.lists[at].set_pools.len() {
             pad_reset(mut c.pad)
-            let sizes = System.put_pool_sizes(room(mut c.pad, 32), [PoolSize { type_: 1, count: 4096 }, PoolSize { type_: 3, count: 1024 }, PoolSize { type_: 7, count: 4096 }, PoolSize { type_: 8, count: 256 }], size(32))
+            let sizes = System.put_pool_sizes(room(mut c.pad, 40), [PoolSize { type_: 1, count: 4096 }, PoolSize { type_: 3, count: 1024 }, PoolSize { type_: 7, count: 4096 }, PoolSize { type_: 8, count: 256 }, PoolSize { type_: RAY_SCENE, count: 64 }], size(40))
             let pool: u64 = 0
-            let made = Vk.create_set_pool(c.o.device, SetPoolInfo { sets: 1024, size_count: 4, sizes: sizes.raw }, 0, mut pool)
+            let made = Vk.create_set_pool(c.o.device, SetPoolInfo { sets: 1024, size_count: 4 + c.o.rays, sizes: sizes.raw }, 0, mut pool)
             if made < 0 {
                 spoil(mut c.lists[at], "make room for bindings", result_text(made))
                 return .None
@@ -465,6 +473,7 @@ priv fn settle(mut c: Card, at: u64) -> bool needs { System, Vk } {
         spoil(mut c.lists[at], "draw", "the pipeline reads ${p.slots} vertex buffers, and ${c.lists[at].vertex_buffers} are bound")
         return false
     }
+    if p.compute && !pick_variant(mut c, at, mut p) { return false }
     for i in 0..p.sets {
         if c.lists[at].stale & (1 << i.to_u32()) == 0 { continue }
         let u = p.uses[i]
@@ -475,6 +484,29 @@ priv fn settle(mut c: Card, at: u64) -> bool needs { System, Vk } {
         }
     }
     c.lists[at].stale = 0
+    if p.compute && c.lists[at].scene is .Some(x) {
+        let clock = c.clock
+        note_asked(mut c.lists[at].rays, x.1, clock)
+    }
+    true
+}
+
+/// Takes the second pipeline of a compute shader when a ray scene is bound, and the first one when none is.
+priv fn pick_variant(mut c: Card, at: u64, mut p: Pipe) -> bool needs { Vk } {
+    if c.lists[at].scene is .Some(x) {
+        if p.ray_raw == 0 || p.ray_slot != x.0 {
+            spoil(mut c.lists[at], "dispatch", if p.ray_raw == 0 { "a ray scene is bound, and the shader was not compiled to ask one" } else { "the shader asks a ray scene as buffer ${p.ray_slot}, and one is bound as buffer ${x.0}" })
+            return false
+        }
+        p.raw = p.ray_raw
+        p.layout = p.ray_layout
+        p.uses[0] = p.ray_use
+    }
+    if c.lists[at].bound_pipe != p.raw {
+        Vk.bind_pipeline(c.lists[at].raw, 1, p.raw)
+        c.lists[at].bound_pipe = p.raw
+        c.lists[at].stale = 0xFF
+    }
     true
 }
 

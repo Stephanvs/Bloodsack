@@ -12,9 +12,14 @@ every part of an image and every range of a buffer who wrote it, who read it, an
 - things used for what they were not made for, copies past an end, and sizes of 0
 - sets, pipelines, passes and samples that do not fit each other, and commands on the wrong side of a pass
 - readings of the clock that nobody took
+- for rays: builds that read or write past what is theirs, that are larger than what the size was asked for or have other
+  flags, scratch memory that is too small or in the wrong place, a shape that is bent although it was never built or was
+  made otherwise, a scene that is asked after a shape in it changed, and barriers for builds on a card without rays
 
 It is no validation layer. It does not know whether the outputs of one shader fit the inputs of the next, what a shader does
-with an index, or whether two things lie in the same memory. Numbers in brackets are the ends of the layer's own names.
+with an index, or whether two things lie in the same memory. Of rays it sees neither the corners nor where a thing stands. So
+it does not notice a triangle that comes or goes when its shape is bent (03663, 03664), nor a thing whose rows cannot be
+turned round (VkTransformMatrixKHR 03799). `gpu.RayThing.is_there` keeps those out. Numbers in brackets are the ends of the layer's own names.
 
 `python engine/vulkan/everywhere.py --judge` lets it look at the engine's own passes on a real card.
 """
@@ -25,11 +30,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # Stages.
 INDIRECT, VERTEX, FRAGMENT, DEPTH, COLOR, COMPUTE, HOST, ALL = 0x2, 0x8, 0x80, 0x300, 0x400, 0x800, 0x4000, 0x10000
 COPY, RESOLVE, BLIT, CLEAR, INDICES, VERTICES = 1 << 32, 1 << 33, 1 << 34, 1 << 35, 1 << 36, 1 << 37
-STAGES = INDIRECT | VERTEX | FRAGMENT | DEPTH | COLOR | COMPUTE | COPY | RESOLVE | BLIT | CLEAR | INDICES | VERTICES
+BUILDS = 0x2000000
+STAGES = BUILDS | INDIRECT | VERTEX | FRAGMENT | DEPTH | COLOR | COMPUTE | COPY | RESOLVE | BLIT | CLEAR | INDICES | VERTICES
 # Kinds of access.
 SAMPLED, STORED, WRITES_STORAGE = 1 << 32, 1 << 33, 1 << 34
-READS = 1 | 2 | 4 | 0x80 | 0x200 | 0x800 | SAMPLED | STORED
-WRITES = 0x100 | 0x400 | 0x1000 | WRITES_STORAGE
+# Corners and things are read as a shader reads. A shape, a scene and scratch memory have kinds of their own.
+AS_A_SHADER, READS_RAYS, WRITES_RAYS = 0x20, 0x200000, 0x400000
+READS = AS_A_SHADER | READS_RAYS | 1 | 2 | 4 | 0x80 | 0x200 | 0x800 | SAMPLED | STORED
+WRITES = WRITES_RAYS | 0x100 | 0x400 | 0x1000 | WRITES_STORAGE
 UNDEFINED, GENERAL, COPY_FROM, COPY_TO, READ_ONLY, ATTACHED, SHOWN = 0, 1, 6, 7, 0x3B9F9490, 0x3B9F9491, 0x3B9ACDEA
 LOW = 0xFFFFFFFF
 # Bytes of a block of each format, and its side in pixels.
@@ -124,6 +132,10 @@ class Judge:
         self.submissions = self.commands = 0
         # Where uniforms may start.
         self.align = 256
+        # Shapes and scenes for rays, what the last question about sizes gave, and what lies at which address of the card.
+        self.rays, self.ray_sizes, self.ray_places, self.addresses, self.scratch_align = {}, None, {}, {}, 128
+        # Whether the device was opened with rays.
+        self.has_rays = False
         self.buffers, self.images, self.views, self.set_layouts, self.layouts, self.sets = {}, {}, {}, {}, {}, {}
         self.pipes, self.lists, self.chains, self.clocks, self.about = {}, {}, {}, {}, {}
 
@@ -162,6 +174,21 @@ class Judge:
         if a[1] == 0: self.bad("a buffer of 0 bytes (00912)")
         # Staging memory, downloads and uniforms are the ones that the processor reads or writes.
         self.buffers[a[0]] = dict(bytes=a[1], usage=a[2], host=a[2] in (1, 16), spans=Spans(a[1]))
+    def on_raylimits(self, a): self.scratch_align = max(a[0], 1)
+    def on_address(self, a): self.addresses[a[0]] = a[1]
+    def on_device(self, a): self.has_rays = a[0] == 1
+    def on_raysizes(self, a):
+        (_, sizes), (_, (type_, flags)), (_, counts) = self.groups(a)
+        self.ray_sizes = dict(sizes=sizes, type=type_, flags=flags, counts=counts)
+    def on_raysat(self, a): self.ray_places[a[1]] = a[0]
+    def on_rays(self, a):
+        b = self.find(self.buffers, a[1], "a buffer")
+        if not b: return
+        if not b["usage"] & 0x100000: self.bad("a buffer was not made for rays (03614)")
+        if a[2] % 256 or a[2] + a[3] > b["bytes"]: self.bad("rays past the end of their buffer (03616)")
+        # The size was asked for just before.
+        self.rays[a[0]] = dict(buffer=a[1], at=a[2], bytes=a[3], type=a[4], asked=self.ray_sizes, version=0, made=None, holds=None)
+        if a[3] < self.ray_sizes["sizes"][0]: self.bad("rays with less room than they need")
     def on_image(self, a): self.images[a[0]] = Image(*a[1:])
     def on_view(self, a): self.views[a[0]] = dict(zip(("image", "shape", "format", "aspect", "mip", "mips", "layer", "layers"), a[1:]))
     def on_setlayout(self, a): self.set_layouts[a[0]] = [(a[z] & LOW, a[z] >> 32, a[z + 1] & LOW, a[z + 1] >> 32) for z in range(1, len(a), 3)]
@@ -193,6 +220,7 @@ class Judge:
     # What is done at once.
     def on_destroy(self, a):
         for x in self.chains.pop(a[0], []): self.images.pop(x, None)
+        self.rays.pop(a[0], None); self.addresses.pop(a[0], None)
         self.buffers.pop(a[0], None); self.images.pop(a[0], None); self.views.pop(a[0], None)
     def on_begin(self, a): self.lists[a[0]] = []
     def on_end(self, a): pass
@@ -221,7 +249,7 @@ class Judge:
         for c in commands:
             self.commands += 1
             name, a = c[0], c[1:]
-            if name in ("resetq", "fill", "copyb", "b2i", "i2b", "blit", "barrier", "render", "dispatch", "dispatchn") and self.inside: self.bad(name + " inside of a pass")
+            if name in ("resetq", "fill", "copyb", "b2i", "i2b", "blit", "barrier", "render", "dispatch", "dispatchn", "raybuild") and self.inside: self.bad(name + " inside of a pass")
             if name in ("draw", "drawi", "drawn", "endrender") and not self.inside: self.bad(name + " outside of a pass")
             getattr(self, "do_" + name)(a)
         if self.inside: self.bad("a list ends inside of a pass")
@@ -301,6 +329,7 @@ class Judge:
         (_, _), (_, memory), (_, images) = self.groups(a)
         self.group = object()
         if memory:
+            if (memory[2] | memory[4]) & BUILDS and not self.has_rays: self.bad("a barrier for builds of rays on a card without them (10751)")
             from_, what, to, then = stages(memory[2]), kinds(memory[3]), stages(memory[4]), kinds(memory[5])
             for b in self.buffers.values():
                 for s in b["spans"].all():
@@ -330,6 +359,83 @@ class Judge:
                 # A picture of a window holds nothing when it is lent, so there is nothing to throw away.
                 if old == UNDEFINED and image.filled[k] and not image.window: image.lost[k] = True
                 image.layout[k] = new
+
+    def at_address(self, address, n, usage, what):
+        """The buffer at an address of the card, and how far into it. Everything from there on must be inside."""
+        for x, start in self.addresses.items():
+            b = self.buffers.get(x)
+            if b and start <= address < start + b["bytes"]:
+                if b["usage"] & usage != usage: self.bad(f"a buffer was not made for {what}")
+                if address + n > start + b["bytes"]: self.bad(f"{what} past the end of a buffer")
+                return b, address - start
+        self.bad(f"{what} at an address where nothing is")
+
+    def ray_states(self, r): return self.buffers[r["buffer"]]["spans"].over(r["at"], r["at"] + r["bytes"]) if r["buffer"] in self.buffers else []
+
+    def do_raybuild(self, a):
+        (_, (type_, flags, mode, from_, to, scratch)), (_, counts), (_, parts), (_, things) = self.groups(a)
+        r = self.find(self.rays, to, "a shape or a scene")
+        if not r: return
+        if r["type"] != type_: self.bad("a shape is built as a scene, or a scene as a shape (03699, 03700)")
+        # The size holds for these flags, and for so much or less.
+        asked = r["asked"]
+        if asked["type"] != type_ or asked["flags"] != flags: self.bad("a build with other flags than its size was asked for (10126)")
+        if len(asked["counts"]) != len(counts) or any(n > most for n, most in zip(counts, asked["counts"])): self.bad("a build of more than its size was asked for (10126)")
+        need = asked["sizes"][2 if mode else 1]
+        if scratch % self.scratch_align: self.bad("scratch memory starts in the wrong place (03710)")
+        room = self.at_address(scratch, need, 0x20000 | 0x20, "scratch memory")
+        if room:
+            for s in room[0]["spans"].over(room[1], room[1] + need): s.write(BUILDS, READS_RAYS | WRITES_RAYS, "scratch memory", self.bad)
+        made = (flags, tuple(counts), tuple(parts[k * 12 + 11] & LOW for k in range(len(counts))))
+        if mode:
+            if from_ != to: self.bad("a shape is bent into another one")
+            if not r["version"]: self.bad("a shape is bent that was never built (03667)")
+            elif r["made"] != made: self.bad("a shape is bent that was built otherwise (03758 to 03768)")
+            if not flags & 1: self.bad("a shape is bent that was not made for it (03667)")
+        if type_ == 1:
+            for k, n in enumerate(counts):
+                p = parts[k * 12:k * 12 + 12]
+                format_, corners, stride, last = p[5] & LOW, p[6], p[7], p[8] & LOW
+                if format_ != 106 or stride % 4 or corners % 4: self.bad("corners that lie where a build cannot read them (03711, 03735)")
+                if not n: continue
+                if last < n * 3 - 1: self.bad("a build that reads more corners than it says")
+                got = self.at_address(corners, n * 3 * stride, 0x20000 | 0x80000, "corners")
+                if got:
+                    for s in got[0]["spans"].over(got[1], got[1] + n * 3 * stride): s.read(BUILDS, AS_A_SHADER, "corners", self.bad)
+        else:
+            if parts[6] % 16: self.bad("things that start in the wrong place (03715)")
+            if counts[0]: self.at_address(parts[6], counts[0] * 64, 0x20000 | 0x80000, "things")
+            if len(things) != counts[0] * 2: self.bad("the trace lacks the things of a scene")
+            holds = {}
+            for flag, address in zip(things[::2], things[1::2]):
+                # 0 stands for no shape at all, and Vulkan allows it.
+                x = self.ray_places.get(address); shape = self.rays.get(x)
+                if address and not shape: self.bad("a scene with a shape that is not there"); continue
+                if not address: continue
+                if shape["type"] != 1: self.bad("a scene in a scene")
+                if not shape["version"]: self.bad("a scene with a shape that was never built (06707)")
+                if flag & ~0xF: self.bad("a thing with flags that mean nothing")
+                if x not in holds:
+                    for s in self.ray_states(shape): s.read(BUILDS, READS_RAYS, "a shape in a scene", self.bad)
+                holds[x] = shape["version"]
+            r["holds"] = holds
+        for s in self.ray_states(r):
+            if mode: s.read(BUILDS, READS_RAYS, "a shape that is bent", self.bad)
+            s.write(BUILDS, WRITES_RAYS, "a build", self.bad)
+        r["version"] += 1; r["made"] = made
+
+    def asks(self, x, stage):
+        """A shader asks a scene, and through it every shape."""
+        r = self.find(self.rays, x, "a scene")
+        if not r: return
+        if r["type"] != 0: self.bad("a shader asks a shape and no scene (03579)")
+        if r["holds"] is None: return self.bad("a scene is asked that was never filled")
+        for s in self.ray_states(r): s.read(stage, READS_RAYS, "a shader that asks a scene", self.bad)
+        for y, version in r["holds"].items():
+            shape = self.rays.get(y)
+            if not shape: self.bad("a scene is asked, and a shape in it is gone"); continue
+            if shape["version"] != version: self.bad("a scene is asked, and a shape in it was built since")
+            for s in self.ray_states(shape): s.read(stage, READS_RAYS, "a shader that asks a shape", self.bad)
 
     def do_render(self, a):
         (_, (w, h)), (_, colors), (_, depth) = self.groups(a)
@@ -463,6 +569,7 @@ class Judge:
                             else: s.read(stage, SAMPLED if kind == 1 else STORED, "a shader that looks at an image", self.bad)
                         if writes: image.filled[x], image.lost[x] = True, False
                         elif image.lost[x]: self.bad("a shader looks at what a barrier threw away")
+                elif kind == 1000150000: self.asks(d[0], stage)
                 elif kind == 7:
                     b = self.find(self.buffers, d[0], "a buffer")
                     if not b: continue
@@ -504,6 +611,14 @@ SPOILS = [
     ("sets that are not bound", r"^c \d+ sets .*\n", "", "without one of its sets"),
     ("a clock that is not reset", r"^c \d+ resetq .*\n", "", "not reset"),
     ("images without a use", r"^(image .*) \d+$", r"\1 0", "not made for"),
+    ("barriers that wait for no build", r"^(c \d+ barrier : \d+ \d+) (\d+)", lambda m: f"{m.group(1)} {int(m.group(2)) & ~BUILDS}", "shape"),
+    ("builds of more triangles than their size was asked for", r"^(c \d+ raybuild 1 \d+ \d+ \d+ \d+ \d+ :) (\d+)", lambda m: f"{m.group(1)} {int(m.group(2)) + 200}", "more than its size"),
+    ("builds of more things than their size was asked for", r"^(c \d+ raybuild 0 \d+ \d+ \d+ \d+ \d+ :) (\d+)", lambda m: f"{m.group(1)} {int(m.group(2)) + 7}", "more than its size"),
+    ("builds with other flags", r"^(c \d+ raybuild \d+) (\d+)", lambda m: f"{m.group(1)} {int(m.group(2)) ^ 8}", "other flags"),
+    ("cards whose rays are off", r"^device 1", "device 0", "without them"),
+    ("scratch memory in the wrong place", r"^(c \d+ raybuild \d+ \d+ \d+ \d+ \d+) (\d+)", lambda m: f"{m.group(1)} {int(m.group(2)) + 8}", "wrong place"),
+    ("shapes that are only ever bent", r"^(c \d+ raybuild 1 \d+) 0", r"\1 1", "never built"),
+    ("scenes with things of nobody", r"^(c \d+ raybuild 0 .* : .* : .* : \d+) \d+", r"\1 77", "not there"),
 ]
 
 
@@ -523,6 +638,17 @@ def prove(paths, base):
     return missed
 
 
+def store_of():
+    """The store that `BLOOD_DB` names, seen from where this was started. `blood` runs in another folder."""
+    return ["--db", os.path.abspath(os.environ["BLOOD_DB"])] if "BLOOD_DB" in os.environ else []
+
+
+def remove(folder):
+    """Deletes a folder of ours. Windows needs the prefix for the long paths of a store for compiled code."""
+    shutil.rmtree(("\\\\?\\" if os.name == "nt" else "") + os.path.abspath(folder), ignore_errors=True)
+    if os.path.exists(folder): print("could not delete all of " + folder)
+
+
 def main():
     if len(sys.argv) > 1:
         paths = [os.path.join(p, f) for p in sys.argv[1:] if os.path.isdir(p) for f in os.listdir(p) if f.endswith(".trace")] + [p for p in sys.argv[1:] if os.path.isfile(p)]
@@ -531,7 +657,7 @@ def main():
     base = tempfile.mkdtemp(prefix="vulkan-judge-")
     try:
         folder = os.path.join(base, "traces"); os.mkdir(folder)
-        store = ["--db", os.environ["BLOOD_DB"]] if "BLOOD_DB" in os.environ else []
+        store = store_of()
         env = dict(os.environ, BLOODSACK_VULKAN_TRACE=folder.replace("\\", "/"), BLOOD_NO_VERDICT_CACHE="1")
         run = subprocess.run(["blood", *store, "test", "engine/vulkan", "-k", "chance"], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if run.returncode: sys.exit("judge.py: the chance games fail before anything is judged\n" + run.stdout[-3000:] + run.stderr[-2000:])
@@ -540,7 +666,7 @@ def main():
         if submissions < 1000: sys.exit("judge.py: too little was played to say anything")
         missed = prove(paths[:12], base)
         sys.exit(1 if faults or missed else 0)
-    finally: shutil.rmtree(base, ignore_errors=True)
+    finally: remove(base)
 
 
 if __name__ == "__main__":

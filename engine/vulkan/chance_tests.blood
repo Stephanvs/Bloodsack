@@ -33,6 +33,12 @@ struct Toys {
     /// The textures with several samples a pixel, by number.
     many: Vec<u64> = []
     reads: Vec<gpu.Reading> = []
+    /// Shapes and rooms for rays, and a shader that asks them. What the lists do with them depends on their order, so the
+    /// backend may refuse some, and the pretended card says whether it refused enough.
+    shapes: Vec<gpu.RayShape> = []
+    rooms: Vec<gpu.Buffer> = []
+    askers: Vec<gpu.ComputePipeline> = []
+    refused: u64 = 0
     stagings: Vec<gpu.Staging> = []
     /// Staging memory without the engine's own way to use it.
     shared: u64 = 0
@@ -68,11 +74,11 @@ fn Toys.dice(mut t: Toys, n: u64) -> u64 {
 }
 
 /// Only a lost card, or a driver without memory, may refuse something here.
-fn Toys.failed(mut t: Toys, e: gpu.Error) { if !t.poor && !(t.lost && e.why.starts_with(gpu.LOST)) { t.wrong.push("could not ${e.what}: ${e.why}") } }
+fn Toys.failed(mut t: Toys, e: gpu.Error) { if e.what == "ask a ray scene" { t.refused += 1 } else if !t.poor && !(t.lost && e.why.starts_with(gpu.LOST)) { t.wrong.push("could not ${e.what}: ${e.why}") } }
 
 fn code(name: str, stage: gpu.Stage) -> gpu.Shader { gpu.Shader { name: name.clone(), stage, dxil: [], spirv: Vec.filled(20, 0) } }
 
-const EVERY_USE: gpu.BufferUse = gpu.BufferUse { vertex: true, index: true, indirect: true, storage: true, compute_read: true, compute_write: true }
+const EVERY_USE: gpu.BufferUse = gpu.BufferUse { vertex: true, index: true, indirect: true, storage: true, compute_read: true, compute_write: true, ray_corners: true }
 
 fn make(mut t: Toys, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
     match t.dice(10) {
@@ -131,7 +137,9 @@ fn pull<T>(mut xs: Vec<T>, dice: u64) -> Option<T> { if xs.is_empty() { .None } 
 
 fn drop_one(mut t: Toys, mut g: gpu.Gpu) needs { gpu.Driver } {
     let k = t.dice(1000)
-    match t.dice(9) {
+    match t.dice(12) {
+        9 | 10 => if pull(mut t.shapes, k) is .Some(x) { g.release_ray_shape(x) }
+        11 => if pull(mut t.rooms, k) is .Some(x) { g.release_buffer(x) }
         0 | 1 | 2 => if pull(mut t.buffers, k) is .Some(x) { g.release_buffer(x) }
         3 | 4 | 5 => if pull(mut t.images, k) is .Some(x) { g.release_texture(x.0) }
         6 => if pull(mut t.samplers, k) is .Some(x) { gpu.Driver.drop(g.id(), .Sampler, x.id()) }
@@ -291,6 +299,56 @@ fn upload_twice(mut t: Toys, g: gpu.Gpu, mut jobs: Vec<Job>) needs { gpu.Driver 
     for i in 0..jobs.len() { if t.dice(3) != 0 { gpu.Driver.copy_in(jobs[i].c.id(), t.shared, [piece], []) } }
 }
 
+/// Something with rays in one list: a build, a room that is filled, or a shader that asks it.
+///
+/// A card without rays gets the same buffers and the same shader, which reads trees there.
+fn cast(mut t: Toys, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if t.askers.is_empty() { t.askers.push(g.compute(gpu.Shader { buffers: 2, write_buffers: 1, rays: Vec.filled(20, 0), ray_slot: 1, ..code("asks", .Compute) })?) }
+    if !g.caps().rays {
+        let (.Some(into), .Some(b)) = (buffer_for(mut t, []), buffer_for(mut t, [])) else { return }
+        if b == into { return }
+        let pass = c.compute([], [into])
+        pass.bind(t.askers[0])
+        pass.buffers([b, b])
+        pass.dispatch(1)
+        return pass.end()
+    }
+    if t.shapes.len() < 4 { t.shapes.push(g.ray_shape(solid: t.dice(if t.dice(3) == 0 { 101 } else { 4 }).to_u32(), asks: t.dice(2).to_u32(), bends: t.dice(2) == 0)?) }
+    if t.rooms.len() < 2 { t.rooms.push(g.ray_scene(6)?) }
+    let (x, room) = (t.shapes[t.dice(t.shapes.len())], t.rooms[t.dice(t.rooms.len())])
+    // One that has the corners of any of them.
+    let large: Vec<gpu.Buffer> = [y for y in t.buffers if y.bytes >= 101 * gpu.RAY_TRIANGLE]
+    if large.is_empty() { return }
+    let b = large[t.dice(large.len())]
+    let what = t.dice(8)
+    if what == 0 { return c.build_rays(x, b, 0) }
+    if what == 1 && x.bends { return c.bend_rays(x, b, 0) }
+    if what < 5 {
+        // Mostly shapes that were just built, so that enough of it is right.
+        if t.dice(3) != 0 { for y in t.shapes { c.build_rays(y, b, 0) } }
+        let things: Vec<gpu.RayThing> = []
+        for i in 0..t.dice(6) { things.push(gpu.RayThing { shape: t.shapes[t.dice(t.shapes.len())], rows: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], number: i.to_u32() }) }
+        c.place_rays(room, things)
+    }
+    let .Some(into) = buffer_for(mut t, [b]) else { return }
+    let pass = c.compute([], [into])
+    pass.bind(t.askers[0])
+    // The same shader with trees in an ordinary buffer, before or after, or not at all.
+    let order = t.dice(4)
+    let trees = buffer_for(mut t, [into])
+    if order == 0 && trees is .Some(x) {
+        pass.buffers([b, x])
+        pass.dispatch(1)
+    }
+    pass.buffers([b, room])
+    pass.dispatch(1)
+    if order == 1 && trees is .Some(x) {
+        pass.buffers([b, x])
+        pass.dispatch(1)
+    }
+    pass.end()
+}
+
 /// Copies from one place to another in one list.
 fn copy(mut t: Toys, mut c: gpu.Commands) needs { gpu.Driver } {
     let many = t.many.clone()
@@ -334,7 +392,7 @@ fn give_window(mut t: Toys, g: gpu.Gpu, panes: Panes, k: u64) needs { platform.C
 
 /// One step of a sequence.
 fn step(mut t: Toys, mut g: gpu.Gpu, mut jobs: Vec<Job>, panes: Panes) needs { gpu.Driver, platform.Cards, Behind } fails { gpu.Error } {
-    let what = t.dice(36)
+    let what = t.dice(41)
     if what < 5 { return make(mut t, mut g)? }
     if what < 8 { return drop_one(mut t, mut g) }
     if what < 11 { return if jobs.len() < 3 { jobs.push_linear(Job { c: g.commands()? }) } }
@@ -389,6 +447,12 @@ fn step(mut t: Toys, mut g: gpu.Gpu, mut jobs: Vec<Job>, panes: Panes) needs { g
         25 => copy(mut t, mut jobs[at].c)
         26 | 27 => dispatch(mut t, mut g, mut jobs[at].c)?
         34 | 35 => upload_twice(mut t, g, mut jobs)?
+        40 => {
+            // The windows get their pictures now.
+            jobs[at].c.hand_in()
+            jobs[at].holds = [false; 2]
+        }
+        36 | 37 | 38 | 39 => cast(mut t, mut g, mut jobs[at].c)?
         28 | 32 | 33 => show(mut t, mut g, mut jobs, at)?
         29 => {
             let (x, y) = (t.dice(1000).to_f32(), t.dice(1000).to_u32())
@@ -481,17 +545,17 @@ fn play_many(first: u64, count: u64, how: Game) -> str needs { platform.Plain, S
     let all = Tally {}
     let last = if traces is .Some(_) { std.num.min(count, JUDGED) } else { count }
     for seed in first..first + last {
-        let machine = Machine { kinds: KINDS[seed % 3].to_vec() }
+        let machine = Machine { kinds: KINDS[seed % 3].to_vec(), rays: seed % 4 != 3 }
         let game = Game { seed, checked: seed % 5 == 4, stepwise: how.stepwise || (how.lose_at < std.u64.MAX && seed % 2 == 0), lose_at: if how.lose_at == std.u64.MAX { how.lose_at } else { how.lose_at + seed * 13 % 100 }, ..how }
         let (why, n) = if traces is .Some(folder) {
             provide { Pretend(machine), Traced(folder), Beside } { play_one(p, panes, game) }
         } else { provide { Pretend(machine), Beside } { play_one(p, panes, game) } }
         if why != "" { bad.push(why) }
-        all = Tally { lists: all.lists + n.lists, draws: all.draws + n.draws, copies: all.copies + n.copies, pictures: all.pictures + n.pictures, dropped: all.dropped + n.dropped }
+        all = Tally { lists: all.lists + n.lists, draws: all.draws + n.draws, copies: all.copies + n.copies, pictures: all.pictures + n.pictures, dropped: all.dropped + n.dropped, builds: all.builds + n.builds, asks: all.asks + n.asks }
     }
     panes.close()
     // A test in which nothing reaches the card would pass too.
-    if bad.is_empty() && traces is .None && (all.lists < last * 10 || all.draws < last * 5 || all.copies < last * 5 || all.pictures < last || (!how.stepwise && all.dropped < last / 4)) { return "too little happened: $all" }
+    if bad.is_empty() && traces is .None && (all.lists < last * 10 || all.draws < last * 5 || all.copies < last * 5 || all.pictures < last || all.builds < last || all.asks < last || (!how.stepwise && all.dropped < last / 4)) { return "too little happened: $all" }
     if bad.is_empty() { "" } else { "${bad.len()} of $last: ${bad[0]}" }
 }
 

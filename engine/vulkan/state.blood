@@ -103,6 +103,8 @@ priv struct SetUse {
     template: u64 = 0
     /// Where in C memory `layout` is written, which is how Vulkan wants it.
     layout_at: u64 = 0
+    /// Which of its buffers is a ray scene, counted from 1. 0 for none.
+    ray: u32 = 0
 }
 
 @derive(Copy)
@@ -110,6 +112,8 @@ priv struct Pipe {
     raw: u64, layout: u64, uses: [SetUse; 4], sets: u64, compute: bool
     /// Vertex buffers it reads.
     slots: u32 = 0
+    /// The same shader for a ray scene in the buffer `ray_slot`: another pipeline, whose first set differs. 0 without one.
+    ray_raw: u64 = 0, ray_layout: u64 = 0, ray_use: SetUse = SetUse {}, ray_slot: u32 = 0
     /// Its place in `Card.names`.
     name: u64
 }
@@ -119,7 +123,13 @@ priv enum Trash {
     Image { raw: u64, place: Option<Place>, views: Vec<u64> }
     Sampler(u64)
     Pipeline(u64)
+    /// A body or a room of rays, and the buffer that it lies in.
+    Rays { raw: u64, memory: Memory }
 }
+
+/// The table that something dropped still has its place in.
+@derive(Copy)
+priv enum Shelf { Buffers, Images, Bodies }
 
 /// Something dropped that the GPU may still use.
 priv struct Garbage {
@@ -129,7 +139,7 @@ priv struct Garbage {
     /// The submission after which nothing uses it. `.None` while a list from before the drop is open.
     after: Option<u64> = .None
     /// The place in its table that is free again afterwards. Lists that used it end with a barrier for it.
-    row: Option<u64> = .None
+    row: Option<(Shelf, u64)> = .None
 }
 
 priv struct Card {
@@ -155,6 +165,10 @@ priv struct Card {
     pipes: Table<Pipe>
     stagers: Table<Stager>
     reads: Table<Memory>
+    bodies: Table<RayBody>
+    rooms: Vec<RayRoom> = []
+    /// What builds for rays calculate in.
+    scratch: Option<Memory> = .None
     shapes: Vec<SetUse> = []
     /// Pipeline layouts by the shapes of their sets.
     layouts: Vec<([u64; 4], u64)> = []
@@ -204,7 +218,7 @@ priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) needs { Sy
 }
 
 /// Opens a card for the layer.
-priv fn open_card(mut s: State, how: platform.GpuOptions) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+priv fn open_card(mut s: State, how: platform.GpuOptions) -> u64 needs { System, Vk, Guarded, RayCalls } fails { gpu.Error } {
     let messages = if s.messages is .Some(m) { m } else { Messages.open()? }
     s.messages = .Some(messages)
     let step = how.debug || how.step
@@ -212,7 +226,7 @@ priv fn open_card(mut s: State, how: platform.GpuOptions) -> u64 needs { System,
 }
 
 /// What a number of a closed device finds: a card that is lost and has nothing.
-priv fn nobody() -> Card { Card { key: 0, bits: TAG, o: Opened {}, lost: true, told: true, pad: Pad { at: Address { raw: 0 } }, buffers: table(TAG), images: table(TAG), samplers: table(TAG), pipes: table(TAG), stagers: table(TAG), reads: table(TAG) } }
+priv fn nobody() -> Card { Card { key: 0, bits: TAG, o: Opened {}, lost: true, told: true, pad: Pad { at: Address { raw: 0 } }, buffers: table(TAG), images: table(TAG), samplers: table(TAG), pipes: table(TAG), stagers: table(TAG), reads: table(TAG), bodies: table(TAG) } }
 
 /// So many devices may be open at once, and each of their places serves so many of them, one after another. Together
 /// with `TAG` that fills the bits of `gpu.OWNER`: 6 for the place and 9 for the turn. A turn above 383 would look like a
@@ -221,7 +235,7 @@ const PLACES: u64 = 64
 const TURNS: u64 = 383
 
 /// Takes over what `open` made, and gives the number of the device.
-priv fn welcome(mut s: State, opened: u64) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+priv fn welcome(mut s: State, opened: u64) -> u64 needs { System, Vk, Guarded, RayCalls } fails { gpu.Error } {
     let at = for i in 1..s.cards.len() { if s.cards[i].key == 0 && s.turns[i] < TURNS { break i } } else { s.cards.len() }
     if at == PLACES {
         let c = adopt(opened, TAG)?
@@ -243,7 +257,7 @@ priv fn card_of(s: State, device: u64) -> u64 { if s.cards[card_in(device)].key 
 priv fn card_in(id: u64) -> u64 { (id >> 48) & (PLACES - 1) }
 
 /// `opened` is what `open` gave, and `owner` the bits for all numbers. When it fails, nothing of `opened` is left.
-priv fn adopt(opened: u64, owner: u64) -> Card needs { System, Vk, Guarded } fails { gpu.Error } {
+priv fn adopt(opened: u64, owner: u64) -> Card needs { System, Vk, Guarded, RayCalls } fails { gpu.Error } {
     let o = read_opened(opened)
     let pad = pad_open() catch { gpu.Error { what, why } => {
         Vk.destroy_device(o.device, 0)
@@ -253,7 +267,7 @@ priv fn adopt(opened: u64, owner: u64) -> Card needs { System, Vk, Guarded } fai
     } }
     let c = Card {
         key: owner | opened, bits: owner, o, pad: move pad, step: o.step != 0
-        buffers: table(owner), images: table(owner), samplers: table(owner), pipes: table(owner), stagers: table(owner), reads: table(owner)
+        buffers: table(owner), images: table(owner), samplers: table(owner), pipes: table(owner), stagers: table(owner), reads: table(owner), bodies: table(owner)
     }
     let kind = System.put_semaphore_type(room(mut c.pad, 32), SemaphoreType {}, size(32))
     let made = Vk.create_semaphore(o.device, SemaphoreInfo { next: kind.raw }, 0, mut c.counter)
@@ -334,14 +348,14 @@ priv fn wait_for(mut c: Card, serial: u64) -> bool needs { System, Vk } {
 }
 
 /// Puts something away until nothing uses it.
-priv fn discard(mut c: Card, move what: Trash, row: Option<u64> = .None) {
+priv fn discard(mut c: Card, move what: Trash, row: Option<(Shelf, u64)> = .None) {
     c.clock += 1
     let born = c.clock
     c.garbage.push(Garbage { what: move what, born, row })
 }
 
 /// Frees what the GPU is done with. With `all`, everything.
-priv fn collect(mut c: Card, all: bool) needs { Vk } {
+priv fn collect(mut c: Card, all: bool) needs { Vk, RayCalls } {
     if c.garbage.is_empty() { return }
     let oldest = std.u64.MAX
     for l in c.lists { if l.open { oldest = std.num.min(oldest, l.born) } }
@@ -356,8 +370,9 @@ priv fn collect(mut c: Card, all: bool) needs { Vk } {
         let ready = if g.after is .Some(n) { n <= c.done } else { false }
         if all || ready {
             if all { forget(mut c, g.what) }
-            if g.row is .Some(i) { if g.what is .Buffer(_) { c.buffers.free.push(i) } else { c.images.free.push(i) } }
-            destroy_trash(mut c.blocks, c.o.device, g.what)
+            if g.row is .Some(x) { match x.0 { .Buffers => c.buffers.free.push(x.1), .Images => c.images.free.push(x.1), .Bodies => c.bodies.free.push(x.1) } }
+            if g.what is .Rays { raw, .. } { c.rooms.retain { r => r.raw != raw } }
+            destroy_trash(mut c.blocks, c.o, g.what)
         } else { left.push(move g) }
     }
     c.garbage = left
@@ -378,7 +393,8 @@ priv fn forget(mut c: Card, t: Trash) {
     }
 }
 
-priv fn destroy_trash(mut blocks: Vec<Block>, device: u64, t: Trash) needs { Vk } {
+priv fn destroy_trash(mut blocks: Vec<Block>, o: Opened, t: Trash) needs { Vk, RayCalls } {
+    let device = o.device
     match t {
         .Buffer(m) => {
             Vk.destroy_buffer(device, m.raw, 0)
@@ -393,5 +409,10 @@ priv fn destroy_trash(mut blocks: Vec<Block>, device: u64, t: Trash) needs { Vk 
         }
         .Sampler(x) => Vk.destroy_sampler(device, x, 0)
         .Pipeline(x) => Vk.destroy_pipeline(device, x, 0)
+        .Rays { raw, memory } => {
+            RayCalls.drop_rays(o, raw)
+            Vk.destroy_buffer(device, memory.raw, 0)
+            release(mut blocks, device, memory.place)
+        }
     }
 }

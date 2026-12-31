@@ -15,4 +15,6 @@ Include `pass.slangh` for a pass of the renderer. It brings the frame's camera, 
 
 The tool compiles with `-fp-mode precise`, which forbids the driver to regroup arithmetic. One driver was seen to replace a shader while a program ran, and the new version rounded differently. Equal runs then gave pictures that were not equal. This was seen on one card and one driver, so the option is no promise for others. The comment on `BACKENDS` in [`shaders.blood`](shaders.blood) has the numbers.
 
+A compute shader that casts rays can have a second half for cards that answer rays themselves. When its source, or a file that it includes, names `RAYS_HARDWARE`, the tool compiles it once more with that defined, for Vulkan alone, and `gpu.Shader.rays` holds the result. Both halves declare the same resources in the same slots. Where the first has the buffer with its trees, the second has a `RaytracingAccelerationStructure`. The backend takes the second half when a ray scene is bound there.
+
 Put shaders that only tests use in a file named `*_tests.slang`. They go to `shaders_tests.blood`, which builds leave out.

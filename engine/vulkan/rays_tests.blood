@@ -1,0 +1,380 @@
+/// Rays on the pretended card: what may be built, filled and asked, and what never reaches the card.
+namespace vulkan
+
+/// A card with corners of 40 triangles, a shape that bends, a room, and a shader that asks it.
+linear struct Court { g: gpu.Gpu, corners: gpu.Buffer, out: gpu.Buffer, shape: gpu.RayShape, room: gpu.Buffer, asks: gpu.ComputePipeline }
+
+const FLAT_OUT: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+fn ray_shader() -> gpu.Shader { gpu.Shader { buffers: 2, write_buffers: 1, rays: Vec.filled(20, 0), ray_slot: 0, ..code("asks", .Compute) } }
+
+fn open_court(p: platform.Platform) -> Court needs { gpu.Driver, platform.Cards, platform.Sdl } fails { platform.Error, gpu.Error } {
+    let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)?
+    errdefer g.close()
+    let corners = g.buffer(40 * gpu.RAY_TRIANGLE, ray_corners: true, compute_read: true, compute_write: true)?
+    let (out, shape) = (g.buffer(64, compute_write: true, compute_read: true)?, g.ray_shape(solid: 3, asks: 2, bends: true)?)
+    let (room, asks) = (g.ray_scene(4)?, g.compute(ray_shader())?)
+    Court { g: move g, corners, out, shape, room, asks }
+}
+
+fn Court.close(move y: Court) needs { gpu.Driver } {
+    let Court { g, .. } = move y
+    g.close()
+}
+
+/// A pass that asks the room.
+fn Court.ask(y: Court, mut c: gpu.Commands) needs { gpu.Driver } {
+    let pass = c.compute([], [y.out])
+    pass.bind(y.asks)
+    pass.buffers([y.room, y.corners])
+    pass.dispatch(1)
+    pass.end()
+}
+
+fn Court.thing(y: Court, number: u32) -> gpu.RayThing { gpu.RayThing { shape: y.shape, rows: FLAT_OUT, number } }
+
+/// Why the commands were refused. Empty when they were not.
+fn said_of(move c: gpu.Commands) -> str needs { gpu.Driver } { match try c.submit() { .Ok(_) => "", .Err(e) => "${e.what}: ${e.why}" } }
+
+fn built_and_bent(mut y: Court) needs { gpu.Driver, Behind, std.test.Asserts } fails { gpu.Error } {
+    assert y.g.caps().rays
+    let c = y.g.commands()?
+    c.build_rays(y.shape, y.corners, 35)
+    c.place_rays(y.room, [y.thing(0), y.thing(7)])
+    y.ask(mut c)
+    c.bend_rays(y.shape, y.corners, 0)
+    c.place_rays(y.room, [y.thing(1)])
+    y.ask(mut c)
+    assert said_of(move c) == ""
+    // The next list may ask what is there.
+    let c = y.g.commands()?
+    y.ask(mut c)
+    assert said_of(move c) == ""
+    // So is a room without any place, and one with as many as a card takes.
+    let (none, all) = (y.g.ray_scene(0)?, y.g.ray_scene(gpu.MOST_RAY_THINGS)?)
+    let c = y.g.commands()?
+    c.place_rays(none, [])
+    let pass = c.compute([], [y.out])
+    pass.bind(y.asks)
+    pass.buffers([none, y.corners])
+    pass.dispatch(1)
+    pass.end()
+    assert said_of(move c) == ""
+    y.g.release_buffer(none)
+    y.g.release_buffer(all)
+    assert (try y.g.ray_scene(gpu.MOST_RAY_THINGS + 1)).err() is .Some(e) && e.why == "it has room for 16777216 things. It takes 16777215 at most"
+    // An empty room is fine, and so is a thing that is flat.
+    let c = y.g.commands()?
+    c.place_rays(y.room, [gpu.RayThing { rows: [0.0; 12], ..y.thing(0) }])
+    y.ask(mut c)
+    assert said_of(move c) == ""
+}
+
+test "a shape is built, placed, asked, bent and asked again" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let y = open_court(p)?
+        let said = try built_and_bent(mut y)
+        y.close()
+        let n = Behind.tally()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == "" && n.builds == 6 && n.asks == 5
+        said?
+    }
+}
+
+fn changed_shapes(mut y: Court) needs { gpu.Driver, Behind, std.test.Asserts } fails { gpu.Error } {
+    let old = "ask a ray scene: a shape in it was built, bent or released since `place_rays`. Call `place_rays` again before the pass"
+    let c = y.g.commands()?
+    y.ask(mut c)
+    assert said_of(move c) == "ask a ray scene: nothing was placed in it yet"
+    let c = y.g.commands()?
+    c.place_rays(y.room, [y.thing(0)])
+    assert said_of(move c) == "ask a ray scene: a shape in it was never built. Call `build_rays` first, and submit that first"
+    let c = y.g.commands()?
+    c.bend_rays(y.shape, y.corners, 0)
+    assert said_of(move c) == "ask a ray scene: a shape was bent that was never built. Call `build_rays` first"
+    let c = y.g.commands()?
+    c.build_rays(y.shape, y.corners, 0)
+    c.place_rays(y.room, [y.thing(0)])
+    assert said_of(move c) == ""
+    for bend in [false, true] {
+        let c = y.g.commands()?
+        if bend { c.bend_rays(y.shape, y.corners, 0) } else { c.build_rays(y.shape, y.corners, 0) }
+        y.ask(mut c)
+        assert said_of(move c) == old
+    }
+    // The refused lists changed nothing.
+    let c = y.g.commands()?
+    y.ask(mut c)
+    assert said_of(move c) == ""
+    // Two lists at once: the one that is submitted first counts.
+    let a = y.g.commands()?
+    y.ask(mut a)
+    let b = match move try y.g.commands() {
+        .Ok(b) => move b
+        .Err(e) => {
+            let _ = said_of(move a)
+            fail e
+        }
+    }
+    b.build_rays(y.shape, y.corners, 0)
+    let (first, second) = (said_of(move b), said_of(move a))
+    assert first == "" && second == old
+    let c = y.g.commands()?
+    c.place_rays(y.room, [y.thing(0)])
+    assert said_of(move c) == ""
+    // A shape may go while a list that asks it is still open, and no list after that may ask it.
+    let c = y.g.commands()?
+    y.ask(mut c)
+    y.g.release_ray_shape(y.shape)
+    assert said_of(move c) == ""
+    let c = y.g.commands()?
+    y.ask(mut c)
+    assert said_of(move c) == old
+}
+
+test "a room whose shapes changed never reaches the card" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let y = open_court(p)?
+        let said = try changed_shapes(mut y)
+        y.close()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == ""
+        said?
+    }
+}
+
+fn misfits(mut y: Court) needs { gpu.Driver, Behind, std.test.Asserts } fails { gpu.Error } {
+    let plain_ = y.g.buffer(4096, compute_read: true, compute_write: true)?
+    let still = y.g.ray_shape(solid: 1)?
+    let blind = y.g.compute(gpu.Shader { rays: [], ..ray_shader() })?
+    let whys: Vec<str> = []
+    for k in 0..9 {
+        let c = y.g.commands()?
+        match k {
+            0 => c.build_rays(y.shape, y.corners, 36)
+            1 => c.build_rays(y.shape, plain_, 0)
+            2 => c.bend_rays(still, y.corners, 0)
+            3 => c.place_rays(y.room, [y.thing(0), y.thing(1), y.thing(2), y.thing(3), y.thing(4)])
+            4 => c.place_rays(plain_, [])
+            5 => c.place_rays(y.room, [gpu.RayThing { number: gpu.MOST_RAY_THINGS, ..y.thing(0) }])
+            6 => c.compute([], [y.room]).end()
+            7 => c.copy_buffer(plain_, y.room, 16)
+            _ => {
+                let pass = c.compute([], [y.out])
+                pass.bind(blind)
+                pass.buffers([y.room, y.corners])
+                pass.dispatch(1)
+                pass.end()
+            }
+        }
+        whys.push(said_of(move c))
+    }
+    for (i, part) in [(0u64, "its corners end at byte 1968, and their buffer has 1920"), (1, "lacks the use `ray_corners`"), (2, "without `bends: true`"), (3, "room for 4 things, and there are 5"), (4, "not made by `ray_scene`"), (5, "has the number 16777215"), (6, "lacks the use `compute_write`"), (7, "do not fit"), (8, "not compiled to ask one")] {
+        assert (i, whys[i].contains(part)) == (i, true)
+    }
+}
+
+test "what does not fit, or is not made for rays, is refused with a reason" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let y = open_court(p)?
+        let said = try misfits(mut y)
+        y.close()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == "" && Behind.tally().builds == 0
+        said?
+    }
+}
+
+fn without_rays(mut g: gpu.Gpu) needs { gpu.Driver, std.test.Asserts } fails { gpu.Error } {
+    assert !g.caps().rays
+    assert (try g.ray_shape(solid: 1)).err() == .Some(gpu.Error { what: "make a ray shape", why: gpu.NO_RAYS })
+    assert (try g.ray_scene(1)).err() == .Some(gpu.Error { what: "make a ray scene", why: gpu.NO_RAYS })
+    // The same shader works there with trees in the first buffer.
+    let b = g.buffer(1024, ray_corners: true, compute_read: true, compute_write: true)?
+    // The same buffer for corners alone, which has no use at all there.
+    let only = g.buffer(1024, ray_corners: true)?
+    let asks = g.compute(ray_shader())?
+    let out = g.buffer(64, compute_write: true)?
+    let s = g.staging(1024)?
+    let c = g.commands()?
+    s.bytes(g, b, 0, [1; 64])
+    s.bytes(g, only, 0, [1; 64])
+    s.flush(g, mut c)
+    g.release_staging(move s)
+    let pass = c.compute([], [b])
+    pass.end()
+    let pass = c.compute([], [out])
+    pass.bind(asks)
+    pass.buffers([b, b])
+    pass.dispatch(1)
+    pass.end()
+    assert said_of(move c) == ""
+}
+
+test "a card that answers no rays says so and draws as before" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine { rays: false }), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)?
+        let said = try without_rays(mut g)
+        g.close()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == ""
+        said?
+    }
+}
+
+test "a room is asked once, however many dispatches ask it, until something is built or filled" {
+    let events: Vec<RayEvent> = []
+    for id in [1u64, 2, 1, 2] { note_asked(mut events, id, 5) }
+    assert events.len() == 2
+    events.push(.Built(9))
+    for id in [1u64, 1, 2] { note_asked(mut events, id, 5) }
+    assert events.len() == 5
+    // The clock went on, so a shape may have been released.
+    note_asked(mut events, 2, 6)
+    assert events.len() == 6 && events[3] is .Asked { room: 1, .. } && events[5] is .Asked { room: 2, at: 6 }
+}
+
+/// The fields of a shape are for reading, and the compiler does not hold anybody to that. A shape without triangles was
+/// never built, whatever it says, and one with triangles stays in the room.
+fn changed_fields(mut y: Court) needs { gpu.Driver, Behind, std.test.Asserts } fails { gpu.Error } {
+    let none = y.g.ray_shape(gpu.RayShapeSpec {})?
+    let full = y.shape
+    let c = y.g.commands()?
+    c.build_rays(none, y.corners, 0)
+    c.build_rays(full, y.corners, 0)
+    none.solid = 1
+    full.solid = 0
+    full.asks = 0
+    c.place_rays(y.room, [gpu.RayThing { shape: none, rows: FLAT_OUT, number: 0 }, gpu.RayThing { shape: full, rows: FLAT_OUT, number: 1 }])
+    y.ask(mut c)
+    assert said_of(move c) == ""
+    // The full one is in it, so a build makes the room old.
+    let c = y.g.commands()?
+    c.build_rays(y.shape, y.corners, 0)
+    y.ask(mut c)
+    assert said_of(move c).contains("was built, bent or released since")
+}
+
+test "a shape whose fields somebody changed is what the card knows of it" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let y = open_court(p)?
+        let said = try changed_fields(mut y)
+        y.close()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == ""
+        said?
+    }
+}
+
+/// What a game of rays plays with.
+struct RayToys { chance: u64, corners: gpu.Buffer, out: gpu.Buffer, asks: gpu.ComputePipeline, rooms: [gpu.Buffer; 2], shapes: Vec<gpu.RayShape> = [], told: str = "" }
+
+fn RayToys.dice(mut t: RayToys, n: u64) -> u64 {
+    t.chance = next_chance(t.chance)
+    (t.chance >> 20) % n
+}
+
+fn open_toys(mut g: gpu.Gpu, seed: u64) -> RayToys needs { gpu.Driver } fails { gpu.Error } {
+    let corners = g.buffer(16 * gpu.RAY_TRIANGLE, ray_corners: true, compute_read: true, compute_write: true)?
+    let c = g.commands()?
+    c.compute([], [corners]).end()
+    c.submit()?
+    RayToys { chance: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, corners, out: g.buffer(64, compute_write: true)?, asks: g.compute(ray_shader())?, rooms: [g.ray_scene(4)?, g.ray_scene(4)?] }
+}
+
+/// One step with up to three open lists.
+fn step_rays(mut t: RayToys, mut g: gpu.Gpu, mut jobs: Vec<gpu.Commands>) needs { gpu.Driver } fails { gpu.Error } {
+    if t.shapes.len() < 3 { t.shapes.push(g.ray_shape(solid: t.dice(3).to_u32(), bends: true)?) }
+    if jobs.is_empty() || (jobs.len() < 3 && t.dice(4) == 0) { jobs.push_linear(g.commands()?) }
+    let at = t.dice(jobs.len())
+    let (x, room) = (t.shapes[t.dice(t.shapes.len())], t.rooms[t.dice(2)])
+    match t.dice(12) {
+        0 | 1 | 2 => jobs[at].build_rays(x, t.corners, 0)
+        3 => jobs[at].bend_rays(x, t.corners, 1)
+        4 | 5 | 6 => {
+            let things: Vec<gpu.RayThing> = []
+            // Now and then one that no ray meets.
+            for k in 0..t.dice(4) { things.push(gpu.RayThing { shape: t.shapes[t.dice(t.shapes.len())], rows: FLAT_OUT, number: k.to_u32(), meets: if t.dice(5) == 0 { 0 } else { 1 } }) }
+            jobs[at].place_rays(room, things)
+        }
+        7 | 8 | 9 => {
+            let pass = jobs[at].compute([], [t.out])
+            pass.bind(t.asks)
+            pass.buffers([room, t.corners])
+            pass.dispatch(1)
+            // A shape may go between two questions.
+            if t.dice(6) == 0 && pull(mut t.shapes, t.dice(6)) is .Some(gone) { g.release_ray_shape(gone) }
+            pass.dispatch(1)
+            pass.end()
+        }
+        10 => match t.dice(6) {
+            0 | 1 => if pull(mut t.shapes, t.dice(6)) is .Some(gone) { g.release_ray_shape(gone) }
+            2 => jobs[at].hand_in()
+            _ => {}
+        }
+        _ => match move try jobs.swap_remove(at) {
+            .Ok(c) => t.hand_over(move c)
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Submits a list and notes whether it went.
+fn RayToys.hand_over(mut t: RayToys, move c: gpu.Commands) needs { gpu.Driver } { t.told.push(if said_of(move c) == "" { "went\n" } else { "refused\n" }) }
+
+/// Plays one game of rays and gives a line for each list that was submitted. Everything else about them is right, so a
+/// refusal can only come from the order of builds, fills, questions and releases.
+fn play_rays(mut g: gpu.Gpu, seed: u64) -> str needs { gpu.Driver } fails { gpu.Error } {
+    let t = open_toys(mut g, seed)?
+    let jobs = Vec.new_linear<gpu.Commands>()
+    let wrong: Option<gpu.Error> = .None
+    for _ in 0..60 { if (try step_rays(mut t, mut g, mut jobs)) is .Err(e) { wrong = .Some(e.clone()) } }
+    Vec.drain_with(move jobs) { move c => t.hand_over(move c) }
+    if wrong is .Some(e) { fail e.clone() }
+    t.told
+}
+
+fn play_native(p: platform.Platform, seed: u64) -> str needs { platform.Sdl, platform.Cards, gpu.Driver, Behind } fails { platform.Error, gpu.Error } {
+    let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)?
+    let told = try play_rays(mut g, seed)
+    g.close()
+    let wrong = first_of(Behind.faults(), Behind.left())
+    if wrong != "" { fail gpu.Error { what: "play game $seed", why: wrong } }
+    told?
+}
+
+fn play_simulated(seed: u64) -> str needs { gpu.Driver } fails { gpu.Error } {
+    let g = gpu.simulated_with_rays()
+    let told = try play_rays(mut g, seed)
+    g.close()
+    told?
+}
+
+/// A frame that passes in the simulator must not be lost on the card, and the other way round.
+@timeout(ms: 60000)
+test "the simulator and the backend refuse the same commands with rays, whatever the order" {
+    let (went, refused) = (0u64, 0u64)
+    provide { platform.Plain, System, Guarded } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        for seed in 0..400u64 {
+            let real = provide { Pretend(Machine {}), Beside } { play_native(p, seed)? }
+            let simulated = provide { gpu.Sim } { play_simulated(seed)? }
+            for line in real.lines() { if line == "went" { went += 1 } else { refused += 1 } }
+            assert (seed, simulated) == (seed, real)
+        }
+    }
+    // Both happen often enough to mean something.
+    assert went > 500 && refused > 500
+}

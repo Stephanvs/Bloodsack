@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own Vulkan backend for `engine/gpu`. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 15
+The engine's own Vulkan backend for `engine/gpu`. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 20
 functions of the package, in the namespace `vulkan`.
 
 | File | What it holds |
@@ -32,6 +32,8 @@ pub service Vk {
     fn device_address(device: u64, name: std.ffi.CStr) -> u64;
     fn list_cards(instance: u64, mut n: u32, mut out: [u64]) -> i32;
     fn card_properties(card: u64, mut out: Properties);
+    /// Also what is chained to it.
+    fn card_properties2(card: u64, mut out: Properties2);
     fn card_features(card: u64, mut out: Features2);
     fn card_memory(card: u64, mut out: MemoryProperties);
     fn card_queues(card: u64, mut n: u32, mut out: [QueueFamily]);
@@ -46,6 +48,8 @@ pub service Vk {
 
     fn create_buffer(device: u64, info: BufferInfo, allocator: u64, mut out: u64) -> i32;
     fn destroy_buffer(device: u64, x: u64, allocator: u64);
+    /// Where the card finds it.
+    fn buffer_address(device: u64, info: BufferAddress) -> u64;
     fn buffer_needs(device: u64, x: u64, mut out: Requirements);
     fn bind_buffer_memory(device: u64, x: u64, memory: u64, offset: u64) -> i32;
     fn create_image(device: u64, info: ImageInfo, allocator: u64, mut out: u64) -> i32;
@@ -149,11 +153,11 @@ pub extern service Exports {
 pub bundle Backend = { Libraries, Beside }
 
 /// The C functions of the loader, of C's own library and of Windows.
-pub bundle Libraries = { System, Exports, Loaded, Guarded }
+pub bundle Libraries = { System, Exports, Loaded, Guarded, RaysByAddress }
 
 /// Takes every call whose number is of this backend and hands the others to the driver below. So one
 /// program can open the card through Vulkan or through SDL, and no pass knows which.
-pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded }
+pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded, RayCalls }
 ```
 
 ## `guarded.blood`: The only place that calls Vulkan through an address
@@ -170,12 +174,35 @@ pub fn set_mark_through(f: u64, c: u64, number: u64)
 
 /// `out` is the address of 32 `Mark`s.
 pub fn read_marks_through(f: u64, queue: u64, mut n: u32, out: u64)
+pub fn make_rays_through(f: u64, device: u64, info: RaysInfo, mut out: u64) -> i32
+pub fn drop_rays_through(f: u64, device: u64, x: u64)
+
+/// 1 says that the card builds, and not the processor.
+pub fn size_rays_through(f: u64, device: u64, info: RaysBuild, counts: u64, mut out: RaysSizes)
+pub fn find_rays_through(f: u64, device: u64, info: RaysAddress) -> u64
+pub fn build_rays_through(f: u64, c: u64, info: RaysBuild, ranges: u64)
 
 /// The functions above under their C names. `f` is the address that `vkGetInstanceProcAddr` or
 /// `vkGetDeviceProcAddr` gave, and must not be 0.
 pub extern service Guarded {
     // private state
 }
+
+/// The calls for rays. `Opened` has their addresses. They are a service of their own, so that the card in memory of
+/// `pretend_tests.blood` can answer them too.
+pub service RayCalls {
+    fn make_rays(o: Opened, info: RaysInfo, mut out: u64) -> i32;
+    fn drop_rays(o: Opened, x: u64);
+    /// How much memory a build takes. `counts` is the address of the most triangles or things of each part.
+    fn size_rays(o: Opened, info: RaysBuild, counts: u64, mut out: RaysSizes);
+    /// Where the card finds it.
+    fn find_rays(o: Opened, what: u64) -> u64;
+    /// `ranges` is the address of the address of one `RayRange` for each part.
+    fn build_rays(o: Opened, c: u64, info: RaysBuild, ranges: u64);
+}
+
+/// The real ones.
+pub layer RaysByAddress: RayCalls needs { Guarded }
 ```
 
 ## `messages.blood`: What the validation layer and the driver complained about
@@ -243,5 +270,5 @@ pub extern service System {
 
 ```blood
 /// Hands every call on and writes it down. The folder must be there.
-pub layer Traced(folder: str): Vk needs { Vk, System }
+pub layer Traced(folder: str): Vk, RayCalls needs { Vk, RayCalls, System }
 ```

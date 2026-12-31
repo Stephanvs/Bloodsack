@@ -18,8 +18,12 @@
 ///   layout for showing.
 /// - The clock is read only where it was reset and taken.
 ///
+/// - A build for rays reads only corners and things that are there, writes only into memory made for it, and waits for the
+///   build before it. A shader asks a room only when the bodies in it are as they were when it was filled. A card without
+///   rays never hears of builds, not even in a barrier.
+///
 /// It does not check whether a barrier waits for the right stages and makes the right kind of access visible, except
-/// between two copies. `judge.py` does that for the same games, and by more rules than these.
+/// between two copies and after a build for rays. `judge.py` does that for the same games, and by more rules than these.
 namespace vulkan
 
 /// What the computer has.
@@ -30,6 +34,7 @@ struct Machine {
     surface: bool = true
     swapchain: bool = true
     float16: bool = true
+    rays: bool = true
     /// A feature that is missing: of which version, 10, 11, 12 or 13, and its place in the list.
     lacks: Option<(u32, u64)> = .None
     /// The flags of each kind of memory.
@@ -41,7 +46,7 @@ struct Machine {
 }
 
 @derive(Copy, Eq, Show)
-enum Sort { Plain, Outside, Device, Buffer, Image, View, Sampler, Memory, Pipeline, Set, Commands, Semaphore, Chain }
+enum Sort { Plain, Outside, Device, Buffer, Image, View, Sampler, Memory, Pipeline, Set, Commands, Semaphore, Chain, Rays }
 
 @derive(Copy, Eq)
 enum Phase { Fresh, Open, Ended, Sent }
@@ -53,6 +58,9 @@ struct Act { image: u64, range: Range, from_: u32, to: Option<u32> = .None }
 /// A set as it is bound, and the pipeline layout that it was bound with.
 @derive(Copy)
 struct Held { set: u64 = 0, layout: u64 = 0 }
+
+/// What a list does with rays, in its order. `Wait` is a barrier after a build.
+enum RayAct { Build { what: u64, bend: bool }, Fill { what: u64, bodies: Vec<u64> }, Ask(u64), Wait }
 
 struct Thing {
     sort: Sort
@@ -75,6 +83,12 @@ struct Thing {
     phase: Phase = Phase.Fresh
     acts: Vec<Act> = []
     looks: Vec<Watch> = []
+    rays: Vec<RayAct> = []
+    /// What an image or a buffer was made for. Of memory, 1 when what lies in it may have an address.
+    usage: u32 = 0
+    /// Of a body, how often it was built or bent, and of a room, the bodies in it with that number.
+    built: u64 = 0
+    holds: Vec<(u64, u64)> = []
     /// What a list has bound: four sets for drawing and four for compute, and a pipeline for each.
     held: [Held; 8] = [Held {}; 8]
     pipes: [u64; 2] = [0; 2]
@@ -85,8 +99,7 @@ struct Thing {
     seen: Vec<(u64, u32)> = []
     signalled: bool = false
     lent: Vec<bool> = []
-    /// What an image or a buffer was made for, and an image's format, samples and size.
-    usage: u32 = 0
+    /// An image's format, samples and size.
     format: u32 = 0
     samples: u32 = 1
     size: [u32; 3] = [0; 3]
@@ -112,7 +125,7 @@ struct Watch { serial: u64, address: u64, bytes: u64, sum: u64, what: u64 }
 
 /// How much really came to the card.
 @derive(Copy, Show)
-struct Tally { lists: u64 = 0, draws: u64 = 0, copies: u64 = 0, pictures: u64 = 0, dropped: u64 = 0 }
+struct Tally { lists: u64 = 0, draws: u64 = 0, copies: u64 = 0, pictures: u64 = 0, dropped: u64 = 0, builds: u64 = 0, asks: u64 = 0 }
 
 struct World {
     machine: Machine
@@ -125,6 +138,8 @@ struct World {
     watches: Vec<Watch> = []
     /// One in so many calls that need memory is refused. 0 refuses none.
     scarce: u64 = 0
+    /// A build that nothing has waited for yet.
+    wet_rays: bool = false
     asked: u64 = 0
     /// Both sides of every window.
     side: u32 = 64
@@ -318,6 +333,7 @@ fn World.runs(mut w: World, c: u64, point: u64) {
         }
         if w.things[x.set - BASE].layout != wants { w.fault("set $k has another layout than its pipeline") }
         for y in w.things[x.set - BASE].seen.clone() { w.sees_view(c, y.0, y.1) }
+        for y in w.things[x.set - BASE].refs.clone() { if w.things[y - BASE].sort == .Rays { w.things[c - BASE].rays.push(.Ask(y)) } }
     }
 }
 
@@ -375,6 +391,7 @@ fn World.send(mut w: World, lists: Vec<u64>, waits: Vec<u64>, signals: Vec<u64>)
         w.things[c].used = serial
         for r in w.things[c].refs.clone() { w.touch(r, serial) }
         for a in w.things[c].acts.clone() { w.act(a, serial) }
+        for a in w.things[c].rays.clone() { w.ray_act(a, serial) }
         for x in w.things[c].clocks.clone() {
             for q in x.1..x.1 + x.2 {
                 if !x.3 && w.things[x.0 - BASE].taken[q] != 1 { w.fault("submission $serial reads the clock into a place that was not reset") }
@@ -414,6 +431,95 @@ fn World.act(mut w: World, a: Act, serial: u64) {
             for x in [a.from_, a.to ?? a.from_] {
                 let usage: u32 = if x == ATTACHED { 0x30 } else if x == READ_ONLY { 0x24 } else if x == COPY_FROM { 1 } else if x == COPY_TO { 2 } else { 0 }
                 if usage != 0 { w.made_for(a.image, usage, "layout $x") }
+            }
+        }
+    }
+}
+
+/// Where the card finds a buffer, and a body or a room.
+const PLACES_OF_BUFFERS: u64 = 1 << 60
+const PLACES_OF_RAYS: u64 = 1 << 59
+
+/// Checks an address of the card and gives the buffer there, and how far into it.
+fn World.at_address(mut w: World, address: u64, bytes: u64, usage: u32, what: str) -> Option<(u64, u64)> {
+    let (i, at) = ((address - std.num.min(address, PLACES_OF_BUFFERS)) >> 32, address & 0xFFFF_FFFF)
+    if address < PLACES_OF_BUFFERS || i >= w.things.len() || w.things[i].sort != .Buffer || !w.things[i].alive {
+        w.fault("$what is at an address where nothing is")
+        return .None
+    }
+    if w.things[i].usage & usage != usage { w.fault("$what is in ${w.name(i + BASE)}, which was not made for it") }
+    if at + bytes > w.things[i].bytes { w.fault("$what ends at byte ${at + bytes} of ${w.name(i + BASE)}, which has ${w.things[i].bytes}") }
+    .Some((i + BASE, at))
+}
+
+/// Bytes of a body or a room of so many triangles or things, and of what a build calculates in.
+fn ray_bytes(n: u64) -> u64 { 256 + n * 64 }
+fn scratch_bytes(n: u64) -> u64 { 128 + n * 32 }
+
+fn World.ray_build(mut w: World, c: u64, info: RaysBuild, counts: Vec<u64>, parts: Vec<u64>, rows: Vec<u64>) needs { System } {
+    let n: u64 = 0
+    for x in counts { n += x }
+    if !w.is_thing(info.to) || w.things[info.to - BASE].sort != .Rays || !w.things[info.to - BASE].alive { return w.fault("a build writes where no rays are") }
+    let t = info.to - BASE
+    if ray_bytes(n) > w.things[t].bytes { w.fault("a build of $n does not fit into ${w.name(info.to)}") }
+    if info.scratch % 128 != 0 { w.fault("scratch memory does not start at a multiple of 128") }
+    w.uses(c, "a build", [info.to, w.things[t].refs[0]])
+    if w.at_address(info.scratch, scratch_bytes(n), 0x20 | BY_ADDRESS, "scratch memory") is .Some(x) { w.uses(c, "a build", [x.0]) }
+    w.tally.builds += 1
+    if info.type_ == 1 {
+        for k in 0..counts.len() {
+            // Six words from the start of a part, and its last word has the flags.
+            let (corners, flags) = (parts[k * 12 + 6], parts[k * 12 + 11] & 0xFFFF_FFFF)
+            if flags != (if k == 0 { 1u64 } else { 0 }) { w.fault("part $k of a body has the flags $flags") }
+            if counts[k] > 0 && w.at_address(corners, counts[k] * 48, BUILT_FROM | BY_ADDRESS, "a corner") is .Some(x) { w.uses(c, "a build", [x.0]) }
+        }
+        if info.mode == 1 && (info.from_ != info.to || info.flags & 1 == 0) { w.fault("a body is bent that was not made for it") }
+        w.things[c - BASE].rays.push(.Build { what: info.to, bend: info.mode == 1 })
+        return
+    }
+    if w.at_address(parts[6], counts[0] * 64, BUILT_FROM | BY_ADDRESS, "a thing") is .Some(x) {
+        w.uses(c, "a build", [x.0])
+        w.looks(c, x.0, x.1, counts[0] * 64)
+    }
+    let bodies: Vec<u64> = []
+    for k in 0..counts[0] {
+        // The number and its mask, then the flags, then the body.
+        let (flags, shape) = (rows[k * 8 + 6] >> 56, rows[k * 8 + 7])
+        let i = shape - std.num.min(shape, PLACES_OF_RAYS)
+        if flags != 1 { w.fault("thing $k has the flags $flags") }
+        if shape < PLACES_OF_RAYS || i >= w.things.len() || !w.things[i].alive { w.fault("thing $k is no body that is there") } else {
+            w.uses(c, "a build", [i + BASE])
+            bodies.push(i + BASE)
+        }
+    }
+    w.things[c - BASE].rays.push(.Fill { what: info.to, bodies: move bodies })
+}
+
+fn World.ray_act(mut w: World, a: RayAct, serial: u64) {
+    if !(a is .Wait) && w.wet_rays { w.fault("submission $serial does not wait for the build before it") }
+    match a {
+        .Wait => { w.wet_rays = false }
+        .Build { what, bend } => {
+            if bend && w.things[what - BASE].built == 0 { w.fault("submission $serial bends ${w.name(what)}, which was never built") }
+            w.things[what - BASE].built += 1
+            w.wet_rays = true
+        }
+        .Fill { what, bodies } => {
+            let holds: Vec<(u64, u64)> = []
+            for b in bodies {
+                if w.things[b - BASE].built == 0 { w.fault("submission $serial places ${w.name(b)}, which was never built") }
+                holds.push((b, w.things[b - BASE].built))
+            }
+            w.things[what - BASE].holds = holds
+            w.things[what - BASE].built += 1
+            w.wet_rays = true
+        }
+        .Ask(what) => {
+            w.tally.asks += 1
+            if w.things[what - BASE].built == 0 { w.fault("submission $serial asks ${w.name(what)}, which was never filled") }
+            for (b, built) in w.things[what - BASE].holds.clone() {
+                if w.things[b - BASE].built != built { w.fault("submission $serial asks ${w.name(what)}, and ${w.name(b)} in it has changed") }
+                w.touch(b, serial)
             }
         }
     }
@@ -491,7 +597,7 @@ service Behind {
     fn left() -> Vec<str>;
 }
 
-layer Pretend(m: Machine): Vk, Behind needs { System } {
+layer Pretend(m: Machine): Vk, RayCalls, Behind needs { System } {
     let held: std.sync.Shared<std.sync.Mutex<World>> = open_world(m);
     defer close_world(move held);
 
@@ -544,7 +650,7 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
     }
     fn destroy_instance(x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
     fn instance_address(_instance: u64, name: std.ffi.CStr) -> u64 { if (std.sync.Shared.with_mutex(held) { mut w => w.machine.old_loader }) || (name.to_str() ?? "") != "vkEnumerateInstanceVersion" { 0 } else { 1 } }
-    fn device_address(_device: u64, _name: std.ffi.CStr) -> u64 { 0 }
+    fn device_address(_device: u64, name: std.ffi.CStr) -> u64 { if (name.to_str() ?? "").contains("AccelerationStructure") { 2 } else { 0 } }
     fn list_cards(_instance: u64, mut n: u32, mut out: [u64]) -> i32 {
         n = 1
         out[0] = 7
@@ -565,6 +671,11 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
         // The chain of 1.1, 1.2 and 1.3 is filled in where it lies.
         let on11 = Features11 {}
         let _ = System.get_features11(mut on11, Address { raw: out.next }, size(64))
+        if on11.kind == (RayFeatures {}).kind {
+            let has = yes(std.sync.Shared.with_mutex(held) { mut w => w.machine.rays })
+            let _ = System.put_ray_features(Address { raw: out.next }, RayFeatures { next: on11.next, on: [has, 0, 0, 0, 0] }, size(40))
+            let _ = System.put_ray_query(Address { raw: on11.next }, RayQueryFeatures { on: [has] }, size(24))
+        }
         if on11.kind != 0x31 { return }
         let on12 = Features12 {}
         let _ = System.get_features12(mut on12, Address { raw: on11.next }, size(208))
@@ -581,6 +692,7 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
         let _ = System.put_features12(Address { raw: on11.next }, on12, size(208))
         let _ = System.put_features13(Address { raw: on12.next }, on13, size(80))
     }
+    fn card_properties2(_card: u64, mut out: Properties2) { let _ = System.put_ray_limits(Address { raw: out.next }, RayLimits { parts: 1 << 24, things: (1 << 24) - 1, triangles: (1 << 29) - 1, scratch_align: 128 }, size(64)) }
     fn card_memory(_card: u64, mut out: MemoryProperties) {
         out = std.sync.Shared.with_mutex(held) { mut w =>
             let m = MemoryProperties { type_count: w.machine.kinds.len().to_u32() }
@@ -600,11 +712,13 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
     }
     fn card_format(_card: u64, _format: u32, mut out: FormatProperties) { out = FormatProperties { optimal: 0xFFFF_FFFF } }
     fn count_extensions(_card: u64, _layer: u64, mut n: u32, _none: u64) -> i32 {
-        n = 1
+        n = 4
         0
     }
     fn list_extensions(_card: u64, _layer: u64, mut _n: u32, mut out: [Extension]) -> i32 {
         out[0] = named(if (std.sync.Shared.with_mutex(held) { mut w => w.machine.swapchain }) { "VK_KHR_swapchain" } else { "VK_KHR_other" })
+        // A driver may offer what the card then has no feature for.
+        for i in 0..3 { out[i + 1] = named(["VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations"][i]) }
         0
     }
     fn create_device(_card: u64, _info: DeviceInfo, _allocator: u64, mut out: u64) -> i32 {
@@ -630,6 +744,50 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
             if info.bytes == 0 { w.fault("a buffer of 0 bytes was made") }
         }
         0
+    }
+    fn buffer_address(_device: u64, info: BufferAddress) -> u64 {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let t = info.buffer - BASE
+            if w.things[t].usage & BY_ADDRESS == 0 || w.things[w.things[t].memory - BASE].usage == 0 { w.fault("${w.name(info.buffer)} has no address") }
+            PLACES_OF_BUFFERS + (t << 32)
+        }
+    }
+    fn make_rays(_o: Opened, info: RaysInfo, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let b = info.buffer - BASE
+            if w.things[b].usage & HOLDS_RAYS == 0 || info.bytes > w.things[b].bytes { w.fault("rays do not fit into ${w.name(info.buffer)}") }
+            out = w.make(.Rays)
+            let i = out - BASE
+            w.things[i].bytes = info.bytes
+            w.things[i].refs = [info.buffer]
+        }
+        0
+    }
+    fn drop_rays(_o: Opened, x: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn size_rays(_o: Opened, info: RaysBuild, counts: u64, mut out: RaysSizes) {
+        let raw: Vec<u32> = Vec.filled(info.count.to_u64(), 0)
+        let _ = System.get_u32(mut raw, Address { raw: counts }, size(info.count.to_u64() * 4))
+        let n: u64 = 0
+        for x in raw { n += x.to_u64() }
+        // The limits that `card_properties2` gives.
+        if n > (if info.type_ == 0 { (1u64 << 24) - 1 } else { (1 << 29) - 1 }) { std.sync.Shared.with_mutex(held) { mut w => w.fault("$n things or triangles are more than the card takes") } }
+        out = RaysSizes { bytes: ray_bytes(n), build: scratch_bytes(n), bend: scratch_bytes(n) }
+    }
+    fn find_rays(_o: Opened, what: u64) -> u64 { PLACES_OF_RAYS + (what - BASE) }
+    fn build_rays(_o: Opened, c: u64, info: RaysBuild, ranges: u64) {
+        let parts = words_at(info.parts, info.count.to_u64() * 12)
+        let all = words_at(words_at(ranges, 1)[0], info.count.to_u64() * 2)
+        let counts: Vec<u64> = [all[k * 2] & 0xFFFF_FFFF for k in 0..info.count.to_u64()]
+        // The rows of the things lie where the processor wrote them.
+        let from_ = if info.type_ == 1 { 0 } else {
+            std.sync.Shared.with_mutex(held) { mut w =>
+                let i = (parts[6] - PLACES_OF_BUFFERS) >> 32
+                w.things[w.things[i].memory - BASE].at + w.things[i].at + (parts[6] & 0xFFFF_FFFF)
+            }
+        }
+        let rows = words_at(from_, if from_ == 0 { 0 } else { counts[0] * 8 })
+        std.sync.Shared.with_mutex(held) { mut w => w.ray_build(c, info, counts, parts, rows) }
     }
     fn destroy_buffer(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
     fn buffer_needs(_device: u64, x: u64, mut out: Requirements) {
@@ -690,6 +848,7 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
             let i = out - BASE
             w.things[i].bytes = info.bytes
             w.things[i].kind_of_memory = info.type_
+            w.things[i].usage = yes(info.next != 0)
         }
         0
     }
@@ -791,6 +950,8 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
                 if kinds[k] == 1 || kinds[k] == 3 {
                     if !w.is_thing(view) { w.fault("a set gets no view") } else { w.made_for(w.things[view - BASE].refs[0], if kinds[k] == 1 { 4 } else { 8 }, "a shader that reads it so") }
                     if kinds[k] == 3 && layout != GENERAL.to_u64() { w.fault("a texture without a sampler is in layout $layout") }
+                } else if kinds[k] == RAY_SCENE.to_u64() {
+                    if !w.is_thing(data[k * 3]) || w.things[data[k * 3] - BASE].sort != .Rays { w.fault("a set gets no ray scene") }
                 } else {
                     w.made_for(data[k * 3], if kinds[k] == 8 { 0x10 } else { 0x20 }, "this place in a set")
                     w.fits(data[k * 3], view, layout, "a part for a shader")
@@ -835,6 +996,7 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
                 w.things[i].refs.clear()
                 w.things[i].acts.clear()
                 w.things[i].looks.clear()
+                w.things[i].rays.clear()
                 w.things[i].copied.clear()
                 w.things[i].clocks.clear()
                 w.things[i].inside = false
@@ -933,6 +1095,9 @@ layer Pretend(m: Machine): Vk, Behind needs { System } {
         0
     }
     fn barrier(c: u64, info: Dependency) {
+        let after = words_at(info.memory, info.memory_count.to_u64() * 6)
+        if !after.is_empty() && (after[2] | after[4]) & RAY_BUILDS != 0 { std.sync.Shared.with_mutex(held) { mut w => if !w.machine.rays { w.fault("a barrier names builds of rays, and the card has none") } } }
+        if !after.is_empty() && after[2] & RAY_BUILDS != 0 && after[3] & WRITE_RAYS != 0 { std.sync.Shared.with_mutex(held) { mut w => w.things[c - BASE].rays.push(.Wait) } }
         let raw = words_at(info.images, info.image_count.to_u64() * 12)
         std.sync.Shared.with_mutex(held) { mut w =>
             if !w.records(c, "a barrier") { return }

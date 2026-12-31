@@ -45,8 +45,11 @@ pub fn open(messages: Messages, how: Options) -> u64 needs { System, Vk, Guarded
     errdefer close_instance(o)
     open_device(mut o, mut pad, how.debug || how.trace)?
     errdefer Vk.destroy_device(o.device, 0)
-    let .Some(at) = System.malloc(size(std.mem.size_of<Opened>())) else { fail gpu.Error { what: "allocate", why: "the computer is out of memory" } }
-    let _ = System.put_opened(at, o, size(std.mem.size_of<Opened>()))
+    let bytes = std.mem.size_of<Opened>()
+    let .Some(at) = System.malloc(size(bytes + 32)) else { fail gpu.Error { what: "allocate", why: "the computer is out of memory" } }
+    // Every piece of memory points at these flags, so they lie behind it for as long as the device is open.
+    if o.rays != 0 { o.memory_flags = System.put_memory_flags(past(at, bytes), MemoryFlags {}, size(24)).raw }
+    let _ = System.put_opened(at, o, size(bytes))
     at.raw
 }
 
@@ -167,6 +170,7 @@ priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk
     let extensions: Vec<str> = ["VK_KHR_swapchain"]
     let more = robust_chain(o.card, mut pad, there, has.on[0] != 0, mut extensions)
     more = fault_chain(o.card, mut pad, there, more, mut extensions)
+    more = ray_chain(mut o, mut pad, there, has12.on[38] != 0, more, mut extensions)
     let marked = marks && there.contains("VK_NV_device_diagnostic_checkpoints")
     if marked { extensions.push("VK_NV_device_diagnostic_checkpoints") }
 
@@ -179,6 +183,8 @@ priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk
     let want12 = Features12 { next: next13.raw }
     want12.on[7] = 1
     want12.on[37] = 1
+    // The addresses of buffers, which only rays need.
+    want12.on[38] = o.rays
     let next12 = System.put_features12(room(mut pad, 208), want12, size(208))
     let want11 = Features11 { next: next12.raw }
     // Shaders that ask for the first instance or the draw's number.
@@ -195,7 +201,7 @@ priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk
         next: chain.raw, queues: queues.raw
         extension_count: extensions.len().to_u32(), extensions: pad_texts(mut pad, extensions)
     }, 0, mut o.device), what)?
-    o.can = abilities(want.on, want11.on, want12.on)
+    o.can = abilities(want.on, want11.on, want12.on, o.rays)
     Vk.get_queue(o.device, o.family, 0, mut o.queue)
     Vk.card_memory(o.card, mut o.memory)
     o.name = about.name
@@ -207,6 +213,15 @@ priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk
     o.begin_label = device_address(o.device, "vkCmdBeginDebugUtilsLabelEXT")
     o.end_label = device_address(o.device, "vkCmdEndDebugUtilsLabelEXT")
     if extensions.contains("VK_EXT_device_fault") { o.fault_info = device_address(o.device, "vkGetDeviceFaultInfoEXT") }
+    if o.rays != 0 {
+        o.make_rays = device_address(o.device, "vkCreateAccelerationStructureKHR")
+        o.drop_rays = device_address(o.device, "vkDestroyAccelerationStructureKHR")
+        o.size_rays = device_address(o.device, "vkGetAccelerationStructureBuildSizesKHR")
+        o.find_rays = device_address(o.device, "vkGetAccelerationStructureDeviceAddressKHR")
+        o.build_rays = device_address(o.device, "vkCmdBuildAccelerationStructuresKHR")
+        // A driver that offers rays has all of them. Calling address 0 would end the program.
+        if o.make_rays == 0 || o.drop_rays == 0 || o.size_rays == 0 || o.find_rays == 0 || o.build_rays == 0 { o.rays = 0 }
+    }
     if marked {
         o.set_mark = device_address(o.device, "vkCmdSetCheckpointNV")
         o.read_marks = device_address(o.device, "vkGetQueueCheckpointData2NV")
@@ -214,20 +229,20 @@ priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk
 }
 
 /// What a shader may declare that it needs, by its number in SPIR-V, and the feature that must be on for it: the struct,
-/// 10, 11 or 12, and the place in it. A shader that needs anything else is refused, because Vulkan forbids to load it.
-const ABILITIES: [(u32, u32, u64); 12] = [
-    (9, 12, 7), (8, 12, 8), (11, 10, 40), (22, 10, 41), (25, 10, 28), (34, 10, 2), (45, 10, 2), (35, 10, 6), (52, 10, 6), (55, 10, 31), (56, 10, 32), (4427, 11, 11)
+/// 10, 11 or 12, and the place in it. 0 stands for rays. A shader that needs anything else is refused, because Vulkan forbids to load it.
+const ABILITIES: [(u32, u32, u64); 13] = [
+    (9, 12, 7), (8, 12, 8), (11, 10, 40), (22, 10, 41), (25, 10, 28), (34, 10, 2), (45, 10, 2), (35, 10, 6), (52, 10, 6), (55, 10, 31), (56, 10, 32), (4427, 11, 11), (4472, 0, 0)
 ]
 /// Those that every card has: matrices, plain shaders, images and buffers of one dimension, more formats for images that a
 /// shader writes, questions about an image, fine and coarse slopes, and the first of the operations across a group.
 const EVERY_CARD: [u32; 10] = [0, 1, 43, 44, 46, 47, 49, 50, 51, 61]
 
 /// One bit for each of `ABILITIES` that is on.
-priv fn abilities(on10: [u32; 55], on11: [u32; 12], on12: [u32; 47]) -> u32 {
+priv fn abilities(on10: [u32; 55], on11: [u32; 12], on12: [u32; 47], rays: u32) -> u32 {
     let can: u32 = 0
     for i in 0..ABILITIES.len() {
         let (_, which, at) = ABILITIES[i]
-        let on = match which { 10 => on10[at], 11 => on11[at], _ => on12[at] }
+        let on = match which { 10 => on10[at], 11 => on11[at], 12 => on12[at], _ => rays }
         if on != 0 { can |= 1 << i.to_u32() }
     }
     can
@@ -274,6 +289,32 @@ priv fn fault_chain(card: u64, mut pad: Pad, there: Vec<str>, next: u64, mut ext
     if has.on[0] == 0 { return next }
     extensions.push("VK_EXT_device_fault")
     System.put_fault_features(at, FaultFeatures { next, on: [1, 0] }, size(24)).raw
+}
+
+/// Turns on what the card needs to answer rays, where it has all of it, and notes in `o` that it does. `addresses` says
+/// whether buffers have addresses there. It gives the address of the chain for `pNext`.
+priv fn ray_chain(mut o: Opened, mut pad: Pad, there: Vec<str>, addresses: bool, next: u64, mut extensions: Vec<str>) -> u64 needs { System, Vk } {
+    let names = ["VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_KHR_ray_query"]
+    if !addresses || !names.all({ n => there.contains(n) }) { return next }
+    let second = System.put_ray_query(room(mut pad, 24), RayQueryFeatures {}, size(24))
+    let first = System.put_ray_features(room(mut pad, 40), RayFeatures { next: second.raw }, size(40))
+    let asked = Features2 { next: first.raw }
+    Vk.card_features(o.card, mut asked)
+    let (shapes, query) = (RayFeatures {}, RayQueryFeatures {})
+    let _ = System.get_ray_features(mut shapes, first, size(40))
+    let _ = System.get_ray_query(mut query, second, size(24))
+    if shapes.on[0] == 0 || query.on[0] == 0 { return next }
+    let at = System.put_ray_limits(room(mut pad, 64), RayLimits {}, size(64))
+    let about = Properties2 { next: at.raw }
+    Vk.card_properties2(o.card, mut about)
+    let limits = RayLimits {}
+    let _ = System.get_ray_limits(mut limits, at, size(64))
+    if limits.triangles < gpu.MOST_RAY_TRIANGLES.to_u64() || limits.things < gpu.MOST_RAY_THINGS.to_u64() { return next }
+    for n in names { extensions.push(n.clone()) }
+    o.rays = 1
+    o.scratch_align = limits.scratch_align
+    let last = System.put_ray_query(second, RayQueryFeatures { next, on: [1] }, size(24))
+    System.put_ray_features(first, RayFeatures { next: last.raw, on: [1, 0, 0, 0, 0] }, size(40)).raw
 }
 
 /// A queue family that draws and computes, and how many bits its clock has.
