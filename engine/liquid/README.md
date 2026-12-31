@@ -11,13 +11,13 @@ let crate = w.ids.spawn()
 w.transform.add(crate, sack.Transform3.at(math.Vec3.new(0.0, 1.4, 0.0)))
 w.phys.body.add(crate, phys3.Body { mass: .Some(171.5) })
 w.phys.collider.add(crate, phys3.Collider.of(phys3.Shape.box(math.Vec3.splat(0.7))))
-w.liquid.floating.add(crate, liquid.Float { size: math.Vec3.splat(0.7), mass: 171.5 })
+w.liquid.floating.add(crate, liquid.Float { size: math.Vec3.splat(0.7) })
 let mouth = w.ids.spawn()
 w.transform.add(mouth, sack.Transform3.at(math.Vec3.new(0.8, 2.4, 0.4)))
 w.liquid.pour.add(mouth, liquid.Pour { into: pool, rate: 0.025 })
 ```
 
-The whole program is [`examples/liquid_check/pond.blood`](../../examples/liquid_check/pond.blood). `step_pond` takes the bodies in with `phys3.begin_step`, copies each body's current mass, velocity and spin into its `Float`, calls `liquid.step`, hands `Part.pushes` to `space.add_force_at`, then calls `phys3.end_step`. Continuous forces matter: one impulse per tick biases the velocity when gravity uses several substeps.
+The whole program is [`examples/liquid_check/pond.blood`](../../examples/liquid_check/pond.blood). Its fixed step is `liquid.step_with(mut w.liquid, w.transform, mut w.phys, mut cx)` followed by `phys3.step`. `Float` keeps size and drag; the body owns mass, velocity and spin. The exchange prepares new bodies and same-step edits without moving them, then applies continuous forces. Own physics implements `sack.Bodies`; neither package depends on the other. `liquid.step` handles pools and pours without bodies and names any Float that needs `step_with`.
 
 For the picture, provide `liquid.Show` after `platform.Native`, then use `platform.play_with<Pond>(name) { w => liquid.show(w.liquid, w.transform) }`. The example's command-line program draws without a window. A layer that is not provided fails at compile time; a layer without a loan says what to write. A loan without pools has the exact standard passes and picture.
 

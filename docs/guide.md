@@ -1211,7 +1211,7 @@ Supply `ground_model(ground)` through `platform.NamedModel` in `DesktopOptions.m
 
 ### A body that floats
 
-`sack add liquid` brings the water. A `Pool` transform is the middle of its floor; its calm surface is `depth` above that. Give a body `liquid.Float` too. Before each liquid step copy its actual mass, velocity and spin into that component. Then apply the liquid's forces to the physical bodies **before** `phys3.step`. The water supplies forces rather than moving bodies, so it also fits another physics package.
+`sack add liquid` brings the water. A `Pool` transform is the middle of its floor; its calm surface is `depth` above that. Give a body `liquid.Float` too. Call `liquid.step_with` before `phys3.step`: it reads each body's actual mass and motion and applies buoyancy. `Float` holds only size and drag. Own physics implements the small `sack.Bodies` contract; the liquid never depends on `phys3`. For pools and pours without floating bodies, use `liquid.step`.
 
 <!-- program: floating_body -->
 ```blood
@@ -1224,7 +1224,7 @@ pub struct Wood {
     pub transform: sack.Transform3 = sack.Transform3.at(math.Vec3.new(0.0, 1.0, 0.0))
     pub body: phys3.Body = phys3.Body { mass: .Some(100.0) }
     pub collider: phys3.Collider = phys3.Collider.of(phys3.Shape.box(SIZE))
-    pub floating: liquid.Float = liquid.Float { size: SIZE, mass: 100.0 }
+    pub floating: liquid.Float = liquid.Float { size: SIZE }
 }
 
 @derive(sack.Entity)
@@ -1251,21 +1251,7 @@ impl sack.Game for Water {
         w
     }
     fn fixed_update(mut w: Water, mut cx: sack.Ctx) {
-        for e in w.liquid.floating.entities() {
-            let .Some(body) = w.phys.owners.body_of(e) else { continue }
-            let mass = w.phys.space.mass(body)
-            let velocity = w.phys.space.velocity(body)
-            let spin = w.phys.space.spin(body)
-            w.liquid.floating.edit(e) { mut f =>
-                f.mass = mass
-                f.velocity = velocity
-                f.spin = spin
-            }
-        }
-        liquid.step(mut w.liquid, w.transform, mut cx)
-        for push in w.liquid.pushes.list {
-            if w.phys.owners.body_of(push.entity) is .Some(body) { w.phys.space.add_force_at(body, push.force, push.at) }
-        }
+        liquid.step_with(mut w.liquid, w.transform, mut w.phys, mut cx)
         phys3.step(mut w.phys, mut w.transform, mut cx)
     }
 }

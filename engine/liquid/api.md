@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Pools and pours, with repeatable calm water for gameplay and waves on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 15 types and 46
+Pools and pours, with repeatable calm water for gameplay and waves on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 13 types and 47
 functions of the package, in the namespace `liquid`.
 
 | File | What it holds |
@@ -19,14 +19,6 @@ functions of the package, in the namespace `liquid`.
 ## `part.blood`: Liquid as a module of a game
 
 ```blood
-/// What a floating entity feels during this step, in newtons. Hand each force to its body's `add_force_at`.
-@derive(Copy, sack.Dump)
-pub struct EntityPush { pub entity: sack.Id, pub force: math.Vec3, pub at: math.Vec3 }
-
-/// The forces of the last fixed step. A paused or invalid step clears them.
-@derive(sack.Dump)
-pub struct Pushes { pub list: Vec<EntityPush> = [] }
-
 /// CPU volumes, portions in flight, and orders for a future picture. A snapshot retains all of them.
 @derive(sack.Dump)
 pub struct Water {
@@ -40,7 +32,6 @@ pub struct Part {
     pub pour: sack.Store<Pour> = sack.Store.new()
     pub floating: sack.Store<Float> = sack.Store.new()
     pub water: Water = Water {}
-    pub pushes: Pushes = Pushes {}
 }
 
 /// Calm height at a world point, for rules such as swimming and drowning. It never consults the card.
@@ -55,12 +46,14 @@ pub fn Part.problems(p: Part) -> Vec<str>
 /// Forgets earlier diagnostics. Existing mistakes will be reported by the next step again.
 pub fn Part.clear_problems(mut p: Part)
 
-/// Takes one fixed step. Read `pushes` before the rigid bodies step. Mass and velocities of `Float`
-/// must be the body's current ones, as `soft.Obstacle` requires for bodies that it can push.
+/// Takes one fixed step of pools and pours without bodies. Floating things need `step_with`.
 pub fn step(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx)
 
-/// The step without a context, for headless tests and applications with their own fixed loop.
-pub fn simulate(mut w: Water, mut pushes: Pushes, pool: sack.Store<Pool>, pour: sack.Store<Pour>, floating: sack.Store<Float>, transform: sack.Store<sack.Transform3>, seconds: f32)
+/// Exchanges body motion and buoyancy in one call. Call before the physics step. Own physics implements `sack.Bodies`.
+pub fn step_with<B: sack.Bodies>(mut p: Part, transform: sack.Store<sack.Transform3>, mut bodies: B, mut cx: sack.Ctx)
+
+/// Pools and pours without a context, for headless tests and applications with their own fixed loop.
+pub fn simulate(mut w: Water, pool: sack.Store<Pool>, pour: sack.Store<Pour>, transform: sack.Store<sack.Transform3>, seconds: f32)
 ```
 
 ## `card.blood`: The visual height field on the card
@@ -202,16 +195,13 @@ pub struct Pour {
     pub radius: f32 = 0.04
 }
 
-/// A closed box whose displacement lifts a rigid body. Give its current mass and velocities before
-/// `liquid.step`, then hand `Part.pushes` to that body's `add_force_at` before its physics steps.
+/// A closed box whose displacement lifts its body. `liquid.step_with` reads that body's mass and motion
+/// through `sack.Bodies` and applies the forces before the physics step.
 /// Eight vertical sample prisms approximate the box when it is tilted. It does not change the pool's
 /// calm height. The visual waves fade to within 2 cm of that height around this box.
 @derive(Copy, sack.Component)
 pub struct Float {
     pub size: math.Vec3 = math.Vec3.ONE
-    pub mass: f32 = 500.0
-    pub velocity: math.Vec3 = math.Vec3.ZERO
-    pub spin: math.Vec3 = math.Vec3.ZERO
     /// Per second, of the submerged share. Bounded so drag cannot reverse the point's motion.
     pub drag: f32 = 3.0
 }
@@ -250,7 +240,7 @@ pub struct Lift { pub impulse: math.Vec3, pub at: math.Vec3 }
 /// Archimedes lift and bounded drag for eight samples of a box. Rotation moves the sample centres;
 /// each sample keeps half of the box's vertical size. This is an approximation when tilted.
 /// Zero gravity gives no lift; gravity must point down the upright pool.
-pub fn Volume.lifts(v: Volume, f: Float, at: math.Vec3, rotation: math.Quat, seconds: f32, gravity: f32 = 9.81) -> Vec<Lift>
+pub fn Volume.lifts(v: Volume, f: Float, body: sack.BodyMotion, at: math.Vec3, rotation: math.Quat, seconds: f32, gravity: f32 = 9.81) -> Vec<Lift>
 ```
 
 ## `shaders.blood`: `shaders`

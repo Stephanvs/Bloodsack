@@ -73,7 +73,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 184 types and 498 functions, in the namespace `sack`.
+Every game has it. These are its 186 types and 498 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -116,6 +116,7 @@ Every game has it. These are its 184 types and 498 functions, in the namespace `
 | `vec` | Colour and vector helpers |
 | `aloud` | Menus that are read aloud, for somebody who cannot see them or cannot read them well |
 | `arriving` | How a loading page waits for the first picture of a game |
+| `bodies` | The small part of a physics package that another module needs to read and push a body |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `captions` | Words for sounds, beside the picture instead of over it |
 | `eyes` | Colours for people who do not see all of them |
@@ -3711,6 +3712,28 @@ pub fn Awaited.note(mut a: Awaited, names: Vec<str>)
 
 /// The answer for `FrameIn.picture`. `is_coming` says whether something is on its way and cannot be shown yet.
 pub fn Awaited.answer(a: Awaited, is_coming: (str) -> bool) -> Arriving
+```
+
+## `bodies.blood`: The small part of a physics package that another module needs to read and push a body
+
+```blood
+/// A body's current motion, in world axes. Mass is kilograms, velocity metres a second and spin radians a second.
+@derive(Copy, Eq, Dump)
+pub struct BodyMotion {
+    pub mass: f32
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Physics that another module can use without depending on its solver. A 2D adapter maps its plane into world axes.
+pub trait Bodies {
+    /// Takes in new entities and edits, without advancing time. False when a step already runs or preparation failed.
+    fn prepare(mut b: Self, transform: Store<Transform3>, mut cx: Ctx) -> bool;
+    /// An enabled dynamic body's actual mass and motion. None for a missing, fixed, kinematic or disabled body.
+    fn motion(b: Self, entity: Id) -> Option<BodyMotion>;
+    /// Adds a continuous force in newtons at a world point. The next physics step consumes it.
+    fn push(mut b: Self, entity: Id, force: math.Vec3, at: math.Vec3);
+}
 ```
 
 ## `camera_hold.blood`: One picture for several: the camera shows everybody, and comes as close as that allows
