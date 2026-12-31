@@ -77,7 +77,8 @@ pub struct Region {
     pub down: u32
 }
 
-/// `parts` are in pixels: left, top, width and height.
+/// `parts` are in pixels: left, top, width and height. The mask never gets larger than a texture may be: many parts below each other have
+/// smaller rims, and when that is not enough the cells are larger.
 pub fn Sheet.of(width: u32, height: u32, parts: [[u32; 4]]) -> Sheet
 
 /// Cells of the whole mask.

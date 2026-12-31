@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 170
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 173
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -199,6 +199,10 @@ pub struct ImageStyle {
 /// how much of each pixel is covered, whatever the colours are.
 pub fn Flat.open(mut g: gpu.Gpu, output: gpu.Format, samples: u32 = 1) -> Flat needs { gpu.Driver } fails { gpu.Error }
 
+/// Another one for another target, with the letters of this one. Baking a font takes longer than a frame, so what opens in the middle of a
+/// game takes this way.
+pub fn Flat.beside(f: Flat, mut g: gpu.Gpu, output: gpu.Format, samples: u32 = 1) -> Flat needs { gpu.Driver } fails { gpu.Error }
+
 /// Releases the staging memory. The GPU owns the rest.
 pub fn Flat.close(move f: Flat, g: gpu.Gpu) needs { gpu.Driver }
 
@@ -252,11 +256,15 @@ pub struct Dusk {
     pub ambient: [f32; 3] = [1.0, 1.0, 1.0]
     pub lamps: Vec<sack.Lamp2> = []
     /// What throws shadows, and the image of what shows one. What `Flat.shadow` draws from it covers at least half where light stops.
+    /// What is farther from each part than that part is long is not in it.
     pub casters: Vec<(sack.Draw2, Option<gpu.Texture>)> = []
     /// One, or one for each who has a part of the picture.
     pub parts: Vec<DuskPart> = []
     /// Each pixel of an image has one light, as pixel art asks for.
     pub blocky: bool = false
+    /// How many units of the world a pixel of the art is, with `blocky`: see `art_pixel`. Shapes and the background have one light in
+    /// each square of that size. With 0 nobody knows it, and light is smooth on them.
+    pub pixel: f32 = 0.0
 }
 
 /// A part of the picture with a camera of its own.
@@ -270,8 +278,17 @@ pub struct DuskPart {
     pub metre: f32
 }
 
+/// How many units of the world a pixel of the art is: the scale that most images of a scene have. 0 when no image says so.
+///
+/// An image that is stretched does not count, and all others count alike wherever they are, so the answer stays the same while the camera
+/// moves and while something grows for a moment.
+pub fn art_pixel(scene: sack.Scene) -> f32
+
 /// What a scene says, for these parts of a picture and their cameras. The things that throw shadows are not in it.
 pub fn Dusk.of(scene: sack.Scene, lookers: [([u32; 4], sack.Camera2)]) -> Dusk
+
+/// How far the picture of a draw reaches from its middle, in units of the world, however it is turned.
+pub fn reach_of(d: sack.Draw2, image: Option<gpu.Texture>) -> f32
 
 /// What `Flat.draw` needs to light its quads.
 pub struct LitBy {
@@ -855,7 +872,8 @@ pub struct Plan {
     /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
     pub space: bool = true
     /// The parts of a flat picture in which lamps or the dark change how things look, in pixels: left, top, width and height. One when
-    /// one looks at all of it, and none in 3D or in full daylight. A layer that works out their light makes `FLAT_LIGHT` then.
+    /// one looks at all of it, and none in 3D or in full daylight. A layer that works out their light makes `FLAT_LIGHT` then. It may go on to
+    /// list its passes for a while after that, so that their textures stay. `Frame.dusk` has no part then, and they draw nothing.
     pub dusk: Vec<[u32; 4]> = []
     /// The size of the picture in pixels.
     pub width: u32 = 1280

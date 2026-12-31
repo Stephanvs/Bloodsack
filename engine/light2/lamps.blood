@@ -8,7 +8,7 @@ const BEFORE: f32 = 0.45
 const FRONT: f32 = 2.0
 /// Bytes of one lamp and of one place, in `lamps.slang` and `places.slang`.
 const LAMP_BYTES: u32 = 64
-const ROW_BYTES: u32 = 48
+const ROW_BYTES: u32 = 64
 
 /// What the layer has on the graphics card, and that belongs to no plan.
 priv struct Kit {
@@ -20,8 +20,15 @@ priv struct Kit {
     staging: gpu.Staging
 }
 
-/// The layer's state: nothing of a picture but what is drawn just now.
+/// Seconds for which the textures stay after the last lamp. A gun that flashes by day would else make and free 60 MB with each shot.
+const STAYS: f32 = 5.0
+
+/// The last picture of one view that had lamps or the dark in it: its size, its parts, and when it was.
+priv struct Rest { view: u64, width: u32, height: u32, parts: Vec<[u32; 4]>, at: f32 }
+
+/// The layer's state: what is drawn just now, and how long ago each view was dark.
 priv struct Held {
+    rests: Vec<Rest> = []
     kit: Option<Kit> = .None
     sheet: Sheet = Sheet { cell: 1, width: 1, height: 1, parts: [] }
     /// For each part of the picture its first lamp and how many it has.
@@ -39,7 +46,8 @@ pub layer Lamps: render.Passes needs { render.Passes, gpu.Driver } {
     defer let_go(move held);
 
     fn list(mut plan: render.Plan) {
-        if !plan.dusk.is_empty() { add_passes(mut plan) }
+        let parts = std.sync.Shared.with_mutex(held) { mut h => h.parts_for(plan) }
+        if !parts.is_empty() { add_passes(mut plan, parts) }
         render.Passes.list(mut plan)
     }
 
@@ -54,8 +62,24 @@ pub layer Lamps: render.Passes needs { render.Passes, gpu.Driver } {
     }
 }
 
-priv fn add_passes(mut plan: render.Plan) {
-    let s = Sheet.of(plan.width, plan.height, plan.dusk)
+/// The parts that need textures: those of this picture, or for some seconds after it those of the last one that was dark. The passes of the
+/// second kind draw nothing.
+priv fn Held.parts_for(mut h: Held, plan: render.Plan) -> Vec<[u32; 4]> {
+    let old = h.rests.find_index({ r => r.view == plan.view })
+    if plan.dusk.is_empty() {
+        let .Some(i) = old else { return [] }
+        let r = h.rests[i]
+        if !plan.space && r.width == plan.width && r.height == plan.height && plan.time >= r.at && plan.time < r.at + STAYS { return r.parts.clone() }
+        h.rests.retain { r => r.view != plan.view }
+        return []
+    }
+    let now = Rest { view: plan.view, width: plan.width, height: plan.height, parts: plan.dusk.clone(), at: plan.time }
+    if old is .Some(i) { h.rests[i] = now } else { h.rests.push(now) }
+    plan.dusk.clone()
+}
+
+priv fn add_passes(mut plan: render.Plan, parts: [[u32; 4]]) {
+    let s = Sheet.of(plan.width, plan.height, parts)
     let (w, h) = s.mask()
     // A bit for each block of 8 by 8 cells.
     let bytes = w / 64 * (h / 64) * 8
@@ -72,10 +96,10 @@ priv fn add_passes(mut plan: render.Plan) {
 const WAYS: u32 = 2048
 
 /// The kit of this device. Another device has none of what is here.
-priv fn Held.open(mut h: Held, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+priv fn Held.open(mut h: Held, mut g: gpu.Gpu, flat: render.Flat) needs { gpu.Driver } fails { gpu.Error } {
     if h.kit is .Some(k) && k.device == g.id() { return }
     h.kit = .Some(Kit {
-        device: g.id(), casters: render.Flat.open(mut g, .R8)?
+        device: g.id(), casters: flat.beside(mut g, .R8)?
         lamps: g.buffer(LAMPS.to_u32() * LAMP_BYTES, vertex: true)?
         rows: g.buffer(ROWS.to_u32() * ROW_BYTES, storage: true, compute_read: true, compute_write: true)?
         staging: g.staging(LAMPS.to_u32() * LAMP_BYTES + ROWS.to_u32() * ROW_BYTES + 1024)?
@@ -84,7 +108,8 @@ priv fn Held.open(mut h: Held, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.
 
 /// Picks the lamps of this picture, sends them, and draws what throws shadows as it is in the picture, with its rim.
 priv fn Held.draw_casters(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
-    h.open(mut g)?
+    if f.dusk.parts.is_empty() { return }
+    h.open(mut g, f.flat)?
     h.sheet = Sheet.of(f.view.picture_width, f.view.picture_height, [p.area for p in f.dusk.parts])
     let s = h.sheet
     let small = 1.0 / s.cell.to_f32()
@@ -97,14 +122,14 @@ priv fn Held.draw_casters(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut 
         h.spans.push(((lamps.len() / 16).to_u32(), chosen.lamps.len().to_u32()))
         let (r, metre) = (s.parts[i], f.dusk.parts[i].metre * small)
         for x in chosen.lamps {
-            for v in [x.at.x, x.at.y, x.range, x.radius, x.light[0], x.light[1], x.light[2], (rows.len() / 12).to_f32(), x.toward.x, x.toward.y, x.outer, x.inner, x.places.to_f32(), 0.0, 0.0, 0.0] { lamps.push(v) }
+            for v in [x.at.x, x.at.y, x.range, x.radius, x.light[0], x.light[1], x.light[2], (rows.len() / 16).to_f32(), x.toward.x, x.toward.y, x.outer, x.inner, x.places.to_f32(), 0.0, 0.0, 0.0] { lamps.push(v) }
             for n in 0..x.places {
                 let off = place_on(n).scale(if x.places == 1 { 0.0 } else { x.radius * RING })
-                for v in [x.at.x, x.at.y, off.x, off.y, x.at.x, x.at.y, x.range, r.top.to_f32(), r.across.to_f32(), r.down.to_f32(), std.num.min(FRONT * metre, x.range), INTO * metre] { rows.push(v) }
+                for v in [x.at.x, x.at.y, off.x, off.y, x.at.x, x.at.y, x.range, r.top.to_f32(), r.across.to_f32(), r.down.to_f32(), std.num.min(FRONT * metre, x.range), INTO * metre, part_of_place(n, x.places), 0.0, 0.0, 0.0] { rows.push(v) }
             }
         }
     }
-    h.rows = rows.len() / 12
+    h.rows = rows.len() / 16
     let .Some(k) = std.mem.take(mut h.kit) else { return }
     if h.rows > 0 {
         k.staging.f32s(g, k.lamps, 0, lamps)
@@ -117,7 +142,12 @@ priv fn Held.draw_casters(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut 
         for i in 0..s.parts.len() {
             let (r, p) = (s.parts[i], f.dusk.parts[i])
             k.casters.open_part([0, r.top, r.across, r.down])
-            for x in f.dusk.casters { k.casters.shadow(x.0, x.1, r.cell_of(p, x.0.pos, s.cell.to_f32()).add(r.rim()), p.camera.zoom.abs() * small, !f.dusk.blocky) }
+            let zoom = p.camera.zoom.abs() * small
+            for (d, image) in f.dusk.casters {
+                let (at, reach) = (r.cell_of(p, d.pos, s.cell.to_f32()).add(r.rim()), render.reach_of(d, image) * zoom + 1.0)
+                if at.x + reach < 0.0 || at.y + reach < 0.0 || at.x - reach > r.across.to_f32() || at.y - reach > r.down.to_f32() { continue }
+                k.casters.shadow(d, image, at, zoom, !f.dusk.blocky)
+            }
         }
     }
     k.casters.upload(mut g, mut c)?
@@ -135,7 +165,7 @@ priv fn Held.space(h: Held) -> Vec<u32> {
 
 /// Turns what throws shadows into bits, and sends 2,048 rays from each place through them.
 priv fn Held.find_ways(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
-    if h.rows == 0 { return }
+    if h.rows == 0 || f.dusk.parts.is_empty() { return }
     let .Some(k) = h.kit else { return }
     let blocks = f.compute_pipeline(mut g, "flat blocks") { => blocks_cs() }?
     let places = f.compute_pipeline(mut g, "flat places") { => places_cs() }?
@@ -164,7 +194,7 @@ priv fn Held.find_ways(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: 
 }
 
 priv fn Held.find_near(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
-    if h.rows == 0 { return }
+    if h.rows == 0 || f.dusk.parts.is_empty() { return }
     let .Some(k) = h.kit else { return }
     c.compute_uniform(1, h.space())
     let near = f.compute_pipeline(mut g, "flat near") { => near_cs() }?
@@ -179,6 +209,7 @@ priv fn Held.find_near(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: 
 
 /// Adds up the light of all lamps on every cell of the picture, over the light that is there without them.
 priv fn Held.shine(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if f.dusk.parts.is_empty() { return }
     let .Some(k) = h.kit else { return }
     let shine = f.pipeline(mut g, "flat lamps") { =>
         gpu.GraphicsSpec {

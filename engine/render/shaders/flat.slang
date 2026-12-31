@@ -48,6 +48,17 @@ float4 flat_fs(Out i) : SV_Target
     return float4(color.rgb * color.a, way == 1 ? 0 : color.a);
 }
 
-// How much of the pixel a quad covers, whatever its colour is: for a mask of what stops light.
+// How much of the pixel a quad covers, whatever its colour is: for a mask of what stops light. Its edges lie where they are, and not at
+// the next whole pixel, or shadows would jump while the camera scrolls.
 [shader("fragment")]
-float4 flat_mask_fs(Out i) : SV_Target { return color_of(i, i.shape.z - 4 * floor(i.shape.z / 4), images.sizes).a; }
+float4 flat_mask_fs(Out i) : SV_Target
+{
+    float kind = i.shape.z - 4 * floor(i.shape.z / 4);
+    if (kind == 3 && i.shape.w < 8) {
+        // Whole texels, each larger than a pixel. Where two of them meet in this pixel, the sampler mixes them by their shares of it.
+        float2 size = size_of(images.sizes, uint(i.shape.w)), at = i.uv * size, wide = max(abs(ddx(i.uv)) + abs(ddy(i.uv)), 1e-9) * size;
+        float2 border = floor(at + 0.5);
+        i.uv = (border + clamp((at - border) / wide, -0.5, 0.5)) / size;
+    }
+    return color_of(i, kind, images.sizes).a;
+}

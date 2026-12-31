@@ -4,8 +4,8 @@
 struct Lit
 {
     float2 texel;     // one over the size of the picture
-    float block;      // with pixel art, how many pixels of the picture are a unit of the world. Else 0
-    float unused;
+    float block;      // with pixel art, how many pixels of the picture are one of the art. 0 when nobody knows
+    float whole;      // 1 with pixel art
     float2 zero;      // where the middle of the world is in the picture
     float2 unused2;
     float4 sizes[4];  // of the eight images, in their pixels, two in each
@@ -29,9 +29,11 @@ float4 flat_lit_fs(Out i) : SV_Target
     float lights = floor(i.shape.z / 16), way = floor((i.shape.z - 16 * lights) / 4), kind = i.shape.z - 16 * lights - 4 * way;
     float4 color = color_of(i, kind, lit.sizes);
     float2 at = i.pos.xy;
-    if (lit.block > 0) {
-        // One light for each pixel of the image: that in its middle. A shape has the pixels of the world.
-        if (kind == 0 || kind == 3) {
+    bool image = kind == 0 || kind == 3, steps = lit.whole > 0 && (image || lit.block > 1);
+    if (steps) {
+        // One light for each pixel of the image: that in its middle. A shape has squares as large as those of the art, from the middle of
+        // the world on.
+        if (image) {
             float2 size = size_of(lit.sizes, uint(i.shape.w) % 8), off = ((floor(i.uv * size) + 0.5) / size - i.uv);
             float2 dx = ddx(i.uv), dy = ddy(i.uv);
             float det = dx.x * dy.y - dx.y * dy.x;
@@ -40,7 +42,7 @@ float4 flat_lit_fs(Out i) : SV_Target
     }
     if (lights > 0) {
         color.rgb *= shown(clamp(light.SampleLevel(at * lit.texel, 0).rgb, 0, 60000));
-        if (lit.block <= 0) {
+        if (!steps) {
             // Half a step of noise hides the bands that a slow change from light to dark has in 8 bits.
             float noise = frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715)))) - 0.5;
             color.rgb = pow(max(pow(color.rgb, 1 / 2.2) + noise / 255, 0), 2.2);

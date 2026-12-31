@@ -17,10 +17,15 @@ void ways_cs(uint3 id : SV_DispatchThreadID)
     Row r = rows[id.y];
     float a = (id.x + 0.5) / WAYS * TURN;
     float2 toward = float2(cos(a), sin(a));
-    float t = 0;
-    // A cell behind the edge of what the lamp is in, or the ray would meet that edge again.
-    if (solid_at(r, r.at) >= 0.5) t = way_to(r, r.at, toward, r.far, true) + 1;
-    float enter = t + way_to(r, r.at + toward * t, toward, r.far - t, false), leave = enter;
+    // Out of what the lamp is in first, and a cell on, or the ray would meet that edge again.
+    float enter = 0;
+    bool out_of = r.within > 0;
+    [loop] for (uint k = 0; k < 2; k++) {
+        enter += way_to(r, r.at + toward * enter, toward, r.far - enter, out_of) + (out_of ? 1 : 0);
+        if (!out_of) break;
+        out_of = false;
+    }
+    float leave = enter;
     // Where the first thing on the way ends, near the lamp: what is behind it is another thing. An arm and a body have a gap between them.
     for (uint i = 1; i < MOST_STEPS; i++) {
         float x = enter + i * STEP;
