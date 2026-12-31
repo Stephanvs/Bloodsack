@@ -3,7 +3,7 @@ namespace phys2
 
 /// Follows every fast body along its way and stops it at the first thing in it. What is left of the
 /// way continues along the surface, so a body that lands at speed does not hang for a step.
-priv fn catch_fast(mut s: Space) {
+priv fn catch_fast(mut s: Space, dt: f32) {
     let live = std.mem.take(mut s.work.moves)
     let fast = std.mem.take(mut s.work.fast)
     let walk = std.mem.take(mut s.work.walk)
@@ -18,7 +18,7 @@ priv fn catch_fast(mut s: Space) {
         let l = live[k.to_u64() + 1]
         // The next one that comes along finds this one standing where it was stopped.
         let from = s.bodies[slot.to_u64()].center.sub(l.dp)
-        if follow(mut s, slot, l, live, mut walk, mut found) { live[k.to_u64() + 1].dp = math.Vec2.ZERO }
+        if follow(mut s, slot, l, live, dt, mut walk, mut found) { live[k.to_u64() + 1].dp = math.Vec2.ZERO }
         if s.sensors > 0 { notice(mut s, slot, from, l, mut walk, mut found) }
         place_all(mut s, slot, l.dp, !bullets)
     }
@@ -29,7 +29,7 @@ priv fn catch_fast(mut s: Space) {
 }
 
 /// Moves one body along its way, and answers whether something stopped it.
-priv fn follow(mut s: Space, slot: u32, l: Motion, live: Vec<Motion>, mut walk: Vec<u32>, mut found: Vec<u32>) -> bool {
+priv fn follow(mut s: Space, slot: u32, l: Motion, live: Vec<Motion>, dt: f32, mut walk: Vec<u32>, mut found: Vec<u32>) -> bool {
     let i = slot.to_u64()
     let b = s.bodies[i]
     let more = s.more[i]
@@ -43,11 +43,11 @@ priv fn follow(mut s: Space, slot: u32, l: Motion, live: Vec<Motion>, mut walk: 
         found.clear()
         let way = path.to.sub(path.from)
         tree_sweep(s.still, path.from, half, way, mut walk, mut found)
-        if more.bullet { tree_sweep(s.moving, path.from, half, way, mut walk, mut found) }
+        if more.bullet { tree_sweep(s.moving, path.from, half, way, mut walk, mut found) } else if pass > 0 { add_neighbours(s, slot, mut found) }
         let first = Impact {}
         let core = false
         for other in found {
-            if touch_on_way(s, slot, b, other.to_u64(), path, live) is .Some(hit) && hit.0.fraction < first.fraction {
+            if touch_on_way(s, slot, b, other.to_u64(), path, pass, live, dt) is .Some(hit) && hit.0.fraction < first.fraction {
                 first = hit.0
                 core = hit.1
             }
@@ -63,7 +63,8 @@ priv fn follow(mut s: Space, slot: u32, l: Motion, live: Vec<Motion>, mut walk: 
         // A body that already touched goes on turning, or it would never turn out of what it is in.
         let angle = if core && pass < 2 { path.angle * (1.0 - first.fraction) } else { 0.0 }
         path = Sweep { local: more.local, from: here, to: here.add(along(left_over, first.normal, -into)), rotation: rot, angle }
-        if norm(path.to.sub(here)) < slop_of(s.config) { path.to = here }
+        // What is stopped three times is in a corner. Nobody would look at one more way.
+        if pass == 2 || norm(path.to.sub(here)) < slop_of(s.config) { path.to = here }
     }
     if !stopped { return false }
     let end = pose_along(path, 1.0)
@@ -73,18 +74,48 @@ priv fn follow(mut s: Space, slot: u32, l: Motion, live: Vec<Motion>, mut walk: 
     true
 }
 
+/// Adds what moves and has a contact with this body. The step has seen to them, but on the way as it was before the blow.
+priv fn add_neighbours(s: Space, slot: u32, mut found: Vec<u32>) {
+    let edge = s.more[slot.to_u64()].contacts
+    while edge != NONE {
+        let k = (edge / 2).to_u64()
+        let c = s.contacts[k]
+        let (body, other) = if c.ba == slot { (c.bb, c.cb) } else { (c.ba, c.ca) }
+        if s.bodies[body.to_u64()].kind is .Dynamic { found.push(other) }
+        edge = s.links[k].next[(edge % 2).to_u64()]
+    }
+}
+
+/// How far the end of the way that a body went lies beside the line in which it began. Gravity bends it a little, and a
+/// joint much. `.None` when it was struck, because then nobody knows where on its way. After the first `pass` it goes on
+/// along something, and that is straight.
+priv fn bow_gone(s: Space, b: BodyRow, slot: u32, pass: u64, went: math.Vec2, dt: f32) -> Option<math.Vec2> {
+    if pass > 0 { return .Some(math.Vec2.ZERO) }
+    let bow = b.v.scale(b.time * dt).sub(went)
+    let more = s.more[slot.to_u64()]
+    // The floor takes away the slop at which it stopped something, and that is no blow either.
+    let most = 2.0 * slop_of(s.config) + 0.5 * norm(s.gravity) * fabs(more.gravity) * b.time * b.time * dt * dt
+    if more.joints != NONE { most = fmax(most, 0.3 * norm(went)) }
+    if norm(bow) <= most { .Some(bow) } else { .None }
+}
+
 /// Where a fast body first meets one collider on its way, and whether only its core did, because the body
 /// touched the collider from the start.
-priv fn touch_on_way(s: Space, slot: u32, b: BodyRow, other: u64, path: Sweep, live: Vec<Motion>) -> Option<(Impact, bool)> {
+priv fn touch_on_way(s: Space, slot: u32, b: BodyRow, other: u64, path: Sweep, pass: u64, live: Vec<Motion>, dt: f32) -> Option<(Impact, bool)> {
     let o = s.colliders[other]
     if o.body == slot || o.sensor { return .None }
     let outline = s.shapes[other]
     let owner = s.bodies[o.body.to_u64()]
     // Seen from the other body, which moved too, the way starts elsewhere.
     let drift = live[live_at(owner.awake_at)].dp
+    // At the start of the step it had not turned yet either.
+    let turn = if pass == 0 { live[live_at(owner.awake_at)].dq.angle() } else { 0.0 }
+    let first = owner.pose.rotation.and_then(Rot.of(-turn))
+    let middle = s.more[o.body.to_u64()].local
+    let start = first.turn_back(path.from.add(drift).sub(owner.center))
     let seen = Sweep {
-        local: path.local, from: owner.pose.to_local(path.from.add(drift)), to: owner.pose.to_local(path.to)
-        rotation: Rot.between(owner.pose.rotation, path.rotation), angle: path.angle
+        local: path.local, from: start.add(middle), to: owner.pose.to_local(path.to)
+        rotation: Rot.between(first, path.rotation), angle: path.angle - turn
     }
     let slop = slop_of(s.config)
     let way = seen.to.sub(seen.from)
@@ -103,7 +134,9 @@ priv fn touch_on_way(s: Space, slot: u32, b: BodyRow, other: u64, path: Sweep, l
         if (o.one_way && way.y >= 0.0) || c.one_way { continue }
         let hit = first_touch(outline, shape, seen, slop)
         let inside = false
-        if hit is .Some(h) && h.fraction <= 0.0 {
+        // What went on along something after a blow goes a way that no contact knows of.
+        let struck = pass > 0 && hit is .Some(h) && h.normal != math.Vec2.ZERO && way.dot(h.normal) < -slop
+        if hit is .Some(h) && h.fraction <= 0.0 && !struck {
             // It already touches. Sliding along is fine and passing through is not. A circle in the middle
             // of the body tells the two apart, and it goes no deeper than it is.
             let core = circle_at(shape.center, 0.5 * thinness(shape))
@@ -112,6 +145,11 @@ priv fn touch_on_way(s: Space, slot: u32, b: BodyRow, other: u64, path: Sweep, l
             if hit is .Some(again) && again.fraction <= 0.0 && again.normal == math.Vec2.ZERO { hit = .None }
         }
         let .Some(h) = hit else { continue }
+        // It would stop a hair before the surface. When it does not get to the surface at all, it flies past.
+        if h.fraction > 0.0 && bow_gone(s, b, slot, pass, live[live_at(b.awake_at)].dp, dt) is .Some(bent) {
+            let whole = Sweep { local: path.local, from: start, to: first.turn_back(path.to.sub(owner.center)), rotation: seen.rotation, angle: path.angle }
+            if !meets(outline, shape, whole, first.turn_back(bent), middle, turn, hair_of(s.config)) { continue }
+        }
         if outline.chained && h.normal != math.Vec2.ZERO {
             // The same rule as for a contact, or a body that slides would hop at every joint.
             match say(outline, h.normal) {

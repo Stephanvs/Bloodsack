@@ -349,6 +349,7 @@ priv fn touch_all(mut s: Space, dt: f32) {
     let above = s.config.bounce_above * s.config.unit
     let packs = std.mem.replace(mut s.work.packs, Packs {})
     clear_packs(mut packs)
+    s.work.missed.clear()
     let i: u64 = 0
     while i < s.awake_contacts.len() {
         let at = s.awake_contacts[i]
@@ -362,7 +363,7 @@ priv fn touch_all(mut s: Space, dt: f32) {
         let d = xb.sub(xa)
         let radii = s.bodies[ba.to_u64()].reach + s.bodies[bb.to_u64()].reach
         let is_near = d.dot(d) <= (radii + skin) * (radii + skin)
-        if had && is_near && s.bodies[ba.to_u64()].ball && s.bodies[bb.to_u64()].ball {
+        if had && is_near && s.bodies[ba.to_u64()].ball && s.bodies[bb.to_u64()].ball && (d.dot(d) <= radii * radii || !comes(s, ba.to_u64(), bb.to_u64(), d, radii, dt)) {
             // Two circles that go on touching: the point keeps its id, so it is moved in place.
             let apart = norm(d)
             let n = unit_or(d, math.Vec2.Y)
@@ -390,14 +391,14 @@ priv fn touch_all(mut s: Space, dt: f32) {
         if !had && !is_near { continue }
         let a = s.bodies[ba.to_u64()]
         let b = s.bodies[bb.to_u64()]
-        let seen = touch_any(s.shapes[ca], s.shapes[cb], seen_from(a.pose, b.pose), if sensor { 0.0 } else { skin }, slop)
-        if s.seamed && seen.count > 0 && !sensor {
-            let sa = s.colliders[ca].seams
-            let sb = s.colliders[cb].seams
-            if sa != 0 || sb != 0 { seen = mend_seam(s, ca.to_u32(), cb.to_u32(), seen_from(a.pose, b.pose), seen, sa != 0, if sa != 0 { sa } else { sb }, skin) }
-        }
+        let seen = look(s, ca, cb, seen_from(a.pose, b.pose), if sensor { 0.0 } else { skin }, slop)
         if seen.count == 0 && !had { continue }
         let m = in_world(seen, a, b)
+        if m.count > 0 && !sensor && rushes(a, b, had, m, dt) && misses(s, ca, cb, dt) {
+            m.count = 0
+            s.work.missed.push(at)
+        }
+        if m.count == 0 && !had { continue }
         let c = s.contacts[k]
         let was = c
         let has = m.count > 0
@@ -430,6 +431,166 @@ priv fn touch_all(mut s: Space, dt: f32) {
         }
     }
     s.work.packs = move packs
+}
+
+/// How two colliders touch when the second one stands at `place`, seen from the first.
+@inline
+priv fn look(s: Space, ca: u64, cb: u64, place: Pose, skin: f32, slop: f32) -> Manifold {
+    let seen = touch_any(s.shapes[ca], s.shapes[cb], place, skin, slop)
+    if s.seamed && seen.count > 0 && !s.colliders[ca].sensor && !s.colliders[cb].sensor {
+        let sa = s.colliders[ca].seams
+        let sb = s.colliders[cb].seams
+        if sa != 0 || sb != 0 { return mend_seam(s, ca.to_u32(), cb.to_u32(), place, seen, sa != 0, if sa != 0 { sa } else { sb }, skin) }
+    }
+    seen
+}
+
+/// Whether two balls that are `d` apart come so fast that they could touch within the step. Half of the gap is enough to
+/// look closer, because other forces help.
+priv fn comes(s: Space, a: u64, b: u64, d: math.Vec2, radii: f32, dt: f32) -> bool {
+    let far = norm(d)
+    s.bodies[a].v.scale(s.bodies[a].time).sub(s.bodies[b].v.scale(s.bodies[b].time)).dot(d) * dt > 0.5 * (far - radii) * far
+}
+
+/// Whether two that do not touch yet may get to the plane of their contact within the step. Half of the way is enough
+/// to look closer, because they turn, and other forces help.
+@inline
+priv fn rushes(a: BodyRow, b: BodyRow, had: bool, m: Manifold, dt: f32) -> bool {
+    if m.points[0].gap <= 0.0 || m.count > 1 && m.points[1].gap <= 0.0 { return false }
+    let (turn_a, turn_b) = (a.w * a.time * dt, b.w * b.time * dt)
+    for i in 0..m.count.to_u64() {
+        let p = m.points[i]
+        let way = b.v.add(spun(b.w, p.arm_b)).scale(b.time).sub(a.v.add(spun(a.w, p.arm_a)).scale(a.time))
+        // When they did not touch before, any way counts, because something else may bend it towards the plane.
+        let speed = if had { way.dot(m.normal) } else { -norm(way) }
+        // The end of a long thing that turns goes in a bow.
+        let bow = 0.5 * (turn_a * turn_a * norm(p.arm_a) + turn_b * turn_b * norm(p.arm_b))
+        if speed * dt - bow < -0.5 * p.gap { return true }
+    }
+    false
+}
+
+/// Whether two that come fast do not meet within the step. A contact is a plane through the nearest point, and what
+/// flies past an edge crosses that plane without ever touching anything. It would stop there in mid air. So the way of
+/// the two, turning included, has the last word.
+priv fn misses(s: Space, one: u64, two: u64, dt: f32) -> bool {
+    // From the one that turns less the way of the other is straighter.
+    let (w_one, w_two) = (s.bodies[s.colliders[one].body.to_u64()], s.bodies[s.colliders[two].body.to_u64()])
+    let (ca, cb) = if fabs(w_one.w * w_one.time) <= fabs(w_two.w * w_two.time) { (one, two) } else { (two, one) }
+    let (ia, ib) = (s.colliders[ca].body.to_u64(), s.colliders[cb].body.to_u64())
+    let (a, b) = (s.bodies[ia], s.bodies[ib])
+    let (local_a, local_b) = (s.more[ia].local, s.more[ib].local)
+    let (turn_a, turn_b) = (a.w * a.time * dt, b.w * b.time * dt)
+    let (way_a, way_b) = (way_of(s, ia, dt), way_of(s, ib, dt))
+    let (bow_a, bow_b) = (bow_of(s, ia, dt), bow_of(s, ib, dt))
+    let (gone, bow) = (way_b.sub(way_a), bow_b.sub(bow_a))
+    let far = b.center.sub(a.center)
+    let back = Rot { c: a.pose.rotation.c, s: -a.pose.rotation.s }
+    let from = back.turn(far)
+    let way = Sweep { local: local_b, from, to: from.add(back.turn(gone.add(bow))), rotation: Rot.between(a.pose.rotation, b.pose.rotation), angle: turn_b }
+    !meets(s.shapes[ca], s.shapes[cb], way, back.turn(bow), local_a, turn_a, hair_of(s.config))
+}
+
+/// Whether `b` comes closer than a hair to `a` on a way that is bent. The way of its middle is seen from `middle`, the
+/// one of `a`, and `bow` is how far its end lies beside the straight line in which it begins. Meanwhile `a` turns
+/// by `turn`.
+priv fn meets(a: Shape, b: Shape, way: Sweep, bow: math.Vec2, middle: math.Vec2, turn: f32, hair: f32) -> bool {
+    let gone = way.to.sub(way.from).sub(bow)
+    // Seen from something that turns a straight way is bent too. In pieces it is straight enough.
+    let bend = fabs(turn) * (0.25 * norm(gone) + 0.125 * fabs(turn) * norm(way.from)) + 0.25 * norm(bow)
+    let pieces = std.num.min(1 + std.f32.sqrt(bend / hair).to_u64(), 8)
+    let share = 1.0 / pieces.to_f32()
+    let from = way.from
+    for k in 0..pieces {
+        let t = (k + 1).to_f32() * share
+        let to = Rot.of(-turn * t).turn(along(along(way.from, gone, t), bow, t * t))
+        let piece = Sweep { local: way.local, from: from.add(middle), to: to.add(middle), rotation: way.rotation.and_then(Rot.of((way.angle - turn) * k.to_f32() * share)), angle: (way.angle - turn) * share }
+        if first_touch(a, b, piece, bend * share * share + hair).is_some() { return true }
+        from = to
+    }
+    false
+}
+
+/// How far a joint bends the way of a body within a step, at its end. As much as it did in the step before.
+@inline
+priv fn bow_of(s: Space, i: u64, dt: f32) -> math.Vec2 {
+    let m = s.more[i]
+    let b = s.bodies[i]
+    // Without a step before this one, or after a blow in it, nobody knows, and then it is taken as straight.
+    if m.joints == NONE || !(b.kind is .Dynamic) || m.came_at + 1 != s.steps { return math.Vec2.ZERO }
+    let straight = b.v.scale(b.time * dt)
+    let bow = straight.sub(m.came)
+    if bow.length_sq() > 0.09 * straight.length_sq() { math.Vec2.ZERO } else { bow }
+}
+
+/// How far a body gets in a step when nothing stops it.
+@inline
+priv fn way_of(s: Space, i: u64, dt: f32) -> math.Vec2 {
+    let b = s.bodies[i]
+    let way = b.v.scale(b.time * dt)
+    if b.kind is .Dynamic { along(way, s.gravity, 0.5 * s.more[i].gravity * b.time * b.time * dt * dt * (1.0 + 1.0 / std.num.max(s.config.substeps, 1).to_f32())) } else { way }
+}
+
+/// Two that are inside each other at the end of a step although their contact was left out.
+@derive(Copy)
+priv struct Sunk {
+    priv contact: u32
+    priv deep: f32
+}
+
+/// `misses` knows the way as it is before the step. A wall that throws one of the two back, a rope that becomes taut
+/// or a motor can bend it after that. So here the way that they really went is looked at, and two that ended inside
+/// each other are moved apart. They keep their speed, and in the next step they meet. All are looked at before any is
+/// moved, and the deepest goes first, so it does not matter which body was added first. What hangs on a joint stays where
+/// it is, or a rope would tear, and the contact of the next step pushes it out. What sleeps stays too: it has no row of
+/// its own in `moves`, and that contact wakes it.
+priv fn part_missed(mut s: Space, mut moves: Vec<Motion>) {
+    let slop = slop_of(s.config)
+    let sunk = std.mem.take(mut s.work.sunk)
+    sunk.clear()
+    for at in s.work.missed {
+        let deep = sunk_by(s, moves, at.to_u64()).0
+        if deep > slop { sunk.push(Sunk { contact: at, deep }) }
+    }
+    if sunk.len() > 1 { sunk.sort_by { a, b => if a.deep > b.deep { Ordering.Less } else if a.deep < b.deep { Ordering.Greater } else { a.contact.cmp(b.contact) } } }
+    for one in sunk {
+        // Another one may have been moved out of the way by now, or further in.
+        let (deep, normal) = sunk_by(s, moves, one.contact.to_u64())
+        if deep <= slop { continue }
+        let c = s.contacts[one.contact.to_u64()]
+        let (a, b) = (s.bodies[c.ba.to_u64()], s.bodies[c.bb.to_u64()])
+        let free_a = if a.awake_at != NONE && s.more[c.ba.to_u64()].joints == NONE { a.inv_mass } else { 0.0 }
+        let free_b = if b.awake_at != NONE && s.more[c.bb.to_u64()].joints == NONE { b.inv_mass } else { 0.0 }
+        let both = free_a + free_b
+        if both == 0.0 { continue }
+        let (la, lb) = (live_at(a.awake_at), live_at(b.awake_at))
+        if free_a > 0.0 { moves[la].dp = along(moves[la].dp, normal, -deep * free_a / both) }
+        if free_b > 0.0 { moves[lb].dp = along(moves[lb].dp, normal, deep * free_b / both) }
+    }
+    s.work.sunk = move sunk
+}
+
+/// How deep the two of a contact are inside each other when they have gone all of their way, and the direction from the
+/// first to the second.
+priv fn sunk_by(s: Space, moves: [Motion], k: u64) -> (f32, math.Vec2) {
+    let c = s.contacts[k]
+    let (ca, cb) = (c.ca.to_u64(), c.cb.to_u64())
+    let (a, b) = (went(s, moves, c.ba.to_u64()), went(s, moves, c.bb.to_u64()))
+    let m = look(s, ca, cb, seen_from(a, b), 0.0, slop_of(s.config))
+    if m.count == 0 { return (0.0, math.Vec2.ZERO) }
+    let normal = a.rotation.turn(m.normal)
+    // Only the top of a one-way platform holds anything.
+    if s.colliders[ca].one_way && normal.dot(a.rotation.turn(math.Vec2.Y)) < 0.7 { return (0.0, normal) }
+    if s.colliders[cb].one_way && normal.dot(b.rotation.turn(math.Vec2.Y)) > -0.7 { return (0.0, normal) }
+    (-(if m.count > 1 { fmin(m.points[0].gap, m.points[1].gap) } else { m.points[0].gap }), normal)
+}
+
+/// Where a body stands when it has gone all of its way.
+priv fn went(s: Space, moves: [Motion], i: u64) -> Pose {
+    let b = s.bodies[i]
+    let l = moves[live_at(b.awake_at)]
+    let rotation = b.pose.rotation.and_then(l.dq)
+    Pose { pos: b.center.add(l.dp).sub(rotation.turn(s.more[i].local)), rotation }
 }
 
 /// Hands a touching contact to the solver, while it is still in the cache.
@@ -848,6 +1009,7 @@ const RACE: f32 = 0.2
 /// Writes the solved motion back to the bodies, and stops the fast ones at what they would pass.
 priv fn finish(mut s: Space, dt: f32) {
     let moves = std.mem.take(mut s.work.moves)
+    if !s.work.missed.is_empty() { part_missed(mut s, mut moves) }
     s.work.fast.clear()
     for k in 0..s.awake.len() {
         let slot = s.awake[k]
@@ -890,7 +1052,7 @@ priv fn finish(mut s: Space, dt: f32) {
     s.work.moves = move moves
     // What moves by itself is in this tree, and fast bodies look for it.
     tree_refresh(mut s.still)
-    if !s.work.fast.is_empty() { catch_fast(mut s) }
+    if !s.work.fast.is_empty() { catch_fast(mut s, dt) }
     // Queries between two steps need the trees whole.
     tree_refresh(mut s.moving)
     if s.moving.stirred > 8 * s.moving.leaves + 64 {
