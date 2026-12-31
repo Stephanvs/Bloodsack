@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 137
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 138
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -13,6 +13,7 @@ functions of the package, in the namespace `worlds`.
 | `build` | Tile maps and ground as components, described in a level as plain values and built when they arrive |
 | `collapse` | Wave function collapse: fills a map so that every two neighbours fit, after rules or after an example |
 | `collision` | What is solid in a layer as few shapes: boxes for square grids, and outlines for every grid |
+| `draw` | Tile pictures, with their image sizes left to the host and their work bounded by the cameras |
 | `erosion` | Rain and landslides that wear ground down |
 | `grid` | The three grids a tile map can have, and the way between cells and places in the world |
 | `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
@@ -354,6 +355,25 @@ pub fn TileMap.shapes(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>>
 /// left to right. That is what a physics engine wants of ground, such as `phys2.Chain.around(map.outlines(0))`.
 /// So a line runs clockwise around the outside, and anticlockwise around a hole.
 pub fn TileMap.outlines(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>>
+```
+
+## `draw.blood`: Tile pictures, with their image sizes left to the host and their work bounded by the cameras
+
+```blood
+/// How a whole map is placed. Scale is applied in the map's axes, then rotation, then translation.
+@derive(Copy)
+pub struct TileStyle {
+    pub place: sack.Transform2 = sack.Transform2 {}
+    pub scale: math.Vec2 = math.Vec2.ONE
+    /// Added to each layer's order. It lets a map lie behind or before other sprites.
+    pub layer: i32 = 0
+}
+
+/// Draws the visible cells: `map.draw(mut cx.scene, cx.time.now)`. No pixel size or asset store is needed.
+/// Each atlas cell fills `grid.cell`; diamonds and hexagons use transparent art in that box. Tile flips and turns act
+/// within the box. A layer's `offset` is in map units; `parallax` follows `scene.camera` relative to the map's origin.
+/// All cameras contribute to visibility. In the dark, nearby standing tiles stay too, to cast shadows into the view.
+pub fn TileMap.draw(m: TileMap, mut scene: sack.Scene, now: f64, how: TileStyle = TileStyle {})
 ```
 
 ## `erosion.blood`: Rain and landslides that wear ground down
@@ -1180,6 +1200,8 @@ pub enum PropertyValue { Flag(bool), Number(f64), Text(str) }
 pub struct Tile {
     pub name: str = ""
     pub solid: Solid = Solid.No
+    /// Overrides the layer's shadow casting. Floors leave this alone; a standing wall can say `true`.
+    pub casts: Option<bool> = .None
     /// The pictures it goes through, or none for a tile that stands still.
     pub frames: Vec<TileFrame> = []
     pub properties: Vec<Property> = []
@@ -1195,6 +1217,8 @@ pub struct TileSet {
     pub image: str = ""
     /// Tiles in one row of the picture. Tile 0 is its upper left one.
     pub columns: u32 = 1
+    /// Rows of the image, or 0 to use enough rows for `tiles`. Tiles need no pixel-size constant.
+    pub rows: u32 = 0
     pub tiles: Vec<Tile> = []
     pub autos: Vec<Auto> = []
 }
@@ -1252,6 +1276,10 @@ pub struct Chunk {
 pub struct Layer {
     pub name: str = ""
     pub visible: bool = true
+    /// Its drawing layer, or its place in `TileMap.layers` when left alone. Higher draws on top.
+    pub order: Option<i32> = .None
+    /// Standing things throw shadows; a tile can override this. False keeps a floor from being a wall to light.
+    pub casts: bool = false
     pub opacity: f32 = 1.0
     /// Moves the picture of the layer, in world units.
     pub offset: math.Vec2 = math.Vec2.ZERO

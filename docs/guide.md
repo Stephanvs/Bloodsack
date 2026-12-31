@@ -1544,7 +1544,7 @@ A mistake in the file is a line in `cx.problems` with its place, and the level o
 
 A tile map can also be made in code, without physics or a level file. `sack add worlds` brings it. This room uses an atlas of four 16 by 16 pixel pictures in one row: floor, wall, carpet and door. Each cell is one metre. Ground and standing walls have separate layers, so opening the door leaves the floor beneath it.
 
-The map holds the cells and answers collision questions; it does not draw itself. Call `draw_room` from `draw` with your map and `cx.time.now`, and load `room.png` as in the sprite example. These cells have no flips or turns. The loop selects animated pictures too. Only the standing layer casts shadows; a floor never does. With `platform.Native`, `scene.ambient` and a lamp work as in [the sprite example](#4-ask-for-several-components-at-once). `worlds.build` is needed for `TilePlan` entities, not for maps made directly like this one.
+In `draw`, one line shows the map: `map.draw(mut cx.scene, cx.time.now)`. It loads the atlas through the host, takes tile pixels from the image and the set's columns and rows, selects animation frames, and visits only chunks near the cameras. The grid sets the world size; square, isometric and both hexagonal grids work. `map.draw(mut cx.scene, cx.time.now, place: t, scale: math.Vec2.splat(2.0))` moves, turns and scales the whole map. Cell flips and turns stay inside each cell. `Layer.order` puts layers before or after other sprites; invisible layers are left out. A standing layer sets `casts = true`; a tile's `casts: .Some(false)` can leave a doorway open to light. No layer number is special. In the dark, nearby offscreen standing tiles remain as shadow casters. `sack shot` uses the same atlas rectangles. The test below resolves a known 64 by 16 pixel atlas to inspect them without loading a file. `worlds.build` is needed for `TilePlan` entities, not for maps made directly like this one.
 
 <!-- program: tile_room -->
 ```blood
@@ -1557,6 +1557,7 @@ fn room() -> worlds.TileMap {
     ] }
     let m = worlds.TileMap.new(worlds.Grid.square(1.0), set)
     let walls = m.add_layer("walls")
+    m.layers[walls].casts = true
     m.fill(0, 0, 0, 6, 4, worlds.Cell.of(0))
     m.fill(0, 2, 1, 4, 3, worlds.Cell.of(2))
     m.fill(walls, 3, 0, 3, 4, worlds.Cell.of(1))
@@ -1564,28 +1565,13 @@ fn room() -> worlds.TileMap {
     m
 }
 
-fn draw_room(m: worlds.TileMap, now: f64, mut scene: sack.Scene) {
-    let image = scene.image(sack.Image { path: m.set.image.clone() })
-    for layer in 0..m.layers.len() {
-        worlds.each_cell(m, layer) { x, y, cell =>
-            if cell.tile() is .Some(tile) {
-                let picture = m.set.shown(tile, now)
-                scene.draws2.push(sack.Draw2 {
-                    look: .Image(image), pos: m.grid.center(x, y), scale: sack.pixels(16.0)
-                    area: sack.Area { x: picture % m.set.columns * 16, y: picture / m.set.columns * 16, w: 16, h: 16 }
-                    layer: layer.to_i32(), casts: layer == 1
-                })
-            }
-        }
-    }
-}
-
 test "the door opens for walking and light while the carpet stays on the floor" {
     let m = room()
     let door = m.grid.center(3, 2)
     assert m.is_solid(1, door) && !m.is_solid(1, m.grid.center(1, 2))
     let scene = sack.Scene.new()
-    draw_room(m, 0.0, mut scene)
+    m.draw(mut scene, 0.0)
+    scene.resolve_sheets([(64, 16)])
     assert scene.draws2.len() == 40
     assert scene.draws2.filter({ d => d.casts }).len() == 5
     assert scene.draws2.any({ d => d.pos == door && d.area.x == 48 && d.casts })
@@ -1593,7 +1579,7 @@ test "the door opens for walking and light while the carpet stays on the floor" 
     m.set(1, 3, 2, worlds.Cell.EMPTY)
     assert !m.is_solid(1, door)
     scene.draws2.clear()
-    draw_room(m, 1.0, mut scene)
+    m.draw(mut scene, 1.0)
     assert scene.draws2.len() == 39 && scene.draws2.filter({ d => d.casts }).len() == 4
 }
 ```

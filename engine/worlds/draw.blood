@@ -1,0 +1,174 @@
+/// Tile pictures, with their image sizes left to the host and their work bounded by the cameras.
+namespace worlds
+
+/// How a whole map is placed. Scale is applied in the map's axes, then rotation, then translation.
+@derive(Copy)
+pub struct TileStyle {
+    pub place: sack.Transform2 = sack.Transform2 {}
+    pub scale: math.Vec2 = math.Vec2.ONE
+    /// Added to each layer's order. It lets a map lie behind or before other sprites.
+    pub layer: i32 = 0
+}
+
+/// Draws the visible cells: `map.draw(mut cx.scene, cx.time.now)`. No pixel size or asset store is needed.
+/// Each atlas cell fills `grid.cell`; diamonds and hexagons use transparent art in that box. Tile flips and turns act
+/// within the box. A layer's `offset` is in map units; `parallax` follows `scene.camera` relative to the map's origin.
+/// All cameras contribute to visibility. In the dark, nearby standing tiles stay too, to cast shadows into the view.
+pub fn TileMap.draw(m: TileMap, mut scene: sack.Scene, now: f64, how: TileStyle = TileStyle {}) {
+    if m.layers.is_empty() || m.set.tiles.is_empty() { return }
+    if m.set.image.is_empty() || m.set.columns == 0 || !good_size(m.grid.cell) || !good_scale(how.scale) || !good_point(how.place.pos) || !how.place.rotation.is_finite() {
+        return scene.note_trouble("a tile map has no image, no columns, or a size or place that is not finite and nonzero. Give its set an image and columns, its grid a positive cell size, and its draw a finite place and scale")
+    }
+    let rows = if m.set.rows > 0 { m.set.rows } else { ((m.set.tiles.len() + m.set.columns.to_u64() - 1) / m.set.columns.to_u64()).to_u32() }
+    let cameras = [p.camera for p in scene.parts() if good_camera(p.camera)]
+    if cameras.is_empty() { return scene.note_trouble("no camera of the tile map has a finite place, positive view and nonzero zoom") }
+    let angle = how.place.rotation
+    let (s, c) = (std.f32.sin(angle), std.f32.cos(angle))
+    let local_camera = unplaced(scene.camera.pos, how, s, c)
+    let image = scene.image(sack.Image { path: m.set.image.clone() })
+    let map_draws: Vec<TileDraw> = []
+    for number in 0..m.layers.len() {
+        let layer = m.layers[number]
+        if !layer.visible || layer.opacity == 0.0 { continue }
+        if !layer.opacity.is_finite() || layer.opacity < 0.0 || layer.opacity > 1.0 || !good_point(layer.offset) || !good_point(layer.parallax) {
+            scene.note_trouble("a tile layer has an opacity outside 0 to 1, or an offset or parallax that is not finite")
+            continue
+        }
+        let shift = layer.offset.add(math.Vec2.new(local_camera.x * (1.0 - layer.parallax.x), local_camera.y * (1.0 - layer.parallax.y)))
+        let shadows = scene.is_dusky() || scene.bounce2
+        let span = cells_in_view(m.grid, cameras, how, shift, s, c, shadows)
+        let order = std.num.clamp((layer.order ?? number.to_i32()).to_i64() + how.layer.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+        let draws: Vec<TileDraw> = []
+        let regions = [cells_in_view(m.grid, [camera], how, shift, s, c, shadows) for camera in cameras]
+        let chosen = chunks_in(layer,regions)
+        for at in chosen.chunks {
+            let chunk = layer.chunks[at.to_u64()]
+            let (cx,cy) = (chunk.x,chunk.y)
+            for y in std.num.max(span.1, cy * CHUNK)..=std.num.min(span.3, cy * CHUNK + 31) {
+                for x in std.num.max(span.0, cx * CHUNK)..=std.num.min(span.2, cx * CHUNK + 31) {
+                    let cell = chunk.cells[place_in(x, y)]
+                    let .Some(tile) = cell.tile() else { continue }
+                    if tile.to_u64() >= m.set.tiles.len() { scene.note_trouble("a tile map names a tile outside its set"); continue }
+                    let casts = m.set.tiles[tile.to_u64()].casts ?? layer.casts
+                    let pos = placed(m.grid.center(x, y).add(shift), how, s, c)
+                    if !cameras.any({ camera => meets_view(pos, m.grid.cell, how.scale, s, c, camera, shadows && casts) }) { continue }
+                    let picture = m.set.shown(tile, if now.is_finite() { now } else { 0.0 })
+                    if picture.to_u64() >= m.set.columns.to_u64() * rows.to_u64() { scene.note_trouble("an animated tile names a picture outside its sheet. Give the set its rows and columns"); continue }
+                    let (turn, size) = cell_picture(cell, m.grid.cell, how.scale)
+                    draws.push(TileDraw { draw: sack.Draw2 {
+                        look: .Image(image), pos, rotation: angle + turn, layer: order, casts
+                        color: sack.Color { a: layer.opacity, ..sack.Color.WHITE }
+                    }, cell: sack.SheetCell { tile: picture, columns: m.set.columns, rows, size } })
+                }
+            }
+        }
+        // Near rows cover far rows in isometric and staggered art. Chunk insertion order never changes the picture.
+        draws.sort_by { a, b => if a.draw.pos.y > b.draw.pos.y { .Less } else if a.draw.pos.y < b.draw.pos.y { .Greater } else if a.draw.pos.x < b.draw.pos.x { .Less } else if a.draw.pos.x > b.draw.pos.x { .Greater } else { .Equal } }
+        map_draws.append_move(move draws)
+    }
+    map_draws.sort_by { a, b => a.draw.layer.cmp(b.draw.layer) }
+    for d in move map_draws { scene.sheet(d.draw, d.cell) }
+}
+
+priv struct TileDraw { draw: sack.Draw2, cell: sack.SheetCell }
+
+priv fn good_point(p: math.Vec2) -> bool { p.x.is_finite() && p.y.is_finite() }
+priv fn good_size(p: math.Vec2) -> bool { good_point(p) && p.x > 0.0 && p.y > 0.0 }
+priv fn good_scale(p: math.Vec2) -> bool { good_point(p) && p.x != 0.0 && p.y != 0.0 }
+priv fn good_camera(p: sack.Camera2) -> bool { good_point(p.pos) && good_size(p.view) && p.zoom.is_finite() && p.zoom != 0.0 }
+
+priv fn placed(p: math.Vec2, how: TileStyle, s: f32, c: f32) -> math.Vec2 {
+    let (x, y) = (p.x * how.scale.x, p.y * how.scale.y)
+    how.place.pos.add(math.Vec2.new(c * x - s * y, s * x + c * y))
+}
+
+priv fn unplaced(p: math.Vec2, how: TileStyle, s: f32, c: f32) -> math.Vec2 {
+    let d = p.sub(how.place.pos)
+    math.Vec2.new((c * d.x + s * d.y) / how.scale.x, (-s * d.x + c * d.y) / how.scale.y)
+}
+
+/// The source X axis and the handedness of Y express all eight Tiled cell orientations, also in rectangular cells.
+priv fn cell_picture(cell: Cell, size: math.Vec2, scale: math.Vec2) -> (f32, math.Vec2) {
+    let zero = cell.carry(math.Vec2.ZERO)
+    let a = cell.carry(math.Vec2.new(1.0, 0.0)).sub(zero)
+    let b = cell.carry(math.Vec2.new(0.0, 1.0)).sub(zero)
+    let x = math.Vec2.new(a.x * size.x * scale.x, a.y * size.y * scale.y)
+    let y = math.Vec2.new(b.x * size.x * scale.x, b.y * size.y * scale.y)
+    (std.f32.atan2(x.y, x.x), math.Vec2.new(x.length(), y.length() * if x.x * y.y - x.y * y.x < 0.0 { -1.0 } else { 1.0 }))
+}
+
+priv fn cells_in_view(grid: Grid, cameras: [sack.Camera2], how: TileStyle, shift: math.Vec2, s: f32, c: f32, shadows: bool) -> (i32, i32, i32, i32) {
+    let out = (std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN)
+    for camera in cameras {
+        let half = camera.view.scale(0.5 / camera.zoom.abs())
+        if !good_point(half) { return (std.i32.MIN,std.i32.MIN,std.i32.MAX,std.i32.MAX) }
+        let pad = if shadows { std.num.max(camera.view.x, camera.view.y) / camera.zoom.abs() + 1.0 } else { 0.0 }
+        for dx in [-1.0f32, 1.0] { for dy in [-1.0f32, 1.0] {
+            let p = unplaced(camera.pos.add(math.Vec2.new(dx * (half.x + pad), dy * (half.y + pad))), how, s, c).sub(shift)
+            if !good_point(p) { return (std.i32.MIN,std.i32.MIN,std.i32.MAX,std.i32.MAX) }
+            let (u,v) = (p.x.to_f64()/grid.cell.x.to_f64(),p.y.to_f64()/grid.cell.y.to_f64())
+            let (a,b) = match grid.kind { .Square => (u,v), .Isometric => (u-v,u+v), .HexPointy => (u,v/0.75), .HexFlat => (u/0.75,v) }
+            let (x,y) = (bounded_cell(a),bounded_cell(b))
+            out = (std.num.min(out.0, x), std.num.min(out.1, y), std.num.max(out.2, x), std.num.max(out.3, y))
+        } }
+    }
+    // Rectangular atlas boxes reach beyond diamond/hex cell edges. Two neighbouring cells cover that and stagger parity.
+    (std.num.max(out.0, std.i32.MIN+2) - 2, std.num.max(out.1, std.i32.MIN+2) - 2, std.num.min(out.2, std.i32.MAX-2) + 2, std.num.min(out.3, std.i32.MAX-2) + 2)
+}
+
+priv fn bounded_cell(x:f64) -> i32 { std.f64.floor(std.num.clamp(x,-2147483646.0,2147483645.0)).to_i32() }
+
+/// Four separating axes for the transformed tile box and an axis-aligned camera. No distant offscreen draws are emitted.
+priv fn meets_view(pos: math.Vec2, cell: math.Vec2, scale: math.Vec2, s: f32, c: f32, camera: sack.Camera2, shadow: bool) -> bool {
+    if !good_point(pos) { return false }
+    let p = pos.sub(camera.pos)
+    let half = camera.view.scale(0.5 / camera.zoom.abs())
+    if !good_point(half) { return true }
+    let pad = if shadow { std.num.max(camera.view.x, camera.view.y) / camera.zoom.abs() + 1.0 } else { 0.0 }
+    if !pad.is_finite() { return true }
+    let (vx, vy) = (half.x + pad, half.y + pad)
+    let (hx, hy) = ((cell.x * scale.x).abs() * 0.5, (cell.y * scale.y).abs() * 0.5)
+    let (ac, ass) = (c.abs(), s.abs())
+    p.x.abs() < vx + ac * hx + ass * hy && p.y.abs() < vy + ass * hx + ac * hy &&
+    (c * p.x + s * p.y).abs() < hx + ac * vx + ass * vy && (-s * p.x + c * p.y).abs() < hy + ass * vx + ac * vy
+}
+
+
+priv struct ChosenChunks { chunks: Vec<u32> = [], visits: u64 = 0 }
+
+/// The coordinate count can be quadrillions when an overview zooms almost to zero.
+priv fn chunk_coordinates(span: (i32,i32,i32,i32)) -> u64 {
+    if span.0 > span.2 || span.1 > span.3 { return 0 }
+    let across = (chunk_of(span.2).to_i64() - chunk_of(span.0).to_i64() + 1).to_u64()
+    let down = (chunk_of(span.3).to_i64() - chunk_of(span.1).to_i64() + 1).to_u64()
+    across * down
+}
+
+priv fn chunks_in(layer: Layer, regions: [(i32,i32,i32,i32)]) -> ChosenChunks {
+    let queries: u64 = 0
+    for span in regions {
+        let count = chunk_coordinates(span)
+        queries += std.num.min(count,std.u64.MAX - queries)
+    }
+    let out = ChosenChunks {}
+    if queries > layer.chunks.len() {
+        for i in 0..layer.chunks.len() {
+            out.visits += 1
+            let chunk = layer.chunks[i]
+            if chunk.filled > 0 && regions.any({ r => chunk.x >= chunk_of(r.0) && chunk.x <= chunk_of(r.2) && chunk.y >= chunk_of(r.1) && chunk.y <= chunk_of(r.3) }) { out.chunks.push(i.to_u32()) }
+        }
+        return out
+    }
+    let seen: Map<u32,bool> = Map.new()
+    for r in regions {
+        if chunk_coordinates(r) == 0 { continue }
+        for y in chunk_of(r.1)..=chunk_of(r.3) { for x in chunk_of(r.0)..=chunk_of(r.2) {
+            out.visits += 1
+            let .Some(at) = layer.index.lookup((x,y)) else { continue }
+            if layer.chunks[at.to_u64()].filled == 0 || seen.contains(at) { continue }
+            seen.insert(at,true)
+            out.chunks.push(at)
+        } }
+    }
+    out
+}

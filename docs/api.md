@@ -73,7 +73,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 188 types and 500 functions, in the namespace `sack`.
+Every game has it. These are its 189 types and 506 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -128,6 +128,7 @@ Every game has it. These are its 188 types and 500 functions, in the namespace `
 | `on_screen` | What a player reads and presses, for a test |
 | `paint` | Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
+| `sheets` | The same image rectangles for native drawing and a CPU picture |
 | `sky` | The sky of the 3D picture, and the time of day |
 | `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
 | `views` | Several players in one window: who has which part of it, and the camera of each |
@@ -2362,7 +2363,11 @@ pub struct ShapeStyle {
 
 /// What a 2D draw shows. Images and text are indices into the scene's tables.
 @derive(Copy, Eq)
-pub enum Look2 { Image(u32), Shape(Shape2), Text(u32) }
+pub enum Look2 {
+    Image(u32), Shape(Shape2), Text(u32)
+    /// An image whose pixel rectangle is in the scene's sheet table. `Scene.sheet` makes it.
+    Sheet { image: u32, cell: u32 }
+}
 
 /// A part of an image, in its pixels from the top left. With `w` and `h` 0 it is the whole image.
 @derive(Copy, Eq, Show, Dump)
@@ -2371,6 +2376,16 @@ pub struct Area {
     pub y: u32 = 0
     pub w: u32 = 0
     pub h: u32 = 0
+}
+
+/// A cell of an image sheet. Its pixel rectangle is worked out from the loaded image, by both picture backends.
+@derive(Copy)
+pub struct SheetCell {
+    pub tile: u32
+    pub columns: u32
+    pub rows: u32
+    /// The whole size in world units, before the draw's rotation. A negative side mirrors it.
+    pub size: math.Vec2
 }
 
 /// One 2D draw, ready for an instance buffer.
@@ -2638,6 +2653,9 @@ pub fn Scene.look(mut s: Scene, from_: math.Vec3, target: math.Vec3)
 
 /// `look` for one player: their part of the window, or the whole picture while nobody has one. For a game without a `sack.Camera3`.
 pub fn Scene.look_for(mut s: Scene, p: Player, from_: math.Vec3, target: math.Vec3)
+
+/// Names a mistake found by a drawing helper. The game reports it with its other problems after `draw`.
+pub fn Scene.note_trouble(mut s: Scene, line: str)
 
 /// The place of `image` in the scene's table, for a `Card`.
 pub fn Scene.image(mut s: Scene, image: Image) -> u32
@@ -4276,6 +4294,27 @@ pub fn add_event(mut events: Vec<InputEvent>, device: Device, e: InputEvent)
 
 /// Adds the events of another frame, each still from its own device.
 pub fn add_events(mut events: Vec<InputEvent>, more: Vec<InputEvent>)
+```
+
+## `sheets.blood`: The same image rectangles for native drawing and a CPU picture
+
+```blood
+/// Adds an image draw whose pixel rectangle comes from the loaded image. `cell.size` is its size in world units.
+/// The scene keeps the metadata separately, so ordinary sprites carry only the usual small draw record.
+pub fn Scene.sheet(mut s: Scene, move draw: Draw2, cell: SheetCell)
+
+/// Whether a host needs to resolve sheet cells. Scenes without them take their old rendering path.
+pub fn Scene.has_sheets(s: Scene) -> bool
+
+/// A sheet cell's world size and atlas layout, for tools that inspect a scene before its images arrive.
+pub fn Scene.sheet_cell(s: Scene, cell: u32) -> Option<SheetCell>
+
+/// Resolves sheet cells in an owned scene. Only 2D draws and per-view overlays change; no scene arrays are copied.
+pub fn Scene.resolve_sheets(mut s: Scene, sizes: [(u32, u32)])
+
+/// The flat part of a borrowed scene, with resolved sheets. Hosts need not copy models, 3D lights, joints or particles.
+/// Its spatial flag preserves how overlays cover a 3D picture; it contains no 3D geometry itself.
+pub fn Scene.resolved_flat(s: Scene, sizes: [(u32,u32)]) -> Scene
 ```
 
 ## `sky.blood`: The sky of the 3D picture, and the time of day
