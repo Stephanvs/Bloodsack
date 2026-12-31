@@ -109,6 +109,30 @@ People who fall on each other in a column, one thread of a Ryzen 9 5950X that di
 
 A joint that closes a loop is solved on its own, with a spring, before the trees. In a bridge of ten planks between two banks that is the last one. With planks of 2 kg it opens by 7 mm on the empty bridge, and by 5 to 9 cm with somebody of 80 kg on it. The others stay closed to a tenth of a millimetre. A light limb under a heavy rock is still the weak spot: the contact is as soft as the limb is light, and a rock of 300 kg sinks into an arm by one or two centimetres.
 
+### Rods, ropes and explicit springs
+
+`Joint.distance(anchor_a, anchor_b, length)` has one row along the line between its anchors, so it
+belongs to the same direct tree solve as the old joints. At length zero it has three rows, as a pin:
+one radial direction cannot hold a point that has no distance yet. `.limited(0.0, length)` makes a
+rope, with a row that only pulls when its longest length would be passed. A slack rope has no active
+row, but its body's mass still has to be factored. That state has its own cache key.
+
+`.sprung(hertz, damping)` uses the same fields and spring formula as `phys2`. On a distance joint it
+pulls towards `length`, and on a hinge or slider towards position zero in its free direction. The
+other rows of a hinge or slider stay exact. Spring forces act in both passes; relaxation must not
+remove the force that is wanted there. A spring's impulse is saved, scales with a change of step
+length, and is forgotten when a new mass or centre makes it wrong. Its coefficients use `f64`
+intermediates so that large finite frequencies and damping do not overflow. Such trees stay out of
+the crowd lane solver, while ordinary crowds keep their lanes.
+
+Known-answer tests use a 2 m pendulum at a small angle (period `2 * pi * sqrt(2 / 9.81)`, within
+1.5 percent), a 2 m rope that goes slack and never exceeds 2.001 m, and springs at 2 Hz. Their period
+is within two percent of the damped formula in distance, slider and hinge joints. Distance and slider
+springs of 0.5 and 7 kg sag by `9.81 / (2 * pi * 2)^2`, 62.12 mm, to within 1 mm, and carry their
+weight to within three percent. Offset anchors keep length to 0.1 mm while a free pair keeps its
+linear momentum. Other tests cover sleep and wake, retuning, mass changes, extreme finite settings,
+and the same saved bytes after mixed step lengths on one or many threads.
+
 ## What else keeps things still
 
 Three defects were found by asking why a pile would not fall asleep. Each looked like a weak solver, and none was one.

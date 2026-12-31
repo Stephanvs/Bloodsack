@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 45 types and 145
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 46 types and 147
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -432,6 +432,8 @@ pub enum JointKind {
     Weld
     /// Swings inside a cone around the axis, and twists around it between limits. For ragdolls.
     Cone
+    /// Keeps two points a length apart, or between limits. With a spring it may give way.
+    Distance
 }
 
 /// How far a joint may move: radians for a hinge and for the twist of a cone, metres for a slider.
@@ -442,6 +444,10 @@ pub struct Limit { pub lo: f32, pub hi: f32 }
 /// metres a second and newtons for a slider.
 @derive(Copy, Eq, sack.Dump)
 pub struct Motor { pub speed: f32, pub strength: f32 }
+
+/// Makes a joint give. `hertz` is its frequency and `damping` 1 stops it without swinging.
+@derive(Copy, Eq, sack.Dump)
+pub struct Spring { pub hertz: f32, pub damping: f32 }
 
 /// A joint, before it is put between two bodies with `Space.join`. The anchors are in each body's own
 /// frame. `Space.join_at` works them out from a point in the world.
@@ -454,10 +460,13 @@ pub struct Joint {
     pub axis: math.Vec3 = math.Vec3.Y
     /// How the second body is turned against the first when the joint reads 0.
     pub rotation: math.Quat = math.Quat.IDENTITY
+    /// The rest length of a distance joint, in metres.
+    pub length: f32 = 1.0
     pub limit: Option<Limit> = Option.None
     /// The half angle of a cone, in radians.
     pub swing: f32 = 0.5
     pub motor: Option<Motor> = Option.None
+    pub spring: Option<Spring> = Option.None
     /// How hard the joint rubs: newton metres against turning, newtons against sliding. A ragdoll needs
     /// some, or its limbs swing for ever.
     pub friction: f32 = 0.0
@@ -467,6 +476,9 @@ pub struct Joint {
 
 /// A point that holds and lets the bodies turn in every way.
 pub fn Joint.ball(anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint
+
+/// A rod between two local anchors. `.limited(0.0, length)` makes a rope that can go slack.
+pub fn Joint.distance(anchor_a: math.Vec3, anchor_b: math.Vec3, length: f32) -> Joint
 
 /// A hinge that pins two points together and turns around `axis` of the first body.
 pub fn Joint.hinge(axis: math.Vec3, anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint
@@ -485,6 +497,9 @@ pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint
 
 /// The same joint with a motor.
 pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint
+
+/// Gives a distance joint, hinge or slider a spring. The hinge and slider return towards position 0.
+pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint
 
 /// Ties `b` to `a`.
 ///
@@ -520,7 +535,7 @@ pub fn Space.unjoin(mut s: Space, id: JointId)
 pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ())
 
 /// How far a joint has moved: the angle of a hinge, the distance along the line of a slider, the twist of a
-/// cone. An angle is between minus and plus half a turn. 0 when the joint is gone.
+/// cone, or the length of a distance joint. An angle is between minus and plus half a turn. 0 when the joint is gone.
 pub fn Space.joint_position(s: Space, id: JointId) -> f32
 
 /// How far a cone's axis leans, in radians. 0 when the joint is gone.

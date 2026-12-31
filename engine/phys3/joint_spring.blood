@@ -1,0 +1,93 @@
+/// The free direction of a spring, and the length of a rod or a rope.
+namespace phys3
+
+/// A zero-length rod holds a point in all directions. Its radial direction alone has no meaning.
+priv fn distance_pins(j: JointData) -> bool {
+    j.spec.spring.is_none() && j.motor.is_none() &&
+        (if j.spec.limit is .Some(l) { l.lo == 0.0 && l.hi == 0.0 } else { j.spec.length == 0.0 })
+}
+
+/// The same spring formula as `soften`, with wider intermediates for large finite settings.
+priv fn spring_soft(k: Spring, h: f32) -> Soft {
+    if !(h > 0.0) { return RIGID }
+    let omega = std.f32.TAU.to_f64() * k.hertz.to_f64()
+    let a1 = 2.0 * k.damping.to_f64() + h.to_f64() * omega
+    let a2 = h.to_f64() * omega * a1
+    Soft {
+        rate: std.f64.min(omega / a1, std.f32.from_bits(0x7f7f_ffff).to_f64()).to_f32()
+        mass: (a2 / (1.0 + a2)).to_f32(), impulse: (1.0 / (1.0 + a2)).to_f32()
+    }
+}
+
+/// A spring always pulls, including the relaxation pass: its stored energy is wanted.
+priv fn solve_spring(
+    mut j: JointData, mut e: Ends, ra: math.Vec3, rb: math.Vec3, d: math.Vec3, axis: math.Vec3,
+    fa: math.Quat, fb: math.Quat, spring: Spring, h: f32, warm: bool,
+) {
+    let hinge = j.kind == .Hinge
+    let arm = ra.add(d)
+    let push = j.spring_push
+    if !warm {
+        let answer = if hinge { axis.dot(tensor_of(e.ha).add(tensor_of(e.hb)).apply(axis)) } else { slide_answer(e, axis, arm, rb) }
+        if !(answer > 0.0) {
+            j.spring_push = 0.0
+            return
+        }
+        let speed = if hinge { axis.dot(e.b.w.sub(e.a.w)) } else { slide_speed(e, axis, arm, rb) }
+        let error = if hinge { twist_of(fa, fb) } else { d.dot(axis) }
+        let give = spring_soft(spring, h)
+        push = -give.mass * (speed + give.rate * error) / answer - give.impulse * j.spring_push
+        j.spring_push += push
+    }
+    if hinge { e.wring(axis.scale(push)) } else { e.shove(axis.scale(push), arm, rb) }
+}
+
+/// A length constraint outside the direct tree solver, or the spring and motor of one inside it.
+priv fn solve_distance(
+    mut j: JointData, mut e: Ends, ra: math.Vec3, rb: math.Vec3, d: math.Vec3,
+    h: f32, soft: Soft, warm: bool, lean: bool, whole: bool,
+) {
+    if distance_pins(j) {
+        if !whole { return }
+        if warm {
+            e.shove(j.line, ra, rb)
+            return
+        }
+        let speed = e.b.v.add(e.b.w.cross32(rb)).sub(e.a.v).sub(e.a.w.cross32(ra))
+        let want = if lean { speed.add(d.scale(soft.rate)).scale(soft.mass) } else { speed }
+        let p = point_answer(e.ha.inv_mass + e.hb.inv_mass, tensor_of(e.ha), tensor_of(e.hb), ra, rb).inverse().apply(want).neg().sub(j.line.scale(soft.impulse))
+        j.line = j.line.add(p)
+        e.shove(p, ra, rb)
+        return
+    }
+    let axis = unit_or(d, math.Vec3.X)
+    let length = size(d)
+    if warm {
+        e.shove(axis.scale(j.spring_push + j.drive + if whole { j.low - j.high } else { 0.0 }), ra, rb)
+        return
+    }
+    let answer = slide_answer(e, axis, ra, rb)
+    if !(answer > 0.0) {
+        j.spring_push = 0.0
+        return
+    }
+    if j.spec.spring.is_some() || (whole && !j.limited && j.motor.is_none()) {
+        let give = if j.spec.spring is .Some(k) { spring_soft(k, h) } else { soft }
+        let speed = slide_speed(e, axis, ra, rb)
+        let push = -give.mass * (speed + give.rate * (length - j.spec.length)) / answer - give.impulse * j.spring_push
+        j.spring_push += push
+        e.shove(axis.scale(push), ra, rb)
+    }
+    if j.motor is .Some(m) {
+        let speed = slide_speed(e, axis, ra, rb)
+        let next = std.f32.clamp(j.drive - (speed - m.speed) / answer, -m.strength * h, m.strength * h)
+        e.shove(axis.scale(next - j.drive), ra, rb)
+        j.drive = next
+    }
+    if whole && j.limited {
+        j.low = stop_slide(mut e, axis, ra, rb, length - j.lo, j.low, soft, 1.0 / h, lean)
+        j.high = stop_slide(mut e, axis.neg(), ra, rb, j.hi - length, j.high, soft, 1.0 / h, lean)
+    }
+    // The tree writes its own reaction. The spring and motor impulses are added by `joint_load`.
+    if whole { j.line = axis.scale(j.low - j.high) }
+}
