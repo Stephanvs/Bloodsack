@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 47 types and 149
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 149
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -1085,6 +1085,10 @@ pub struct View {
     /// False on the first frame and after a cut or a new size: what was kept is then of no use.
     pub steady: bool = false
     pub lights: u32 = 0
+    /// The maps of the sun that this view has, or had when there was one.
+    pub shadows: Shadows = Shadows {}
+    /// The place of its camera in `World.looks`. The maps of its sun follow, one for each of `PARTS`.
+    pub look: u32 = 0
 }
 
 /// Light from very far away.
@@ -1181,9 +1185,6 @@ pub fn Shadows.numbers(s: Shadows) -> Vec<f32>
 ## `world.blood`: The models, materials and lights of a frame in GPU buffers, and which of them each view shows
 
 ```blood
-/// Views that choose what they draw: the camera first, then the sun's shadow maps.
-pub const VIEWS: u64 = 5
-
 /// Words in one instance. `solid.slang` describes them.
 pub const INSTANCE_WORDS: u64 = 40
 
@@ -1227,6 +1228,51 @@ pub struct Replaced { pub model: u64, pub by: u64, pub first: u64, pub count: u6
 @derive(Copy)
 pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
 
+/// Some copies of one model that a look draws, all of them with the same pieces.
+@derive(Copy)
+pub struct Drawn {
+    pub model: u64
+    /// The pieces to draw, in `World.pieces`. They are the look's own choice: go by them and not by `World.pieces_of`, which has all that
+    /// the model has.
+    pub first_piece: u64
+    pub pieces: u64
+    /// Where the copies are in `World.visible`.
+    pub run: Run
+}
+
+/// Where a look draws.
+@derive(Copy)
+pub enum Canvas {
+    /// The textures of its view: `depth`, `surface` and the others.
+    View
+    /// A layer of `shadow`, the maps of the sun for its view.
+    Shadow
+    /// A texture that a layer keeps by itself, such as the one with the shadow maps of lamps.
+    Own(gpu.Texture)
+}
+
+/// Somebody who looks at the scene: a camera or a shadow map. It draws what it touches, and says how large that is on its canvas.
+@derive(Copy)
+pub struct Look {
+    /// World to clip space for what it draws. A camera's has the shift of antialiasing in it.
+    pub to_clip: math.Mat4
+    /// What it touches lies inside of these.
+    pub planes: Planes
+    /// Where it stands, and the way it looks. A map of the sun has no place, and stands at the camera whose shadows it holds.
+    pub eye: math.Vec3
+    pub toward: math.Vec3
+    /// Depth is 1 near by and 0 endlessly far away, as for every camera. In a shadow map it is 0 at the light and 1 at the far end.
+    pub reversed: bool = false
+    pub canvas: Canvas
+    pub layer: u32 = 0
+    /// Its part of the canvas in texels: from the left, from the top, width and height.
+    pub area: [u32; 4]
+    /// It draws nothing in this frame, such as a map of a sun that is not there.
+    pub idle: bool = false
+
+    // private state
+}
+
 /// Whether an instance, `INSTANCE_WORDS` of `World.words`, may have another pose in each frame. A model with joints that
 /// nobody bends has rows too, and they never change.
 pub fn is_bent(words: [u32]) -> bool
@@ -1252,7 +1298,7 @@ pub struct World {
     pub materials: gpu.Buffer
     /// 160 bytes an instance, those of one model side by side.
     pub instances: gpu.Buffer
-    /// The visible instances of every view, one `u32` each. `run_of` says where each model's are.
+    /// The copies that each look touches, one `u32` each. `drawn_by` says where those of a model are.
     pub visible: gpu.Buffer
     /// Three rows a joint: the rest pose, then this frame's, then last frame's.
     pub joints: gpu.Buffer
@@ -1281,7 +1327,8 @@ pub struct World {
     /// Models are on their way into the buffers in this frame, so nothing can be read back before the next one.
     pub filling: bool = false
     pub pieces: Vec<Piece> = []
-    pub shadows: Shadows = Shadows {}
+    /// Everybody who looks at the scene in this frame. `View.look` says where those of a view begin.
+    pub looks: Vec<Look> = []
     /// Instances and lights in this frame.
     pub count: u64 = 0
     pub light_count: u64 = 0
@@ -1325,8 +1372,8 @@ pub fn World.box_of(w: World, name: str) -> Option<math.Aabb>
 /// nobody can say which one it was: a copy without a key that jumped, or that is as close to another one's old place.
 pub fn World.before(w: World, slot: u64) -> Option<u64>
 
-/// Where the visible instances of a model are, in the list of one view.
-pub fn World.run_of(w: World, view: u64, model: u64) -> Run
+/// What a look draws, model after model. What it does not touch is not there.
+pub fn World.drawn_by(w: World, look: u64) -> [Drawn] from
 
 /// How many models are on the GPU.
 pub fn World.models(w: World) -> u64
@@ -1348,11 +1395,12 @@ pub fn World.bends_anew(w: World) -> Option<u64>
 /// The pieces of a model: the first, and how many.
 pub fn World.pieces_of(w: World, model: u64) -> (u64, u64)
 
-/// Instances that a view shows.
-pub fn World.shown_in(w: World, view: u64) -> u64
+/// Copies that a look draws.
+pub fn World.shown_in(w: World, look: u64) -> u64
 
-/// Works out this frame's instances, lights, shadow maps and visible lists, and sends them to the GPU.
-pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View, listed: bool = false) needs { gpu.Driver } fails { gpu.Error }
+/// Works out this frame's instances, lights, shadow maps and what each look draws, and sends them to the GPU. Each view gets the place
+/// of its looks and its shadow maps.
+pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut views: Vec<View>, listed: bool = false) needs { gpu.Driver } fails { gpu.Error }
 
 /// Whether the instance at this place is mirrored.
 pub fn World.is_mirrored(w: World, i: u32) -> bool

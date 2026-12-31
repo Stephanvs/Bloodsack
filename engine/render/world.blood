@@ -1,8 +1,6 @@
 /// The models, materials and lights of a frame in GPU buffers, and which of them each view shows.
 namespace render
 
-/// Views that choose what they draw: the camera first, then the sun's shadow maps.
-pub const VIEWS: u64 = 5
 /// Words in one instance. `solid.slang` describes them.
 pub const INSTANCE_WORDS: u64 = 40
 /// Joints of the rest pose at the start of the joint buffer.
@@ -89,6 +87,55 @@ priv struct Room { first_vertex: u32 = 0, vertices: u64 = 0, first_index: u32 = 
 @derive(Copy)
 pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
 
+/// Some copies of one model that a look draws, all of them with the same pieces.
+@derive(Copy)
+pub struct Drawn {
+    pub model: u64
+    /// The pieces to draw, in `World.pieces`. They are the look's own choice: go by them and not by `World.pieces_of`, which has all that
+    /// the model has.
+    pub first_piece: u64
+    pub pieces: u64
+    /// Where the copies are in `World.visible`.
+    pub run: Run
+}
+
+/// Where a look draws.
+@derive(Copy)
+pub enum Canvas {
+    /// The textures of its view: `depth`, `surface` and the others.
+    View
+    /// A layer of `shadow`, the maps of the sun for its view.
+    Shadow
+    /// A texture that a layer keeps by itself, such as the one with the shadow maps of lamps.
+    Own(gpu.Texture)
+}
+
+/// Somebody who looks at the scene: a camera or a shadow map. It draws what it touches, and says how large that is on its canvas.
+@derive(Copy)
+pub struct Look {
+    /// World to clip space for what it draws. A camera's has the shift of antialiasing in it.
+    pub to_clip: math.Mat4
+    /// What it touches lies inside of these.
+    pub planes: Planes
+    /// Where it stands, and the way it looks. A map of the sun has no place, and stands at the camera whose shadows it holds.
+    pub eye: math.Vec3
+    pub toward: math.Vec3
+    /// Depth is 1 near by and 0 endlessly far away, as for every camera. In a shadow map it is 0 at the light and 1 at the far end.
+    pub reversed: bool = false
+    pub canvas: Canvas
+    pub layer: u32 = 0
+    /// Its part of the canvas in texels: from the left, from the top, width and height.
+    pub area: [u32; 4]
+    /// It draws nothing in this frame, such as a map of a sun that is not there.
+    pub idle: bool = false
+
+    /// Its part of `World.drawn` and of `World.glass`.
+    priv first: u64 = 0
+    priv count: u64 = 0
+    priv first_glass: u64 = 0
+    priv glass: u64 = 0
+}
+
 /// The number of the model that stands in for one that nobody has: the box that `Renderer.open` adds first.
 const MISSING: u64 = 1
 
@@ -123,7 +170,7 @@ pub struct World {
     pub materials: gpu.Buffer
     /// 160 bytes an instance, those of one model side by side.
     pub instances: gpu.Buffer
-    /// The visible instances of every view, one `u32` each. `run_of` says where each model's are.
+    /// The copies that each look touches, one `u32` each. `drawn_by` says where those of a model are.
     pub visible: gpu.Buffer
     /// Three rows a joint: the rest pose, then this frame's, then last frame's.
     pub joints: gpu.Buffer
@@ -152,7 +199,10 @@ pub struct World {
     /// Models are on their way into the buffers in this frame, so nothing can be read back before the next one.
     pub filling: bool = false
     pub pieces: Vec<Piece> = []
-    pub shadows: Shadows = Shadows {}
+    /// Everybody who looks at the scene in this frame. `View.look` says where those of a view begin.
+    pub looks: Vec<Look> = []
+    /// What they draw, one look after the other: see `drawn_by`.
+    priv drawn: Vec<Drawn> = []
     /// Instances and lights in this frame.
     pub count: u64 = 0
     pub light_count: u64 = 0
@@ -208,14 +258,14 @@ pub struct World {
     priv shown: Vec<u32> = []
     /// See `World.mirrored_last`.
     priv aside: Vec<u32> = []
-    priv runs: Vec<Run> = []
     priv starts: Vec<u64> = []
     /// What `lights` holds, 16 words each.
     pub light_words: Vec<u32> = []
     /// `Id.key` of the entity that has each of them, or 0. Their places change whenever a lamp comes or goes.
     pub light_owners: Vec<u64> = []
-    /// See-through draws, the farthest first: the piece and the instance.
+    /// See `World.glass_of`, and the ones of the look that is chosen for right now.
     priv glass: Vec<(f32, u64, u32)> = []
+    priv near_glass: Vec<(f32, u64, u32)> = []
     /// The models that became whole since the last frame in 3D, each with its triangles in memory. A pass that needs them
     /// takes them with `std.mem.take` and ends with `World.give_back`. Whoever comes later asks `World.read_back`.
     pub arrived: Vec<Whole> = []
@@ -316,8 +366,11 @@ priv fn push_material(mut out: Vec<u32>, x: Material, thin: Thin) {
 /// nobody can say which one it was: a copy without a key that jumped, or that is as close to another one's old place.
 pub fn World.before(w: World, slot: u64) -> Option<u64> { if w.pasts[slot] == NO_PAST { .None } else { .Some(w.pasts[slot].to_u64()) } }
 
-/// Where the visible instances of a model are, in the list of one view.
-pub fn World.run_of(w: World, view: u64, model: u64) -> Run { w.runs[view * w.models.len() + model] }
+/// What a look draws, model after model. What it does not touch is not there.
+pub fn World.drawn_by(w: World, look: u64) -> [Drawn] from { w } { w.drawn.view_of()[w.looks[look].first..w.looks[look].first + w.looks[look].count] }
+
+/// The see-through draws of a camera, the farthest first: the piece, and the copy's place in `visible`.
+fn World.glass_of(w: World, look: u64) -> [(f32, u64, u32)] from { w } { w.glass.view_of()[w.looks[look].first_glass..w.looks[look].first_glass + w.looks[look].glass] }
 
 /// How many models are on the GPU.
 pub fn World.models(w: World) -> u64 { w.models.len() }
@@ -371,16 +424,38 @@ pub fn World.bends_anew(w: World) -> Option<u64> {
 /// The pieces of a model: the first, and how many.
 pub fn World.pieces_of(w: World, model: u64) -> (u64, u64) { (w.models[model].first, w.models[model].count) }
 
-/// Instances that a view shows.
-pub fn World.shown_in(w: World, view: u64) -> u64 {
+/// Copies that a look draws.
+pub fn World.shown_in(w: World, look: u64) -> u64 {
     let n: u64 = 0
-    for m in 0..w.models.len() { n += w.run_of(view, m).count.to_u64() }
+    for d in w.drawn_by(look) { n += d.run.count.to_u64() }
     n
 }
 
-/// Works out this frame's instances, lights, shadow maps and visible lists, and sends them to the GPU.
-pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View, listed: bool = false) needs { gpu.Driver } fails { gpu.Error } {
-    // A layer that makes them names them again in each frame.
+/// Works out this frame's instances, lights, shadow maps and what each look draws, and sends them to the GPU. Each view gets the place
+/// of its looks and its shadow maps.
+pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut views: Vec<View>, listed: bool = false) needs { gpu.Driver } fails { gpu.Error } {
+    w.nothing_lent()
+    w.place(scene, views.any({ v => v.steady }))
+    for id in std.mem.take(mut w.leaving) {
+        if std.mem.take(mut w.models[id].older) is .Some(old) { w.clear_out(old, id) }
+    }
+    w.release_old(mut g)
+    w.light(scene, listed)
+    w.looks.clear()
+    w.drawn.clear()
+    w.shown.clear()
+    w.glass.clear()
+    for v in mut views {
+        v.lights = std.num.min(w.light_count, MOST_ASKED).to_u32()
+        if v.sun is .Some(sun) { v.shadows = Shadows.fit(v, sun, w.nearest_to(sun)) }
+        v.look = w.looks.len().to_u32()
+        for l in v.looks() { w.choose(l) }
+    }
+    w.send(mut g, mut c)?
+}
+
+/// A layer that makes one of these names it again in each frame.
+fn World.nothing_lent(mut w: World) {
     w.lists = .None
     w.glass_light = .None
     w.in_mirrors = .None
@@ -389,19 +464,10 @@ pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sa
     w.far_fog = .None
     w.around = .None
     w.wants_around = false
-    w.place(scene, view)
-    for id in std.mem.take(mut w.leaving) {
-        if std.mem.take(mut w.models[id].older) is .Some(old) { w.clear_out(old, id) }
-    }
-    w.release_old(mut g)
-    let nearest = w.lights_and_reach(scene, mut view, listed)
-    if view.sun is .Some(sun) { w.shadows = Shadows.fit(view, sun, nearest) }
-    w.choose(view)
-    w.send(mut g, mut c)?
 }
 
 /// Fills in the instances, those of one model side by side.
-priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
+priv fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
     w.last_words = std.mem.replace(mut w.words, std.mem.take(mut w.last_words))
     w.last_keys = std.mem.replace(mut w.keys, std.mem.take(mut w.last_keys))
     w.last_firsts = std.mem.replace(mut w.firsts, std.mem.take(mut w.last_firsts))
@@ -454,7 +520,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     fit(mut w.pasts, n)
     // One search for each model, for its copies without a key.
     let searches: Vec<Search> = []
-    for i in 0..w.models.len() { searches.push(if view.steady && i + 1 < w.last_starts.len() { Search.new(w.last_starts[i], w.last_starts[i + 1]) } else { Search.new(0, 0) }) }
+    for i in 0..w.models.len() { searches.push(if steady && i + 1 < w.last_starts.len() { Search.new(w.last_starts[i], w.last_starts[i + 1]) } else { Search.new(0, 0) }) }
     fit(mut w.named, w.models.len())
     for i in 0..w.models.len() { if searches[i].is_empty() { w.named[i] = 0 } }
 
@@ -475,7 +541,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         // Last frame it was most likely in the same slot.
         let before: Option<u64> = .None
         if d.key == 0 { before = searches[id].next(w.last_words, w.last_keys, m.middle, math.Vec3.new(x, y, z)) }
-        if d.key != 0 && view.steady {
+        if d.key != 0 && steady {
             if slot < w.last_keys.len() && w.last_keys[slot] == d.key { before = .Some(slot) } else {
                 if far_back is .None {
                     let all: Map<u64, u64> = Map.new()
@@ -535,7 +601,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         let size = d.stretch.scale(d.scale)
         let mirrored = ((size.x < 0.0) != (size.y < 0.0)) != (size.z < 0.0)
         if mirrored { w.mirrored += 1 }
-        out[34] = (if before is .Some(_) { 0 } else if view.steady { NEW_HERE | UNKNOWN } else { UNKNOWN }) | (if mirrored { MIRRORED } else { 0 }) | (if still { AT_REST } else { 0 })
+        out[34] = (if before is .Some(_) { 0 } else if steady { NEW_HERE | UNKNOWN } else { UNKNOWN }) | (if mirrored { MIRRORED } else { 0 }) | (if still { AT_REST } else { 0 })
         out[35] = out[31]
         out[36] = w.tones.light(d.color.r).to_bits()
         out[37] = w.tones.light(d.color.g).to_bits()
@@ -623,9 +689,8 @@ priv fn fit64(mut v: Vec<u64>, n: u64) {
     }
 }
 
-/// Fills in the lights, and gives how near to the sun the scene reaches.
-/// `listed` says that a layer lists the lamps of each place, so that nobody has to ask them all.
-priv fn World.lights_and_reach(mut w: World, scene: sack.Scene, mut view: View, listed: bool) -> f32 {
+/// Fills in the lights. `listed` says that a layer lists the lamps of each place, so that nobody has to ask them all.
+priv fn World.light(mut w: World, scene: sack.Scene, listed: bool) {
     w.light_words.clear()
     w.light_owners.clear()
     let sun = sun_index(scene)
@@ -663,8 +728,10 @@ priv fn World.lights_and_reach(mut w: World, scene: sack.Scene, mut view: View, 
     if w.light_count > MOST_ASKED && !listed {
         w.note_line("the scene has more than $MOST_ASKED lamps, and only the first $MOST_ASKED shine. Provide `light.Dynamic` of `engine/light`, which finds the lamps that reach each place")
     }
-    view.lights = std.num.min(w.light_count, MOST_ASKED).to_u32()
-    let .Some(s) = view.sun else { return 0.0 }
+}
+
+/// How near to the sun the scene reaches, measured from the origin along its light.
+priv fn World.nearest_to(w: World, s: Sun) -> f32 {
     let nearest: f32 = 1e9
     for b in w.balls { nearest = std.num.min(nearest, b.x * s.toward.x + b.y * s.toward.y + b.z * s.toward.z - b.w) }
     if w.count == 0 { 0.0 } else { nearest }
@@ -704,39 +771,39 @@ priv fn World.note(mut w: World, i: u64, l: sack.Lamp, why: str) {
 @cold
 fn World.note_line(mut w: World, line: str) { if w.problems.len() < MOST_PROBLEMS && !w.problems.contains(line) { w.problems.push(line.clone()) } }
 
-/// Lists the instances that each view may show.
-priv fn World.choose(mut w: World, view: View) {
-    w.shown.clear()
-    w.runs.clear()
-    w.glass.clear()
-    let forward = math.Vec3.new(-view.to_view.x_axis.z, -view.to_view.y_axis.z, -view.to_view.z_axis.z)
-    for v in 0..VIEWS {
-        let on = v == 0 || view.sun is .Some(_)
-        let planes = Planes.of(if v == 0 { view.to_clip_now } else { w.shadows.to_clip[v - 1] })
-        for m in 0..w.models.len() {
-            let first = w.shown.len()
-            if on {
-                let (from_, to) = (w.starts[m], w.starts[m + 1])
-                let balls: [math.Vec4] = w.balls.view_of()[from_..to]
-                for i in 0..balls.len() { if planes.touch(balls[i].truncate(), balls[i].w) { w.shown.push((from_ + i).to_u32()) } }
-            }
-            let mirrored = if v == 0 && w.mirrored > 0 { w.mirrored_last(first) } else { 0 }
-            w.runs.push(Run { first: first.to_u32(), count: (w.shown.len() - first).to_u32(), mirrored })
-        }
+/// Adds a look and lists what it draws. Which version of a model a copy shows was decided before, in `place`: that goes by the pose, and
+/// the pose is the same for everybody who looks. How much detail a copy gets is a question for each look, so here is the place
+/// for it. Today every copy has all pieces of its model.
+priv fn World.choose(mut w: World, how: Look) {
+    let l = how
+    l.first = w.drawn.len()
+    l.first_glass = w.glass.len()
+    let camera = l.canvas is .View
+    for m in 0..if l.idle { 0 } else { w.models.len() } {
+        let first = w.shown.len()
+        let (from_, to) = (w.starts[m], w.starts[m + 1])
+        let balls: [math.Vec4] = w.balls.view_of()[from_..to]
+        for i in 0..balls.len() { if l.planes.touch(balls[i].truncate(), balls[i].w) { w.shown.push((from_ + i).to_u32()) } }
+        if w.shown.len() == first { continue }
+        let mirrored = if camera && w.mirrored > 0 { w.mirrored_last(first) } else { 0 }
+        w.drawn.push(Drawn { model: m, first_piece: w.models[m].first, pieces: w.models[m].count, run: Run { first: first.to_u32(), count: (w.shown.len() - first).to_u32(), mirrored } })
     }
-    // Glass is drawn one by one, so each gets a place of its own at the end of the list.
-    for m in 0..w.models.len() {
-        let model = w.models[m]
-        let r = w.runs[m]
-        for p in model.first..model.first + model.count {
-            if !w.pieces[p].see_through() { continue }
-            for k in r.first..r.first + r.count {
-                let i = w.shown[k.to_u64()]
-                w.glass.push((w.balls[i.to_u64()].truncate().sub(view.eye).dot(forward), p, k))
+    l.count = w.drawn.len() - l.first
+    // Glass is drawn one by one, so each gets a place of its own in the order of the distance.
+    if camera {
+        w.near_glass.clear()
+        for k in l.first..l.first + l.count {
+            let d = w.drawn[k]
+            for p in d.first_piece..d.first_piece + d.pieces {
+                if !w.pieces[p].see_through() { continue }
+                for at in d.run.first..d.run.first + d.run.count { w.near_glass.push((w.balls[w.shown[at.to_u64()].to_u64()].truncate().sub(l.eye).dot(l.toward), p, at)) }
             }
         }
+        w.near_glass.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+        w.glass.append_copy(w.near_glass)
+        l.glass = w.near_glass.len()
     }
-    w.glass.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    w.looks.push(l)
 }
 
 /// Moves the mirrored ones behind the others in the list from `first` on, and says how many they are.
