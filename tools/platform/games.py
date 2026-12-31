@@ -87,7 +87,36 @@ def compare(actual, reference):
     changed = sum(max(differences[i:i + 3]) > 12 for i in range(0, len(differences), 3)) / (a[0] * a[1])
     if mean > 2.0 or changed > 0.02:
         raise ValueError(f"pictures differ: mean RGB error {mean:.4f}, pixels over 12 {changed:.4%}")
-    return {"mean_rgb_error": mean, "pixels_over_12": changed}
+    # Only the reference defines edges: a broken render cannot hide its new edges from this check.
+    # Take neighbours of a strong colour change too, because rasterisers place coverage differently.
+    width, height, rgb = b
+    edges = bytearray(width * height)
+    for y in range(height):
+        for x in range(width):
+            i = y * width + x
+            for dx, dy in ((1, 0), (0, 1)):
+                nx, ny = x + dx, y + dy
+                if nx >= width or ny >= height:
+                    continue
+                j = ny * width + nx
+                if max(abs(rgb[i * 3 + c] - rgb[j * 3 + c]) for c in range(3)) > 24:
+                    for point in (i, j):
+                        px, py = point % width, point // width
+                        for yy in range(max(0, py - 1), min(height, py + 2)):
+                            for xx in range(max(0, px - 1), min(width, px + 2)):
+                                edges[yy * width + xx] = 1
+    result = {"mean_rgb_error": mean, "pixels_over_12": changed}
+    for region, selected in (("interior", 0), ("edges", 1)):
+        indices = [i for i in range(width * height) if edges[i] == selected]
+        if not indices:
+            continue
+        error = sum(sum(differences[i * 3:i * 3 + 3]) for i in indices) / (3 * len(indices))
+        over = sum(max(differences[i * 3:i * 3 + 3]) > 12 for i in indices) / len(indices)
+        result[region] = {"pixels": len(indices), "mean_rgb_error": error, "pixels_over_12": over}
+        mean_limit, fraction_limit = (0.5, 0.001) if region == "interior" else (8.0, 0.10)
+        if error > mean_limit or over > fraction_limit:
+            raise ValueError(f"{region} differs: mean RGB error {error:.4f}, pixels over 12 {over:.4%}")
+    return result
 
 
 def capture(output, against=None, window=False):

@@ -29,7 +29,9 @@ class Pictures(unittest.TestCase):
             for kind in range(5):
                 other = Path(folder) / f"filter-{kind}.png"
                 write_png(other, [15, 60, 200, 1, 100, 25, 80, 1], kind)
-                self.assertEqual(compare(other, reference), {"mean_rgb_error": 0, "pixels_over_12": 0})
+                result = compare(other, reference)
+                self.assertEqual(result["mean_rgb_error"], 0)
+                self.assertEqual(result["pixels_over_12"], 0)
 
     def test_a_missing_red_pixel_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
