@@ -5,7 +5,8 @@ a browser. The loaded Swarm sprites and the gallery's 2D sheet, shapes, text,
 layers and four blend modes have matched Direct3D 12 byte for byte at 480x270.
 The simple 3D gallery matches within the existing tolerance on Windows and
 Linux lavapipe. Windows also presents both real scenes through a hidden window.
-Advanced 3D effects and Linux window surfaces remain experimental.
+Win32, X11 and Wayland presentation and resize have passed on the same scenes.
+Advanced 3D effects remain experimental.
 
 Run `python engine/wgpu/fetch.py` before a native build. It verifies the pinned
 release checksum and writes only this package's ignored `vendor/wgpu` folder.
@@ -28,8 +29,9 @@ provide { platform.Native, wgpu.Backend } {
 ```
 
 `--gpu webgpu` and `BLOODSACK_GPU=webgpu` select it in a program that provides
-the bundle. Existing choices still reach the provider below. Native Windows
-surfaces are experimental; Linux offscreen uses the same C host.
+the bundle. Existing choices still reach the provider below. Native Linux uses
+Vulkan under wgpu-native. Drawable sizes follow SDL on X11 and Wayland, with no
+SDL dependency in the portable driver or browser state provider.
 
 For browser exports, `keep_driver()` allocates CPU state once for the session.
 Each export provides `{ wgpu.Host, wgpu.Persistent(kept), wgpu.Driver }` above
@@ -58,3 +60,9 @@ readback lifetime, mipmap pixels, blit cache and repeated close. `--stress` adds
 three runs of 100000 actual command-buffer submissions and reports the mean
 CPU submission time for the first and last 10000 of each run. Run timing through
 your team's GPU scheduler; this script does not reserve the GPU itself.
+
+
+`blood run wgpu_check.cli.main` opens a small, silent window, draws Swarm and
+solids, resizes from 480x270 to 512x288, compares both readbacks and closes it.
+Use `-- --hidden` on Windows. On Linux select `SDL_VIDEODRIVER=x11` or `wayland`
+to exercise that window system. Offscreen tests remain in `wgpu_check`.

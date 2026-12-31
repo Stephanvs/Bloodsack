@@ -261,3 +261,32 @@ experimental choice. Both native picture goals have passed. Browser 3D, Linux
 window surfaces, the remaining shader outputs/atomics/precise arithmetic, and
 the lifetime and concurrency limits above still prevent replacing the full
 native backends. Full verification remains pending CI.
+
+
+## Native Linux window and resize
+
+The native host now creates Win32, Xlib or Wayland WebGPU surfaces from SDL's
+handles. The native `Fresh` state provider supplies the current drawable size
+before each acquisition. Browser `Persistent` state supplies zero, leaving its
+host in charge of the canvas. The portable driver still calls only the same
+fourteen host functions and does not request SDL. Linux windows select Vulkan
+explicitly. Presentation chooses a supported immediate mode when requested,
+otherwise FIFO, and a supported alpha mode.
+
+The `wgpu_check.cli.main` program draws Swarm at 480x270, resizes the window,
+then draws the solid 3D gallery at 512x288. It verifies the borrowed texture's
+actual extent, reads back the RGBA source target used for presentation, and
+compares with SDL Vulkan on Linux or Direct3D 12 on Windows. Both targets must
+have at most one pixel in a thousand over 6/255, with no SDL or WebGPU errors.
+A mutation that froze the native configured extent failed the resized-picture
+assertion; the restored implementation passed.
+
+On Windows the hidden resize test passed: zero bad pixels for both frames,
+maximum channel differences 0 and 1. The Linux executable was built on the
+Linux CPU worker and run in Ubuntu 24.04 under WSLg, first with
+`SDL_VIDEODRIVER=x11`, then `wayland`. Both used the software Vulkan ICD and four
+lavapipe threads. Each run presented both frames, observed the new drawable and
+borrowed texture size, and passed with zero bad pixels and maximum differences
+1 and 0. No window exceeded 512x288 points and no audio device was opened. These
+are correctness checks, not timing measurements. Other compositors, fractional
+scaling, window minimization and GPU recovery have not been tested here.

@@ -60,10 +60,14 @@ pub fn keep_driver() -> u64 fails { gpu.Error }
 pub fn drop_driver(kept: u64)
 
 /// Selects CPU state for `Driver`. `Fresh` owns one native scope; `Persistent` borrows a browser session's.
-pub service DriverState { fn kept() -> u64; }
+pub service DriverState {
+    fn kept() -> u64;
+    /// A native drawable size. Zero lets a browser host use its own canvas size.
+    fn picture_size(surface: u64) -> (u32, u32);
+}
 
 /// Owns the CPU state of one native `provide` scope. Included by `Backend`.
-pub layer Fresh: DriverState
+pub layer Fresh: DriverState needs { platform.Sdl }
 
 /// Reuses a handle returned by `keep_driver` across browser exports. The session calls `drop_driver` at its end.
 pub layer Persistent(id: u64): DriverState
@@ -72,6 +76,6 @@ pub layer Persistent(id: u64): DriverState
 ## `window.blood`: The native window seam
 
 ```blood
-/// Attaches the engine GPU to Windows windows. Other requested backends go to the provider below.
-pub layer Windows: platform.Cards needs { Host, platform.Cards, platform.Sdl }
+/// Attaches the engine GPU to Win32, X11 or Wayland windows. Other requested backends go to the provider below.
+pub layer Windows: platform.Cards needs { Host, DriverState, platform.Cards, platform.Sdl }
 ```

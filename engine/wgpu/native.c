@@ -498,17 +498,36 @@ uint32_t sack_wgpu_create(uint32_t id, uint32_t kind, const uint32_t *w, size_t 
             o->render = wgpuDeviceCreateRenderPipeline(c->device, &d);
         }
     } else if (kind == SURFACE && n >= 5) {
-#ifdef _WIN32
-        WGPUSurfaceSourceWindowsHWND s = {.chain.sType = WGPUSType_SurfaceSourceWindowsHWND,
-                                          .hinstance = (void *)(uintptr_t)((uint64_t)w[0] | (uint64_t)w[1] << 32),
-                                          .hwnd = (void *)(uintptr_t)((uint64_t)w[2] | (uint64_t)w[3] << 32)};
+        uint64_t connection = (uint64_t)w[0] | (uint64_t)w[1] << 32;
+        uint64_t window = (uint64_t)w[2] | (uint64_t)w[3] << 32;
+        uint32_t system = n >= 6 ? w[5] : 0;
         WGPUSurfaceDescriptor d = WGPU_SURFACE_DESCRIPTOR_INIT;
-        d.nextInChain = &s.chain;
+#ifdef _WIN32
+        if (system != 0)
+            goto invalid;
+        WGPUSurfaceSourceWindowsHWND source = {.chain.sType = WGPUSType_SurfaceSourceWindowsHWND,
+                                               .hinstance = (void *)(uintptr_t)connection,
+                                               .hwnd = (void *)(uintptr_t)window};
+        d.nextInChain = &source.chain;
         o->surface = wgpuInstanceCreateSurface(c->instance, &d);
-        memcpy(o->n, w, 5 * 4);
 #else
-        fail(c, "this experimental native surface host supports Windows only");
+        if (system == 1) {
+            WGPUSurfaceSourceXlibWindow source = {.chain.sType = WGPUSType_SurfaceSourceXlibWindow,
+                                                  .display = (void *)(uintptr_t)connection,
+                                                  .window = window};
+            d.nextInChain = &source.chain;
+            o->surface = wgpuInstanceCreateSurface(c->instance, &d);
+        } else if (system == 2) {
+            WGPUSurfaceSourceWaylandSurface source = {.chain.sType = WGPUSType_SurfaceSourceWaylandSurface,
+                                                      .display = (void *)(uintptr_t)connection,
+                                                      .surface = (void *)(uintptr_t)window};
+            d.nextInChain = &source.chain;
+            o->surface = wgpuInstanceCreateSurface(c->instance, &d);
+        } else {
+            goto invalid;
+        }
 #endif
+        memcpy(o->n, w, 5 * 4);
     } else
         goto invalid;
     if (c->errors != before)
@@ -1221,6 +1240,11 @@ uint32_t sack_wgpu_acquire(uint32_t id, uint32_t key, uint32_t *out, size_t coun
     if (!GetClientRect(window, &rect) || rect.right == 0 || rect.bottom == 0)
         return 0;
     unsigned width = rect.right, height = rect.bottom;
+#else
+    unsigned width = out[0], height = out[1];
+    if (!width || !height)
+        return 0;
+#endif
     WGPUSurfaceCapabilities caps = {0};
     if (wgpuSurfaceGetCapabilities(s->surface, c->adapter, &caps) != WGPUStatus_Success)
         return 0;
@@ -1231,6 +1255,12 @@ uint32_t sack_wgpu_acquire(uint32_t id, uint32_t key, uint32_t *out, size_t coun
             format = caps.formats[i];
             break;
         }
+    WGPUPresentMode mode = WGPUPresentMode_Fifo;
+    if (!s->n[4])
+        for (size_t i = 0; i < caps.presentModeCount; i++)
+            if (caps.presentModes[i] == WGPUPresentMode_Immediate)
+                mode = WGPUPresentMode_Immediate;
+    WGPUCompositeAlphaMode alpha = caps.alphaModeCount ? caps.alphaModes[0] : WGPUCompositeAlphaMode_Auto;
     wgpuSurfaceCapabilitiesFreeMembers(caps);
     if (!format)
         return 0;
@@ -1241,7 +1271,8 @@ uint32_t sack_wgpu_acquire(uint32_t id, uint32_t key, uint32_t *out, size_t coun
         d.width = width;
         d.height = height;
         d.usage = WGPUTextureUsage_RenderAttachment;
-        d.presentMode = s->n[4] ? WGPUPresentMode_Fifo : WGPUPresentMode_Immediate;
+        d.presentMode = mode;
+        d.alphaMode = alpha;
         wgpuSurfaceConfigure(s->surface, &d);
         s->n[7] = width;
         s->n[8] = height;
@@ -1275,8 +1306,4 @@ uint32_t sack_wgpu_acquire(uint32_t id, uint32_t key, uint32_t *out, size_t coun
     out[2] = height;
     out[3] = f;
     return 1;
-#else
-    fail(c, "this experimental native surface host supports Windows only");
-    return 0;
-#endif
 }

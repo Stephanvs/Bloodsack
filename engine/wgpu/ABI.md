@@ -28,7 +28,7 @@ one object. Release submitted references only when the implementation permits.
 | 4 shader | stage,samplers,read textures,read buffers,write textures,write buffers,uniforms,name length | name,NUL,WGSL (no final NUL required) |
 | 5 render pipeline | vs,fs,slot count,output count,depth format+1 (0 none),depth compare,depth write,primitive,cull,mirrored,samples,wireframe,bias bits,slope bias bits; then each vertex slot as per-instance,attribute count,attributes; then outputs as format,blend | empty |
 | 6 compute pipeline | shader ID | empty |
-| 7 surface | native program low/high,window low/high,vsync | browser may ignore native handles |
+| 7 surface | native connection low/high,window low/high,vsync,optional system (Win32=0,X11=1,Wayland=2) | browser may ignore native handles |
 
 Wire enums are in `codes.blood`; they are not webgpu.h enum values. Buffer uses
 are vertex1,index2,indirect4,storage8,compute-read16,compute-write32. Texture uses
@@ -88,6 +88,9 @@ after CPU recording returns, so ticket storage must be stable. Native Blood
 code can poll/yield; browser Blood returns to its frame loop.
 
 `acquire(device,surface,out4)` returns 1 for a picture and writes texture ID,
-width,height,format; 0 while minimized. The host presents borrowed surface
+width,height,format; 0 while minimized. Natively the input `out4` starts with
+requested drawable width,height,0,0; the native state provider asks SDL again
+before every acquisition. Windows may query its HWND directly. Browser hosts
+ignore that input and use their canvas size. The host presents borrowed surface
 textures after the submission. `address` and `put` touch CPU staging only.
 `yield` is a CPU yield, and is never called for a browser device.
