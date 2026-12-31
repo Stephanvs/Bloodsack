@@ -63,7 +63,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 140 types and 370 functions, in the namespace `sack`.
+Every game has it. These are its 142 types and 373 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -103,6 +103,7 @@ Every game has it. These are its 140 types and 370 functions, in the namespace `
 | `host` | The platform boundary |
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
+| `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sky` | The sky of the 3D picture, and the time of day |
@@ -2702,6 +2703,8 @@ pub struct Camera2 {
     pub view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
     /// What `fit` shows, kept by the engine. Zero for a game that sets `zoom` itself.
     pub fits: math.Vec2 = math.Vec2.ZERO
+    /// What `hold` and `stay_in` know, kept by the engine.
+    pub held: Held = Held {}
 }
 
 /// Shows an area of this size, in units of the world, as large as it can be with all of it in the picture. `target` is in
@@ -3107,6 +3110,43 @@ pub const Color.YELLOW: Color = Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 }
 pub const Color.GREEN: Color = Color { r: 0.25, g: 0.75, b: 0.3, a: 1.0 }
 pub const Color.BLUE: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }
 pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color
+```
+
+## `camera_hold.blood`: One picture for several: the camera shows everybody, and comes as close as that allows
+
+```blood
+/// How `Camera2.hold` shows them. What is 0 it finds by itself.
+@derive(Copy)
+pub struct HoldHow {
+    /// Room around the outermost ones, in units of the world. By itself it is an eighth of the height of `least`.
+    pub margin: f32 = 0.0
+    /// The smallest area that it shows, so that one alone does not fill the picture. By itself it is what the camera showed before.
+    pub least: math.Vec2 = math.Vec2.ZERO
+    /// The largest one. Whoever is so far from the others that this does not hold them is left out. By itself it is three times as wide and
+    /// as high as `least`.
+    pub most: math.Vec2 = math.Vec2.ZERO
+}
+
+/// What `Camera2.hold` and `Camera2.stay_in` remember. The engine keeps it.
+@derive(Copy, Eq, Dump)
+pub struct Held {
+    // private state
+}
+
+/// Shows all of these places in one picture. See the top of this file. Places that are no numbers do not count, and without a single one the
+/// picture stays where it is. Of two that are too far apart for one picture the first one counts, and of several those who are together.
+/// `shows` says who is in it.
+pub fn Camera2.hold(mut c: Camera2, places: [math.Vec2], how: HoldHow = HoldHow {})
+
+/// Whether a place in the world is in the picture. For an arrow at the edge that points at somebody, or to bring back who was left behind.
+pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool
+
+/// The edges of the level, from its lower left corner to its upper right one. The picture shows nothing outside of them, whatever the zoom
+/// is, and a level that is smaller than the picture stands in the middle of it. Once is enough. Two corners without an area between them
+/// take the edges away again.
+///
+/// `cx.camera.stay_in(math.Vec2.ZERO, math.Vec2.new(80.0, 20.0))`
+pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2)
 ```
 
 ## `old_saves.blood`: Save data that another version of the game wrote, and save data that is damaged

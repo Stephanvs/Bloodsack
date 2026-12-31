@@ -1,0 +1,273 @@
+/// One picture for several: the camera shows everybody, and comes as close as that allows.
+///
+/// ```blood
+/// @derive(System)
+/// fn follow(mut camera: sack.Camera2, hero: sack.Store<Hero>, transform: sack.Store<sack.Transform2>) {
+///     let all: Vec<math.Vec2> = []
+///     sack.read2(hero, transform) { _, _, t => all.push(t.pos) }
+///     camera.hold(all)
+/// }
+/// ```
+///
+/// Call it in each step or in each `update`. With one hero it is `camera.target = t.pos`, so a game for one keeps it. How close it comes
+/// is what the camera showed before the first call, by `fit` or by `zoom`.
+///
+/// **The picture is calm.** It goes out in a quarter of a second and comes in slowly, after everybody has been close together for a moment.
+/// In between there is room to move and to jump in which nothing happens. Somebody who appears at another place, or is gone, moves the
+/// picture in a glide. When nobody is left of what it showed, it cuts.
+///
+/// **A level has edges.** `camera.stay_in(low, high)` says once where they are. Then no picture shows what lies outside, whatever the
+/// zoom is, and `hold` leaves no margin there. It counts for `target` and `fit` too.
+///
+/// A camera that looks ahead, waits for a landing or changes from room to room is a `cine.Cam2`.
+namespace sack
+
+/// How `Camera2.hold` shows them. What is 0 it finds by itself.
+@derive(Copy)
+pub struct HoldHow {
+    /// Room around the outermost ones, in units of the world. By itself it is an eighth of the height of `least`.
+    pub margin: f32 = 0.0
+    /// The smallest area that it shows, so that one alone does not fill the picture. By itself it is what the camera showed before.
+    pub least: math.Vec2 = math.Vec2.ZERO
+    /// The largest one. Whoever is so far from the others that this does not hold them is left out. By itself it is three times as wide and
+    /// as high as `least`.
+    pub most: math.Vec2 = math.Vec2.ZERO
+}
+
+/// What `Camera2.hold` and `Camera2.stay_in` remember. The engine keeps it.
+@derive(Copy, Eq, Dump)
+pub struct Held {
+    /// Somebody has called `hold` within the last tenth of a second.
+    priv on: bool = false
+    priv age: f32 = 0.0
+    /// Around those who count, without a margin, and the middle of it.
+    priv low: math.Vec2 = math.Vec2.ZERO
+    priv high: math.Vec2 = math.Vec2.ZERO
+    priv middle: math.Vec2 = math.Vec2.ZERO
+    /// Somebody was left out.
+    priv few: bool = false
+    priv margin: f32 = 0.0
+    priv least: math.Vec2 = math.Vec2.ZERO
+    priv most: math.Vec2 = math.Vec2.ZERO
+    /// What the camera showed before the first call.
+    priv base: math.Vec2 = math.Vec2.ZERO
+    /// How high the picture is in the world, or 0 before the first call, and how high it is going to be. And for how many seconds that
+    /// has been more than it has to be.
+    priv tall: f32 = 0.0
+    priv aim: f32 = 0.0
+    priv calm: f32 = 0.0
+    /// Where the picture rests, and how far it still is from there after a jump.
+    priv anchor: math.Vec2 = math.Vec2.ZERO
+    priv slip: math.Vec2 = math.Vec2.ZERO
+    /// The zoom that this has set, and for which size of the picture. Another zoom is the game's own.
+    priv zoom: f32 = 0.0
+    priv view: math.Vec2 = math.Vec2.ZERO
+    /// The edges of the level. Without a size there are none.
+    priv edge_low: math.Vec2 = math.Vec2.ZERO
+    priv edge_high: math.Vec2 = math.Vec2.ZERO
+}
+
+/// So far the middle of all may be from the middle of the picture, as a share of its width and height, before the picture moves. It is
+/// more up and down, where people jump.
+priv const REST: math.Vec2 = math.Vec2 { x: 0.06, y: 0.2 }
+/// So much higher than it has to be the picture may stay.
+priv const SLACK: f32 = 1.25
+/// Seconds to go most of the way out and in, to wait before it comes in, and to glide after a jump.
+priv const OUT: f32 = 0.25
+priv const IN: f32 = 1.2
+priv const WAIT: f32 = 1.0
+priv const GLIDE: f32 = 0.25
+/// Nobody moves so far in one step, as a share of the height of the picture. It is a jump to another place.
+priv const LEAP: f32 = 0.08
+/// Seconds after the last call.
+priv const FORGET: f32 = 0.1
+/// The most that the picture grows in a second, as a power of e. Nobody runs out of a picture that does, and it is still a movement.
+priv const FASTEST: f32 = 3.5
+
+/// Shows all of these places in one picture. See the top of this file. Places that are no numbers do not count, and without a single one the
+/// picture stays where it is. Of two that are too far apart for one picture the first one counts, and of several those who are together.
+/// `shows` says who is in it.
+pub fn Camera2.hold(mut c: Camera2, places: [math.Vec2], how: HoldHow = HoldHow {}) {
+    if !(c.view.x >= 1.0 && c.view.y >= 1.0) { return }
+    let h = c.held
+    if h.tall == 0.0 || c.zoom != h.zoom || c.fits != math.Vec2.ZERO {
+        let zoom = if c.zoom.is_finite() && c.zoom != 0.0 { c.zoom.abs() } else { 1.0 }
+        h.base = if c.fits != math.Vec2.ZERO { c.fits } else { c.view.scale(1.0 / zoom) }
+        c.fits = math.Vec2.ZERO
+        if h.tall != 0.0 { h.tall = c.view.y / zoom }
+        h.aim = h.tall
+        c.zoom = zoom
+        h.zoom = zoom
+    }
+    h.least = if is_area(how.least) { how.least } else { h.base }
+    h.most = if is_area(how.most) { how.most.max(h.least) } else { h.least.scale(3.0) }
+    h.margin = if how.margin > 0.0 && how.margin.is_finite() { how.margin } else { h.least.y * 0.125 }
+    h.on = true
+    h.age = 0.0
+    h.view = c.view
+
+    let all: Vec<math.Vec2> = []
+    // Somebody who fell out of the level is at its edge for the picture.
+    for p in places { if p.is_finite() { all.push(if h.has_edges() { p.clamp(h.edge_low, h.edge_high) } else { p }) } }
+    if all.is_empty() {
+        c.held = h
+        return
+    }
+    let room = tall_for(h.most, c.view) * if h.few { 0.85 } else { 1.0 }
+    h.few = leave_out(mut all, h.margin, room, c.view)
+    h.low = all[0]
+    h.high = all[0]
+    for p in all { h.low = h.low.min(p); h.high = h.high.max(p) }
+    let middle = h.low.add(h.high).scale(0.5)
+
+    let half = half_of(h.tall, c.view)
+    let gone = h.high.x < c.pos.x - half.x || h.low.x > c.pos.x + half.x || h.high.y < c.pos.y - half.y || h.low.y > c.pos.y + half.y
+    if h.tall == 0.0 || gone {
+        h.tall = h.goal(std.f32.max(h.needs(c.view), 0.001) * 1.1, c.view)
+        h.aim = h.tall
+        h.anchor = middle
+        h.slip = math.Vec2.ZERO
+        h.calm = 0.0
+        c.pos = middle
+    } else {
+        let before = h.anchor
+        let way = middle.sub(h.middle).abs()
+        h.anchor = h.rest_near(middle, c.view)
+        let leap = LEAP * h.tall
+        if way.x > leap || way.y > leap { h.slip = h.slip.add(before.sub(h.anchor)) }
+    }
+    h.middle = middle
+    c.target = h.anchor.add(h.slip)
+    c.held = h
+}
+
+/// Whether a place in the world is in the picture. For an arrow at the edge that points at somebody, or to bring back who was left behind.
+pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool {
+    let at = c.to_view(place)
+    at.x >= 0.0 && at.y >= 0.0 && at.x <= c.view.x && at.y <= c.view.y
+}
+
+/// The edges of the level, from its lower left corner to its upper right one. The picture shows nothing outside of them, whatever the zoom
+/// is, and a level that is smaller than the picture stands in the middle of it. Once is enough. Two corners without an area between them
+/// take the edges away again.
+///
+/// `cx.camera.stay_in(math.Vec2.ZERO, math.Vec2.new(80.0, 20.0))`
+pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2) {
+    let is_level = is_area(high.sub(low)) && low.is_finite() && high.is_finite()
+    c.held.edge_low = if is_level { low } else { math.Vec2.ZERO }
+    c.held.edge_high = if is_level { high } else { math.Vec2.ZERO }
+}
+
+priv fn is_area(size: math.Vec2) -> bool { size.x > 0.0 && size.y > 0.0 && size.is_finite() }
+
+/// How high a picture of this shape is that has all of an area in it.
+priv fn tall_for(size: math.Vec2, view: math.Vec2) -> f32 { std.f32.max(size.y, size.x * view.y / view.x) }
+
+/// From the middle of a picture to its edges, in units of the world.
+priv fn half_of(tall: f32, view: math.Vec2) -> math.Vec2 { math.Vec2.new(tall * view.x / view.y, tall).scale(0.5) }
+
+/// Takes away whoever is too far from the others for one picture: the one farthest from the middle of the rest, and of two the second.
+priv fn leave_out(mut all: Vec<math.Vec2>, margin: f32, room: f32, view: math.Vec2) -> bool {
+    let left = false
+    while all.len() > 1 {
+        let (low, high, sum) = (all[0], all[0], math.Vec2.ZERO)
+        for p in all { low = low.min(p); high = high.max(p); sum = sum.add(p) }
+        if tall_for(high.sub(low).add(math.Vec2.splat(2.0 * margin)), view) <= room { return left }
+        let (worst, far) = (0u64, -1.0f32)
+        for i in 0..all.len() {
+            let away = all[i].distance(sum.sub(all[i]).scale(1.0 / (all.len() - 1).to_f32()))
+            if away >= far { worst = i; far = away }
+        }
+        let _ = all.remove(worst) catch { std.NotFound { .. } => return left }
+        left = true
+    }
+    left
+}
+
+priv fn Held.has_edges(h: Held) -> bool { h.edge_low != h.edge_high }
+
+/// How high the picture has to be for all of them with their margin. There is no margin outside of the level.
+priv fn Held.needs(h: Held, view: math.Vec2) -> f32 {
+    let (low, high) = h.with_margin(h.margin)
+    tall_for(high.sub(low), view)
+}
+
+priv fn Held.with_margin(h: Held, margin: f32) -> (math.Vec2, math.Vec2) {
+    let (low, high) = (h.low.sub(math.Vec2.splat(margin)), h.high.add(math.Vec2.splat(margin)))
+    if h.has_edges() { (low.max(h.edge_low), high.min(h.edge_high)) } else { (low, high) }
+}
+
+/// `tall` as near as possible to what it is, between as high as it has to be and a little more.
+priv fn Held.goal(h: Held, tall: f32, view: math.Vec2) -> f32 {
+    let least = std.f32.max(h.needs(view), tall_for(h.least, view))
+    let most = least * SLACK
+    if h.has_edges() {
+        // A little more is no reason to show what lies outside.
+        let level = h.edge_high.sub(h.edge_low)
+        most = std.f32.min(most, std.f32.max(least, std.f32.min(level.y, level.x * view.y / view.x)))
+    }
+    std.f32.clamp(tall, least, most)
+}
+
+/// Where the picture rests: as near as possible to where it did, with the middle of all in its own middle part and everybody in it.
+priv fn Held.rest_near(h: Held, middle: math.Vec2, view: math.Vec2) -> math.Vec2 {
+    let half = half_of(h.tall, view)
+    let rest = half.mul(REST).scale(2.0)
+    let (low, high) = h.with_margin(h.margin)
+    let at = h.anchor.clamp(middle.sub(rest), middle.add(rest))
+    math.Vec2.new(mid_or_in(at.x, high.x - half.x, low.x + half.x), mid_or_in(at.y, high.y - half.y, low.y + half.y))
+}
+
+/// `x` between two numbers, or in their middle when they have crossed.
+priv fn mid_or_in(x: f32, lo: f32, hi: f32) -> f32 { if lo >= hi { (lo + hi) * 0.5 } else { std.f32.clamp(x, lo, hi) } }
+
+/// The part of the way that is gone after `dt` seconds.
+priv fn part_of(dt: f32, seconds: f32) -> f32 { 1.0 - std.f32.exp(-dt / seconds) }
+
+/// Moves the zoom on, before the camera itself moves.
+priv fn hold_zoom(mut c: Camera2, dt: f32) {
+    let h = c.held
+    if !h.on || !(c.view.x >= 1.0 && c.view.y >= 1.0) { return }
+    h.age += dt
+    // The game has set another zoom since, or nobody holds any more.
+    if h.age > FORGET || c.fits != math.Vec2.ZERO || c.zoom != h.zoom {
+        c.held.on = false
+        return
+    }
+    h.slip = h.slip.scale(1.0 - part_of(dt, GLIDE))
+    let goal = h.goal(h.aim, c.view)
+    h.calm = if goal < h.aim { h.calm + dt } else { 0.0 }
+    if goal >= h.aim || h.calm > WAIT { h.aim = goal }
+    h.tall += (h.aim - h.tall) * part_of(dt, if h.aim > h.tall { OUT } else { IN })
+    c.held = h
+    zoom_to_held(mut c)
+}
+
+/// The camera has moved. Nobody who counts may be outside now, however fast they part.
+priv fn hold_all(mut c: Camera2, dt: f32) {
+    let h = c.held
+    if h.on && dt > 0.0 && c.view.x >= 1.0 && c.view.y >= 1.0 {
+        let (low, high) = h.with_margin(h.margin * 0.25)
+        let away = high.sub(c.pos).max(c.pos.sub(low))
+        let bare = std.f32.min(tall_for(away.scale(2.0), c.view), std.f32.max(tall_for(h.most, c.view), h.needs(c.view)))
+        if bare > h.tall {
+            c.held.tall = std.f32.min(bare, h.tall * std.f32.exp(FASTEST * dt))
+            zoom_to_held(mut c)
+        }
+    }
+    if h.has_edges() && c.zoom > 0.0 {
+        let half = c.view.scale(0.5 / c.zoom)
+        c.pos = math.Vec2.new(mid_or_in(c.pos.x, h.edge_low.x + half.x, h.edge_high.x - half.x), mid_or_in(c.pos.y, h.edge_low.y + half.y, h.edge_high.y - half.y))
+    }
+}
+
+/// Also after the window has got another size. Then all are in it at once.
+priv fn zoom_to_held(mut c: Camera2) {
+    if !c.held.on || !(c.view.x >= 1.0 && c.view.y >= 1.0) { return }
+    if c.held.view != c.view {
+        c.held.tall = c.held.goal(c.held.tall, c.view)
+        c.held.view = c.view
+    }
+    c.zoom = c.view.y / c.held.tall
+    c.held.zoom = c.zoom
+}

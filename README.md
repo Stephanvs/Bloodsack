@@ -86,7 +86,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/clusters_check/`, `examples/clusters_check_cli/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
-| `examples/hopper/` | A platformer in metres on `engine/phys2`: lifts, one-way ledges, coins, spikes, the pages of `engine/pages`, and its level in a file. [`pictures/hopper.png`](examples/hopper/pictures/hopper.png) shows it |
+| `examples/hopper/` | A platformer in metres for one to four in one picture, on `engine/phys2`: lifts, one-way ledges, coins, spikes, the pages of `engine/pages`, and its level in a file. [`pictures/hopper.png`](examples/hopper/pictures/hopper.png) shows it |
 | `examples/magpies/` | A game for two to four people at one screen, to copy from: joining, a colour and a hint for each, rumble for one, a score. [`magpies.png`](examples/magpies/pictures/magpies.png) shows it |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `examples/rays_check/` | Compares rays with a search through every triangle and with what the renderer draws, and measures them |
