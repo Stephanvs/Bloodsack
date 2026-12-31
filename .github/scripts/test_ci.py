@@ -1,0 +1,71 @@
+"""Small failure-path checks for the CI gate, with no compiler or network needed."""
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+coverage = module("coverage", "docs/design/test_coverage.py")
+installer = module("installer", ".github/scripts/install_blood.py")
+
+
+class GateTests(unittest.TestCase):
+    def test_windows_mixed_file_runs_the_cpu_test_and_keeps_failures(self):
+        choices = {"choices": [{"name": "mixed.cpu", "path": "mixed_tests.blood"}, {"name": "mixed.picture", "path": "mixed_tests.blood"}]}
+        listed = type("Listed", (), {"returncode": 0, "stdout": json.dumps(choices)})()
+        policy = {"files": {}, "tests": {"mixed.picture": "needs a card"}, "reason": "hosted runner"}
+        out = io.StringIO()
+        with patch.object(coverage.subprocess, "run", return_value=listed), patch.object(coverage.subprocess, "call", return_value=3) as run, contextlib.redirect_stdout(out):
+            self.assertEqual(coverage.windows(policy, ["mixed"]), 3)
+        self.assertIn("--exact", run.call_args.args[0])
+        self.assertIn("mixed.cpu", run.call_args.args[0])
+        self.assertNotIn("mixed.picture", run.call_args.args[0])
+        self.assertIn("mixed.picture", out.getvalue())
+
+    def test_new_package_is_tested_and_failure_is_not_hidden_by_skip_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "workspace.blood").write_text('Workspace { members: ["engine/*"] }')
+            for name in ("old", "new"):
+                package = root / "engine" / name
+                package.mkdir(parents=True)
+                (package / "package.blood").write_text(f'Package {{ name: "{name}" }}')
+                (package / "code.blood").write_text(f'namespace {name}\ntest "works" {{}}\n')
+            (root / "docs/design").mkdir(parents=True)
+            (root / "docs/design/coverage.json").write_text(json.dumps({"linux": {"packages": ["engine/old"], "reason": "needs a window"}}))
+            out = io.StringIO()
+            with patch.object(coverage, "ROOT", root), patch("sys.argv", ["coverage", "linux"]), patch.object(coverage.subprocess, "call", return_value=7) as run, contextlib.redirect_stdout(out):
+                self.assertEqual(coverage.main(), 7)
+            self.assertIn("engine/new", run.call_args.args[0])
+            self.assertNotIn("engine/old", run.call_args.args[0])
+            self.assertIn("old.works", out.getvalue())
+            self.assertIn("not covered here: 1 named tests", out.getvalue())
+
+    def test_corrupted_cached_archive_is_never_executed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "workspace.blood").write_text('toolchain: "0.0.27"\n')
+            downloads = root / ".ci-cache/downloads"
+            downloads.mkdir(parents=True)
+            (downloads / "blood-0.0.27-linux-x86_64.tar.gz").write_bytes(b"not the official archive")
+            with patch.object(installer.platform, "system", return_value="Linux"), patch.object(installer.platform, "machine", return_value="x86_64"), patch.object(installer.subprocess, "check_output") as execute:
+                with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                    installer.install(root)
+                execute.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

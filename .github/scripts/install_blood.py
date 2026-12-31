@@ -35,7 +35,8 @@ def install(root):
         with urllib.request.urlopen(f"https://github.com/anomalyco/blood/releases/download/v{version}/{name}", timeout=120) as source, pending.open("wb") as target:
             shutil.copyfileobj(source, target)
         pending.replace(archive)
-    actual = hashlib.file_digest(archive.open("rb"), "sha256").hexdigest()
+    with archive.open("rb") as source:
+        actual = hashlib.file_digest(source, "sha256").hexdigest()
     if actual != expected:
         raise SystemExit(f"{name}: SHA-256 mismatch (expected {expected}, got {actual})")
     # Never trust a cached extracted executable or std-store. Only archives are cached.

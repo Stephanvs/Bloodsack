@@ -126,6 +126,7 @@ refresh() {
 
 status=0
 if selected docs; then
+python3 .github/scripts/test_ci.py || status=1
 tmp=$(mktemp)
 
 pin=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
@@ -178,7 +179,13 @@ finish() {
 	done
 }
 
-check_root() { blood check && blood test; }
+check_root() {
+	blood check || return 1
+	case "$(uname -s)" in
+		Linux) python3 docs/design/test_coverage.py linux ;;
+		*) blood test ;;
+	esac
+}
 
 check_sketches() {
 	for ws in docs/design/sketches/*/; do
