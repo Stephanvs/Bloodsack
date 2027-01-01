@@ -15,7 +15,7 @@ export function installFrameCost() {
     const submit=d.queue.submit.bind(d.queue);
     d.queue.submit=commands=>{
       const slot=bench.running&&bench.gpuOn&&bench.active&&bench.ring.find(x=>!x.busy);
-      if(!slot)return submit(commands);
+      if(!slot){if(bench.running&&bench.gpuOn&&bench.active&&bench.timestampAvailable)bench.skipped++;return submit(commands);}
       const frame=bench.samples.length;
       slot.busy=true;
       const begin=d.createCommandEncoder(),end=d.createCommandEncoder();
@@ -50,7 +50,7 @@ export function installFrameCost() {
   bench.run=(count,gpuOn=false)=>new Promise((resolve,reject)=>{
     const h=window.sack;
     if(h.stopped||h.failed)throw Error('the game stopped before measurement');
-    bench.samples=[];bench.gpu=[];bench.count=count;bench.gpuOn=gpuOn;bench.done=resolve;bench.reject=reject;bench.running=true;
+    bench.samples=[];bench.gpu=[];bench.skipped=0;bench.count=count;bench.gpuOn=gpuOn;bench.done=resolve;bench.reject=reject;bench.running=true;
     h.start();
   });
   bench.stop=async()=>{
@@ -61,7 +61,7 @@ export function installFrameCost() {
     const h=window.sack;
     const gpu=bench.gpuOn&&bench.timestampAvailable?Array(bench.samples.length).fill(0):[],submissions=Array(gpu.length).fill(0);
     for(const sample of bench.gpu){gpu[sample.frame]+=sample.ms;submissions[sample.frame]++;}
-    return{samples:bench.samples,gpu,submissions,gpuSubmissions:bench.gpu,errors:h.renderer.errors,problems:h.problems,failed:h.failed,stopped:h.stopped};
+    return{samples:bench.samples,gpu,submissions,gpuSubmissions:bench.gpu,gpuSkipped:bench.skipped,errors:h.renderer.errors,problems:h.problems,failed:h.failed,stopped:h.stopped};
   };
   bench.close=()=>{for(const r of bench.ring){r.queries.destroy();r.resolve.destroy();r.read.destroy();}bench.ring=[];};
 }
