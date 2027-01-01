@@ -2,7 +2,7 @@
 namespace ground_check.landscape_time
 
 @derive(std.Json)
-struct CostSample { before_submit_ns: u64, complete_ns: u64 }
+struct CostSample { before_submit_ns: u64, complete_ns: u64, x: f32 }
 struct PictureCost {
     frame: u64 = 0
     began: u64 = 0
@@ -10,8 +10,9 @@ struct PictureCost {
     rows: Vec<CostSample> = []
     drawn: bool = false
     misses: u64 = 0
+    walked: bool = false
 }
-service PictureCosts { fn begin(); fn submit(); fn end(); fn drawn(misses: u64); fn done() -> bool; fn rows() -> Vec<CostSample>; fn misses() -> u64; }
+service PictureCosts { fn begin(); fn submit(); fn end(x: f32); fn drawn(misses: u64); fn done() -> bool; fn rows() -> Vec<CostSample>; fn misses() -> u64; fn walk() -> bool; }
 fn end_costs(move held: std.sync.Shared<std.sync.Mutex<PictureCost>>) { std.sync.Shared.release_mutex(move held) }
 layer Costs: PictureCosts needs { ThreadTimes } {
     let held: std.sync.Shared<std.sync.Mutex<PictureCost>> = std.sync.Shared.new_mutex(PictureCost {});
@@ -20,14 +21,15 @@ layer Costs: PictureCosts needs { ThreadTimes } {
     fn drawn(misses: u64) { std.sync.Shared.with_mutex(held) { mut x => x.drawn = true; x.misses = misses } }
     fn done() -> bool { std.sync.Shared.with_mutex(held) { mut x => x.rows.len() >= 240 } }
     fn submit() { std.sync.Shared.with_mutex(held) { mut x => if x.began != 0 && x.submitted == 0 { x.submitted = processor_ns() } } }
-    fn end() {
+    fn end(eye: f32) {
         let now = processor_ns()
         std.sync.Shared.with_mutex(held) { mut x =>
             if x.drawn { x.frame += 1 }
-            if x.drawn && x.frame > 400 && x.frame <= 640 && x.submitted >= x.began { x.rows.push(CostSample { before_submit_ns: x.submitted - x.began, complete_ns: now - x.began }) }
+            if x.drawn && x.frame > 800 && x.frame <= 1040 && x.submitted >= x.began { x.rows.push(CostSample { before_submit_ns: x.submitted - x.began, complete_ns: now - x.began, x: eye }) }
             x.began = 0
         }
     }
+    fn walk() -> bool { std.sync.Shared.with_mutex(held) { mut x => if x.frame == 800 && !x.walked { x.walked = true; true } else { false } } }
     fn misses() -> u64 { std.sync.Shared.with_mutex(held) { mut x => x.misses } }
     fn rows() -> Vec<CostSample> { std.sync.Shared.with_mutex(held) { mut x => x.rows.clone() } }
 }
@@ -37,9 +39,9 @@ layer TimedCommands: gpu.Driver needs { gpu.Driver, PictureCosts } {
 }
 layer TimedHost: sack.Host needs { sack.Host, PictureCosts } {
     fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
-        let input = sack.Host.next_frame(window)?; if PictureCosts.done() { input.ends = true }; PictureCosts.begin(); input
+        let input = sack.Host.next_frame(window)?; if PictureCosts.walk() { input.events.push(.Down(.W)) }; if PictureCosts.done() { input.ends = true }; PictureCosts.begin(); input
     }
-    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; PictureCosts.end() }
+    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; PictureCosts.end(out.scene.eye.pos.x) }
     ..
 }
 layer CountPictures: render.Passes needs { render.Passes, PictureCosts } {
@@ -55,7 +57,7 @@ layer SameSpace: render.Passes needs { render.Passes } {
     ..
 }
 
-/// Prints 240 drawing-thread processor-time samples after 400 warm-up pictures, at 1280 by 720.
+/// Prints 240 drawing-thread processor-time samples after 400 settling and 400 warm-up pictures, at 1280 by 720.
 /// Each sample covers update/loan/render recording before submit, then presentation including submit.
 /// Run ASSET_FOLDER [still|walk] under the swarm card turn and aggregate complete runs.
 pub fn main() -> u8 needs { platform.Computer } {
@@ -65,7 +67,7 @@ pub fn main() -> u8 needs { platform.Computer } {
     let site: u32 = if args.len() > 1 && args[1] == "walk" { 5 } else { 1 }
     let kind: u32 = if args.len() > 2 && args[2] == "none" { 0 } else if args.len() > 2 && args[2] == "ordinary" { 1 } else { 2 }
     try {
-        std.sys.write_text("${args[0]}/landscape-site.txt", "$site$kind")?
+        std.sys.write_text("${args[0]}/landscape-site.txt", "$site${kind}m")?
         let how = platform.DesktopOptions { assets: args[0].clone(), hidden: true, silent: true, real_time: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
         let rows = provide { ThreadTimes, Costs, platform.Native, vulkan.Backend, TimedCommands, std.sys.Threads.Live } {
             provide { SameSpace, ground.Show, CountPictures, platform.Desktop(how), TimedHost } { sack.run_with<ground_check.landscape.Valley> { w =>
@@ -76,7 +78,8 @@ pub fn main() -> u8 needs { platform.Computer } {
             PictureCosts.rows()
         }
         if rows.len() != 240 || !rows.any({ row => row.complete_ns > 0 }) { std.sys.Stdio.eprintln("landscape timing did not collect 240 complete processor-clock pictures"); return 1 }
-        std.sys.Stdio.write_out("{\"site\":$site,\"kind\":$kind,\"warmup\":400,\"picture\":[1280,720],\"ns_before_submit_and_complete\":${std.json.encode(rows)}}\n")?
+        if site == 5 && !(rows[0].x < 8320.0 && rows[239].x > 8320.0 && rows[239].x - rows[0].x > 30.0) { std.sys.Stdio.eprintln("the sampled walk did not cross its fine-page boundary"); return 1 }
+        std.sys.Stdio.write_out("{\"site\":$site,\"kind\":$kind,\"settling\":400,\"warmup\":400,\"picture\":[1280,720],\"ns_before_submit_and_complete\":${std.json.encode(rows)}}\n")?
         0
     } catch { platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, sack.HostError { why } => { std.sys.Stdio.eprintln(why); 1 }, _ => { std.sys.Stdio.eprintln("landscape timing files could not be read or written"); 1 } }
 }

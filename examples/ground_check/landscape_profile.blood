@@ -3,6 +3,7 @@ namespace ground_check.landscape_profile
 
 @derive(Copy, std.Json)
 struct Sample {
+    x: f32 = 0.0
     cpu_ns: u64 = 0, record_cpu_ns: u64 = 0, cycles: u64 = 0, record_cycles: u64 = 0
     loan_cycles: u64 = 0, prepare_cycles: u64 = 0, surface_cycles: u64 = 0, near_cycles: u64 = 0, far_cycles: u64 = 0
     first_cycles: u64 = 0, numbers_cycles: u64 = 0, driver_cycles: u64 = 0
@@ -14,10 +15,11 @@ struct State {
     group: u32 = 0, anchor: u64 = 0, first: bool = true
     current: Sample = Sample {}, rows: Vec<Sample> = []
     drawn: bool = false
+    walked: bool = false
 }
 service Metrics {
-    fn begin(); fn submit(); fn end(); fn rows() -> Vec<Sample>;
-    fn drawn(misses: u64); fn done() -> bool;
+    fn begin(); fn submit(); fn end(x: f32); fn rows() -> Vec<Sample>;
+    fn drawn(misses: u64); fn done() -> bool; fn walk() -> bool;
     fn phase(which: u32, cycles: u64); fn group(name: str); fn buffers(at: u64);
     fn uniform(stage: gpu.Stage, slot: u32, at: u64); fn sent(at: u64, cycles: u64, draw: bool);
 }
@@ -31,18 +33,19 @@ layer Collect: Metrics needs { ground_check.landscape_time.ThreadTimes } {
     fn drawn(misses: u64) { std.sync.Shared.with_mutex(held) { mut x => x.drawn = true; x.current.misses = misses } }
     fn done() -> bool { std.sync.Shared.with_mutex(held) { mut x => x.rows.len() >= 240 } }
     fn submit() { std.sync.Shared.with_mutex(held) { mut x => if x.began_cycles != 0 && x.submitted_cycles == 0 { x.submitted_cycles = ticks(); x.submitted = cpu() } } }
-    fn end() {
+    fn end(eye: f32) {
         let ended = cpu(); let end_cycles = ticks()
         std.sync.Shared.with_mutex(held) { mut x =>
             if x.drawn { x.frame += 1 }
-            if x.drawn && x.frame > 400 && x.frame <= 640 && x.submitted_cycles >= x.began_cycles {
-                x.current.cpu_ns = ended - x.began; x.current.record_cpu_ns = x.submitted - x.began
+            if x.drawn && x.frame > 800 && x.frame <= 1040 && x.submitted_cycles >= x.began_cycles {
+                x.current.x = eye; x.current.cpu_ns = ended - x.began; x.current.record_cpu_ns = x.submitted - x.began
                 x.current.cycles = end_cycles - x.began_cycles; x.current.record_cycles = x.submitted_cycles - x.began_cycles
                 x.rows.push(x.current)
             }
             x.began_cycles = 0
         }
     }
+    fn walk() -> bool { std.sync.Shared.with_mutex(held) { mut x => if x.frame == 800 && !x.walked { x.walked = true; true } else { false } } }
     fn rows() -> Vec<Sample> { std.sync.Shared.with_mutex(held) { mut x => x.rows.clone() } }
     fn phase(which: u32, cycles: u64) { std.sync.Shared.with_mutex(held) { mut x =>
         match which { 0 => x.current.prepare_cycles += cycles, 1 => x.current.surface_cycles += cycles, 2 => x.current.near_cycles += cycles, 3 => x.current.far_cycles += cycles, 4 => x.current.loan_cycles += cycles, 5 => x.current.read_cycles += cycles, 6 => x.current.buffer_cycles += cycles, _ => x.current.pipeline_cycles += cycles }
@@ -107,12 +110,12 @@ layer Shelf: ground.Shelf needs { ground.Shelf, Metrics, ground_check.landscape_
     fn lend_pages(terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: ground.Style) { let before = ticks(); ground.Shelf.lend_pages(terrain, transform, style); Metrics.phase(4, ticks() - before) }
 }
 layer Host: sack.Host needs { sack.Host, Metrics } {
-    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } { let input = sack.Host.next_frame(window)?; if Metrics.done() { input.ends = true }; Metrics.begin(); input }
-    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; Metrics.end() }
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } { let input = sack.Host.next_frame(window)?; if Metrics.walk() { input.events.push(.Down(.W)) }; if Metrics.done() { input.ends = true }; Metrics.begin(); input }
+    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; Metrics.end(out.scene.eye.pos.x) }
     ..
 }
 
-/// Writes 240 instrumented CPU/cycle samples after 400 warm-up pictures. Arguments: ASSETS [still|walk] [none|ordinary|paged].
+/// Writes 240 instrumented CPU/cycle samples after 400 settling and 400 warm-up pictures. Arguments: ASSETS [still|walk] [none|ordinary|paged].
 /// First-patch gaps include planning, initial culling and one uniform construction; later gaps include culling and uniform construction.
 /// Driver intervals cover uniform and draw calls. Fine probes add overhead, so use landscape_time for uninstrumented totals.
 pub fn main() -> u8 needs { platform.Computer } {
@@ -122,7 +125,7 @@ pub fn main() -> u8 needs { platform.Computer } {
     let kind: u32 = if args.len() > 2 && args[2] == "none" { 0 } else if args.len() > 2 && args[2] == "ordinary" { 1 } else { 2 }
     let detailed = args.len() > 3 && args[3] == "fine"
     try {
-        std.sys.write_text("${args[0]}/landscape-site.txt", "$site$kind")?
+        std.sys.write_text("${args[0]}/landscape-site.txt", "$site${kind}m")?
         let how = platform.DesktopOptions { assets: args[0].clone(), hidden: true, silent: true, real_time: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
         let rows = provide { ground_check.landscape_time.ThreadTimes, Collect, platform.Native, vulkan.Backend, std.sys.Threads.Live } {
             if detailed {
@@ -137,6 +140,7 @@ pub fn main() -> u8 needs { platform.Computer } {
             Metrics.rows()
         }
         if rows.len() != 240 { std.sys.Stdio.eprintln("profile did not collect 240 complete pictures"); return 1 }
+        if site == 5 && !(rows[0].x < 8320.0 && rows[239].x > 8320.0 && rows[239].x - rows[0].x > 30.0) { std.sys.Stdio.eprintln("the sampled walk did not cross its fine-page boundary"); return 1 }
         if rows.any({ row => row.misses != 0 }) { std.sys.Stdio.eprintln("the host compiled programs on demand after preparation"); return 1 }
         std.sys.Stdio.write_out("{\"site\":$site,\"kind\":$kind,\"fine\":$detailed,\"rows\":${std.json.encode(rows)}}\n")?; 0
     } catch { platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, sack.HostError { why } => { std.sys.Stdio.eprintln(why); 1 }, _ => { std.sys.Stdio.eprintln("profile files could not be read or written"); 1 } }

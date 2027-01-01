@@ -42,12 +42,15 @@ fits their region. Those oracle buffers are extra proof memory outside the paged
 limit; they are not part of the game's 384 MiB claim.
 
 Build `ground_check.landscape_time.main` separately for timings. Its executable takes `assets`
-and `still` or `walk`. It prints 240 per-picture nanosecond pairs after 400 warm-up pictures:
+and `still` or `walk`. It prints 240 per-picture nanosecond pairs after 400 settling pictures and 400 warm-up pictures:
 the complete update, loan and render recording before the first submit, then complete host
 presentation including submit. The Windows-only proof clock reads kernel plus user processor
 time of the drawing thread, excluding time descheduled or waiting on the driver. Its calls
 are isolated in `landscape_windows.blood`; other systems name the unavailable proof clock.
-Use the shared graphics-card turn when measuring. Picture writing is absent from this run.
+The extra settling interval drains initial page uploads before the measured warm-up. The meter
+starts the walk with an ordinary synthetic W press when sampling begins, so movement still uses
+only game input and fixed ticks and crosses the intended page boundary. It rejects on-demand
+program misses after preparation. Use the shared graphics-card turn when measuring. Picture writing is absent from this run.
 Aggregate all 240 pictures in a run before comparing the median and minimum of repeated runs,
 because individual thread-time readings can have a coarser accounting quantum.
 
