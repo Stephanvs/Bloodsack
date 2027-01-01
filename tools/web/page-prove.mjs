@@ -63,8 +63,10 @@ try{
    await key(cdp,'Enter',true);await key(cdp,'Enter',false);
    assert.equal(await cdp.evaluate('!document.querySelector("#page-controls").hidden && sack.pagePaused'),true);
    await cdp.evaluate('sack.step()');assert.equal(await cdp.evaluate('sack.frames'),before);
-   await key(cdp,'Tab',true);await key(cdp,'Tab',false);
-   assert.equal(await cdp.evaluate('document.activeElement.id'),'resume');
+   for(const id of ['export-save','import-save','resume']){
+    await key(cdp,'Tab',true);await key(cdp,'Tab',false);
+    assert.equal(await cdp.evaluate('document.activeElement.id'),id);
+   }
    await key(cdp,'Enter',true);await key(cdp,'Enter',false);
    assert.equal(await cdp.evaluate('document.activeElement===sack.canvas && !sack.pagePaused'),true);
   }

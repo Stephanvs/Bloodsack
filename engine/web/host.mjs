@@ -23,6 +23,27 @@ export function assetURL(path, base) {
   return url;
 }
 
+// Save files keep the game's existing key/value strings and a small format tag.
+export function saveFile(game, entries) {
+  const text=JSON.stringify({format:'Bloodsack saves',version:1,game,entries},null,2);
+  readSaveFile(text,game);return text;
+}
+// Refuses a broken or unrelated file before any browser storage changes.
+export function readSaveFile(text, game) {
+  if(encoder.encode(text).length>2*1024*1024)throw Error('The save file is larger than 2 MiB.');
+  let file;try{file=JSON.parse(text);}catch{throw Error('This is not a JSON save file.');}
+  if(!file || file.format!=='Bloodsack saves' || file.version!==1)throw Error('This is not a supported Bloodsack save file.');
+  if(file.game!==game)throw Error('This save file belongs to another game.');
+  if(!Array.isArray(file.entries) || file.entries.length>4096)throw Error('The save file needs at most 4,096 entries.');
+  const seen=new Set(),entries=[];
+  for(const entry of file.entries){
+    if(!entry || typeof entry.key!=='string' || typeof entry.text!=='string')throw Error('A save entry needs a text key and value.');
+    if(seen.has(entry.key))throw Error('The save file repeats a key.');
+    seen.add(entry.key);entries.push({key:entry.key,text:entry.text});
+  }
+  return entries;
+}
+
 export class Host {
   constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow, onStatus, onRead } = {}) {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
@@ -171,6 +192,14 @@ export class Host {
     for (const { key, text } of entries) this.saved.set(key, text);
     try { this.storage?.setItem(this.storageKey, JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))); }
     catch (e) { this.problem(`could not write saves: ${e.message}`); }
+  }
+  exportSaves() {return saveFile(this.name,[...this.saved].map(([key,text])=>({key,text})));}
+  importSaves(text) {
+    const entries=readSaveFile(text,this.name);
+    if(!this.storage)throw Error('Browser storage is unavailable. You can still export saves.');
+    try{this.storage.setItem(this.storageKey,JSON.stringify(entries));}
+    catch{throw Error('The browser could not store this save file. The current save is unchanged.');}
+    this.saved=new Map(entries.map(({key,text})=>[key,text]));
   }
   async fetchFile(want) {
     let bytes = new Uint8Array(), why = '';

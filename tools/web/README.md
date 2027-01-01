@@ -32,6 +32,15 @@ A browser without WebGPU gets a readable support page with browser names and
 the HTTPS requirement. The delivery uses plain HTML, CSS and modules, with no
 framework or outside fonts.
 
+The plain page menu also has Export save and Import save and restart. Export
+downloads the game's existing saved keys and text values as a JSON file. Import
+validates its format, game name and entries before replacing this game's save
+and starting a new run. A refused file or storage write keeps the current game
+and saved values, with the reason in an accessible status. The file limit is
+2 MiB and 4,096 entries. Export covers what the game has saved, including any
+saved run; it does not capture an unsaved live world. This needs no server API
+or clipboard permission. Offline support remains separate.
+
 Sound captions use `screen.CaptionBand`, shared with the desktop, and the same
 `sack.CaptionPointer` maps live input into the fitted complete game picture.
 Presses in the caption band stay outside the game; releases still reach it.
@@ -233,6 +242,24 @@ the Dutch comparison: 106,706 pixels over 6/255, maximum 255.
 `--omit-reading` disconnects the page callback and fails the game speech check
 (`One bell`). Both alter only served test code. Physical screen-reader audio
 remains unproven.
+
+## Browser save-file proof
+
+```
+blood run sack_tool.main -- build examples/swarm --web
+node --test tools/web/host.test.mjs tools/web/rumble.test.mjs tools/web/saves.test.mjs
+node tools/web/saves-prove.mjs build/web/swarm
+```
+
+A fresh headless Edge profile exports with the keyboard, downloads a real file,
+and selects that file through the page's actual file input. Unchanged Swarm
+restarts with the imported best score of 123; import also removes an extra key.
+The 241-byte, two-entry file preserves Unicode and the complete 64-bit identity
+inside an opaque game value. Another game's file, malformed JSON and a simulated
+storage-quota refusal keep the current run and stored save, with a focused
+import button and an accessible status. The proof never opens owner files.
+`--omit-export`, `--omit-storage` and `--omit-game-check` each fail an independent
+assertion. Node also checks bounds, duplicate keys and atomic replacement.
 
 ## Browser rumble proof
 
