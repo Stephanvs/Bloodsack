@@ -1270,7 +1270,7 @@ namespace is refused at that place in the game's source, with the replacement to
 read-only pages. Raw `.r16` and `.raw` files contain little-endian 16-bit heights; their dimensions
 are square unless both `--width` and `--height` are given. Binary 16-bit PGM works too. Height
 pictures are read in row segments. `--function valley.page --pages 8` instead calls a public
-`(worlds.GroundBuild, worlds.GroundKey) -> worlds.GroundPage` function for each finest page;
+`(assets.GroundBuild, assets.GroundKey) -> assets.GroundPage` function for each finest page;
 [the small example](../examples/ground_source_check/) supplies heights, holes and materials.
 The builder derives parents and checks borders before publishing `land.ground-index`.
 `sack check` validates the source, and `sack bake` copies its files one at a time.

@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **New projects keep the tool's full dependency set.** Terrain's file format lives in `assets`, beside the other formats read by `sack`. The optional `worlds` package keeps the live page cache. Page functions now name `assets.GroundBuild`, `assets.GroundKey` and `assets.GroundPage`. New games need no `worlds` dependency to build or inspect.
+
 - **Read-only terrain sources can be built and loaded a page at a time.** `sack terrain` takes a pure page function, binary 16-bit PGM or little-endian `.r16`/`.raw`; it derives checked parents and commits an immutable source index. `sack check` validates it and `sack bake` copies pages without preloading the world. `worlds.GroundStream` bounds resident and outstanding file capacity; `follow` exchanges recorded input in one update call. This first CPU piece does not yet draw or collide with paged terrain. Existing unpaged terrain keeps its path.
 
 ## December 2026

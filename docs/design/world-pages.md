@@ -7,6 +7,11 @@ collision and the finished walking proof remain separate parts; their numbers be
 
 ## The CPU piece
 
+The single wire-format implementation is in `assets`, beside the other baked formats. Offline
+page functions use `assets.GroundBuild`, `assets.GroundKey` and `assets.GroundPage`. The optional
+`worlds` package owns the live stream and depends on `assets`; the tool does not depend on `worlds`.
+This keeps `sack new`'s copied tool complete without adding an unrequested gameplay package.
+
 `sack terrain` builds finest pages from an author's pure page function or a height picture, then
 derives parents from at most sixteen child pages at a time. Pictures may be 16-bit binary PGM or
 little-endian `.r16`/`.raw`; the latter infer an exact square or accept `--width` and `--height`.

@@ -4,6 +4,10 @@
 holes and four-material coverage. The tool calls it for one finest page at a time and builds the
 parent hierarchy from checked child pages.
 
+Its signature is `(assets.GroundBuild, assets.GroundKey) -> assets.GroundPage`, optionally
+failing with `assets.BadGround`. The file format belongs to `assets`; the live page cache is
+`worlds.GroundStream`.
+
 From the repository root:
 
 ```sh

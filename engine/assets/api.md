@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 73 types and 124
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 80 types and 148
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -27,6 +27,7 @@ functions of the package, in the namespace `assets`.
 | `check` | What a model promises |
 | `error` | Errors |
 | `writer` | Writing small glTF files, for tests |
+| `ground_page` | Read-only ground pages |
 | `link` | How assets hang together: what a loaded one needs, and what changes with it |
 | `load` | The way of one asset from a wish to a value: its files are asked for, compared, read and decoded |
 | `plan` | What a store plans for the graphics card, and what a renderer really takes from it |
@@ -1367,6 +1368,127 @@ pub fn GltfWriter.glb(w: GltfWriter) -> Vec<u8>
 /// Generated geometry for benchmarks and demos: a wavy sheet of `across` by `down` squares as a GLB file, with two triangles per square.
 /// `tangents` stores them in the file. Without them the reader has to work them out.
 pub fn wavy_glb(across: u64, down: u64, tangents: bool) -> Vec<u8>
+```
+
+## `ground_page.blood`: Read-only ground pages
+
+```blood
+/// Cells on one side of a ground page. The outer cell and height rings belong to its neighbours.
+pub const PAGE_CELLS: u32 = 128
+
+/// Bytes in a version-one ground page, including its 64-byte header and one-cell halo.
+pub const GROUND_PAGE_BYTES: u64 = 187008
+
+/// A page's coordinates at one level. Level zero has the finest heights; each parent doubles spacing.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundKey { pub level: u32 = 0, pub x: i32 = 0, pub z: i32 = 0 }
+
+/// The dimensions of a page source. Fine pages per side are a power of two from 1 through 128.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundBuild { pub pages: u32 = 8, pub spacing: f32 = 1.0 }
+
+/// Why a ground page or index was refused. `at` is its path or page key.
+@derive(Eq, Show, sack.Saved)
+pub struct BadGround { pub at: str, pub why: str }
+
+/// The complete diagnostic, including the source that needs correction.
+pub fn BadGround.text(e: BadGround) -> str
+
+/// The file name of a page within the folder of its index.
+pub fn GroundKey.path(k: GroundKey) -> str
+
+/// Levels in this source, including the root. Refuses dimensions before any allocation.
+pub fn GroundBuild.levels(p: GroundBuild) -> u32 fails { BadGround }
+
+/// Whether this key belongs to the source.
+pub fn GroundBuild.contains(p: GroundBuild, k: GroundKey) -> bool
+
+/// Fine or coarse cell spacing, in metres.
+pub fn GroundBuild.step(p: GroundBuild, k: GroundKey) -> f32
+
+/// A height and a cell's material and hole count, as an offline source supplies them.
+/// At level zero `open` is 0 or 1. At level L it counts open finest cells in the 2^L square.
+@derive(Copy, Eq, Show)
+pub struct GroundValue { pub height: f32 = 0.0, pub open: u16 = 0, pub paint: u8 = 0, pub weights: u32 = 0 }
+
+/// A complete, validated page. Its packed bytes are owned; drawing and physics may borrow samples.
+pub struct GroundPage {
+    pub key: GroundKey
+    pub spacing: f32
+    pub low: f32
+    pub high: f32
+    pub error: f32
+    // private state
+}
+
+/// Generates one page, including its halo. The callback takes fine-grid coordinates, clamped to the source.
+/// For coarse pages its cell values must already summarize the covered finest cells; `sack terrain` builds these from children.
+pub fn GroundPage.generate(p: GroundBuild, key: GroundKey, sample: (i32, i32) -> GroundValue) -> GroundPage fails { BadGround }
+
+/// Validates the complete wire bytes before taking ownership. The expected key and source prevent misplaced pages.
+pub fn GroundPage.read(move bytes: Vec<u8>, p: GroundBuild, key: GroundKey) -> GroundPage fails { BadGround }
+
+/// The complete wire bytes, without copying them.
+pub fn GroundPage.bytes(p: GroundPage) -> [u8]
+
+/// Real retained array capacity, for telemetry outside simulation decisions.
+pub fn GroundPage.capacity(p: GroundPage) -> u64
+
+/// The checksum of the complete file, including its header.
+pub fn GroundPage.checksum(p: GroundPage) -> u64
+
+/// One height, including the halo at -1 and 129. Refuses an out-of-page query by name.
+pub fn GroundPage.at(p: GroundPage, x: i32, z: i32) -> f32 fails { BadGround }
+
+/// One cell's count and materials, including the halo at -1 and 128.
+pub fn GroundPage.cell(p: GroundPage, x: i32, z: i32) -> GroundValue fails { BadGround }
+
+/// Sets conservative bounds and an error measured by the offline builder. Keeps the payload unchanged.
+pub fn GroundPage.bounded(p: GroundPage, low: f32, high: f32, error: f32) -> GroundPage fails { BadGround }
+
+/// Builds a parent from at most sixteen child pages, including its halo neighbours. Fine samples remain exact;
+/// open-cell counts add, weights average, and error bounds include each child's accumulated error.
+pub fn GroundPage.parent(plan: GroundBuild, key: GroundKey, children: [GroundPage]) -> GroundPage fails { BadGround }
+
+/// The same fixed diagonal as Terrain.height and the ground shader, in local cell coordinates.
+pub fn GroundPage.height(p: GroundPage, x: f32, z: f32) -> f32
+
+/// One page's immutable identity and conservative bounds in a ground index.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundEntry { pub key: GroundKey, pub low: f32, pub high: f32, pub error: f32, pub sum: u64 }
+
+/// Immutable page file name. A changed build cannot answer an older request at the same path.
+pub fn GroundEntry.path(e: GroundEntry) -> str
+
+/// A checked directory of all page files, without their heights or materials.
+pub struct GroundIndex {
+    pub build: GroundBuild
+    // private state
+}
+
+/// An empty directory, filled in level, row and column order by an offline builder.
+pub fn GroundIndex.new(build: GroundBuild) -> GroundIndex fails { BadGround }
+
+/// All entries as borrowed metadata, in level, row and column order.
+pub fn GroundIndex.entries(i: GroundIndex) -> [GroundEntry]
+
+/// Real directory array capacity, for telemetry outside simulation decisions.
+pub fn GroundIndex.capacity(i: GroundIndex) -> u64
+
+/// Metadata of one key, found directly without scanning the world.
+pub fn GroundIndex.entry(i: GroundIndex, key: GroundKey) -> Option<GroundEntry>
+
+/// Adds a page's metadata in canonical order, refusing duplicates and incomplete directories.
+pub fn GroundIndex.add(mut i: GroundIndex, p: GroundPage) fails { BadGround }
+
+/// Encodes a complete index with a checksum of its entry table.
+pub fn GroundIndex.bytes(i: GroundIndex) -> Vec<u8> fails { BadGround }
+
+/// Reads and validates the entire small directory before allocating entries.
+pub fn GroundIndex.read(bytes: [u8]) -> GroundIndex fails { BadGround }
+
+/// Checks a page's immutable bytes and bounds against its directory entry.
+pub fn GroundIndex.accepts(i: GroundIndex, p: GroundPage) -> bool
 ```
 
 ## `link.blood`: How assets hang together: what a loaded one needs, and what changes with it
