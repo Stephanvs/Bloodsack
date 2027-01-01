@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 227
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 228
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -564,6 +564,10 @@ pub fn Flat.uses_glaze(f: Flat, id: u64) -> bool
 
 /// The first sprite program that was drawn without its generated preparation layer.
 pub fn Flat.missing_glaze(f: Flat) -> Option<u64>
+
+/// Keeps a refused optional program as ordinary sprites, including records already uploaded for this picture.
+/// The diagnostic is reported once. Pending compilation and a lost device must still be retried by the host.
+pub fn Flat.plain_glaze(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands, id: u64, why: str) needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `glaze_reload.blood`: A whole developer shader delivery

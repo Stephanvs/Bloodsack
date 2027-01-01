@@ -49,3 +49,23 @@ It is not a GPU-independent parser suitable as a mandatory dependency of every
 static web build. Slang already rejects invalid authored syntax and types with
 source locations. No new validator dependency or toolchain pin was introduced.
 Full verification remains pending CI.
+
+## Refused optional programs
+
+The first-picture regression failed against the original renderer and passed
+with plain-sprite fallback. Fallback moves the already uploaded sprite's first
+sixteen lanes to ordinary records without changing batch order, images, blend
+or camera parts. Later frames take the ordinary path immediately. Waiting
+pipelines and lost devices remain retryable. Live reload still builds every
+blend replacement before swapping any handle, keeping the previous effect on
+failure.
+
+The render package's existing 153 tests passed; the added record-preservation
+test then passed after correcting its command-list cleanup. All five glazes
+tests passed, including three successive complete frames after a refusal.
+The browser regression, `tools/web/glaze-prove.mjs DELIVERY REPORT.json`, failed
+on the original delivery with no complete picture after ten seconds. With the
+repair, both a normal and a deliberately refused effect presented and continued
+stepping. The refused program appeared once in Host.problems and once in the
+console, with `glaze_fs:446:1: unexpected token`. The proof itself refused that
+delivery with the same diagnostic despite the drawable fallback picture.
