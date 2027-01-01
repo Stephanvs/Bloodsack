@@ -1,0 +1,130 @@
+# Browser pipeline startup
+
+The frozen fresh 3D starter delivery was built from
+`3f05815f48b2f4169d5e001206df230593eca992d2d5f79d3dac7eab06dc819d`.
+It uses the ordinary desktop main, Dynamic Low and Film. No shader, game,
+quality or tolerance changes were made for these measurements.
+
+## First picture
+
+Three private muted headless Edge profiles, each followed by a warm navigation
+in that same profile, at 480 by 270. A local HTTP server serves identity
+responses with `max-age=3600`. Cold means a new browser profile; system and
+driver caches were not cleared. Each observation is the first completed
+surface submission after one manual game step. Every run held the shared
+card turn. These samples do not measure an Internet download.
+
+| Profile | Cold first picture, ms | Warm first picture, ms |
+|---|---:|---:|
+| 1 | 16112.9 | 871.6 |
+| 2 | 18186.9 | 1174.3 |
+| 3 | 18022.8 | 908.1 |
+| Median | 18022.8 | 908.1 |
+
+In the first cold sample, the wasm response took 19.7 ms and instantiation
+8.6 ms. Adapter creation took 208.6 ms and device creation 420.6 ms. The host
+was ready at 902.7 ms; recording the first game step took 103.7 ms. The frame
+requested 74 shader handles, 48 distinct WGSL bodies, and 49 pipelines:
+25 graphics and 24 compute. The total requested shader text was 951277
+characters, counting duplicate handles. Calls returned quickly, while
+completion waited for browser and driver compilation.
+
+## Individual requests
+
+`pipeline-profile.mjs capture` records the actual full pipeline descriptors and
+WGSL without compiling or presenting. The following diagnostic pass creates
+each request alone in a fresh profile and device, using
+`createRenderPipelineAsync` or `createComputePipelineAsync`. Each row is one
+sample, so small differences between rows should not be treated as rankings.
+Module characters include both stages of a graphics pipeline. Compilation time
+includes module construction through the resolved pipeline promise and excludes
+adapter/device creation. Duplicate shader names have different fixed state.
+
+| Request | Vertex / compute | Fragment | WGSL characters | Isolated compile, ms |
+|---:|---|---|---:|---:|
+| 0 | flat_vs | flat_fs | 10037 | 138.0 |
+| 1 | energy_cs |  | 3081 | 60.0 |
+| 2 | environment_cs |  | 5416 | 85.2 |
+| 3 | grade_cs |  | 3756 | 61.7 |
+| 4 | added_cs |  | 1828 | 38.2 |
+| 5 | lists_cs |  | 8505 | 127.3 |
+| 6 | picks_cs |  | 9940 | 178.1 |
+| 7 | field_rays_cs |  | 41843 | 1929.9 |
+| 8 | field_light_cs |  | 15617 | 209.3 |
+| 9 | field_reach_cs |  | 15950 | 257.5 |
+| 10 | forget_cs |  | 486 | 35.7 |
+| 11 | field_back_cs |  | 890 | 34.4 |
+| 12 | rigid_shadow_vs |  | 2484 | 51.6 |
+| 13 | bent_shadow_vs |  | 3686 | 89.6 |
+| 14 | rigid_shadow_vs |  | 2484 | 58.0 |
+| 15 | bent_shadow_vs |  | 3686 | 101.9 |
+| 16 | rigid_vs | solid_fs | 46618 | 1373.3 |
+| 17 | bent_vs | solid_fs | 47993 | 1393.8 |
+| 18 | rigid_vs | cut_fs | 47254 | 1300.8 |
+| 19 | bent_vs | cut_fs | 48629 | 1366.9 |
+| 20 | rigid_vs | solid_fs | 46618 | 1245.3 |
+| 21 | bent_vs | solid_fs | 47993 | 1277.1 |
+| 22 | rigid_vs | cut_fs | 47254 | 1303.6 |
+| 23 | bent_vs | cut_fs | 48629 | 1529.6 |
+| 24 | depth_cs |  | 5253 | 80.3 |
+| 25 | near_lists_cs |  | 8451 | 104.1 |
+| 26 | shade_rays_cs |  | 56922 | 1353.4 |
+| 27 | shade_steady_cs |  | 30981 | 315.8 |
+| 28 | shade_smooth_cs |  | 14995 | 181.8 |
+| 29 | cover_vs | direct_fs | 68306 | 2037.0 |
+| 30 | cover_vs | direct_rays_fs | 71866 | 2589.6 |
+| 31 | openness_cs |  | 12497 | 171.2 |
+| 32 | steady_open_cs |  | 11909 | 156.1 |
+| 33 | cover_vs | around_fs | 26809 | 731.7 |
+| 34 | cover_vs | dark_fs | 1135 | 28.4 |
+| 35 | rays_cs |  | 16799 | 203.4 |
+| 36 | mirror_cs |  | 13312 | 220.2 |
+| 37 | cover_vs | reflect_fs | 12431 | 138.1 |
+| 38 | cover_vs | combine_fs | 1120 | 50.1 |
+| 39 | cover_vs | sky_fs | 3214 | 58.9 |
+| 40 | cover_vs | before_fs | 1103 | 50.1 |
+| 41 | meter_clear_cs |  | 221 | 25.4 |
+| 42 | meter_count_cs |  | 2126 | 42.2 |
+| 43 | meter_cs |  | 3747 | 145.9 |
+| 44 | steady_cs |  | 39594 | 646.8 |
+| 45 | cover_vs | glow_down_fs | 2752 | 71.5 |
+| 46 | cover_vs | glow_up_fs | 1691 | 54.1 |
+| 47 | cover_vs | film_fs | 8502 | 110.3 |
+| 48 | screen_vs | screen_fs | 13104 | 211.7 |
+
+The largest representative requests were repeated twice more, in new profiles.
+The original observation is included below; each row therefore has three samples.
+
+| Request | Shader | Compile samples, ms | Median, ms |
+|---:|---|---|---:|
+| 7 | field_rays_cs | 1929.9, 1668.8, 2008.7 | 1929.9 |
+| 16 | solid_fs | 1373.3, 1020.4, 1201.8 | 1201.8 |
+| 17 | solid_fs | 1393.8, 1128.4, 987.6 | 1128.4 |
+| 29 | direct_fs | 2037.0, 1749.5, 1928.0 | 1928.0 |
+| 30 | direct_rays_fs | 2589.6, 1907.7, 2225.6 | 2225.6 |
+
+## All requests together
+
+The same complete 49 requests were then started together with the async methods
+in each of three fresh profiles. This test compiles pipelines only; it does not
+draw a picture. Each run held a separate shared card turn.
+
+| Run | Adapter and device, ms | All 49 compiled, ms |
+|---:|---:|---:|
+| 1 | 734.2 | 2718.7 |
+| 2 | 641.7 | 2749.3 |
+| 3 | 720.5 | 2359.4 |
+
+The browser does compile these async requests in parallel. This bounds a useful
+change before any shader rewrite: submit prepared pipeline requests
+asynchronously, draw basic lighting while Dynamic is pending, then change once
+with temporal history reset. The shared `render.Prepares` First/Later/Last
+inventory owns that order. This experiment adds no second preparation schema.
+The measured async batch is not evidence that the game already reaches the
+three-second cold first-picture target. That needs the integrated host and
+another repeated first-picture measurement. Warm startup already meets its
+1.5-second target on this machine.
+
+Slang already emits one entry and reachable code per WGSL body. Name shortening
+or whitespace changes may reduce bytes, but their effect on compiler time has
+not been measured. Native shader payloads stay unchanged.

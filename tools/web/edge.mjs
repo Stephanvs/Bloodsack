@@ -45,7 +45,7 @@ export class CDP {
   static async connect(url) { const ws = new WebSocket(url); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; }); return new CDP(ws); }
   call(method, params = {}) {
     return new Promise((resolve, reject) => {
-      const id = ++this.id, timer = setTimeout(() => { this.pending.delete(id); reject(Error(`CDP timeout: ${method}`)); }, 15000);
+      const id = ++this.id, timer = setTimeout(() => { this.pending.delete(id); reject(Error(`CDP timeout: ${method}`)); }, this.timeoutMs || 15000);
       this.pending.set(id, { resolve, reject, timer }); this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
