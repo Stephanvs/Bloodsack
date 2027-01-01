@@ -492,11 +492,11 @@ pub struct GroundStreamOptions { pub limit: u64 = GROUND_MEMORY, pub prefetch: u
 
 /// Lets a store of paged terrain use the same one-call update form as a single component.
 pub trait GroundFollow {
-    /// Selects nearby pages and exchanges recorded file input once in update.
-    fn follow(mut land: Self, mut cx: sack.Ctx, eyes: [math.Vec3]);
+    /// Selects pages around world-space players through each land's Transform3, and exchanges recorded file input once in update.
+    fn follow(mut land: Self, mut cx: sack.Ctx, transform: sack.Store<sack.Transform3>, eyes: [math.Vec3]);
 }
 
-/// One paged terrain component. In update call `land.follow(mut cx, [player_place])`; no separate exchange is needed.
+/// One paged terrain component. A store uses `land.follow(mut cx, transform, [world_place])` once in update.
 @derive(sack.Saved)
 pub struct GroundStream {
     // private state
@@ -568,7 +568,7 @@ pub fn GroundStream.sample(s: GroundStream, x: f32, z: f32) -> GroundSample
 /// Confirms the update call before physics. The first cold step precedes update, so it holds without a false diagnostic.
 pub fn GroundStream.require_follow(mut s: GroundStream, mut cx: sack.Ctx) -> bool
 
-/// Selects the pages around all players and exchanges file requests in one update call. File arrivals are recorded frame input.
+/// Selects pages around source-local places and exchanges recorded file input once in update. A store's follow takes world places and Transform3 instead.
 pub fn GroundStream.follow(mut s: GroundStream, mut cx: sack.Ctx, eyes: [math.Vec3])
 ```
 

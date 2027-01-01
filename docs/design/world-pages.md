@@ -22,8 +22,8 @@ are kept, not deleted. `sack check` validates the sources in assets; `sack bake`
 one at a time instead of loading the world into the asset store.
 
 `worlds.GroundStream.open(path)` uses 384 MiB by default; `GroundStream.with(path, limit: ..,
-prefetch: ..)` changes it. `land.follow(mut cx, [player_place])` is the one update call, for a
-component or its store. Custom CPU hosts can use `look`, `take_wants` and `supply`. The cache owns
+prefetch: ..)` changes it. `w.land.follow(mut cx, w.transform, [player_place])` is the one update call for a store,
+with world-space player places. A single component takes source-local places instead. Custom CPU hosts can use `look`, `take_wants` and `supply`. The cache owns
 at most 288 slots and four requests. A cancelled, sent request retains its reservation until its
 answer is drained. Foreign requests are named; stale and duplicate replies cannot adopt data.
 
@@ -208,7 +208,7 @@ Only `follow` is implemented in the CPU piece; the other two keep the ordinary t
 
 ```blood
 // update: file work also goes on behind the loading page.
-w.land.follow(mut cx, [player_place])
+w.land.follow(mut cx, w.transform, [player_place])
 // fixed_update, before the existing phys3.step call, in the collision piece:
 w.phys.stand_on(w.land, w.transform)
 // The existing play_with callback:

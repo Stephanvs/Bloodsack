@@ -1287,7 +1287,7 @@ The builder derives parents and checks borders before publishing `land.ground-in
 `sack check` validates the source, and `sack bake` copies its files one at a time.
 
 Keep `worlds.GroundStream.open("hills/land.ground-index")` as a component, and call
-`w.land.follow(mut cx, [player_place])` once in update. This single call exchanges recorded file
+`w.land.follow(mut cx, w.transform, [player_place])` once in update, with player places in world coordinates. This single call exchanges recorded file
 answers and selects nearby pages, also when `land` is a store. The default source budget is
 384 MiB; `GroundStream.with(path, limit: 64 * 1024 * 1024, prefetch: 1)` changes it. Missing data
 is `GroundSample.Waiting`, never a zero-height surface. The source cache and offline builders

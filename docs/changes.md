@@ -5,6 +5,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 ## January 2027
 
 - **A recording keeps the whole loading progress.** The count of prepared drawing programs, which comes before the first picture is known, was left out, so a loading page could hear one answer more in the run than in its replay. Older recordings still play.
+- **Following paged terrain uses its placement.** Stores now call `w.land.follow(mut cx, w.transform, [player_place])` with world-space player places, matching `ground.show` and `stand_on`. Missing or invalid transforms are named before loading. A single `GroundStream` still takes source-local places for custom hosts.
 
 - **A UI loads its font assets without a saved readiness flag.** Call `ui.load_font(mut cx.files, FONT)` in every update, including while paused. It caches the host checksum beside the decoded font, retries corrected files and names missing or broken files by path in `cx.problems`; built-in letters stay available. New projects link to the recipe. Desktop input methods receive a candidate-area update only when its rectangle or field changes, or text input reopens.
 
@@ -15,6 +16,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 - **Static browser pages explain startup failures.** Missing or refused modules show hosting advice, including JavaScript and wasm MIME types. A startup that has not finished after five seconds names its current wait. The page carries a small SVG favicon without a separate file.
 
 - **A refused sprite effect keeps the picture.** Sprites draw with their original image, lighting, blend and order when an optional program fails. Its compiler diagnostic is reported once. Pending compilation and device recovery keep their existing paths; a refused live reload keeps the last good effect. Generated WGSL also keeps IO annotations on entry types alone and computes sprite lighting derivatives before varying branches.
+
 
 - **SDL prepares chosen programs behind loading.** The host submits its small loading picture first, then makes programs on the drawing thread in portions. The loading page waits for the current settings, menus, loaded model materials and declared effects. Other settings stay on demand. A spatial example without pages keeps its clock still after the first scene identifies itself, until its first game picture is ready. A flat game without pages keeps its existing opening path. `DesktopOptions.prepare_pipelines: false` opts out; exact screenshots and replays keep their synchronous route.
 - **An incomplete inventory keeps the game running.** Unlisted drawing programs are made on demand after the listed work is ready and named once in `Renderer.problems()`. A gap can cause a short pause, rather than end the run. The temporary host progress bar contains no untranslated words.
