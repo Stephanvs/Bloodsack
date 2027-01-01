@@ -57,6 +57,42 @@ def metrics(case, data, log, prepared):
         'windowFirstSubmissionMs': data.get('first_since_window_ns', 0) / 1e6 if prepared else None}
 
 
+def compact_report(report):
+    result = {k: report[k] for k in ['status', 'source', 'base', 'branch', 'build', 'cpuBefore', 'method', 'counts']}
+    result['files'] = {'creations': 'sdl-loading.csv', 'inventoryAudit': 'sdl-loading-inventory.csv',
+        'oldFresh': 'sdl-fresh-first-use.json', 'oldWarm': 'sdl-first-use.json',
+        'shaderHashColumns': ['key', 'baseSha256', 'freshSha256']}
+    result['runs'] = report['runs']
+    result['controls'] = report['controls']
+    result['oldRuns'] = [{'comparison': name, **r} for name, group in report['comparison'].items() for r in group['oldRuns']]
+    result['comparison'] = [{'case': name, 'metrics': row['metrics']} for name, row in report['comparison'].items()]
+    result['inventories'] = [{'scenario': name, 'orders': row['orders']} for name, row in report['inventories'].items()]
+    result['shaderSets'] = [{'scenario': s['scenario'], 'nonce': s['nonce'], 'replacedKeys': s['replacedKeys'],
+        'hashes': [[r[k] for k in ['key', 'baseSha256', 'freshSha256']] for r in s['rows']]} for s in report['shaderSets']]
+    result['proofs'] = []
+    for proof in report['proofs']:
+        row = dict(proof)
+        row['pictures'] = [{**p, 'sha256': hashlib.sha256((DEST / p['picture']).read_bytes()).hexdigest()} for p in proof['pictures']]
+        result['proofs'].append(row)
+    result['starterInventoryGroups'] = []
+    for group in ['bound in the run', 'kept for later use', 'left out']:
+        rows = [r for r in report['starterInventoryAudit'] if r['group'] == group]
+        result['starterInventoryGroups'].append({'group': group, 'specifications': len(rows),
+            'freshMs': [sum(r['freshMs'][i] for r in rows) for i in range(3)],
+            'warmMs': [sum(r['warmMs'][i] for r in rows) for i in range(3)]})
+    # Each process occupies one line; detailed creations/specifications occur only in the CSVs.
+    lines = ['{']
+    for n, (key, value) in enumerate(result.items()):
+        comma = ',' if n + 1 < len(result) else ''
+        if isinstance(value, list):
+            lines.append('  ' + json.dumps(key) + ': [')
+            lines.extend('    ' + json.dumps(row, separators=(',', ':')) + (',' if i + 1 < len(value) else '') for i, row in enumerate(value))
+            lines.append('  ]' + comma)
+        else:
+            lines.append('  ' + json.dumps(key) + ': ' + json.dumps(value, separators=(',', ':')) + comma)
+    return '\n'.join(lines + ['}', ''])
+
+
 def main():
     build = read(DEST / 'build.json')
     assert build['build'] == 'optimized'
@@ -143,7 +179,7 @@ def main():
         'substitutedBodies': sum(len(s['replacedKeys']) for s in report['shaderSets']),
         'picturePairs': sum(len(p['pictures']) for p in report['proofs']), 'statePairs': 2}
     target = ROOT / 'docs/design/research/sdl-loading'
-    target.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
+    target.with_suffix('.json').write_text(compact_report(report), encoding='utf-8', newline='\n')
     with target.with_suffix('.csv').open('w', encoding='utf-8', newline='') as file:
         writer = csv.writer(file, lineterminator='\n')
         writer.writerow(['scenario', 'mode', 'kind', 'name', 'variant', 'optional', 'round', 'frame', 'phase', 'ns'])

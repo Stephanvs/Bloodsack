@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 223
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 227
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -2049,7 +2049,19 @@ pub fn World.models(w: World) -> u64
 pub fn World.awaits(w: World) -> Option<str>
 
 /// Solid shader kinds of every loaded model, including its levels, whether or not a scene shows it yet.
-pub fn World.solid_kinds(w: World, mirrored: bool = false) -> Vec<u64>
+pub fn World.solid_kinds(w: World, mirrored: bool = false) -> [u64] from
+
+/// A loaded model has joints, including an older version still used by a pose.
+pub fn World.has_bending(w: World) -> bool
+
+/// A loaded model contains glass.
+pub fn World.has_panes(w: World) -> bool
+
+/// A loaded model contains glass or faded material.
+pub fn World.has_transparency(w: World) -> bool
+
+/// A loaded model has a clustered form.
+pub fn World.has_dense(w: World) -> bool
 
 /// A thing in words by which an author finds it: "the model `crate` of the entity 3v0". `words` are the `INSTANCE_WORDS` that
 /// `World.words` has for it, or had in a frame before.

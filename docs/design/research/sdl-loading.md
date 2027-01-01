@@ -4,7 +4,7 @@ ISSUES
 
 Preparing the chosen programs removes the delayed effects bank's multi-second first-use stop. It shows a progress picture early and takes longer before play. It does not promise a smooth loading animation or eliminate first-use resource work.
 
-Measured source: `a64da075cdf78e827a636df9ccf8226ee54d299bd576afa02d1e760d73c2a81f`, branch `feature/swarm-1-bones-graphics-layer-under-our`, base `4228be41fda95226cb3c209e15460ab4a664cf3555391be678cdd4cf64638941`. Blood 0.0.27, Slang 2026.24.2, SDL 3.4.22 and Direct3D 12 remain pinned. The optimized executable and fixture hashes are in [the JSON](sdl-loading.json), alongside all samples, inventories and shader hashes. [The CSV](sdl-loading.csv) names every creation call and complete fixed-state variant.
+Measured source: `a64da075cdf78e827a636df9ccf8226ee54d299bd576afa02d1e760d73c2a81f`, branch `feature/swarm-1-bones-graphics-layer-under-our`, base `4228be41fda95226cb3c209e15460ab4a664cf3555391be678cdd4cf64638941`. Blood 0.0.27, Slang 2026.24.2, SDL 3.4.22 and Direct3D 12 remain pinned. The optimized executable and fixture hashes are in [the compact JSON](sdl-loading.json), alongside one row per process, loading-order counts and shader hashes. [The CSV](sdl-loading.csv) names every creation call and complete fixed-state variant without duplicating them in the JSON.
 
 ## Method
 
@@ -40,7 +40,7 @@ Counts are complete specifications. Creation milliseconds are medians, including
 | Starter | 29 | 69 | 113 | 98 | 3478.270 | 44.941 | 2714.393 | 25.734 |
 | Delayed FX | 28 | 95 | 88 | 123 | 3841.697 | 50.127 | 1209.470 | 17.323 |
 
-The old demand-only starter made 42 specifications and delayed FX made 68. Preparing currently includes possible families beyond those the complete run actually draws. The whole inventory, with formats, blending, depth, mirroring and shader names, is retained in the JSON. Disabled settings remain Last. In particular Dynamic's glass family and pane variants are Last for this opaque starter.
+The old demand-only starter made 42 specifications and delayed FX made 68. Preparing currently includes possible families beyond those the complete run actually draws. Complete formats, blending, depth, mirroring and shader names are retained in the CSV; the JSON retains loading-order counts. Disabled settings remain Last. In particular Dynamic's glass family and pane variants are Last for this opaque starter.
 
 A separate functional driver audit records actual graphics/compute bindings across all 720 starter frames. It finds 35 of those 98 specifications bound, with 63 never bound. This audit is not an accepted timing sample. Matching its exact specifications to the accepted timing runs gives this classification; creation milliseconds below are medians of the sums in each group, so separate medians need not sum to the median total.
 
@@ -52,6 +52,8 @@ A separate functional driver audit records actual graphics/compute bindings acro
 [The inventory CSV](sdl-loading-inventory.csv) lists every one of the 98 complete specifications, its category/reason and all three fresh/warm costs. Dynamic's active ray-shadow family remains even though this particular run never needs to bind it: a new unmapped lamp must not cause compilation in play. Cards, bands, puffs, sprite blend ways and darkness likewise remain available without requiring an author declaration.
 
 The subsequent model-based correction moves the 43 ruled-out specifications to Last. It considers every loaded model, including one not drawn until a later spawn, and includes cut-out transitions of loaded levels. Shadow, lamp-map and glass factories follow the same metadata instead of eagerly constructing absent bent/cut variants. A new model state arriving later may create its newly required programs on demand. A diagnostic view selected in the renderer still requests its programs. Cluster drawing is prepared when any loaded model has a clustered form, even if the first scene does not draw it.
+
+World caches the model kinds, mirrored kinds and bending/glass/transparency/cluster flags. Arrival, replacement, retirement and a newly uploaded level list refresh them; ordinary drawing borrows the cached kind slices and reads flags. It neither walks all loaded models nor allocates a kind list per shadow or lamp pass. Older versions that still serve a pose remain represented until they retire.
 
 The original fresh starter opening penalty was 552.019 ms in the latency medians. The omitted group alone cost a median 848.138 ms of creation in those accepted runs. Subtracting these contributions suggests a residual of about -296 ms; the corresponding warm residual is about 54 ms after removing 14.275 ms. These are arithmetic attributions, not measured opening times for the corrected build. They do not include changed pacing/portion boundaries and must not be presented as a new latency result. The opening tables and JSON above retain the measured source rather than relabelling it as the corrected implementation.
 
