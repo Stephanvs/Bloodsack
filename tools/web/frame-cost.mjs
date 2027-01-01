@@ -58,7 +58,7 @@ try{await withEdge(async c=>{
   if(rays)assert(picture.pipelines.includes('mirror_scene_cs'),'rays did not change over');
   if(play)assert.equal(picture.world.resources.front.page,'Play','the starter reached an author page during measurement');
   for(const name of required)assert(picture.pipelines.some(p=>p.startsWith(name)),`missing actual ${name} work`);
-  if(ready.features.includes('timestamp-query'))assert.equal(gpu.gpu.length,60,'timestamp ring lost a frame');
+  if(ready.features.includes('timestamp-query')){assert.equal(gpu.gpu.length,60);assert(gpu.submissions.every(n=>n>0),'timestamp ring lost a frame');}
   const hashes=Object.fromEntries(['game.wasm','host.mjs','wgpu.mjs'].map(f=>[f,createHash('sha256').update(readFileSync(join(root,f))).digest('hex')]));
   assert.deepEqual(picture.canvas,[wide,tall]);
   const result={status:'PASS',source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),hashes,width:wide,height:tall,baseline,ready,cpu,gpu,picture,cpuLoadPercent:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total)),taskMsPerFrame:(after.TaskDuration-before.TaskDuration)*1000/cpu.samples.length,scriptMsPerFrame:(after.ScriptDuration-before.ScriptDuration)*1000/cpu.samples.length,layoutMsPerFrame:((after.LayoutDuration-before.LayoutDuration)+(after.RecalcStyleDuration-before.RecalcStyleDuration))*1000/cpu.samples.length};

@@ -16,6 +16,7 @@ export function installFrameCost() {
     d.queue.submit=commands=>{
       const slot=bench.running&&bench.gpuOn&&bench.active&&bench.ring.find(x=>!x.busy);
       if(!slot)return submit(commands);
+      const frame=bench.samples.length;
       slot.busy=true;
       const begin=d.createCommandEncoder(),end=d.createCommandEncoder();
       begin.beginComputePass({timestampWrites:{querySet:slot.queries,beginningOfPassWriteIndex:0}}).end();
@@ -24,7 +25,7 @@ export function installFrameCost() {
       submit([begin.finish(),...commands,end.finish()]);
       const task=slot.read.mapAsync(GPUMapMode.READ).then(()=>{
         const ticks=new BigUint64Array(slot.read.getMappedRange(),0,2);
-        bench.gpu.push(Number(ticks[1]-ticks[0])/1e6);slot.read.unmap();
+        bench.gpu.push({frame,ms:Number(ticks[1]-ticks[0])/1e6});slot.read.unmap();
       }).finally(()=>{slot.busy=false;bench.pending.delete(task);});
       bench.pending.add(task);
     };
@@ -58,7 +59,9 @@ export function installFrameCost() {
   bench.finish=async()=>{
     await Promise.all([...bench.pending]);
     const h=window.sack;
-    return{samples:bench.samples,gpu:bench.gpu,errors:h.renderer.errors,problems:h.problems,failed:h.failed,stopped:h.stopped};
+    const gpu=bench.gpuOn&&bench.timestampAvailable?Array(bench.samples.length).fill(0):[],submissions=Array(gpu.length).fill(0);
+    for(const sample of bench.gpu){gpu[sample.frame]+=sample.ms;submissions[sample.frame]++;}
+    return{samples:bench.samples,gpu,submissions,gpuSubmissions:bench.gpu,errors:h.renderer.errors,problems:h.problems,failed:h.failed,stopped:h.stopped};
   };
   bench.close=()=>{for(const r of bench.ring){r.queries.destroy();r.resolve.destroy();r.read.destroy();}bench.ring=[];};
 }
