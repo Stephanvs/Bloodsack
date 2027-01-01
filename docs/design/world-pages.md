@@ -39,6 +39,35 @@ The first fixed step runs before update. It holds cold without an omission error
 follow is named once at the first step after update had an opportunity to call it; a correct
 game keeps no such diagnostic while its first data arrives late.
 
+## Page request order and idle update cost
+
+Selection first asks for the root cover and the nearest page centres. After the root is resident,
+finer centres and rings precede equally distant coarse ones. Requests within each level increase
+in squared distance from a viewer's page; ties use level, row and column, independent of reply order.
+The exact viewer page keys are retained in a fixed array. With no changed key and no answer,
+`look` returns before building or comparing goals. Answers and retries wake it. The new arrays
+and their exact restored capacities are included in source accounting.
+
+The CPU fixture [ground_follow_check](../../examples/ground_follow_check/) measures complete
+`follow` calls with a 16.384 km directory, 266 goals and four stalled page reads. It writes no
+page files and generates no page bodies. The viewer moves inside one page. Four process pairs
+run in AB, BA, AB, BA order on a shared Windows x64 machine. Each process warms 32 calls, then
+measures eight batches of 256 calls: **8,192 measured calls per version**. The baseline is
+`3a1bbdf41b6e125de6ee890fe5a456c20e70111fc7832d5bb4f2d6fa8264c8ff`.
+The optimized `ground_stream.blood` blob is
+`919d6c17d54df16da2cb25b8769ffb01baf9fcd4b164df7d30858605ab5739c6`.
+
+| Complete follow call | Median batch mean | Range of batch means |
+|---|---:|---:|
+| Before | 148.513 microseconds | 94.630 to 197.071 |
+| After | 1.036 microseconds | 0.771 to 1.439 |
+
+[Raw samples](ground-follow-times.json) retain the nanoseconds per call for every batch. This
+is a waiting-source CPU result, not a fully resident world or a graphics/frame-time claim.
+The idle test does 100 unchanged-page selections without another selection epoch or allocation.
+It also checks an answer, a page crossing and a retry. Removing the early return or reversing
+nearest-first order makes the corresponding new test fail; both deliberate faults were restored.
+
 The focused CPU acceptance run has 20 passing format, cache, import, validation and bake tests.
 It generates the 85 pages of a logical 1.024 km world only when requested, walks 32 positions
 under a 3 MiB test limit, and answers each batch in reverse order. A separate 37-test reader run

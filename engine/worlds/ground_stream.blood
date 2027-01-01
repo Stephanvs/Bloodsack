@@ -37,6 +37,9 @@ priv struct GroundRead {
     cancelled: bool = false
 }
 
+@derive(Copy, Eq, sack.Saved)
+priv struct GroundGoal { key: assets.GroundKey = assets.GroundKey {}, near: u32 = 0 }
+
 /// What a fine sample means. Unread ground is never a zero height or an empty cell.
 @derive(Eq, Show)
 pub enum GroundSample { Ready(assets.GroundValue), Waiting, Outside, Failed }
@@ -71,7 +74,10 @@ pub struct GroundStream {
     priv directory: Option<assets.GroundIndex> = .None
     priv slots: Vec<GroundResident> = []
     priv reads: Vec<GroundRead> = []
-    priv goals: Vec<assets.GroundKey> = []
+    priv goals: Vec<GroundGoal> = []
+    priv viewers: Vec<assets.GroundKey> = []
+    priv viewer_count: u64 = 0
+    priv reconsider: bool = true
     priv count: u64 = 0
     priv serial: u64 = 0
     priv generation: u64 = 1
@@ -90,18 +96,20 @@ impl sack.Dump for GroundStream {
     fn load(mut from: sack.Loader) -> GroundStream fails { sack.BadSnapshot } {
         let s: GroundStream = sack.Saved.load(mut from)?
         if !s.slots.is_empty() {
-            if s.slots.len() != GROUND_SLOTS || s.reads.len() != GROUND_READS || s.goals.len() != GROUND_SLOTS {
+            if s.slots.len() != GROUND_SLOTS || s.reads.len() != GROUND_READS || s.goals.len() != GROUND_SLOTS || s.viewers.len() != GROUND_SLOTS {
                 fail sack.BadSnapshot { at: "ground stream", why: "saved cache tables have the wrong size" }
             }
             let slots = Vec.filled(GROUND_SLOTS, GroundResident {})
             let reads = Vec.filled(GROUND_READS, GroundRead {})
-            let goals = Vec.filled(GROUND_SLOTS, assets.GroundKey {})
+            let goals = Vec.filled(GROUND_SLOTS, GroundGoal {})
+            let viewers = Vec.filled(GROUND_SLOTS, assets.GroundKey {})
             for n in 0..GROUND_SLOTS {
                 slots[n] = std.mem.replace(mut s.slots[n], move GroundResident {})
                 goals[n] = s.goals[n]
+                viewers[n] = s.viewers[n]
             }
             for n in 0..GROUND_READS { reads[n] = std.mem.replace(mut s.reads[n], move GroundRead {}) }
-            s.slots = move slots; s.reads = move reads; s.goals = move goals
+            s.slots = move slots; s.reads = move reads; s.goals = move goals; s.viewers = move viewers
         }
         s
     }
@@ -129,7 +137,7 @@ pub fn GroundStream.with(path: str, how: GroundStreamOptions) -> GroundStream {
 
 priv fn ground_table_room() -> u64 {
     // Fixed upper bounds keep admission identical on 32- and 64-bit hosts. Layout tests check the real capacities fit.
-    512 + GROUND_SLOTS * (128 + 16) + GROUND_READS * (64 + 2048) + 32 * 1024
+    512 + GROUND_SLOTS * (128 + 32 + 16) + GROUND_READS * (64 + 2048) + 32 * 1024
 }
 
 priv fn GroundStream.note(mut s: GroundStream, line: str) {
@@ -173,10 +181,9 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
         if !s.notes.is_empty() { return }
         s.slots = Vec.filled(GROUND_SLOTS, GroundResident {})
         s.reads = Vec.filled(GROUND_READS, GroundRead {})
-        s.goals = Vec.filled(GROUND_SLOTS, assets.GroundKey {})
+        s.goals = Vec.filled(GROUND_SLOTS, GroundGoal {})
+        s.viewers = Vec.filled(GROUND_SLOTS, assets.GroundKey {})
     }
-    s.turn += 1
-    s.count = 0
     let .Some(index) = s.directory else {
         if !s.index_failed && !s.reads.any({ r => r.id != 0 && r.key.is_none() && !r.cancelled }) { s.start_read(.None, 0) }
         s.record_room(); return
@@ -184,34 +191,56 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
     let build = index.build
     let levels = build.levels() ?? 0
     let extent = (build.pages * 128).to_f32() * build.spacing
-    // Parents come first, so a distant surface can be represented before fine pages arrive.
+    let viewers = std.num.min(eyes.len(), GROUND_SLOTS)
+    if viewers != eyes.len() { s.note("ground follow accepts at most 288 viewer places; use fewer viewers") }
+    let changed = s.reconsider || s.viewer_count != viewers
+    for n in 0..viewers {
+        let eye = eyes[n]
+        let key = assets.GroundKey { level: std.u32.MAX }
+        if !eye.is_finite() { s.note("ground follow needs finite player places") }
+        else if eye.x >= 0.0 && eye.z >= 0.0 && eye.x <= extent && eye.z <= extent {
+            let width = build.spacing * 128.0
+            key = assets.GroundKey { x: std.num.min((eye.x / width).to_i32(), build.pages.to_i32() - 1), z: std.num.min((eye.z / width).to_i32(), build.pages.to_i32() - 1) }
+        }
+        if s.viewers[n] != key { changed = true; s.viewers[n] = key }
+    }
+    if !changed { return }
+    s.viewer_count = viewers; s.reconsider = false
+    s.turn += 1; s.count = 0
     let level = levels
     while level > 0 {
         level -= 1
         let side = (build.pages >> level).to_i32()
-        let width = build.step(assets.GroundKey { level }) * 128.0
-        for eye in eyes {
-            if !eye.is_finite() { s.note("ground follow needs finite player places"); continue }
-            if eye.x < 0.0 || eye.z < 0.0 || eye.x > extent || eye.z > extent { continue }
-            let x = std.num.min(std.f32.floor(eye.x / width).to_i32(), side - 1)
-            let z = std.num.min(std.f32.floor(eye.z / width).to_i32(), side - 1)
-            if x < 0 || z < 0 || x >= side || z >= side { continue }
+        for n in 0..s.viewer_count {
+            let viewer = s.viewers[n]
+            if viewer.level == std.u32.MAX { continue }
+            let x = viewer.x / (1u32 << level).to_i32()
+            let z = viewer.z / (1u32 << level).to_i32()
             let radius = s.radius.to_i32()
             for dz in -radius..radius + 1 { for dx in -radius..radius + 1 {
                 let key = assets.GroundKey { level, x: x + dx, z: z + dz }
                 if key.x < 0 || key.z < 0 || key.x >= side || key.z >= side { continue }
+                let near = (dx * dx + dz * dz).to_u32()
                 let found = false
-                for n in 0..s.count { if s.goals[n] == key { found = true; break } }
+                for n in 0..s.count { if s.goals[n].key == key { s.goals[n].near = std.num.min(s.goals[n].near, near); found = true; break } }
                 if !found {
                     if s.count == GROUND_SLOTS { s.note("the viewers need more than 288 ground pages; use fewer separated viewers or another source"); continue }
-                    s.goals[s.count] = key; s.count += 1
+                    s.goals[s.count] = GroundGoal { key, near }; s.count += 1
                 }
             } }
         }
     }
+    let covered = s.get(assets.GroundKey { level: levels - 1 }).is_some()
+    // One root comes first. Then centres precede rings; with a cover present, finer centres win ties.
+    for n in 1..s.count {
+        let goal = s.goals[n]
+        let at = n
+        while at > 0 && ground_before(goal, s.goals[at - 1], levels - 1, covered) { s.goals[at] = s.goals[at - 1]; at -= 1 }
+        s.goals[at] = goal
+    }
     for slot in mut s.slots {
         slot.wanted = false
-        for n in 0..s.count { if slot.key == .Some(s.goals[n]) { slot.wanted = true; slot.used = s.turn; break } }
+        for n in 0..s.count { if slot.key == .Some(s.goals[n].key) { slot.wanted = true; slot.used = s.turn; break } }
     }
     for n in 0..s.reads.len() {
         let r = s.reads[n]
@@ -221,12 +250,21 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
         }
     }
     for n in 0..s.count {
-        let key = s.goals[n]
+        let key = s.goals[n].key
         if s.slots.any({ r => r.key == .Some(key) }) { continue }
+        if !s.reads.any({ r => r.id == 0 }) { break }
         let free = s.free_slot()
         if free is .Some(slot) { s.start_read(.Some(key), slot) }
     }
     s.record_room()
+}
+
+priv fn ground_before(a: GroundGoal, b: GroundGoal, root: u32, covered: bool) -> bool {
+    if (a.key.level == root) != (b.key.level == root) { return a.key.level == root }
+    if a.near != b.near { return a.near < b.near }
+    if a.key.level != b.key.level { return if covered { a.key.level < b.key.level } else { a.key.level > b.key.level } }
+    if a.key.z != b.key.z { return a.key.z < b.key.z }
+    a.key.x < b.key.x
 }
 
 priv fn GroundStream.free_slot(mut s: GroundStream) -> Option<u64> {
@@ -284,6 +322,7 @@ pub fn GroundStream.supply(mut s: GroundStream, want: GroundWant, move bytes: Ve
     let at: Option<u64> = .None
     for n in 0..s.reads.len() { if s.reads[n].id == want.id && s.reads[n].generation == want.generation && s.reads[n].key == want.key && s.request(s.reads[n]) == want { at = .Some(n); break } }
     let .Some(n) = at else { return false }
+    s.reconsider = true
     let job = s.reads[n]
     if job.cancelled {
         if job.key.is_some() { s.slots[job.slot] = GroundResident {} }
@@ -316,6 +355,7 @@ pub fn GroundStream.supply(mut s: GroundStream, want: GroundWant, move bytes: Ve
 
 /// Retries failed data without accepting replies from an old attempt. Sent old requests retain room until their answer.
 pub fn GroundStream.retry(mut s: GroundStream) {
+    s.reconsider = true
     s.generation += 1; s.index_failed = false
     for n in 0..s.reads.len() {
         if s.reads[n].id == 0 { continue }
