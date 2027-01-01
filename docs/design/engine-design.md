@@ -739,6 +739,10 @@ The table above dates from when parts arrived. The design tool prints the same 7
 
 ### What systems hand each other
 
+**An opening page holds the first step.** A resource or part can mark its type with `@sack.World(opens_paused: true)`. The world's derive reads that mark on its fields and on resources in its parts, without reaching private fields or making `Dump` a lifecycle trait. It names one owner of the hold. `pages.Front` carries the mark; its `show` reports the opening page through `cx.opening_shown` and releases the hold when Play begins. Hook order stays the same, and a resource that is never shown is named after a second. A hand-written world passes on `World.opening`.
+
+The opening hold is saved only for worlds that have one, and their shape gains a named opening entry. Other worlds retain their shape and snapshot bytes. Their recordings retain the old header too. Recordings of page worlds carry `opening 1`, including ones made by a test or the inspector; a replay with the earlier order is refused with a request to record it again. The current generator and example input scripts choose the new order explicitly.
+
 A game of many modules needs three things that a store does not give. A module must be able to kill. It must be able to say that something happened, without knowing who cares. And the game must be able to say what runs in the menu and what runs in play. All three follow one rule, which queued spawns already followed.
 
 > What a system queues takes effect when the running hook returns.
