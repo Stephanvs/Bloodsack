@@ -15,13 +15,13 @@ WEB = {
     'light.Dynamic': ('engine/light/light.blood', 'Dynamic'),
     'lens.Film': ('engine/lens/passes.blood', 'Lens'),
     'ground.Show': ('engine/ground/ground.blood', 'Show'),
+    'liquid.Show': ('engine/liquid/look.blood', 'Show'),
     'screen.Screen': ('engine/screen/screen.blood', 'Screen'),
     '_glazes.Ready': ('engine/glazes/sprites.blood', 'Prepared'),
     'sack_probe.Captioned': ('engine/web/captions.blood.in', 'CaptionPrograms'),
 }
 NATIVE = {
     'air.Outdoors': ('engine/air/outdoors.blood', 'Outdoors'),
-    'liquid.Show': ('engine/liquid/look.blood', 'Show'),
     'paths.Traced': ('engine/paths/tracer.blood', 'Traced'),
     'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
     'vgeo.Clustered': ('engine/vgeo/clustered.blood', 'Clustered'),
