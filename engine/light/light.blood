@@ -47,6 +47,11 @@ pub struct State {
     priv lapsed: bool = false
     /// The card cannot bind the depth pyramid, so the engine draws its own basic light.
     priv basic: bool = false
+    /// Only hosts that request an inventory use basic light while this layer's pipelines are pending.
+    priv checking_pipelines: bool = false
+    priv pipelines_ready: bool = false
+    priv pipeline_device: u64 = 0
+    priv light_arrived: bool = false
     pub how: Options
     /// What lives on the GPU, and the device it belongs to.
     priv kit: Option<Kit> = .None
@@ -136,9 +141,17 @@ priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync
 /// ```
 /// provide { platform.Native, light.Dynamic(light.Options {}), platform.Desktop(options) } { sack.run<MyGame>()? }
 /// ```
-pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver, render.LayerState } {
+pub layer Dynamic(how: Options): render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState } {
     let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state(how);
     defer drop_state(move held);
+
+    fn prepare(mut p: render.Preparation) {
+        // Core shadows keep their First order when they share the same specification with our lamp maps.
+        render.Prepares.prepare(mut p)
+        if !p.space { return }
+        prepare_dynamic(mut p, how)
+        std.sync.Shared.with_mutex(held) { mut s => s.checking_pipelines = true }
+    }
 
     fn list(mut plan: render.Plan) {
         let why = std.sync.Shared.with_mutex(held) { mut s =>
@@ -148,10 +161,20 @@ pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver
         }
         if !why.is_empty() { return plan.refuse(why) }
         let enough = plan.limits.storage_textures >= 6
-        std.sync.Shared.with_mutex(held) { mut s => s.basic = !enough }
+        let waiting = std.sync.Shared.with_mutex(held) { mut s =>
+            s.basic = !enough || (s.checking_pipelines && !s.pipelines_ready)
+            let arrived = s.light_arrived
+            s.light_arrived = false
+            (s.checking_pipelines, s.basic, arrived)
+        }
         if !enough {
             if plan.space && !plan.lit { plan.note("light.Dynamic needs six writable textures per shader stage, and this card allows ${plan.limits.storage_textures}. Basic lighting is used; bounced light and soft lamp shadows are off") }
             return render.Passes.list(mut plan)
+        }
+        if plan.space && !plan.lit && large_enough(plan.width, plan.height) {
+            if waiting.0 { plan.pass("light preparation", at: .Prepare) }
+            if waiting.2 { plan.cut = true }
+            if waiting.1 { return render.Passes.list(mut plan) }
         }
         plan.one_view("light.Dynamic")
         if plan.space && !plan.lit && large_enough(plan.width, plan.height) { add_passes(how, mut plan) }
@@ -160,6 +183,7 @@ pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver
 
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
         match f.name {
+            "light preparation" => std.sync.Shared.with_mutex(held) { mut s => check_pipelines(mut s, g, f.world) }
             "opaque" | "given" if large_enough(f.view.picture_width, f.view.picture_height) => {
                 let basic = std.sync.Shared.with_mutex(held) { mut s => s.basic }
                 if basic { render.Passes.run(mut g, mut c, mut f)? } else { without_lamps(mut g, mut c, mut f)? }
@@ -457,13 +481,12 @@ fn shine_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.
     let .Some(k) = s.kit else { return }
     let (panes, rays) = (k.tints.there, s.shades.runs)
     let x = f.pipeline(mut g, "light direct, panes $panes, rays $rays") { =>
-        let light = if rays { if panes { direct_rays_panes_fs() } else { direct_rays_fs() } } else if panes { direct_panes_fs() } else { direct_fs() }
-        gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: light, outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] }
+        direct_spec(panes, rays)
     }?
     if !rays && s.how.ray_shadows {
         // The first lamp without a map must not wait for its shader.
         let _ = f.pipeline(mut g, "light direct, panes $panes, rays true") { =>
-            gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: if panes { direct_rays_panes_fs() } else { direct_rays_fs() }, outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] }
+            direct_spec(panes, true)
         }?
     }
     let (sx, sy) = slopes(f.view)

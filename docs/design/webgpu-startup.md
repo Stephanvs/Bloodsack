@@ -128,3 +128,24 @@ another repeated first-picture measurement. Warm startup already meets its
 Slang already emits one entry and reachable code per WGSL body. Name shortening
 or whitespace changes may reduce bytes, but their effect on compiler time has
 not been measured. Native shader payloads stay unchanged.
+
+## Shared lighting readiness
+
+Dynamic now contributes its ordinary pipeline factories to the existing
+`render.Prepares` chain. Active lighting is Later; disabled ray/bounce choices,
+glass variants and volume lighting are Last. A scene containing glass checks
+its glass variants too. The core First shadow specifications remain First
+when they coincide with lamp-map specifications.
+
+For hosts that request preparation, a lightweight pass checks those active
+requests in the same GPU cache while the core draws basic lighting. It enables
+Dynamic on a following frame only when they have finished, with one cut passed
+to other temporal layers. Hosts that do not request preparation keep the old
+drawing path. The default low-storage fallback still uses basic lighting.
+
+All 206 light/render package tests pass. The transition regression also observes
+the cut from another provided layer, independently of texture reallocation.
+Four deliberate faults are caught: missing basic fallback, missing lighting
+cut, premature readiness and active lighting assigned to First. This is a
+simulation proof of scheduling and history; the integrated browser still needs
+new repeated loading, basic-picture and full-light timestamps and picture checks.

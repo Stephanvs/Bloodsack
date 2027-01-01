@@ -89,7 +89,7 @@ pub fn drop_dynamic(kept: u64)
 /// ```
 /// provide { platform.Native, light.Dynamic(light.Options {}), platform.Desktop(options) } { sack.run<MyGame>()? }
 /// ```
-pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver, render.LayerState }
+pub layer Dynamic(how: Options): render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState }
 ```
 
 ## `atlas.blood`: The shadow maps of lamps, side by side in one texture

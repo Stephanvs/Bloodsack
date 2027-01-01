@@ -1,0 +1,77 @@
+namespace light
+
+priv service CutNotices { fn cuts() -> Vec<bool>; }
+priv fn drop_cuts(move held: std.sync.Shared<std.sync.Mutex<Vec<bool>>>) { std.sync.Shared.release_mutex(move held) }
+priv layer RememberCuts: render.Passes, CutNotices needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<bool>>> = std.sync.Shared.new_mutex<Vec<bool>>([]);
+    defer drop_cuts(move held);
+    fn cuts() -> Vec<bool> { held.with_mutex { mut cuts => cuts.clone() } }
+    fn list(mut p: render.Plan) {
+        held.with_mutex { mut cuts => cuts.push(p.cut) }
+        render.Passes.list(mut p)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+test "dynamic lighting orders its active families after the first picture and leaves disabled choices last" {
+    let p = render.Preparation { space: true }
+    prepare_dynamic(mut p, Options { tier: .Low, ray_shadows: false })
+    for want in p.wants { match want {
+        .Drawing { order, .. } => assert order != .First
+        .Computing { order, .. } => assert order != .First
+    } }
+    assert p.wants.any { x => x is .Computing { name: "light field rays", order: .Later, .. } }
+    assert p.wants.any { x => x is .Computing { name: "light shade rays", order: .Last, .. } }
+    assert p.wants.any { x => x is .Computing { name: "light bounce draw", order: .Last, .. } }
+    assert p.wants.any { x => x is .Drawing { name: "light direct, panes true, rays false", order: .Last, .. } }
+    let flat = render.Preparation {}
+    prepare_dynamic(mut flat, Options {})
+    assert flat.wants.is_empty()
+}
+
+test "prepared dynamic lighting keeps a basic picture then changes once with fresh temporal history" {
+    provide { gpu.Sim, render.Engine, RememberCuts } {
+        let how = Options { tier: .Low }
+        let kept = keep_dynamic(how)?
+        defer drop_dynamic(kept)
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        defer r.close(g)
+        let target = g.texture(gpu.TextureSpec { width: 96, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        provide { render.Retained([("light.Dynamic", kept)]), Dynamic(how) } {
+            let inventory = r.preparation(true)
+            for job in inventory.jobs_through(g, .First) { assert g.prepare_job(job) }
+            r.scheduled(true)
+            g.defer_pipelines(true)
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, retained_scene(), target)
+            c.submit()?
+            drawn?
+            assert r.plan().contains("light preparation") && !r.plan().contains("light direct")
+            assert r.problems().is_empty()
+            let first = gpu.SimCounts.pipelines()
+            for job in inventory.jobs_through(g, .Later) { assert g.prepare_job(job) }
+            assert gpu.SimCounts.pipelines() != first
+            for frame in 2..=4u64 {
+                let c = g.commands()?
+                let drawn = try r.draw(mut g, mut c, retained_scene(), target)
+                c.submit()?
+                drawn?
+                assert r.problems().is_empty()
+                if frame == 2 { assert !r.plan().contains("light direct") }
+                else {
+                    assert r.plan().contains("light direct") && !r.plan().contains("light preparation")
+                    assert r.frame.view.steady == (frame == 4)
+                }
+            }
+        }
+        let held = render.hold<State>(kept) { => State.new(how) }
+        let (ready, checking, frames) = held.with_mutex { mut s => (s.pipelines_ready, s.checking_pipelines, s.frames) }
+        std.sync.Shared.release_mutex(move held)
+        assert ready && !checking && frames == 2
+        // Other temporal layers receive exactly one lighting cut, independent of texture reallocation.
+        let cuts = CutNotices.cuts()
+        assert cuts.len() == 4 && cuts[2] && !cuts[3]
+    }
+}
