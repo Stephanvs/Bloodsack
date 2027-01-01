@@ -150,6 +150,52 @@ void sample_layer(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
     }
 }
 
+// Only steep ground takes a second projection. Subtracting the weakest axis makes the
+// secondary contribution vanish when the second and third axes exchange places.
+void wall_axes(float3 n, out uint first, out uint second, out float share)
+{
+    float3 a = abs(n);
+    first = a.x >= a.y && a.x >= a.z ? 0 : a.y >= a.z ? 1 : 2;
+    second = first == 0 ? (a.y >= a.z ? 1 : 2) : first == 1 ? (a.x >= a.z ? 0 : 2) : (a.x >= a.y ? 0 : 1);
+    uint third = 3 - first - second;
+    float3 q = a * a; q *= q; q *= q;
+    float main = max(q[first] - q[third], 1e-6), other = max(q[second] - q[third], 0);
+    share = other / (main + other);
+    // Y is among the two strongest throughout this fade, so it still needs only two samples.
+    float slope = 1 - smoothstep(0.6, 0.85, a.y);
+    if (first == 1) share *= slope;
+    else if (second == 1) share = 1 - (1 - share) * slope;
+}
+float2 wall_uv(float3 p, uint axis, float3 n)
+{
+    if (axis == 0) return float2((n.x < 0 ? -1 : 1) * p.z, p.y);
+    if (axis == 2) return float2((n.z < 0 ? 1 : -1) * p.x, p.y);
+    return p.xz;
+}
+float3 wall_normal(float3 mapped, uint axis, float3 n)
+{
+    float3 u = axis == 0 ? float3(0, 0, n.x < 0 ? -1 : 1) : axis == 2 ? float3(n.z < 0 ? 1 : -1, 0, 0) : float3(1, 0, 0);
+    float3 projected = u - n * dot(u, n);
+    float3 tangent = projected * rsqrt(max(dot(projected, projected), 1e-12));
+    // Numeric maps use green against picture +V, as on the unchanged top projection.
+    return normalize(tangent * mapped.x + cross(n, tangent) * mapped.y + n * mapped.z);
+}
+void sample_wall(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
+                 float2 uv, float2 u, float2 v, bool walls,
+                 float3 p, float3 dx, float3 dy, float3 n, uint first, uint second, float share,
+                 out float3 rgb, out float3 mapped, out float h)
+{
+    if (walls) { uv = wall_uv(p, first, n); u = wall_uv(dx, first, n); v = wall_uv(dy, first, n); }
+    sample_layer(k, color, normal, height, uv, u, v, rgb, mapped, h);
+    if (!walls) return;
+    mapped = wall_normal(mapped, first, n);
+    if (share <= 0.00001) return;
+    float3 b, nb; float hb;
+    sample_layer(k, color, normal, height, wall_uv(p, second, n), wall_uv(dx, second, n), wall_uv(dy, second, n), b, nb, hb);
+    rgb = lerp(rgb, b, share); h = lerp(h, hb, share);
+    mapped = normalize(lerp(mapped, wall_normal(nb, second, n), share));
+}
+
 [shader("fragment")]
 Out ground_layer_fs(Seen i)
 {
@@ -165,15 +211,33 @@ Out ground_layer_fs(Seen i)
     float3 colors[4], normals[4];
     float2 at = i.grid.xy * material.grid.y * material.layers.w;
     float2 dx = ddx(at), dy = ddy(at);
+    // Derivatives stay outside slope-dependent control flow, also on WebGPU.
+    float3 p3 = float3(at.x, i.grid.z * material.layers.w, at.y);
+    float3 dx3 = float3(dx.x, ddx(p3.y), dx.y), dy3 = float3(dy.x, ddy(p3.y), dy.y);
+#ifdef GROUND_TOP_ONLY
+    bool walls = false;
+#else
+    bool walls = abs(i.grid.w) < 0.85;
+#endif
+    float3 x_axis = float3(1, 0, 0), y_axis = float3(0, 1, 0), z_axis = float3(0, 0, 1), local_normal = float3(0, 1, 0);
+    uint first = 1, second = 0; float share = 0;
+    if (walls) {
+        x_axis = normalize(float3(material.now[0].x, material.now[1].x, material.now[2].x));
+        y_axis = normalize(float3(material.now[0].y, material.now[1].y, material.now[2].y));
+        z_axis = normalize(float3(material.now[0].z, material.now[1].z, material.now[2].z));
+        float3 n = normalize(i.normal);
+        local_normal = normalize(float3(dot(n, x_axis), dot(n, y_axis), dot(n, z_axis)));
+        wall_axes(local_normal, first, second, share);
+    }
     [unroll] for (uint k = 0; k < 4; k++) {
         float size = material.tint[k * 2 + 1].x;
         float2 uv = at / size, u = dx / size, v = dy / size;
         colors[k] = 0; normals[k] = float3(0, 0, 1);
         if (weights[k] <= 0) continue;
-        if (k == 0) sample_layer(k, color0, normal0, height0, uv, u, v, colors[k], normals[k], heights[k]);
-        else if (k == 1) sample_layer(k, color1, normal1, height1, uv, u, v, colors[k], normals[k], heights[k]);
-        else if (k == 2) sample_layer(k, color2, normal2, height2, uv, u, v, colors[k], normals[k], heights[k]);
-        else sample_layer(k, color3, normal3, height3, uv, u, v, colors[k], normals[k], heights[k]);
+        if (k == 0) sample_wall(k, color0, normal0, height0, uv, u, v, walls, p3 / size, dx3 / size, dy3 / size, local_normal, first, second, share, colors[k], normals[k], heights[k]);
+        else if (k == 1) sample_wall(k, color1, normal1, height1, uv, u, v, walls, p3 / size, dx3 / size, dy3 / size, local_normal, first, second, share, colors[k], normals[k], heights[k]);
+        else if (k == 2) sample_wall(k, color2, normal2, height2, uv, u, v, walls, p3 / size, dx3 / size, dy3 / size, local_normal, first, second, share, colors[k], normals[k], heights[k]);
+        else sample_wall(k, color3, normal3, height3, uv, u, v, walls, p3 / size, dx3 / size, dy3 / size, local_normal, first, second, share, colors[k], normals[k], heights[k]);
     }
     float4 scores = heights + weights;
     float top = -1e20;
@@ -184,10 +248,13 @@ Out ground_layer_fs(Seen i)
     for (uint k = 0; k < 4; k++) { rgb += colors[k] * weights[k]; mapped += normals[k] * weights[k]; roughness += material.tint[k * 2].w * weights[k]; textured += (material.tint[k * 2 + 1].y > 0 ? 1 : 0) * weights[k]; }
     rgb *= lerp(1, 0.8 + 0.2 * broad_noise(at / 40), textured);
     float3 n = normalize(i.normal);
-    float3 tangent = normalize(float3(material.now[0].x, material.now[1].x, material.now[2].x));
-    tangent = normalize(tangent - n * dot(tangent, n));
-    float3 across = cross(n, tangent);
-    n = normalize(tangent * mapped.x + across * mapped.y + n * mapped.z);
+    if (walls) n = normalize(x_axis * mapped.x + y_axis * mapped.y + z_axis * mapped.z);
+    else {
+        float3 tangent = normalize(float3(material.now[0].x, material.now[1].x, material.now[2].x));
+        tangent = normalize(tangent - n * dot(tangent, n));
+        float3 across = cross(n, tangent);
+        n = normalize(tangent * mapped.x + across * mapped.y + n * mapped.z);
+    }
     o.surface = float4(fold(n), clamp(roughness, 0.045, 1), 1);
     o.albedo = float4(rgb, 0);
     return o;

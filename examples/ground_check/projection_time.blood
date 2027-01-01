@@ -1,0 +1,100 @@
+/// GPU timestamps for the material pass: fixed 1440p cliff and flat views, with the same textures.
+/// No window or sound device. Build before entering the shared graphics-card turn.
+namespace ground_check.projection_time
+
+const WIDTH: u32 = 2560
+const HEIGHT: u32 = 1440
+
+@derive(std.Json)
+struct Run { kind: str, pass_ms: Vec<f32>, med_ms: f32, worst_ms: f32, pipeline_misses: u64 }
+@derive(std.Json)
+struct Report { shader_sum: u64, picture: Vec<u32>, card: str, rows: Vec<Run> }
+
+fn land(cliffs: bool) -> (sack.Store<worlds.Terrain>, sack.Store<sack.Transform3>, sack.Scene) {
+    let ids = sack.Entities.new(); let e = ids.spawn()
+    let terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+    let transform: sack.Store<sack.Transform3> = sack.Store.new(); transform.add(e, sack.Transform3 {})
+    let t = worlds.Terrain.new(512, 1.0)
+    if cliffs { t.fill { x, z =>
+        let away = (x - 256.0).abs()
+        std.num.clamp((away - 24.0) * 5.0, 0.0, 280.0) + std.f32.sin(z * 0.07) * 2.0
+    } }
+    terrain.add(e, move t)
+    let s = sack.Scene.new(); s.camera.view = math.Vec2.new(WIDTH.to_f32(), HEIGHT.to_f32()); s.adapts = false
+    if cliffs { s.look(math.Vec3.new(256.0, 28.0, 390.0), math.Vec3.new(256.0, 75.0, 170.0)); s.eye.fov = 70.0 }
+    else { s.look(math.Vec3.new(256.0, 100.0, 256.001), math.Vec3.new(256.0, 0.0, 256.0)); s.eye.fov = 70.0 }
+    s.sun(math.Vec3.new(-0.5, -0.75, -0.3))
+    (terrain, transform, s)
+}
+
+fn images(mut r: render.Renderer, mut g: gpu.Gpu, folder: str)
+    needs { gpu.Driver, std.sys.Fs } fails { gpu.Error, std.sys.IoError, image.Error } {
+    for name in ["grass", "rock", "scree", "snow"] { for suffix in ["", "-normal", "-height"] {
+        let path = "rough/$name$suffix.png"
+        let file = std.sys.Fs.read("$folder/$path")?
+        let picture = image.decode(file, image.Caps.default())?
+        r.add_image(mut g, path, picture.w, picture.h, picture.pixels)?
+    } }
+}
+
+fn measure(folder: str, prefix: str) -> Report
+    needs { platform.Native, gpu.Driver, render.Passes, ground.Shelf, std.sys.Fs }
+    fails { platform.Error, gpu.Error, std.sys.IoError, image.Error } {
+    let p = platform.start(video: true)?; defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: .NativeVulkan)?; defer g.close()
+    p.expect_backend(g, .NativeVulkan)?
+    if !g.caps().timestamps { fail gpu.Error { what: "measure terrain materials", why: "native GPU timestamps are required" } }
+    g.time_groups(true)
+    let target = g.texture(gpu.TextureSpec { width: WIDTH, height: HEIGHT, uses: gpu.TextureUse { sampled: true, target: true } })?
+    defer g.release_texture(target)
+    let rows: Vec<Run> = []
+    for (cliffs, nth) in [(true,1u32),(false,1),(false,2),(true,2),(true,3),(false,3)] {
+        let (terrain, transform, s) = land(cliffs)
+        let r = render.Renderer.open(mut g)?
+        defer r.close(g)
+        {
+            images(mut r, mut g, folder)?
+            ground.show(terrain, transform, ground_check.rough_walk.style())
+            r.prepare(mut g, true)?
+            let times: Vec<f32> = []
+            for frame in 0..100u32 {
+                ground.show(terrain, transform, ground_check.rough_walk.style())
+                let c = g.commands()?
+                let drew = try r.draw(mut g, mut c, s, target)
+                let sent = try c.submit_and_wait(g)
+                drew?; sent?
+                let found = false
+                for pass in g.group_times() {
+                    if pass.name == "ground surface" { found = true; if frame >= 50 { times.push(pass.ms) } }
+                }
+                if frame >= 50 && !found { fail gpu.Error { what: "measure terrain materials", why: "the ground surface group had no GPU timestamp" } }
+            }
+            let sorted = times.clone(); sorted.sort_by { a,b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            if sorted.len() != 50 || g.pipeline_misses() != 0 { fail gpu.Error { what: "measure terrain materials", why: "fifty GPU samples without on-demand pipelines are required" } }
+            let kind = if cliffs { "cliff" } else { "flat" }
+            if nth == 1 {
+                ground.show(terrain, transform, ground_check.rough_walk.style())
+                let rgba = r.snapshot(mut g, s, WIDTH, HEIGHT)?
+                std.sys.Fs.write_atomic("$prefix-$kind.png", image.png_encode(image.Image { w: WIDTH, h: HEIGHT, pixels: move rgba })?)?
+                if r.texture("albedo") is .Some(texture) {
+                    let rgba = g.read_texture(texture)?
+                    std.sys.Fs.write_atomic("$prefix-$kind-albedo.png", image.png_encode(image.Image { w: WIDTH, h: HEIGHT, pixels: move rgba })?)?
+                }
+            }
+            rows.push(Run { kind: "$kind-$nth", pass_ms: move times, med_ms: sorted[25], worst_ms: sorted[49], pipeline_misses: g.pipeline_misses() })
+        }
+
+    }
+    Report { shader_sum: sack.sum_of(ground.ground_layer_fs().spirv), picture: [WIDTH,HEIGHT], card: g.caps().card, rows: move rows }
+}
+
+/// ASSET_FOLDER PREFIX. Alternates three cliff and flat runs, each with fifty warm and fifty measured frames.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args(); if args.len() < 2 { return 2 }
+    try {
+        let report = provide { platform.Native, vulkan.Backend, ground.Show } { measure(args[0],args[1])? }
+        std.sys.Fs.write_atomic("${args[1]}.json",std.bytes.of_str(std.json.encode(report)))?
+        std.sys.Stdio.write_out(std.json.encode(report))?; std.sys.Stdio.write_out("\n")?
+        0
+    } catch { platform.Error { what,why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, gpu.Error { what,why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, _ => { std.sys.Stdio.eprintln("projection-time could not read or write its fixture files"); 1 } }
+}

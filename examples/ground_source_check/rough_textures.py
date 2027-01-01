@@ -105,7 +105,8 @@ def material(folder, name, seed, base, strength):
             dx = (heights[y][(x + 1) % SIZE] - heights[y][(x - 1) % SIZE]) * strength * SIZE / 2
             dy = (heights[(y + 1) % SIZE][x] - heights[(y - 1) % SIZE][x]) * strength * SIZE / 2
             length = math.sqrt(dx * dx + dy * dy + 1)
-            normal.extend([byte(.5 - dx / length * .5), byte(.5 - dy / length * .5), byte(.5 + .5 / length)])
+            # Green points against picture +V, matching ground's normal-map convention.
+            normal.extend([byte(.5 - dx / length * .5), byte(.5 + dy / length * .5), byte(.5 + .5 / length)])
             height.extend([byte(heights[y][x])] * 3)
     for suffix, data in [("", colour), ("-normal", normal), ("-height", height)]:
         png(folder / f"{name}{suffix}.png", data)
