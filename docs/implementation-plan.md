@@ -21,7 +21,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Rays | One scene for rays in compute shaders, on any card. The path tracer uses the card's own rays with native Vulkan | The card's own rays under shadows and mirror images |
 | Sky | An hour, a day of the year and a latitude give sun, moon and stars. Clouds, haze, fog with shafts and lamps, smoke with real thickness in it, shadows as far as 800 m | Smoke that casts a shadow on solid things |
 | Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, the broad sheen of rough floors, film colours, focus, blur of motion | Sheen without sparkles while the camera moves |
-| Path tracing | A reference that scores the engine's pictures. In a game, while nothing moves, the picture becomes a traced one: `paths.Traced` | Fog, and a filter for grain while something moves |
+| Path tracing | A reference that scores the engine's pictures. In a game, while nothing moves, the picture becomes a traced one: `paths.Traced` | Fog. The filter for a picture in which something moves is an experiment: lamps that move leave soft clouds |
 | Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own, and solid models in the frame of a game | Streaming in the frame of a game |
 | Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file | Choosing clips by motion matching, faces |
 | Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Ropes, springs, motors that go to a place, joints that break and a hand that carries and throws. Cloth, ropes and soft bodies. Pools, streams that fill them and things that float | Water that overturns or fills caves. Soft bodies on the graphics card |
@@ -48,7 +48,7 @@ These are under way side by side on 2027-01-01:
 2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. Loading and drawing work. Better shadows far away come next, and then the walk. [`design/world-pages.md`](design/world-pages.md) has the record.
 3. **What stopped the newcomer who wrote a 3D game with the guide,** above all the first build, which took many minutes without a word. [`design/trials/newcomer-3d.md`](design/trials/newcomer-3d.md) has the list.
 4. **A browser game on a phone,** as far as a computer can prove it: the smaller limits of its graphics card, the touch controls, the turning of the screen and the return from another app. What stopped the newcomer who wrote a browser game is repaired: [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) has the list.
-5. **A traced picture without grain while something moves.**
+5. **Mirror images of what is not on the screen,** and a sheen on rough floors without sparkles. The filter of the traced picture is the first step.
 
 Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
