@@ -132,7 +132,7 @@ These are one offscreen Direct3D12 run per row on the same base. Each uses the e
 | Medium, Dynamic alone | 0.87079 | 0.89531 | 0.89606 | 0.84161 | 0.92156 | 0.96740 |
 | Medium, new Film + Dynamic | 0.86577 | 0.89798 | 0.89738 | 0.84293 | 0.92729 | 0.95510 |
 
-The old Film removed light that was already correct. Its darker floor made settling errors, measured in display steps, look smaller. At the owner's direction, only High's cut/later test limits changed, from 2.7/1.85 to 3.1/2.0. Walker and unrest, and all Medium limits, are unchanged. In exchange the same full-Native integration test now requires all six kept-truth brightness ratios within 0.78 to 1.15 in both tiers. The old Film must fail those new brightness checks. Dynamic itself is untouched.
+The old Film removed light that was already correct. Its darker floor made settling errors, measured in display steps, look smaller. By a decision of the review, only High's cut/later test limits changed, from 2.7/1.85 to 3.1/2.0. Walker and unrest, and all Medium limits, are unchanged. In exchange the same full-Native integration test now requires all six kept-truth brightness ratios within 0.78 to 1.15 in both tiers. The old Film must fail those new brightness checks. Dynamic itself is untouched.
 
 Basic lighting has no room-aware bounced light. In this closed-room fixture its six truth ratios are 0.632, 0.457, 2.112, 1.308, 5.966 and 17.510, with walking unrest 2.504. Preserving screen energy does not make Basic equivalent to Dynamic; those limits belong in the report, not a physical-brightness assertion on Basic.
 
