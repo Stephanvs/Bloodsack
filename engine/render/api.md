@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 228
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 228
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -21,6 +21,7 @@ functions of the package, in the namespace `render`.
 | `kept` | State that a host keeps across separate provide scopes |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
 | `levels` | Simpler versions of a model |
+| `loading` | A layer's loading picture outside the frame plan |
 | `loan` | What a game lends to a pass for one picture |
 | `model` | Models as plain data |
 | `passes` | The engine's own passes |
@@ -426,7 +427,7 @@ pub service Passes {
 pub layer NoMore: Passes
 
 /// The engine's own passes. `platform.Native` holds it. Name your layers after it.
-pub bundle Engine = { ScopedState, NoPreparation, NoMore, Pictures, Standard }
+pub bundle Engine = { ScopedState, NoPreparation, NoLoading, NoMore, Pictures, Standard }
 
 /// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
 ///
@@ -715,6 +716,20 @@ pub fn World.range_of(w: World, model: u64, nth: u64, step: u64) -> (u32, u32)
 pub fn Renderer.bring_levels(mut r: Renderer, path: str, move levels: Levels)
 ```
 
+## `loading.blood`: A layer's loading picture outside the frame plan
+
+```blood
+/// Separate from Passes, so an old custom frame layer cannot hide the loading UI below it.
+pub service Loading default NoLoading {
+    /// Draws a lent loading picture over a plain colour using only already prepared programs.
+    /// False leaves the host's progress picture in place. Advances no frame history and consumes no drawing loan.
+    fn draw_loading(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame, target: gpu.Texture, clear: [f32; 4]) -> bool fails { gpu.Error };
+}
+
+/// The bottom loading hook. Without a supplied picture, the host keeps its own progress display.
+pub layer NoLoading: Loading
+```
+
 ## `loan.blood`: What a game lends to a pass for one picture
 
 ```blood
@@ -905,7 +920,7 @@ pub fn Frame.ready_surfaces(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } f
 pub layer Pictures: Passes, Prepares needs { Passes, Prepares, gpu.Driver }
 
 /// The engine's flat passes, with a named refusal for a scene that asks for 3D.
-pub bundle Flat2 = { ScopedState, NoPreparation, NoMore, Pictures, OnlyFlat }
+pub bundle Flat2 = { ScopedState, NoPreparation, NoLoading, NoMore, Pictures, OnlyFlat }
 ```
 
 ## `plan.blood`: The plan of a frame: which passes run, in which order, and what each one reads and writes

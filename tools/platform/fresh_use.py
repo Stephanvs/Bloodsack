@@ -69,7 +69,7 @@ def instrument(loading=False, usage=False):
             .Computing { name, shader, order } => rows.push(ProbeWant { name: name.clone(), kind: "compute", variant: "", shaders: [shader.name.clone()], order: probe_order(order) })
         } }
         gpu.Driver.label(0, .Pipeline, 0, "inventory:${std.json.encode(rows)}")''')
-                    text = text.replace('priv linear struct Session {', 'priv linear struct Session {\n    probe_inventory: Option<render.Preparation> = .None')
+                    text = text.replace('priv linear struct Session {', 'priv linear struct Session {\n    probe_inventory: Option<render.Preparation> = .None\n    probe_loading_ui: bool = false\n    probe_loading_saved: u32 = 0')
                     before = 'if out.last { finish(mut s, out)? }'
                     assert text.count(before) == 1
                     text = text.replace(before, '''if out.last {
@@ -81,7 +81,25 @@ def instrument(loading=False, usage=False):
             gpu.Driver.label(0, .Pipeline, 0, "optional-end")
         }
     }''')
-                    text = text.replace('priv fn draw_loading_picture(mut s: Session) needs { Plain } fails { gpu.Error } {', 'priv fn draw_loading_picture(mut s: Session) needs { Plain } fails { gpu.Error } {\n    gpu.Driver.label(0, .Pipeline, 0, "loading")')
+                    before = re.search(r'priv fn draw_loading_picture\([^\n]+\{', text)[0]
+                    text = text.replace(before, before + '\n    gpu.Driver.label(0, .Pipeline, 0, "loading")')
+                    before = '        if !own {'
+                    assert text.count(before) == 1
+                    text = text.replace(before, '''        s.probe_loading_ui = own
+        if own { gpu.Driver.label(0, .Pipeline, 0, "loading-ui") }
+''' + before)
+                    before = '    drawn?\n    // The loading UI'
+                    assert text.count(before) == 1
+                    text = text.replace(before, '''    drawn?
+    if s.how.png != "" {
+        let bit: u32 = if s.probe_loading_ui { 2 } else { 1 }
+        if s.probe_loading_saved & bit == 0 {
+            let suffix = if s.probe_loading_ui { "loading-ui" } else { "host" }
+            save_picture(mut s, "${s.how.png}.$suffix.png") catch { Error { what, why } => fail gpu.Error { what, why }, _ => ? }
+            s.probe_loading_saved |= bit
+        }
+    }
+    // The loading UI''')
                     # The comparison replays precisely recorded inputs, skipping the initial
                     # loading prefix. Keep default jitter and the one basic-light transition.
                     text = text.replace('s.renderer.exact = is_exact(s.how)', 's.renderer.exact = is_exact(s.how) && s.how.replay == ""')
@@ -119,7 +137,7 @@ def main():
     usage = '--usage' in sys.argv or pass_only
     loading = '--loading' in sys.argv or usage
     if loading:
-        DEST = ROOT / ('.scratch/sdl-passes' if pass_only else '.scratch/sdl-usage' if usage else '.scratch/sdl-trimmed' if '--trimmed' in sys.argv else '.scratch/sdl-loading')
+        DEST = ROOT / ('.scratch/sdl-ui' if '--ui' in sys.argv else '.scratch/sdl-passes' if pass_only else '.scratch/sdl-usage' if usage else '.scratch/sdl-trimmed' if '--trimmed' in sys.argv else '.scratch/sdl-loading')
     relative = DEST.relative_to(ROOT).as_posix()
     project = ROOT / '.scratch/wgpu/web3d_async1'
     name = re.search(r'name:\s*"([^"]+)"', (project / 'game/package.blood').read_text(encoding='utf-8'))[1]

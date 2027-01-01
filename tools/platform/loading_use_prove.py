@@ -24,6 +24,8 @@ def run(case, tag, mode, tape=None):
 def compare(original, replay):
     rows = []
     for path in sorted(DEST.glob(original.stem + '.json*.png')):
+        if path.name.endswith(('.host.png', '.loading-ui.png')):
+            continue
         other = DEST / path.name.replace(original.stem, replay.stem)
         assert other.exists(), other
         a, b = path.read_bytes(), other.read_bytes()
@@ -43,7 +45,9 @@ def compare(original, replay):
 def main():
     global DEST
     case = sys.argv[1]
-    assert case in {'starter3', 'fx3d'}
+    assert case in {'starter3', 'fx3d', 'outdoor3'}
+    if '--ui' in sys.argv:
+        DEST = ROOT / '.scratch/sdl-ui'
     if '--trimmed' in sys.argv:
         DEST = ROOT / '.scratch/sdl-trimmed'
     original, data = run(case, 'proof-' + case, 'capture')
