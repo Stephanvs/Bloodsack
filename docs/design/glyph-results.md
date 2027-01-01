@@ -146,6 +146,48 @@ Equal requests skip map lookup and sorting; font changes, new fields,
 promotion and page eviction invalidate it. It still takes the current boxes,
 images and clips. An empty reclaimed page no longer reallocates each frame at
 the page cap. Focused tests cover these cases and fail under deliberate
-mutations. GUI 130 and both painter packages' 102 tests pass. A follow-up
-controlled measurement awaits the next CPU quiet window; no improved timing is
-claimed before that run.
+mutations. GUI 130 and both painter packages' 102 tests pass.
+
+Follow-up quiet window for the shortcut: same core and alternating method,
+20 samples per version, page and part. Title lending measured 0.1355 to
+2.1645 us/frame, whole paused title frame 11.8675 to 18.8826 us. Settings
+lending measured 0.3374 to 4.3243 us, whole settings frame 26.9621 to
+36.6124 us. The residual is about 2.03/3.99 us in lending and 7.02/9.65 us in
+the whole frame. The shortcut reduces lending work; it does not erase the
+whole-frame overhead. Baseline frequency differed between windows, so no
+controlled percentage reduction across those windows is claimed.
+[All follow-up samples](research/menu-cost-fast.json) are retained. The fast
+binary used the tested settled-cache source, now joined on main c6c7392a.
+
+## Small font, kana and Hangul
+
+The test-only renamed Sack CJK Test subset decodes to 10,564 bytes, with
+69 scalars and 70 glyphs. It comes from the official Noto Sans Mono CJK JP
+Regular 2.004 release. The reproducible recipe pins the original file hash,
+keeps only the engine's used layout features and refuses a subset over
+16 KiB. Full OFL and copyright notices accompany the encoded fixture and
+are in THIRD_PARTY.md. Copied games exclude the `_tests.blood` font data.
+
+Glyph selection composes adjacent kana voice marks and modern Hangul
+components when a font has the resulting glyph. Paragraphs keep their raw
+UTF-8 text, byte ranges, line-break input and editing boundaries. Extra marks
+still belong to the same grapheme. Seven focused tests cover actual CID CFF
+ink, equal NFC/NFD glyphs and metrics, caret positions, all 11,172 modern
+Hangul syllable numbers, missing coverage, raw-byte editing and complete
+menu quads/atlas pixels. Disabling composition makes both the real-font
+kana and Hangul tests fail, and the private copy is restored.
+
+An isolated Edge proof loads this small font over fetch and types NFD kana
+and conjoining Jamo into the actual Name field. All 54 raw frame states match
+native, including the original typed bytes. Six static display characters
+plus three typed display characters reach the GPU as exactly nine ink quads.
+All 768,000 final pixels match Direct3D12 byte for byte, maximum difference
+zero. Download was observed at 2,227,895 bytes and first picture at 1,410.4 ms;
+this small shaping fixture makes no scheduling-budget claim. The browser
+uses its own headless temporary profile, muted with pads/clipboard stubbed,
+and closes afterward. Strict Japanese locale tailoring and dictionary line
+breaking remain outside this text layout support, as stated in the guide.
+
+The completed package run passes all 137 GUI tests and 102 screen/shot tests.
+Fresh ordinary 2D and 3D starters both pass `blood check` on the joined base.
+Full repository verification remains pending in CI.

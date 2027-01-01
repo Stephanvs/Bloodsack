@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Decomposed kana and modern Hangul use their composed glyphs when a font has them.** GUI text keeps its original UTF-8 bytes, saved values and grapheme editing boundaries. Games still supply their CJK font assets. A renamed 10,564-byte OFL font is included only in tests; it is excluded from copied games.
+
 - **SDL prepares chosen programs behind loading.** The host submits its small loading picture first, then makes programs on the drawing thread in portions. The loading page waits for the current settings, menus, loaded model materials and declared effects. Other settings stay on demand. A spatial example without pages keeps its clock still after the first scene identifies itself, until its first game picture is ready. A flat game without pages keeps its existing opening path. `DesktopOptions.prepare_pipelines: false` opts out; exact screenshots and replays keep their synchronous route.
 - **An incomplete inventory keeps the game running.** Unlisted drawing programs are made on demand after the listed work is ready and named once in `Renderer.problems()`. A gap can cause a short pause, rather than end the run. The temporary host progress bar contains no untranslated words.
 - **Loading leaves out absent model states.** The chosen inventory includes every loaded model, also one whose first spawn comes later, and its level transitions. Glass, bending, cut-out and cluster families that no loaded model needs stay Last, as do diagnostic texture views that are not selected. Cards, bands, puffs and sprite blend ways stay prepared because a game can show them without loading a model. A later model with a new state makes its programs on demand.

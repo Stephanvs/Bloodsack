@@ -1979,6 +1979,15 @@ ok: all is well
 
 It ends with 0 when all is well, and with 1 when there is something to correct. Each complaint says where it is and what to do.
 
+## Text and font assets
+
+GUI text can use a game's own CJK font through `ui.add_font` or `ui.set_font`.
+Adjacent kana voice marks and modern Hangul components select their composed
+glyph where a font has it. Text values and byte offsets stay as supplied;
+copying and editing keep the original Unicode spelling and move by grapheme.
+Wrapping follows Unicode 16.0 UAX #14. Strict Japanese locale tailoring and
+dictionary line breaking are outside the current text layout support.
+
 ## Menus that are read aloud
 
 The pages can read themselves aloud with the voice of Windows. The player's settings have `Read aloud` and its speed. F6 turns it on and reads the screen again; holding F6 for a second turns it off. A running screen reader turns it on by default. A host without a voice stays silent.

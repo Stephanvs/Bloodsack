@@ -558,3 +558,13 @@ without `--live` against a pre-live engine for the baseline. Pin only these
 measurement processes to the same core and alternate their order; include
 normal game frames instead of interpreting a lending-only number as a full
 frame. See the controlled samples linked in the glyph results note.
+
+Small CJK font and shaping proof: prepare a disposable starter with
+`glyph_fixture.py PROJECT FONT.otf --words UTF8_TEXT_FILE`. For the supplied
+six-character kana/Hangul test text, run `glyph-prove.mjs` with `--small-text`.
+It types decomposed kana and Hangul into the actual browser field, requires
+all original bytes in native state, and compares every pixel. This explicit
+small-fixture mode makes no glyph scheduling-budget claim and cannot combine
+with `--force-exact`; the default 3,000-glyph proof keeps its budget guard.
+The test-only licensed font and subset recipe are described in
+[`engine/gui/fonts/README.md`](../../engine/gui/fonts/README.md).

@@ -8,6 +8,8 @@ import {withEdge,decodePNG} from './edge.mjs';
 
 const [delivery,nativeProgram,fontFile,folder='.scratch/glyph-proof']=process.argv.slice(2);
 assert(delivery&&nativeProgram&&fontFile,'usage: node tools/web/glyph-prove.mjs DELIVERY NATIVE_EXE FONT.otf [OUTPUT] [--force-exact]');
+const smallText=process.argv.includes('--small-text');
+assert(!(smallText&&process.argv.includes('--force-exact')),'the small shaping fixture has no scheduling-budget control');
 const root=resolve(delivery),out=resolve(folder),font=resolve(fontFile),native=resolve(nativeProgram);
 mkdirSync(out,{recursive:true});let downloadBytes=0;
 const server=createServer((req,res)=>{
@@ -47,15 +49,17 @@ try{
     assert(loadedAt>=0,'the supplied font never reached the game');
     const key=async(code,key,number)=>{await c.call('Input.dispatchKeyEvent',{type:'keyDown',code,key,windowsVirtualKeyCode:number});await c.call('Input.dispatchKeyEvent',{type:'keyUp',code,key,windowsVirtualKeyCode:number});};
     await key('Enter','Enter',13);await tick();
-    await c.call('Input.insertText',{text:'AVATAR'});state=await tick();
-    assert.equal(state.name,'AVATAR','input did not reach the live field');
+    const typed=smallText?'\u304b\u3099\u1112\u1161\u11ab\u1100\u1173\u11af':'AVATAR';
+    if(smallText)assert(typed.length===8&&typed.normalize('NFC').length===3,'small fixture must type decomposed CJK bytes');
+    await c.call('Input.insertText',{text:typed});state=await tick();
+    assert.equal(state.name,typed,'input did not reach the live field');
     const deadline=Date.now()+90000;let fullAt=-1;
     for(let i=0;i<4000;i++){
       await tick();const {count,temporary}=await c.evaluate('({count:ink,temporary:temporaryInk})');
-      if(count>=3000&&temporary===0){fullAt=await c.evaluate('records.length-1');break;}
+      if(count>=(smallText?6:3000)&&temporary===0){fullAt=await c.evaluate('records.length-1');break;}
       assert(Date.now()<deadline,`glyphs did not finish: ${count} ready`);
     }
-    assert(fullAt>=0,'the three thousand glyphs never appeared');
+    assert(fullAt>=0,'the fixture glyphs never appeared');
     for(let i=0;i<32;i++)await tick();
     assert.deepEqual(await c.evaluate('sack.problems'),[]);assert.deepEqual(await c.evaluate('sack.renderer.errors'),[]);assert.deepEqual(c.errors,[]);
     await c.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');await c.evaluate('sack.renderer.presented');
@@ -63,6 +67,7 @@ try{
     const data=await c.evaluate('({frames:records,states,costs,fontAt,letters:ink,firstPictureMs:sack.renderer.firstGamePictureMs})');
     await c.evaluate('sack.close()');return {...data,loadedAt,fullAt};
   });
+  if(smallText)assert.equal(recorded.letters,9,'six composed static and three decomposed typed characters must reach the GPU');
   const replay=join(out,'replay.json'),reference=join(out,'native');
   writeFileSync(replay,JSON.stringify({width,height,frames:recorded.frames}));
   const {states,frames,...timings}=recorded;writeFileSync(join(out,'timings.json'),JSON.stringify(timings));
@@ -78,9 +83,9 @@ try{
   let changed=0,maxDelta=0;for(let i=0;i<a.pixels.length;i+=4){let delta=0;for(let k=0;k<4;k++)delta=Math.max(delta,Math.abs(a.pixels[i+k]-b.pixels[i+k]));maxDelta=Math.max(maxDelta,delta);if(delta>0)changed++;}
   assert.equal(changed,0,`${changed} pixels differ from the complete native picture, maximum ${maxDelta}`);
   const cold=recorded.costs.filter(s=>s.frame>recorded.loadedAt+1&&s.frame<recorded.fullAt-1&&s.basic).map(s=>s.ms).sort((a,b)=>a-b);
-  assert(cold.length>10,'this did not exercise gradual preparation; --force-exact must fail');
-  const median=cold[Math.floor(cold.length/2)],p95=cold[Math.floor(cold.length*.95)];
-  assert(median<12&&p95<25,`live frames stalled while glyphs arrived: median ${median}, p95 ${p95}`);
-  const proof={status:'PASS',glyphs:3000,frames:recorded.frames.length,states:recorded.states.length,letters:recorded.letters,pixels:a.width*a.height,changed,maxDelta,downloadBytes,firstPictureMs:recorded.firstPictureMs,loadedAt:recorded.loadedAt,fullAt:recorded.fullAt,cold:{samples:cold.length,medianMs:median,p95Ms:p95,maxMs:cold.at(-1)},limits:'Headless Edge, one fresh private profile, no clipboard or physical input device. Font parse/arrival frame and asynchronous GPU waits are excluded from the per-frame CPU glyph-preparation measurement.'};
+  if(!smallText)assert(cold.length>10,'this did not exercise gradual preparation; --force-exact must fail');
+  const median=cold[Math.floor(cold.length/2)]??0,p95=cold[Math.floor(cold.length*.95)]??0;
+  if(!smallText)assert(median<12&&p95<25,`live frames stalled while glyphs arrived: median ${median}, p95 ${p95}`);
+  const proof={status:'PASS',fixture:smallText?'CJK shaping and original typed bytes':'large live glyphs',glyphs:smallText?6:3000,frames:recorded.frames.length,states:recorded.states.length,letters:recorded.letters,pixels:a.width*a.height,changed,maxDelta,downloadBytes,firstPictureMs:recorded.firstPictureMs,loadedAt:recorded.loadedAt,fullAt:recorded.fullAt,cold:smallText?null:{samples:cold.length,medianMs:median,p95Ms:p95,maxMs:cold.at(-1)},limits:'Headless Edge, one fresh private profile, no clipboard or physical input device. Font parse/arrival frame and asynchronous GPU waits are excluded from the per-frame CPU glyph-preparation measurement.'};
   writeFileSync(join(out,'proof.json'),JSON.stringify(proof,null,2));console.log(JSON.stringify(proof));
 }finally{await new Promise(r=>server.close(r));}

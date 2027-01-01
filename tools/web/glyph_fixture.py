@@ -11,6 +11,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("project", type=pathlib.Path)
 parser.add_argument("font", type=pathlib.Path)
 parser.add_argument("--count", type=int, default=3000)
+parser.add_argument("--words", type=pathlib.Path, help="UTF-8 text for a small shaping fixture")
 args = parser.parse_args()
 project = args.project.resolve()
 font = args.font.resolve()
@@ -22,7 +23,8 @@ if not 1 <= args.count <= 10000:
 if 'name: "gui"' not in text:
     text = text.replace("deps: [", 'deps: [\n        Dep { name: "gui" }', 1)
 manifest.write_text(text, encoding="utf-8")
-words = "".join(chr(cp) for cp in range(0x4E00, 0x4E00 + args.count))
+words = args.words.read_text(encoding="utf-8") if args.words else "".join(chr(cp) for cp in range(0x4E00, 0x4E00 + args.count))
+words = words.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
 game = r'''namespace GAME
 
 const FONT: sack.Asset = sack.Asset { path: "cjk.otf" }
@@ -87,4 +89,4 @@ folder.mkdir(parents=True, exist_ok=True)
 ''' % name, encoding="utf-8")
 template = pathlib.Path(__file__).with_name("glyph-native.blood.in").read_text(encoding="utf-8")
 (folder / "main.blood").write_text(template.replace("GAME.", name + "."), encoding="utf-8")
-print(f"prepared {name}: {args.count} Han scalars, external font asset, identical browser/native game source")
+print(f"prepared {name}: external font and text asset, identical browser/native game source")
