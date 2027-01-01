@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Things on terrain cast their shadow again.** Drawing the terrain's own shadow emptied the shadow map first, so models, and terrain that was drawn before, lost theirs under the sun.
+
 - **A recording keeps the whole loading progress.** The count of prepared drawing programs, which comes before the first picture is known, was left out, so a loading page could hear one answer more in the run than in its replay. Older recordings still play.
 - **Paged terrain can be drawn with the ordinary ground call.** `ground.show(w.land, w.transform)` accepts a store of `worlds.GroundStream`. One global quadtree keeps shared edges while missing areas borrow parents; local height and paint blends use game time. Uploads and retained drawing copies share the source's byte limit. Ordinary terrain keeps its existing shaders, buffers and passes. Paged collision remains unfinished. Distant shadows use the root parent and name their accuracy limitation.
 
