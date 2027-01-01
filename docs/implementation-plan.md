@@ -25,7 +25,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own, and solid models in the frame of a game | Streaming in the frame of a game |
 | Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file | Choosing clips by motion matching, faces |
 | Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Ropes, springs, motors that go to a place, joints that break and a hand that carries and throws. Cloth, ropes and soft bodies. Pools, streams that fill them and things that float | Water that overturns or fills caves. Soft bodies on the graphics card |
-| Effects | 15 finished effects, and a game's own, which change in the inspector while one watches, a million particles on the graphics card, rain and sparks that bounce off whatever stands there | Nothing may stop the game when it shows for the first time. A browser game prepares its programs beforehand; on the desktop this is off, because it does not pay there yet |
+| Effects | 15 finished effects, and a game's own, which change in the inspector while one watches, a million particles on the graphics card, rain and sparks that bounce off whatever stands there | Nothing may stop the game when it shows for the first time. Games prepare their programs behind the loading page, in the browser and on the desktop; layers such as the sky do not take part yet |
 | Sound | A mixer in 2D and 3D space, effects, adaptive music, songs from a file with one line, six small sounds without a file, walls that muffle | A test with real speakers |
 | Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Files that are read in parts, for worlds larger than the memory |
 | Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end. Larger letters, stronger contrast, less motion and mono for whoever wishes them, a voice that reads the menus on Windows, and captions for sounds. Text through the input method of the computer or the phone | Letters for Chinese, Japanese and Korean. A voice on Linux and macOS. Trials with people who need these |
@@ -44,10 +44,10 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-01:
 
-1. **No stop at the first use of anything on the desktop.** What is built for the browser is there, and off for native Vulkan. SDL, which is the default, is being measured first.
+1. **No stop at the first use of anything on the desktop.** A 3D game prepares its programs behind a loading page. On a computer that has never seen them, the first effect no longer stops the game for two seconds, and the 3D starter can be played after 2.9 seconds instead of 3.3. Sky, water and other optional layers follow. [`design/research/sdl-loading.md`](design/research/sdl-loading.md) has the measurements.
 2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. [`design/world-pages.md`](design/world-pages.md) has the proposal.
 3. **Chinese, Japanese and Korean,** with a font that the game brings along.
-4. **Crowds of ragdolls on several threads.** The joints are solved in one sequential part so far, and eight threads are no faster than one.
+4. **What stopped the last newcomer,** who wrote a browser game with the guide alone in three quarters of an hour. [`design/trials/newcomer-web.md`](design/trials/newcomer-web.md) has the list.
 
 Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
@@ -57,7 +57,7 @@ After them:
 - **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 - **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
-- **Heaps and ragdolls as fast as those of the quickest engine we can compare with.** On 2026-12-31 a heap of 2,000 took 1.8 times as long and 160 people 2.3 times. `engine/phys3/SOLVER.md` says where the time goes.
+- **Heaps and ragdolls as fast as those of the quickest engine we can compare with.** On 2026-12-31 a heap of 2,000 took 1.8 times as long and 160 people 2.3 times. `engine/phys3/SOLVER.md` says where the time goes. On 2027-01-01 sharing out the joints of a crowd among threads was tried and did not pay.
 
 ## How the work runs
 
