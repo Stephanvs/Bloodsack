@@ -5,6 +5,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 ## January 2027
 
 - **Players can choose reflections of unseen things on the desktop.** `lens.Player { reflections: .ScreenAndRays }` uses the scene already shared by `rays.Tracing` and borrows Dynamic's light field. `platform.Native` supplies the adapter. Screen stays the default; Low quality and small devices join no ray scene. One local source witness checks scene hits and sky without global resets. [Pictures, costs and known bias](design/research/mirrors-rays.md).
+- **Headless recordings keep file arrivals.** `Sim.record()` now writes the same file sizes, checksums and arrival frames as a real run, without retaining asset bodies. Replay uses the recorded source or baked bytes even when another preferred form is present. Both native hosts read the alternatives separately during preflight. A folder with only incompatible baked files is refused before the game starts; include the original files or record the packaged game again. Older headless recordings without `files recorded` remain input scripts whose loading depends on the asset folder.
 
 - **Players can save reflection memory.** `lens.Player { reflection_quality: .Low }` keeps no reflection histories and uses 4 bytes per drawn pixel before reuse, versus 23 for default High. In the measured scenes it saves 15.7 MB at 720p and about 0.18 to 0.22 ms per frame. Small bright bulbs sparkle more. `Player.reflections: .Off` disables the effect for the player. [Costs and limits](design/research/mirrors-low.md).
 

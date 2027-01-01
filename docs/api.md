@@ -3425,7 +3425,8 @@ pub fn replay<G: Game + World>(r: Recording, files: Map<str, Vec<u8>> = Map.new(
 pub fn Sim.record<G>(mut t: Sim<G>)
 
 /// The run so far as the text of a recording: what a bot in a test does, for `sack profile --replay FILE` and `sack run --replay
-/// FILE`. Give the test the files of the game, or the run waits for them where the other one does not. Empty without `record`.
+/// FILE`. File arrivals keep their original frames. Playback needs the same file bytes and refuses incompatible
+/// alternatives before the game starts. Empty without `record`.
 pub fn Sim.recording<G: World>(t: Sim<G>) -> str
 
 /// Which made-up device a test plays on: `t.tap(.PadSouth, pad: 2)`. Without it a button of a gamepad is one of the
@@ -3569,7 +3570,7 @@ pub fn Recording.parse(text: str) -> Recording fails { BadRecording }
 pub fn Recording.files_needed(r: Recording) -> Vec<FileWant>
 
 /// Its frames, with the bytes of every file in place. A file that is gone or changed is refused,
-/// because the run would end differently.
+/// because the run would end differently. When both source and baked forms exist, the recorded bytes win.
 pub fn Recording.frames_with(r: Recording, files: Map<str, Vec<u8>>) -> Vec<FrameIn> fails { BadRecording }
 ```
 
