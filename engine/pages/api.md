@@ -15,12 +15,6 @@ functions of the package, in the namespace `pages`.
 ## `front.blood`: Which page is open, and everything that `show` does by itself
 
 ```blood
-/// The pages of a game, its UI and the player's settings. A world has one, as a resource.
-///
-/// No hook should know the settings, because the world is the game, and two players with other settings play the same one. So they cannot be read
-/// here. They are in the save data too, under `SAVED`, and a game must not read them there. What a picture
-/// needs of them is in `scene.wishes`, in `draw`. For other values to begin with see `Front.begin_with`.
-@derive(sack.Dump)
 pub struct Front {
     /// The UI that `screen.show` draws in `main`. Its theme and its texts are the game's.
     pub ui: gui.Ui

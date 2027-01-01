@@ -324,6 +324,8 @@ pub struct DesktopOptions {
     pub keep: Option<Keep> = .None
     /// The `sack.world_shape` of the game, for the recordings. `play` fills it in.
     pub shape: u64 = 0
+    /// The game's opening-page order. `play` fills it in; ordinary games leave it at 0.
+    pub opening: u64 = 0
     /// Writes the state at the end of the run here, as JSON.
     pub dump: str = ""
     /// Saves the last frame as a PNG here.

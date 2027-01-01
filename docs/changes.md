@@ -14,6 +14,14 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
   stand-in collection, comparison and limits are in `docs/design/motion-matching.md`.
 
 - **The 3D starter keeps its dark desktop ground.** Only narrow windows darken the sky to match the sunlit lower background, with a small fill light for shaded objects. `Eye3.fit(corner, opposite, aspect)` now frames a box given by two opposite corners.
+- **Pages hold the first fixed step.** A world with `pages.Front` runs no gameplay before Play. Keep calling `front.show` in `update`; a missing call is named after a second. Resource and part authors can use `@sack.World(opens_paused: true)` and report their page with `cx.opening_shown`. The engine does not reorder hooks. Page recordings now contain `opening 1`; recordings made with the earlier order are refused and must be recorded again. The generated `play.txt` and example scripts use the new order. Games without an opening page keep their shapes, snapshot bytes and recording headers. `inspect.Session.new` can now fail with `sack.BadRecording`, so direct callers add `?` or handle it.
+
+- **New pools appear behind a paused page.** `liquid.show` prepares calm pool descriptions for the first picture without a fixed step or an author bootstrap call. Adding or removing a pool while paused updates the next picture too. CPU volumes and gameplay height queries still begin with the first real liquid step.
+
+- **Rain can share terrain and water heights.** Use `fx.rain_on(fx.Ground.sampled(half, side) { x, z => highest_surface(x, z) })` instead of replacing its floor forces. Its cloud spans that square and keeps its splash behavior. Library rain already contains its fall height and now requires an identity root transform; a misplaced root is refused by name in `fx.Stage.problems`, also when moved later. Custom descriptions can request that check with `world_origin: true`.
+
+- **Hyphenated game folders keep their name.** `sack new my-game` creates `my-game`, derives the package name `my_game` and explains it. Uppercase names are still refused. `sack pack` no longer queries the ambiguous `sack.Debug.text` caller list, so GUI text produces no false debug note. Packed debug drawing is still removed.
+
 - **First commands fetch missing Blood packages automatically.** Compiler metadata queries can now fetch the versions in `package.lock` before retrying once, so a first `sack build --web` does not stop at a missing cache receipt. Fetch progress uses the normal stderr and log. If fetching fails, the message names `blood pkg fetch` as the recovery command.
 
 - **Frame layers use one service, `render.Passes`.** It now owns `list`, `run`, `prepare` and `draw_loading`. This removes the compiler cost that multiplied with each atmosphere, lighting, water or menu layer. The removed `render.Prepares` and `render.Loading` services have no adapters. Change both the provided and needs rows, and rename their calls:

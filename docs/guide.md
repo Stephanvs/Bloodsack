@@ -15,17 +15,19 @@ blood run sack_tool.main -- run
 blood run sack_tool.main -- check
 ```
 
+A hyphenated destination works too: `sack new my-game` makes the folder `my-game`, derives the package name `my_game` and says so. Uppercase names such as `My-Game` are refused.
+
 That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window on Windows and Linux. On Linux, build SDL once as [the Linux guide](linux.md) describes. On a build server or without a graphics card, `shot` saves a picture: see [below](#see-a-game-without-a-window). `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
 
-The first native build also compiles the engine and its drawing programs. Allow minutes rather than seconds, especially with terrain, dynamic light and atmosphere; later builds reuse the compiler's cache. During a long build, check or test, `sack` names the task and its elapsed time every ten seconds on stderr, then reports how it ended. `build/sack-progress.log` keeps those lines and the exact commands. Steps under ten seconds add no progress output or log. A log that cannot be written is named on stderr and does not stop the build. `sack run` announces when the game starts and stays quiet while you play.
+The first native build also compiles the engine and its drawing programs; later builds reuse the compiler's cache. On a 16-core, 32-thread computer, the first cold build of a full 3D game with terrain, water, dynamic light and atmosphere took under a minute beside other work. Before the frame-layer repair it did not finish within ten minutes. This is an observed bound, not a promise for another computer. During a long build, check or test, `sack` names the task and its elapsed time every ten seconds on stderr, then reports how it ended. `build/sack-progress.log` keeps those lines and the exact commands. Steps under ten seconds add no progress output or log. A log that cannot be written is named on stderr and does not stop the build. `sack run` announces when the game starts and stays quiet while you play.
 
 The first command that needs Blood packages fetches the versions in `package.lock` when they are missing. Long fetches use the same progress output and log. If fetching fails, its message names `blood pkg fetch`: run it in the project after correcting the reported problem, then retry the command.
 
-The final folder name becomes the game's package name. Use lowercase letters, digits and `_`, starting with a letter, such as `my_game` or `pong2`. Engine package names such as `sack` and `math` are reserved. Parent folders may have other names. `sack new --help` (or `-h`) shows the rule and creates no files.
+The final folder name becomes the game's package name, with hyphens changed to `_`. Use lowercase letters, digits, `_` and hyphens, starting with a letter, such as `my-game` or `pong2`. Engine package names such as `sack` and `math` are reserved. Parent folders may have other names. `sack new --help` (or `-h`) shows the rule and creates no files.
 
 **Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../engine/pages/package.blood) says how to change them.
 
-**The time of the game stands still on every page.** So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game.
+**The time of the game stands still on every page, before the first fixed step too.** A world with `pages.Front` opens with a hold that `front.show` gives back when Play begins; no guard is needed in `fixed_update`. If nobody shows that field, `problems()` names it after a second and says to call `show` in `update`. So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game. New page recordings include `opening 1`; recordings from the earlier opening order are refused by name and must be recorded again. Games without pages keep their order and recordings.
 
 **In a browser**, `sack build --web` makes `build/web/my_game`. Serve that whole folder with a static server over HTTPS, or HTTP on localhost for testing. Modules (`.mjs`) need `text/javascript` (or `application/javascript`); `.wasm` needs `application/wasm`. A server that sends modules as `text/plain` cannot start the game. With Python installed, this command explicitly sets both types, including on Windows:
 
@@ -1245,6 +1247,8 @@ test "the hand carries an eligible body and throws it with momentum" {
 
 ### Ground from heights
 
+`worlds.Terrain.new(32, 2.0)` asks for 32 **cells** on each side, spaced two metres apart, with 33 heights along an edge. The cell count rounds up to a power of two: asking for 33 cells gives 64 cells, not 32 cells with 33 vertices.
+
 `sack add ground` brings the terrain renderer; `sack add phys3` brings collision. Keep `worlds.Terrain` in a component store and place each terrain with its `Transform3`. In `fixed_update`, call `w.phys.stand_on(w.terrain, w.transform)` before physics. In `main`, provide `ground.Show` after `platform.Native` and lend `ground.show(w.terrain, w.transform)` through `platform.play_with`. Those two calls use the same triangles and the same origin: the first height is at local X=0,Z=0. Put the terrain where you want it once; no separate drawing offset or `NamedModel` is needed.
 
 <!-- program: ground_heights -->
@@ -1390,11 +1394,13 @@ test "wood settles across the waterline without a window or a graphics card" {
 }
 ```
 
-For pictures, provide `liquid.Show` after `platform.Native` and call `liquid.show(w.liquid, w.transform)` in the closure of `platform.play_with`, beside `screen.show`. The fixed step never reads waves from the graphics card.
+For pictures, provide `liquid.Show` after `platform.Native` and call `liquid.show(w.liquid, w.transform)` in the closure of `platform.play_with`, beside `screen.show`. A newly created pool appears at its calm level on the first picture, also behind a paused title or loading page; no bootstrap simulation is needed. The fixed step never reads waves from the graphics card.
 
 A camera from `cine` needs a `cine.Subject` on the keeper and a `cine.Cam3` on another entity. Run `cine.step3` after physics, and `cine.show3` in `draw`. For walls use the two halves `cine.aim3` and `cine.System_for_settle3`, with the ray or ball answers between them as the public API shows. `Cam3.orbit()` turns only when the game calls `cam.turn`; `View3.ahead()` and `View3.right()` give movement relative to it.
 
 Smoke from `fx` needs `fx.step3` in the fixed step, `stage.move_to_card()` when the stage is made, and `stage.hand_over()` once per `update`. Provide `scenery.Scenery` and lend the stage with `scenery.show` in the same closure. Two texts at `.TopLeft` lie on top of each other: put them inside `v.col(at: .TopLeft) { ... }` to read them one below the other.
+
+Rain already contains its cloud height. Keep its entity at `sack.Transform3 {}`; raising, turning or scaling its root is refused by name in `fx.Stage.problems`, which `fx.step3` passes to `cx.problems`. For hills and water, use one line in place of `fx.rain()`: `fx.rain_on(fx.Ground.sampled(16.0, 65) { x, z => highest_surface(x, z) })`. Here `highest_surface` is the game's height function, returning the highest of terrain, pond and sea at world X,Z. The cloud covers that sampled square, and drops keep their splash and death behavior on its surface. There is no floor-replacement loop. Sampling happens once when the description is made; learn it anew after changing those surfaces.
 
 Say the hour in the place of a sun, `scene.day(19.5)`, and the sun, its colour, the sky and all the light from it follow, from sunrise to a night with a moon. `sack add air` brings a real sky for it, with clouds, haze and fog. Its layer goes into `main`: see [`engine/air`](../engine/air/package.blood).
 
@@ -2049,7 +2055,7 @@ sack shot --frames 600 --png wave.png      # after ten, in a file of your choice
 sack shot --replay play.txt --at 12.5      # a moment of a recording
 ```
 
-A new game stands still behind its title until somebody presses a button, so `sack shot` shows the title. `sack shot --replay play.txt` presses Play first. A recording can be written by hand: `down D`, `step 60`, `up D`. `sack shot --help` lists the other switches.
+A new game stands still behind its title until somebody presses a button, so `sack shot` shows the title. `sack shot --replay play.txt` presses Play first. A recording can be written by hand: `down D`, `step 60`, `up D`. For a game with pages, put `opening 1` after its `seed` line, as the current `play.txt` does. That chooses the order in which the first page holds gameplay. Old recordings must be made again. `sack shot --help` lists the other switches.
 
 2D and menus look as they do in a window. 3D is a sketch: everything stands in its place and has its size, its colour, its light and its shadow. There are no reflections, no fog and no smooth edges. A line on the console names what is missing, such as `not drawn: 3 cards, fog`, menus that it did not find, and a picture in which nothing shows. A pink square stands in for a file that is not there.
 

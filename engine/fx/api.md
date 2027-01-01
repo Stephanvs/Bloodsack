@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 159
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 160
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -295,6 +295,9 @@ pub struct Effect {
     pub importance: f32 = 1.0
     /// Seconds it has already played when it starts, so smoke is there at once.
     pub warm_up: f32 = 0.0
+    /// Its description is in world coordinates and already contains its height. A stage refuses a moved, turned or
+    /// scaled root and names it in `problems`. Weather uses this so a cloud transform cannot raise its ground too.
+    pub world_origin: bool = false
 }
 
 /// A stream of particles that share one behaviour and one look.
@@ -836,8 +839,14 @@ pub fn sparks() -> Effect
 /// Thick smoke that rises and leans with the wind, written into a fog grid.
 pub fn smoke_column() -> Effect
 
-/// Rain with splashes and rings where it lands.
+/// Rain with splashes and rings on the world-Y=0 floor. Its cloud is already six metres up: keep the effect's
+/// Transform3 at the world origin. For terrain and water use `rain_on`; a stage diagnoses a raised root.
 pub fn rain() -> Effect
+
+/// Rain with splashes on sampled terrain and water heights, in world coordinates. Keep the effect's Transform3
+/// at the world origin. For example: `fx.rain_on(fx.Ground.sampled(16.0, 65) { x, z => highest_surface(x, z) })`.
+/// Its cloud spans the sampled square. Sampling once costs no work per frame. Learn a new description after changing the ground.
+pub fn rain_on(ground: Ground) -> Effect
 
 /// Large slow flakes that swirl on their way down and stay on the ground for a while.
 pub fn snow() -> Effect

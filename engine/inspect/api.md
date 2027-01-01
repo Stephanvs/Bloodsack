@@ -190,7 +190,7 @@ pub struct Past<G> {
 }
 
 /// Of a run that has not begun. `shape` is the `sack.world_shape` of its world, for the recording.
-pub fn Past.new<G>(boot: sack.Boot, shape: u64) -> Past<G>
+pub fn Past.new<G: sack.World>(boot: sack.Boot, shape: u64) -> Past<G>
 
 /// How many frames have run.
 pub fn Past.frames<G>(p: Past<G>) -> u64
@@ -365,7 +365,7 @@ pub struct Session<G> {
 }
 
 /// A run at its beginning, or where the recording begins that somebody wants to see.
-pub fn Session.new<G: sack.Game + sack.World + std.Clone + std.Storable>(how: How, boot: sack.Boot) -> Session<G>
+pub fn Session.new<G: sack.Game + sack.World + std.Clone + std.Storable>(how: How, boot: sack.Boot) -> Session<G> fails { sack.BadRecording }
 
 /// One frame of the host: the game runs or stands still, and the panel is built. The answer is for the host.
 pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(mut s: Session<G>, input: sack.FrameIn) -> sack.FrameOut needs { std.tasks.Tasks }

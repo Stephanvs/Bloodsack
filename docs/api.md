@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 194 types and 516 functions, in the namespace `sack`.
+Every game has it. These are its 196 types and 518 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -211,8 +211,11 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 ///
 /// A world holds data and no functions, so that it can be saved, compared, replayed, shown and shared by threads.
 /// The derive refuses a field with a `fn` in it. A choice has a name in an enum, and one function answers it.
-@deriver(sack.derive_world, outputs: ["default", "fn {T}_resources_need_derive_sack_Dump"], uses: [sack.Id, sack.Sim])
+@deriver(sack.derive_world, attrs: sack.WorldAttrs, outputs: ["default", "fn {T}_resources_need_derive_sack_Dump"], uses: [sack.Id, sack.Sim])
 pub trait World {
+    /// The field whose type says `@sack.World(opens_paused: true)`, or empty. The engine holds its first step until
+    /// that resource or part calls `cx.opening_shown(false)` from its show function. Hand-written worlds pass it on.
+    fn opening() -> str { "" }
     /// Marks `e` dead. `flush` drops its components.
     fn kill(mut w: Self, e: Id)
     /// Creates the entities that wait in every `sack.Spawns` queue. Then drops the components of
@@ -283,6 +286,12 @@ pub trait World {
     fn look_at_jobs(mut w: Self, mut r: JobRound) {}
     /// Does the job that lies on a desk.
     fn work_on_jobs(mut desk: Self) {}
+}
+
+/// A mark on the type of a resource or part, read by the world's derive without reading its private fields.
+pub struct WorldAttrs {
+    /// Hold the first fixed step until this resource or part has shown its opening page. It need not derive World.
+    pub opens_paused: bool = false
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -1498,7 +1507,18 @@ pub struct Ctx {
     /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
     /// behind a condition with `if cx.run.when(..)`.
     pub run: Schedule = Schedule {}
+    /// The engine-owned opening hold, present only for a world with a marked resource or part.
+    pub opening: Opening = Opening {}
 }
+
+/// The engine-owned opening hold. Its fields are private; a page reports itself through `Ctx.opening_shown`.
+pub struct Opening {
+    // private state
+}
+
+/// A resource marked `@sack.World(opens_paused: true)` calls this from its show function. It confirms that somebody
+/// shows the opening page, and releases the initial hold when that page lets gameplay run. Later pauses use `time.paused`.
+pub fn Ctx.opening_shown(mut cx: Ctx, paused: bool)
 
 /// Memory of a picture that is no longer shown. It has a type of its own, so that a system's `Scene` can
 /// only be `cx.scene`.
@@ -3406,7 +3426,7 @@ pub fn Sim.record<G>(mut t: Sim<G>)
 
 /// The run so far as the text of a recording: what a bot in a test does, for `sack profile --replay FILE` and `sack run --replay
 /// FILE`. Give the test the files of the game, or the run waits for them where the other one does not. Empty without `record`.
-pub fn Sim.recording<G>(t: Sim<G>) -> str
+pub fn Sim.recording<G: World>(t: Sim<G>) -> str
 
 /// Which made-up device a test plays on: `t.tap(.PadSouth, pad: 2)`. Without it a button of a gamepad is one of the
 /// first pad, and everything else comes from the first keyboard.
@@ -3475,6 +3495,8 @@ pub struct Recording {
     pub skip: u64 = 0
     /// What `world_shape` gave for the world it was made with, or 0 when it does not say.
     pub shape: u64 = 0
+    /// Opening-page order: 1 holds the first step, 0 is an older recording or a game without an opening page.
+    pub opening: u64 = 0
     // private state
 }
 
@@ -3503,7 +3525,7 @@ pub struct RecordingWriter {
 pub fn RecordingWriter.new() -> RecordingWriter
 
 /// The start of a recording. `shape` is what `world_shape` gives for the game's world, or 0 to leave it out.
-pub fn RecordingWriter.begin(_w: RecordingWriter, boot: Boot, shape: u64 = 0) -> str
+pub fn RecordingWriter.begin(_w: RecordingWriter, boot: Boot, shape: u64 = 0, opening: u64 = 0) -> str
 
 /// Adds one frame to `out`. Quiet frames are held back until something happens or `flush` is called.
 pub fn RecordingWriter.add(mut w: RecordingWriter, f: FrameIn, mut out: str)
@@ -3521,7 +3543,7 @@ pub struct Tape {
 }
 
 /// A tape of a run that has not begun.
-pub fn Tape.new(boot: Boot, shape: u64 = 0) -> Tape
+pub fn Tape.new(boot: Boot, shape: u64 = 0, opening: u64 = 0) -> Tape
 
 /// Adds one frame.
 pub fn Tape.add(mut t: Tape, f: FrameIn)
@@ -3535,6 +3557,9 @@ pub fn world_shape<W: World>() -> u64
 
 /// What to tell someone who runs a recording of another version of the game.
 pub const OTHER_VERSION: str = "this was recorded with another version of the game, so it may end differently"
+
+/// Refuses a recording made with the earlier opening-page order. Ordinary games keep reading their recordings unchanged.
+pub fn Recording.check_opening(r: Recording, opening: u64) fails { BadRecording }
 
 /// Reads a recording. The bytes of its files are not in it: whoever runs it takes them from the asset
 /// folder.
@@ -3565,8 +3590,11 @@ pub struct Boot {
     pub snapshot_last: bool = false
 }
 
-/// Everything a platform supplies. A port is one layer with the first four of these functions.
+/// Everything a platform supplies. A port implements `boot`, `next_frame`, `present` and `log`.
 pub service Host default Host.Desktop {
+    /// Called before boot only for a world with an opening hold. Recorders keep this order and shape, and refuse
+    /// recordings of the earlier order before running a frame. Hosts that do not record need no implementation.
+    fn opening(order: u64, shape: u64) fails { HostError } {}
     fn boot() -> Boot fails { HostError };
     /// Makes the window match `window`, waits for the display, and reports what happened.
     fn next_frame(window: Window) -> FrameIn fails { HostError };
