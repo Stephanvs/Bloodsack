@@ -567,6 +567,45 @@ builds geometry before finding that both bodies are immovable, but costs only 0.
 0.0002 ms here. It cannot close the target. Thread scheduling is therefore left as it is;
 the two small avoidance candidates are separate from that decision.
 
+### Avoiding distant fixed-wall work
+
+Two small avoidance changes were measured independently: building mass matrices only for
+exact-tree bodies, and rejecting a distant body before rebuilding its fixed-wall sweep.
+The matrix change was dropped: its median paired cycle gain for 160 people was 0.49 percent,
+below the old-version bookends' 2.22 percent noise. There was no reliable gain in the controls.
+
+The retained proof applies to one centred collider with no local rotation or centre-of-mass
+offset. Its reach encloses the shape; three times reach also covers the old endpoint boxes'
+angular padding, at most pi/2 times reach, plus `STOP_AT`. The bound includes both the stated
+destination and the sweep's reconstructed endpoint. Offset and compound shapes use the
+original path. No hit, joint arithmetic, wall protection or thread scheduling is changed.
+
+Five reversed-order rounds used one actual thread on one physical core, with old-version
+runs before and after each round, and independent matrix-only, bound-only and combined
+carriers between them. The initial five-second CPU mean was 9.3 percent. Each run has 240
+steps. Process cycles subtract a one-step setup control; each effect compares with the
+geometric mean of its two old-version bookends. Noise is their median absolute log drift,
+expressed as a percentage. Times are medians of ten old-version run medians and five bound
+run medians. All final digests match; stalls and drift samples were retained.
+
+| Workload | Old median, ms | Bound median, ms | Paired cycle gain, percent | Bookend noise, percent |
+|---|---|---|---|---|
+| 5 ragdolls | 0.891 | 0.905 | 1.69 | 2.36 |
+| 20 ragdolls | 1.273 | 1.266 | 1.31 | 1.38 |
+| 60 ragdolls | 2.478 | 2.436 | 1.68 | 0.68 |
+| 160 ragdolls | 4.705 | 4.265 | 5.95 | 2.22 |
+| 2,000 mixed bodies | 5.777 | 5.607 | 2.53 | 7.24 |
+
+The 60- and 160-person cycle gains exceed their measured noise. The 5/20-person controls and mixed heap do not
+support a reliable change, and the 5-person wall median is slightly higher within that
+noise; these measurements do not certify a zero one-thread cost there. Complete archives,
+including joint/contact impulses, match the frozen serial solver after each of 240 steps
+of all five workloads on each of 1, 2, 3 and 8 threads: 4,800 archive pairs for the final
+bound-only source. Deliberately shrinking the bound to `STOP_AT` fails the running thin-wall
+test where a fast body's edge hits a wall that its centre misses.
+All 328 release tests in `phys3` and `phys3_check` pass, with no skips or refusals, and all
+sixteen quality rows on the same thirty-two starts are byte-identical to the frozen table.
+
 ## Choices that follow
 
 - **No EPA.** Every core is a point, a segment or a solid with flat faces. For those the separating axis test gives the exact depth, so a search with an expanding polytope would add nothing.
