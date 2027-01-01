@@ -91,11 +91,12 @@ ground meshes, before it reads the compact saved samples. The encoded checkpoint
 meshes, but this short-lived old-world copy is additional memory during restore. Replay duplication
 also retains its existing full-world copy semantics. A reload-specific copy seam remains future work.
 
-Another unresolved corner is total workspace refusal: preflight currently admits actor collection
-across all sources together. If one source refuses even the base workspace, that call also skips
-refreshing other sources. Existing actors over the refused source are held; continued multi-source
-refresh and a body introduced during total refusal are not proven by this piece. This differs from
-a crowded valid source, where individual admission and continued player movement are tested.
+Workspace preflight is independent for each source. A refused source retains only its known
+footprint and existing safe state; another admitted source can continue collecting actors and
+refreshing chunks. When no actor workspace fits, the solver checks moving bodies against refused
+footprints directly, and movers make the same bounded check. This also covers bodies and movers
+introduced after selection, or before a step whose adapter call was omitted. Bodies outside those
+known footprints continue. Unknown source geometry still uses the conservative global cold hold.
 
 Admission gives followed player centres and nearby moving bodies priority, then awake bodies and
 sleepers by distance with stable ties. Unserved ranges wait individually. An oversized requirement
@@ -145,11 +146,13 @@ the original 0.3-ms wish. The forced-awake median misses both, with substantial 
 pairs. No stronger processor-time claim is made. The [raw samples and method](ground-collision-times.json)
 include absolute costs, all paired increments and every preliminary short awake interval.
 
-Final repaired packages pass: phys3 269/269, sack 464/464 and worlds 100/100. Those include the 300-crate
+Final repaired packages pass: phys3 271/271, sack 464/464 and worlds 100/100. Those include the 300-crate
 walking case, exact 2,000-body checkpoint continuation and one updating diagnostic. Reintroducing
 the global crowd hold, the former whole-physics cap or accumulating wait diagnostics makes each
 corresponding focused test fail; all three deliberate faults were restored. Edit-check passes 3/3.
-Full verification remains with CI.
+Two added regressions cover independent source refresh and newly added direct/ECS bodies and movers
+inside a refused footprint, while an outside body continues. The refusal-only follow-up is later
+than the measured source above and has not been retimed. Full verification remains with CI.
 
 ## Follow-up to the read-only drawing piece
 

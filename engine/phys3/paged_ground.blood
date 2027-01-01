@@ -50,6 +50,8 @@ struct PageGround {
     chunks: Vec<PageChunk> = []
     pins: Vec<sack.GroundChunkKey> = []
     reserved: u64 = 0
+    blocked: bool = false
+    area: PageRegion = PageRegion {}
     @sack.Saved(skip: "the mesh slots rebuild this index")
     chunk_index: Map<sack.GroundChunkKey, u64> = Map.new()
     @sack.Saved(skip: "the plan rebuilds its selected chunk index")
@@ -89,6 +91,7 @@ struct PagedGroundCache {
     enabled: bool = false
     called: bool = false
     cold: bool = false
+    has_blocked: bool = false
     started: bool = false
     seconds: f32 = sack.TICK
     rows: Vec<PageGround> = []
@@ -276,7 +279,7 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
     if ground.is_empty() && !p.owners.paged.enabled { return }
     if p.owners.ahead > 0.0 { return note_in(mut p.owners.noted, "stand_on_pages belongs before begin_step, while no physics step is running") }
     let cache = std.mem.replace(mut p.owners.paged, PagedGroundCache {})
-    cache.enabled = !ground.is_empty(); cache.called = true; cache.cold = false
+    cache.enabled = !ground.is_empty(); cache.called = true; cache.cold = false; cache.has_blocked = false
     cache.denied = 0; cache.missing = .None
     cache.seconds = seconds
     if !(seconds >= 0.0 && seconds <= 1.0 && seconds.is_finite()) { cache.cold = true; note_in(mut cache.noted, "stand_on_pages needs the finite physics step seconds, from 0 through 1"); p.owners.paged = move cache; return }
@@ -284,7 +287,7 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
     let count = p.space.bodies.len() + p.body.len() + p.mover.len()
     cache.actor_room = std.num.max(cache.actor_room, count)
     let metadata = 64 * 1024 + cache.actor_room * 1024
-    let admitted = true
+    let admitted = false
     sack.each(mut ground) { e, mut source =>
         let info = source.ground_info(); let old: Option<u64> = .None
         if info.cells == 0 { cache.cold = true }
@@ -313,14 +316,25 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
         let bytes = PAGE_BUILD_BYTES + metadata + live * PAGE_CHUNK_BYTES
         let accepted = if info.cells == 0 { source.pin_ground([], bytes) } else if old is .Some(n) { source.pin_ground(cache.rows[n].pins, bytes) } else { source.pin_ground([], bytes) }
         if !accepted || bytes > info.room {
-            admitted = false
             if info.cells == 0 { cache.cold = true }
             else if old is .Some(n) {
                 let at = cache.rows[n].at
                 for actor in mut cache.actors { if page_range(page_actor_bounds(actor, at), info).valid { actor.held = true } }
             }
             note_in(mut cache.noted, "paged collision workspace cannot fit; raise the source limit or reduce separated bodies")
+        } else { admitted = true }
+        let n = if old is .Some(n) { n } else {
+            let free: Option<u64> = .None
+            for k in 0..cache.rows.len() { if !cache.rows[k].alive { free = .Some(k); break } }
+            if free is .Some(k) { cache.rows[k] = PageGround { entity: e }; k } else { cache.rows.push(PageGround { entity: e }); cache.rows.len() - 1 }
         }
+        cache.rows[n].seen = true; cache.rows[n].followed = info.followed
+        cache.rows[n].blocked = !accepted || bytes > info.room
+        if cache.rows[n].chunks.is_empty() { cache.rows[n].cells = info.cells; cache.rows[n].spacing = info.spacing }
+        if transform.get(e) is .Some(at) {
+            cache.rows[n].area = PageRegion { cells: info.cells, spacing: info.spacing, at: sack.Transform3 { rotation: at.rotation.normalize_or_identity(), ..at.to_owned() } }
+        }
+        cache.has_blocked = cache.has_blocked || cache.rows[n].blocked
     }
     if admitted {
         page_collect_actors(p, transform, seconds, mut cache)
@@ -337,7 +351,6 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
         for row in mut cache.rows { if row.alive && row.entity == entity { row.seen = true } }
         let .Some(raw) = transform.get(entity) else { cache.cold = true; note_in(mut cache.noted, "paged ground needs Transform3 for its place"); return }
         if !raw.pos.is_finite() || !raw.rotation.is_finite() || !(raw.scale > 0.0 && raw.scale.is_finite()) { cache.cold = true; note_in(mut cache.noted, "paged ground needs a finite Transform3 with positive scale"); return }
-        if !admitted { return }
         let at = sack.Transform3 { rotation: raw.rotation.normalize_or_identity(), ..raw.to_owned() }
         let info = source.ground_info()
         let found: Option<u64> = .None
@@ -351,12 +364,17 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
         row.seen = true; row.followed = info.followed
         if info.cells == 0 { cache.cold = true; cache.rows[n] = move row; return }
         if info.cells < 32 || info.cells % 32 != 0 || !(info.spacing > 0.0 && info.spacing.is_finite()) { cache.cold = true; note_in(mut cache.noted, "paged ground needs positive spacing and cells in multiples of 32"); cache.rows[n] = move row; return }
+        if row.blocked {
+            for actor in mut cache.actors { if page_range(page_actor_bounds(actor, at), info).valid { actor.held = true; cache.denied += 1 } }
+            cache.rows[n] = move row; return
+        }
         let limit = std.num.min(PAGE_CHUNKS, if info.room > PAGE_BUILD_BYTES + metadata { (info.room - PAGE_BUILD_BYTES - metadata) / PAGE_CHUNK_BYTES } else { 0 })
         let changed = page_plan(mut cache, mut row, info, at, source.ground_places(), limit)
         let capacity = row.pins.len()
         let bytes = PAGE_BUILD_BYTES + metadata + capacity * PAGE_CHUNK_BYTES
         if !source.pin_ground(row.pins, bytes) {
             for actor in mut cache.actors { if page_range(page_actor_bounds(actor, at), info).valid { actor.held = true; cache.denied += 1 } }
+            row.blocked = true; cache.has_blocked = true
             row.plan_valid = false; cache.rows[n] = move row; return
         }
         // Seed the holds before removing old ground so a distant sleeper is never woken by eviction.
