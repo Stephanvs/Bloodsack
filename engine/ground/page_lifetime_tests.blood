@@ -107,6 +107,53 @@ test "unchanged arrived pages and finished fades write no bytes and make no driv
     }
 }
 
+test "abandoned CPU pages never precede current requests or keep idle uploads awake" {
+    provide { gpu.Sim, gpu.Summed } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let land = PagedLand { entity: e, source: page_test_source(worlds.GROUND_MEMORY, 0.0, 8)?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent?
+        let t = sack.headless<PageClock>(); t.cx.time.tick = 120; t.cx.time.frame = 1
+        land.source.follow(mut t.cx, [math.Vec3.new(990.0, 3.0, 990.0)])
+        let abandoned = false
+        land.source.visit { _, page, _, priority => if !land.source.keeps(page.key) { assert priority == std.u32.MAX; abandoned = true } }
+        assert abandoned
+        for _ in 0..24 { let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent? }
+        assert !land.pending && land.source.waiting() > 0
+        let c = g.commands()?; let before = gpu.Sums.taken()
+        let up = try { for _ in 0..20 { land.upload(mut g, mut c, true)?; assert land.copied == 0 } }
+        let after = gpu.Sums.taken(); let sent = try c.submit(); up?; sent?
+        assert after == before
+        land.close(mut g)
+    }
+}
+
+test "walking within settled pages uploads only the player places and preserves every page word" {
+    provide { gpu.Sim, gpu.Summed } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let land = PagedLand { entity: e, source: page_test_source()?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        for _ in 0..5 { let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent? }
+        assert !land.pending
+        let table = land.table ?? { assert false; return }
+        let original = g.read_buffer(table, 0, table.bytes)?
+        let mapping = land.mapping
+        let t = sack.headless<PageClock>(); t.cx.time.tick = 120; t.cx.time.frame = 1
+        land.source.follow(mut t.cx, [math.Vec3.new(21.0, 3.0, 31.0)])
+        assert land.source.content() == mapping
+        let c = g.commands()?; let before = gpu.Sums.taken()
+        let up = try land.upload(mut g, mut c, true); let after = gpu.Sums.taken(); let sent = try c.submit(); up?; sent?
+        assert land.copied == 8 && after.bytes - before.bytes == 8
+        let actual = g.read_buffer(table, 0, table.bytes)?
+        let positions = page_entries((land.source.index() ?? { assert false; return }).build) * 8
+        assert actual[0..positions] == original[0..positions]
+        assert std.f32.from_bits(std.bytes.load_u32_le(actual, positions)) == 21.0
+        assert std.f32.from_bits(std.bytes.load_u32_le(actual, positions + 4)) == 31.0
+        assert actual[positions + 8..] == original[positions + 8..]
+        land.close(mut g)
+    }
+}
+
 test "ordinary and paged loans keep their own styles in either order and share one preserved surface" {
     provide { gpu.Sim, WatchState, WatchGround, render.Engine } {
         let g = gpu.simulated(); defer g.close()
@@ -130,6 +177,28 @@ test "ordinary and paged loans keep their own styles in either order and share o
         }
         show(ordinary, transform, blue); GroundObserved.restart(); let _ = r.snapshot(mut g, scene(), 64, 64)?
         assert GroundObserved.taken().ordinary == 1 && GroundObserved.taken().paged == 0
+        }
+    }
+}
+
+test "subtexel filtered far shadows leave no warning and a settled larger bound names actions" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, page_test_source()?)
+        let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3 {})
+        let kept = keep_ground()?; defer drop_ground(kept)
+        provide { render.Retained([("ground.Show", kept)]), Show } {
+            let s = sack.Scene.new(); s.look(math.Vec3.new(0.0, 10.0, 15.0), math.Vec3.ZERO); s.sun(math.Vec3.new(-1.0, -1.0, 0.0))
+            for _ in 0..7 { show(pages, at); let _ = r.snapshot(mut g, s, 32, 18)? }
+            let held = hold_ground(); defer std.sync.Shared.release_mutex(move held)
+            for bound in [0.81727266f32, 1.0, 1.01] {
+                std.sync.Shared.with_mutex(held) { mut p => assert !p.pages[0].pending; p.pages[0].shadow_error = bound }
+                show(pages, at); let _ = r.snapshot(mut g, s, 32, 18)?
+                if bound <= 1.0 { assert r.problems().is_empty() }
+                else { assert r.problems().any { line => line.contains("one texel allowance") && line.contains("Raise ground `limit`") } }
+            }
         }
     }
 }

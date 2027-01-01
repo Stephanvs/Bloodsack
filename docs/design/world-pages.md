@@ -9,8 +9,10 @@ Collision and the finished walking proof remain separate parts. Later sections r
 
 The source now has 384 slots and saved shape version 3. Older stream shapes are refused before their
 different arrays are read. A direct directory-to-slot table replaces resident scans during sampling.
-Unchanged presentation loans use a content stamp. Settled uploads return before polling fences or
-writing the mapping table; game-tick fades and changed player positions still update it.
+Unchanged presentation loans use a content stamp, including player keys, scale and tilt. Settled
+uploads return before polling fences or writing the mapping table. Walking inside an unchanged
+selection uploads only the player centres, eight bytes per player; active game-tick fades still
+update the table. Cached abandoned CPU pages never keep upload work awake.
 
 `follow` chooses distant caster requests from recorded directory errors and the given player places,
 without a drawing-to-update channel or a saved environment in Ctx. A greedy quadtree refines the largest
@@ -25,8 +27,9 @@ Drawing uses the finest pinned page actually uploaded for each 128-metre fine-pa
 mesh stitches to the larger stride on each neighbouring tile. The selection, immutable content and
 placement determine caster identity; fade ticks and pictures do not. Far depth is drawn only when
 the existing map round clears its layer, so arrivals schedule the usual future refresh. A settled
-receiver-error bound over the 0.2 texel aim names actions instead of warning about every nonzero root
-error. This remains "as good as memory allows", not a universal 0.2 texel promise.
+receiver-error bound over one texel names actions. Selection still aims for 0.2 texel, while bounds
+inside the map's filtered footprint need no permanent warning. This remains "as good as memory
+allows", not a universal 0.2 texel promise.
 
 Admission counts one GPU atlas lifetime. An old atlas, table and all three staging buffers remain
 charged until the marker after its last submitted picture completes, including replacements with

@@ -528,6 +528,7 @@ pub fn GroundStream.index(s: GroundStream) -> Option<view assets.GroundIndex> fr
 pub fn GroundStream.get(s: GroundStream, key: assets.GroundKey) -> Option<view assets.GroundPage> from
 
 /// Visits resident slots without cloning payloads. Arrival ticks are game time; priority zero is the first wanted page.
+/// Cached pages outside the current selection have priority std.u32.MAX.
 pub fn GroundStream.visit(s: GroundStream, read: (u32, assets.GroundPage, u64, u32) -> ())
 
 /// The last update's game tick, for repeatable presentation fades. It never reads a platform clock.

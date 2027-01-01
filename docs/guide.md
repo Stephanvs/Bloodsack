@@ -1308,7 +1308,8 @@ reduce it or increase `Detail.patch` when that limit is named.
 Distant sun maps use selected resident pages. Recorded follow requests spend at most one eighth
 of the same limit on their casters, after player pages, using height error in map texels and a
 minimum solar height of 15 degrees. This gives the best available detail within memory, with a
-0.2 texel aim rather than a promise. A settled larger error names actions. Better arrivals enter
+0.2 texel selection aim rather than a promise. A settled bound above one texel names actions;
+smaller bounds need no warning within the map's filtered footprint. Better arrivals enter
 the next normal map round; they do not restart it every picture. Ordinary and paged terrain can
 both be shown in one picture, each with its own style.
 
