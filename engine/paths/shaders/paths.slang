@@ -1,8 +1,15 @@
 // Follows one path of light a pixel, backwards from the camera, for a piece of the picture, and adds what it finds to what
 // earlier frames found. The first surface is the one that the renderer drew.
 #define RAYS_TEXTURES 5
+#ifndef RAYS_BUFFERS
 #define RAYS_BUFFERS 7
+#endif
+#ifndef RAYS_LOST
 #define RAYS_LOST 1
+#endif
+#ifndef PATH_LAMPS
+#define PATH_LAMPS 10
+#endif
 #include "../../rays/shaders/rays.slangh"
 #include "lamps.slangh"
 #include "chance.slangh"
@@ -18,11 +25,14 @@ COMPUTE_SAMPLED(Sampler2D, albedo, 2);
 COMPUTE_SAMPLED(Sampler2D, energy, 3);
 // The sky from every side, whoever made it: the small one of the renderer, or a real one with an hour and clouds.
 COMPUTE_SAMPLED(Sampler2D, environment, 4);
-COMPUTE_READ(StructuredBuffer<Light>, lamps, 10);
+#define PATH_READ(T, name, n) COMPUTE_READ(T, name, n)
+PATH_READ(StructuredBuffer<Light>, lamps, PATH_LAMPS);
 // For each pixel the sum of its light in nits, and of the square of its brightness.
+#ifndef PATHS_PRIMARY
 COMPUTE_WRITE(RWStructuredBuffer<float4>, sums, 0);
 // For each block of 8 by 8 pixels the brightness that its pixels took, and what was too much for one of them.
 COMPUTE_WRITE(RWStructuredBuffer<float2>, blocks, 2);
+#endif
 
 // The most that a path can bounce, and how many lamps it looks at before it chooses one.
 static const uint MOST_BOUNCES = 64, LOOKS = 16, ASKED = 4;
@@ -156,6 +166,9 @@ float3 follow(uint2 pixel, uint id)
     if (met(h) && abs(h.far - 1) * distance < 0.002 + 0.002 * distance + rays_slack()) {
         Found f = surface_at(r, h);
         sum = f.glow * nits;
+#ifdef PATHS_PRIMARY
+        PATHS_PRIMARY(h, sum);
+#endif
         flat_n = f.flat_normal;
         at = f.at;
     }
@@ -196,6 +209,7 @@ float3 follow(uint2 pixel, uint id)
 }
 
 // A path that finds a small bright thing by chance brings so much light that its pixel would be a white speck for thousands of
+#ifndef PATHS_PRIMARY
 // paths. So a pixel takes no more from one path than this many times what it has on average, a little more the more paths there
 // were. What is above goes to its block of 8 by 8 pixels: `over.slang` makes the whole block a little brighter. No light is lost.
 static const float ONE_PATH = 24, LATER = 0.03;
@@ -236,3 +250,4 @@ void paths_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint whi
     uint at = block.x + block.y * ((mine.width + 7) / 8);
     blocks[at] = mine.index == 0 ? all : blocks[at] + all;
 }
+#endif

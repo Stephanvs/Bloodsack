@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 3
+Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 8
 functions of the package, in the namespace `paths`.
 
 | File | What it holds |
@@ -13,14 +13,29 @@ functions of the package, in the namespace `paths`.
 ## `shaders.blood`: `shaders`
 
 ```blood
+/// `compose_cs` of `shaders/compose.slang`.
+pub fn compose_cs() -> gpu.Shader
+
+/// `moving_cs` of `shaders/moving.slang`.
+pub fn moving_cs() -> gpu.Shader
+
 /// `over_cs` of `shaders/over.slang`.
 pub fn over_cs() -> gpu.Shader
 
 /// `paths_cs` of `shaders/paths.slang`.
 pub fn paths_cs() -> gpu.Shader
 
+/// `probes_cs` of `shaders/probes.slang`.
+pub fn probes_cs() -> gpu.Shader
+
 /// `show_fs` of `shaders/show.slang`.
 pub fn show_fs() -> gpu.Shader
+
+/// `spatial_cs` of `shaders/spatial.slang`.
+pub fn spatial_cs() -> gpu.Shader
+
+/// `temporal_cs` of `shaders/temporal.slang`.
+pub fn temporal_cs() -> gpu.Shader
 ```
 
 ## `tracer.blood`: The layer that traces paths, and the service that a menu or a photo mode talks to
@@ -44,8 +59,13 @@ pub struct Player {
     /// How often light may bounce, from 1 to 64. Chance ends most paths long before, and that is right on average. Fewer
     /// bounces make closed bright rooms darker than they are: with 8 by some hundredths.
     pub bounces: u32 = 32
-    /// The most paths for each pixel. The picture is done earlier when no pixel gets visibly better.
+    /// The most accumulated paths for each pixel. The picture is done earlier when no pixel gets visibly better. The moving
+    /// filter instead keeps tracing one new path per frame and never declares convergence.
     pub most: u32 = 8192
+    /// The least paths before measured convergence may end a picture. Zero keeps the usual adaptive stop.
+    pub least: u32 = 0
+    /// Reconstructs one path per moving frame. Experimental, only for `.Always`; `.Still` keeps its exact accumulation.
+    pub filter: bool = false
 }
 
 /// How far the picture is.

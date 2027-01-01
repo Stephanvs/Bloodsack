@@ -1,0 +1,167 @@
+/// Resources and work used only by the experimental moving-picture reconstruction.
+namespace paths
+
+@derive(Copy)
+struct MovingKit {
+    device: u64
+    width: u32
+    height: u32
+    raw: [gpu.Texture; 2]
+    paint: [gpu.Texture; 2]
+    geometry: [gpu.Texture; 2]
+    stats: [gpu.Texture; 2]
+    history: [gpu.Texture; 2]
+    work: [gpu.Texture; 2]
+    glow: gpu.Texture
+    gradients: gpu.Texture
+}
+
+struct Moving {
+    pub kit: Option<MovingKit> = .None
+    pub full: Option<(u64, u32, u32)> = .None
+    pub valid: bool = false
+    pub turn: u64 = 0
+    pub sequence: u32 = 0
+    pub last_frame: u32 = 0
+    pub view: u64 = 0
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    pub note: str = ""
+}
+
+/// A transform or a lamp may change locally; replacing the scene's identities invalidates every history tap.
+fn same_layout(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = render.INSTANCE_WORDS
+    for i in 0..a.len() / n {
+        for at in [28u64, 30, 31] { if a[i * n + at] != b[i * n + at] { return false } }
+    }
+    true
+}
+
+fn Moving.drop(mut m: Moving, mut g: gpu.Gpu) needs { gpu.Driver } {
+    if m.kit is .Some(k) && k.device == g.id() { for t in k.textures() { g.release_texture(t) } }
+    m.kit = .None
+    m.valid = false
+}
+
+priv fn MovingKit.textures(k: MovingKit) -> Vec<gpu.Texture> {
+    [k.raw[0], k.raw[1], k.paint[0], k.paint[1], k.geometry[0], k.geometry[1], k.stats[0], k.stats[1], k.history[0], k.history[1], k.work[0], k.work[1], k.glow, k.gradients]
+}
+
+fn Moving.make(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    let size = (g.id(), f.view.width, f.view.height)
+    if m.kit is .Some(k) && (k.device, k.width, k.height) == size { return true }
+    if m.full is .Some(x) && x == size { return false }
+    m.drop(mut g)
+    let made = MovingMaking {}
+    let done = try made.moving(mut g, mut c, mut f)
+    if done is .Ok(k) { m.kit = .Some(k); m.full = .None; return true }
+    for t in made.textures { g.release_texture(t) }
+    if done is .Err(e) {
+        if g.lost() { fail e.clone() }
+        m.full = .Some(size)
+        m.note = "The moving path filter has no room for ${f.view.width} by ${f.view.height}: ${e.why}. The unfiltered paths are shown"
+    }
+    false
+}
+
+priv struct MovingMaking { textures: Vec<gpu.Texture> = [] }
+
+priv fn MovingMaking.texture(mut m: MovingMaking, mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let t = g.texture(gpu.TextureSpec { width, height, format, uses: gpu.TextureUse { sampled: true, target: true, compute_write: true } })?
+    g.name_texture(t, "paths moving")
+    m.textures.push(t)
+    t
+}
+
+priv fn MovingMaking.moving(mut made: MovingMaking, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> MovingKit needs { gpu.Driver } fails { gpu.Error } {
+    let (width, height) = (f.view.width, f.view.height)
+    let t: Vec<gpu.Texture> = []
+    for _ in 0..13u32 { t.push(made.texture(mut g, width, height, .Rgba32Float)?) }
+    let gradients = made.texture(mut g, (width + 7) / 8, (height + 7) / 8, .Rgba32Float)?
+    for texture in made.textures { c.render([gpu.ColorTarget { texture, clear: .Some([0.0; 4]) }]).end() }
+    let _ = f.compute_pipeline(mut g, "paths moving") { => moving_cs() }?
+    let _ = f.compute_pipeline(mut g, "paths probes") { => probes_cs() }?
+    let _ = f.compute_pipeline(mut g, "paths temporal") { => temporal_cs() }?
+    let _ = f.compute_pipeline(mut g, "paths spatial") { => spatial_cs() }?
+    let _ = f.compute_pipeline(mut g, "paths compose") { => compose_cs() }?
+    MovingKit { device: g.id(), width, height, raw: [t[0], t[1]], paint: [t[2], t[3]], geometry: [t[4], t[5]], stats: [t[6], t[7]], history: [t[8], t[9]], work: [t[10], t[11]], glow: t[12], gradients }
+}
+
+priv fn sampled(t: gpu.Texture, f: render.Frame) -> gpu.Sampled { gpu.Sampled { texture: t, sampler: f.sharp } }
+priv fn writes(xs: [gpu.Texture]) -> Vec<gpu.TextureWrite> { [gpu.TextureWrite { texture: t } for t in xs] }
+
+fn Moving.trace(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, room: rays.Room, bounces: u32) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = m.kit else { return }
+    let (now, last) = (m.turn % 2, (m.turn + 1) % 2)
+    let seen = [f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy"), f.sampled("environment")]
+    let textures = [seen[0], seen[1], seen[2], seen[3], seen[4], room.colors, room.numbers]
+    let x = f.compute_pipeline(mut g, "paths moving") { => moving_cs() }?
+    c.group("paths sample")
+    let p = c.compute(writes([k.raw[now], k.paint[now], k.glow]), [room.lost])
+    p.bind(x)
+    p.textures(textures)
+    p.buffers([room.scene, room.corners, room.facts, f.world.lights])
+    for t in rays.tiles(k.width, k.height, 4, rays.MOST_STEPS) {
+        let words = t.words()
+        c.compute_uniform(1, [words[0], words[1], words[2], words[3], m.sequence, k.width, f.world.light_count.to_u32(), bounces])
+        let (across, down) = t.groups(8)
+        p.dispatch(across, down)
+    }
+    p.end()
+    c.end_group()
+    let x = f.compute_pipeline(mut g, "paths probes") { => probes_cs() }?
+    c.group("paths probes")
+    c.compute_uniform(2, [m.jitter.x.to_bits(), m.jitter.y.to_bits(), if m.valid { 1 } else { 0 }, m.sequence])
+    let p = c.compute(writes([k.gradients]), [room.lost])
+    p.bind(x)
+    p.textures([textures[0], textures[1], textures[2], textures[3], textures[4], textures[5], textures[6], sampled(k.raw[last], f), f.whole("motion"), sampled(k.paint[last], f)])
+    p.buffers([room.scene, room.corners, room.facts, f.world.lights])
+    for t in rays.tiles(k.width, k.height, 4, rays.MOST_STEPS) {
+        let words = t.words()
+        c.compute_uniform(1, [words[0], words[1], words[2], words[3], m.sequence.wrapping_sub(1), k.width, f.world.light_count.to_u32(), bounces])
+        p.dispatch((t.width + 63) / 64, (t.height + 63) / 64)
+    }
+    p.end()
+    c.end_group()
+    m.sequence = m.sequence.wrapping_add(1)
+}
+
+fn Moving.compare(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, over: gpu.Texture) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = m.kit else { return }
+    let (now, last) = (m.turn % 2, (m.turn + 1) % 2)
+    let (across, down) = ((k.width + 7) / 8, (k.height + 7) / 8)
+    c.compute_uniform(1, [m.jitter.x.to_bits(), m.jitter.y.to_bits(), if m.valid { 1 } else { 0 }, 1])
+    let x = f.compute_pipeline(mut g, "paths temporal") { => temporal_cs() }?
+    c.group("paths reconstruction")
+    let p = c.compute(writes([k.work[0], k.stats[now], k.geometry[now]]), [])
+    p.bind(x)
+    p.textures([sampled(k.raw[now], f), sampled(k.paint[now], f), f.whole("depth"), f.whole("surface"), f.whole("motion"), sampled(k.geometry[last], f), sampled(k.stats[last], f), sampled(k.history[last], f), sampled(k.gradients, f)])
+    p.dispatch(across, down)
+    p.end()
+    let x = f.compute_pipeline(mut g, "paths spatial") { => spatial_cs() }?
+    let source = k.work[0]
+    // The first spatial level feeds the next frame, never the widest blurred result.
+    for i in 0..4u32 {
+        let dest = if i == 0 { k.history[now] } else { k.work[i.to_u64() % 2] }
+        c.compute_uniform(1, [0, 0, 0, 1u32 << i])
+        let p = c.compute(writes([dest]), [])
+        p.bind(x)
+        p.textures([sampled(source, f), sampled(k.geometry[now], f), sampled(k.paint[now], f)])
+        p.dispatch(across, down)
+        p.end()
+        source = dest
+    }
+    let x = f.compute_pipeline(mut g, "paths compose") { => compose_cs() }?
+    let p = c.compute(writes([over]), [])
+    p.bind(x)
+    p.textures([sampled(source, f), sampled(k.paint[now], f), sampled(k.glow, f), f.whole("hdr")])
+    p.dispatch(across, down)
+    p.end()
+    m.turn += 1
+    c.end_group()
+    m.last_frame = f.view.frame
+    m.view = f.view.number
+    m.jitter = f.view.jitter
+    m.valid = true
+}

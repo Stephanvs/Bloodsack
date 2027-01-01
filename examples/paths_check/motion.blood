@@ -1,0 +1,114 @@
+/// Reproducible, offscreen moving-picture captures. No time from a picture run is a performance measurement.
+namespace paths_check
+
+fn motion_at(mut s: sack.Scene, path: str, moment: u32) {
+    let t = moment.to_f32() / 71.0
+    match path {
+        "camera" => { s.eye.pos.x += (t * 2.0 - 1.0) * 0.6; s.eye.target.x += (t * 2.0 - 1.0) * 0.15 }
+        "object" => if s.draws3.len() > 2 { s.draws3[s.draws3.len() - 1].pos.x += (t * 2.0 - 1.0) * 1.5 }
+        "light" => if !s.lights.is_empty() { s.lights[0].pos.x += (t * 2.0 - 1.0) * 2.0 }
+        "off" => if moment >= 36 && !s.lights.is_empty() { s.lights[0].light.intensity = 0.0 }
+        "flicker" => if moment >= 24 && moment % 12 < 6 && !s.lights.is_empty() { s.lights[0].light.intensity *= 0.05 }
+        _ => {}
+    }
+}
+
+@derive(std.Json)
+struct MotionFrame { sample_ms: f32 = 0.0, probes_ms: f32 = 0.0, filter_ms: f32 = 0.0, paths_ms: f32 = 0.0, all_ms: f32 = 0.0 }
+@derive(std.Json)
+struct MotionTimes { scene: str, filtered: bool, device: str, width: u32, height: u32, warmup_frames: u32 = 0, frames: Vec<MotionFrame> = [] }
+
+/// `motion-time SCENE raw|filtered WIDTH HEIGHT FRAMES`. Call through the shared card-turn runner.
+fn motion_time(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    let name = word(args, 1)
+    let filtered = word(args, 2) == "filtered"
+    let (width, height) = (number(word(args, 3), 1280.0).to_u32(), number(word(args, 4), 720.0).to_u32())
+    let count = number(word(args, 5), 24.0).to_u32()
+    if width == 0 || height == 0 || count == 0 { fail gpu.Error { what: "measure moving paths", why: "width, height and frames must be positive" } }
+    let .Some(truth) = scene_named(name) else { fail gpu.Error { what: "measure moving paths", why: "unknown scene `$name`" } }
+    let a = adopt(truth)
+    let b = Bench.open(.NativeVulkan)?
+    defer b.shut()
+    let caps = b.gpu.caps()
+    if caps.driver != platform.NATIVE_VULKAN || !caps.rays || !caps.timestamps { fail gpu.Error { what: "measure moving paths", why: "native Vulkan, hardware rays and timestamps are required" } }
+    rays.Rays.set_options(rays.Options { by: .Card })
+    b.renderer.exact = true
+    b.load(a)?
+    let target = b.target(width, height)?
+    paths.Tracer.set_player(paths.Player { tracing: .Always, filter: filtered, most: std.u32.MAX })
+    b.gpu.time_groups(true)
+    let result = MotionTimes { scene: name.clone(), filtered, device: caps.card, width, height }
+    let ready = 0u32
+    for frame in 0..count + 256 {
+        let s = a.scene.clone()
+        motion_at(mut s, "camera", if ready < 16 { ready } else { 16 + result.frames.len().to_u32() })
+        b.draw(s, target)?
+        b.gpu.wait()
+        if ready < 16 {
+            ready = if rays.Rays.behind() == 0 && rays.Rays.by() == .Card { ready + 1 } else { 0 }
+            result.warmup_frames = frame + 1
+            continue
+        }
+        if rays.Rays.behind() != 0 || rays.Rays.by() != .Card || paths.Tracer.progress().samples != 1 { fail gpu.Error { what: "measure moving paths", why: "a timed frame must trace one whole sample with every hardware ray model ready" } }
+        let times = MotionFrame {}
+        for group in b.gpu.group_times() {
+            match group.name {
+                "paths sample" => { times.sample_ms += group.ms }
+                "paths probes" => { times.probes_ms += group.ms }
+                "paths reconstruction" => { times.filter_ms += group.ms }
+                "paths" | "paths over" | "paths show" => { times.paths_ms += group.ms }
+                "(all)" => { times.all_ms += group.ms }
+                _ => {}
+            }
+        }
+        if times.paths_ms <= 0.0 || times.all_ms <= 0.0 { fail gpu.Error { what: "measure moving paths", why: "timestamps are missing or no paths were traced" } }
+        result.frames.push(times)
+        if result.frames.len() == count.to_u64() { break }
+    }
+    if result.frames.len() != count.to_u64() { fail gpu.Error { what: "measure moving paths", why: "the ray scene did not become ready within 256 frames" } }
+    if !rays.Rays.problems().is_empty() || !b.renderer.problems().is_empty() { fail gpu.Error { what: "measure moving paths", why: "the scene or renderer reported a problem" } }
+    "${std.json.encode(result)}\n"
+}
+
+/// `motion PATH SCENE raw|filtered|truth FOLDER WIDTH HEIGHT FRAMES [MOMENT]`.
+/// Raw means the existing one-path moving picture; truth freezes MOMENT and uses the existing Still path.
+fn motion(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer, std.sys.Fs } fails { gpu.Error, std.sys.IoError, image.Error } {
+    let (path, name, mode, folder) = (word(args, 1), word(args, 2), word(args, 3), word(args, 4))
+    let (width, height) = (number(word(args, 5), 320.0).to_u32(), number(word(args, 6), 180.0).to_u32())
+    let frames = number(word(args, 7), 72.0).to_u32()
+    let moment = number(word(args, 8), 71.0).to_u32()
+    let .Some(truth) = scene_named(name) else { fail gpu.Error { what: "capture motion", why: "unknown scene `$name`" } }
+    if mode != "raw" && mode != "filtered" && mode != "truth" { fail gpu.Error { what: "capture motion", why: "choose raw, filtered or truth" } }
+    let a = adopt(truth)
+    let b = Bench.open(.NativeVulkan)?
+    defer b.shut()
+    if b.gpu.caps().driver != platform.NATIVE_VULKAN || !b.gpu.caps().rays { fail gpu.Error { what: "capture motion", why: "this experiment requires native Vulkan and hardware ray queries" } }
+    rays.Rays.set_options(rays.Options { by: .Card })
+    b.renderer.exact = true
+    b.load(a)?
+    let t = b.target(width, height)?
+    paths.Tracer.set_player(paths.Player { tracing: if mode == "truth" { .Still } else { .Always }, filter: mode == "filtered", least: if mode == "truth" { frames } else { 0 }, most: if mode == "truth" { frames } else { std.u32.MAX } })
+    std.sys.Fs.make_dir_all(folder)?
+    let captures: Vec<u32> = []
+    let scene = a.scene.clone()
+    let total = if mode == "truth" { frames + 512 } else { frames }
+    for i in 0..total {
+        scene = a.scene.clone()
+        motion_at(mut scene, path, if mode == "truth" { moment } else { i })
+        b.draw(scene, t)?
+        let event = (path == "off" || path == "flicker") && i >= 24 && i < 54
+        if mode == "truth" && (paths.Tracer.progress().samples < frames || paths.Tracer.progress().shown < 1.0) { continue }
+        if mode != "truth" && (i + 1) % 6 != 0 && i + 1 != total && !event { continue }
+        let frame = if mode == "truth" { moment } else { i }
+        let p = b.light(scene, width)?
+        std.sys.Fs.write("$folder/$frame.pfm", p.to_pfm())?
+        std.sys.Fs.write("$folder/$frame.png", p.to_png(scene.exposure.to_f64())?)?
+        captures.push(frame)
+        if mode == "truth" { break }
+    }
+    if captures.is_empty() { fail gpu.Error { what: "capture motion", why: "the truth did not reach $frames paths within $total frames" } }
+    let problems = b.renderer.problems()
+    if !problems.is_empty() { fail gpu.Error { what: "capture motion", why: problems[0].clone() } }
+    if !rays.Rays.problems().is_empty() { fail gpu.Error { what: "capture motion", why: rays.Rays.problems()[0].clone() } }
+    "mode=$mode scene=$name path=$path ${width}x$height samples=${paths.Tracer.progress().samples} captures=${std.json.encode(captures)}\n"
+}

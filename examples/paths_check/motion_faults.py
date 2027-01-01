@@ -1,0 +1,114 @@
+"""Prove the reconstruction checks reject deliberate faults. Restores every edited byte in finally.
+
+Run from the workspace with the normal Blood/Slang toolchain environment. No timing claims.
+Only files owned by this experiment are changed; generated shaders are saved and restored too.
+"""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@contextmanager
+def changed(edits, saved=()):
+    originals = {name: (ROOT / name).read_bytes() for name in set(edits) | set(saved)}
+    try:
+        for name, replacements in edits.items():
+            text = originals[name].decode()
+            for before, after in replacements:
+                if text.count(before) != 1:
+                    raise ValueError(f'fault location changed: {name}')
+                text = text.replace(before, after)
+            (ROOT / name).write_bytes(text.encode())
+        yield
+    finally:
+        for name, data in originals.items():
+            (ROOT / name).write_bytes(data)
+
+
+def run(args):
+    p = subprocess.run(args, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', timeout=120,
+                       env=dict(os.environ, BLOODSACK_GPU='vulkan', SDL_AUDIO_DRIVER='dummy'))
+    return p.returncode, p.stdout + p.stderr
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--native', action='store_true')
+    p.add_argument('--native-only', action='store_true')
+    p.add_argument('--spatial-only', action='store_true')
+    args = p.parse_args()
+    results = []
+    tests = [
+        ('missing inventory', 'engine/paths/preparation.blood', ', temporal_cs()', '', 'moving filter'),
+        ('leaked histories', 'engine/paths/moving.blood',
+         'if m.kit is .Some(k) && k.device == g.id() { for t in k.textures() { g.release_texture(t) } }',
+         '// Deliberate fault: forget every texture without releasing it.', 'moving filter'),
+        ('early convergence', 'engine/paths/tracer.blood',
+         's.finished && s.place.index >= s.player.least ||', 's.finished ||', 'optional minimum'),
+        ('reused identities', 'engine/paths/moving.blood',
+         'if a[i * n + at] != b[i * n + at] { return false }',
+         'if a[i * n + at] != b[i * n + at] {}', 'topology does'),
+    ]
+    for label, name, before, after, test in ([] if args.native_only or args.spatial_only else tests):
+        with changed({name: [(before, after)]}):
+            code, output = run(['blood', 'test', 'engine/paths', '-k', test])
+            caught = code != 0 and 'assert failed' in output and 'refused=0' in output
+            results.append({'fault': label, 'caught': caught})
+            print(f'{"PASS" if caught else "FAIL"} caught {label}', flush=True)
+            if not caught:
+                raise RuntimeError(output[-2500:])
+    if args.native or args.native_only:
+        native = 'engine/paths/shaders/temporal.slang'
+        edits = [
+            ('stats.w != paint.a ||', 'false ||'),
+            ('if (abs(geom.z - expected) > max(0.015, expected * 0.015)) continue;', ''),
+            ('float clipped = clamp(old_y, max(0, low - 2 * sigma), high + 2 * sigma);', 'float clipped = old_y;'),
+            ('uv + current_motion.SampleLevel(uv, 0).xy + moving.previous_jitter - frame.lens.zw', 'uv'),
+        ]
+        with changed({native: edits}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+            for command in (['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths'],
+                            ['blood', 'build', 'paths_check.sanity.main', '-o', '.scratch/paths-filter/fault-sanity.exe']):
+                code, output = run(command)
+                if code:
+                    raise RuntimeError(output[-2500:])
+            code, output = run([str((ROOT / '.scratch/paths-filter/fault-sanity.exe').resolve())])
+            for label in ('other thing', 'hidden', 'lamp off', 'motion', 'previous jitter', 'current jitter'):
+                caught = code != 0 and f'FAIL {label} ' in output
+                results.append({'fault': 'native ' + label, 'caught': caught})
+                print(f'{"PASS" if caught else "FAIL"} caught native {label}', flush=True)
+            if not all(r['caught'] for r in results):
+                raise RuntimeError(output[-2500:])
+    if args.spatial_only:
+        spatial = 'engine/paths/shaders/spatial.slang'
+        plane = 'float wz = exp(-plane / max(0.002, footprint * moving.step * length(float2(dx, dy))));'
+        variants = [
+            ('raw depth on a slope', [(plane, 'float wz = exp(-abs(other_geom.z - geom.z) / max(0.005, geom.z * 0.005 * moving.step * length(float2(dx, dy))));')], ('oblique plane',)),
+            ('missing spatial edges', [(plane, 'float wz = 1;'),
+              ('paint.SampleLevel(at, 0).a != identity || ', '')], ('surface edge', 'depth edge')),
+        ]
+        for label, edits, failed_cases in variants:
+            with changed({spatial: edits}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+                for command in (['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths'],
+                                ['blood', 'build', 'paths_check.sanity.main', '-o', '.scratch/paths-filter/fault-spatial.exe']):
+                    code, output = run(command)
+                    if code:
+                        raise RuntimeError(output[-2500:])
+                code, output = run([str((ROOT / '.scratch/paths-filter/fault-spatial.exe').resolve())])
+                for case in failed_cases:
+                    caught = code != 0 and f'FAIL {case} ' in output
+                    results.append({'fault': label + ': ' + case, 'caught': caught})
+                    print(f'{"PASS" if caught else "FAIL"} caught {label}: {case}', flush=True)
+                if not all(r['caught'] for r in results):
+                    raise RuntimeError(output[-2500:])
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps({'checks': results, 'restored': True}, indent=2) + '\n')
+
+
+if __name__ == '__main__':
+    main()
