@@ -1981,7 +1981,33 @@ It ends with 0 when all is well, and with 1 when there is something to correct. 
 
 ## Text and font assets
 
-GUI text can use a game's own CJK font through `ui.add_font` or `ui.set_font`.
+Put a licensed `.ttf` or `.otf` in `assets/fonts/menu.otf` and add its notice
+to the game's `THIRD_PARTY.md`. The built-in fonts cover Latin, Greek,
+Cyrillic and Hebrew; CJK coverage is a game asset. A `.woff2` must be
+unpacked first. Desktop and browser use the same file and game code.
+
+```blood
+const MENU_FONT: sack.Asset = sack.Asset { path: "fonts/menu.otf" }
+
+// In update, before front.show or ui.show, also while the game is paused:
+let font_ready = w.front.ui.load_font(mut cx.files, MENU_FONT)
+```
+
+For a UI without pages, call `w.ui.load_font` instead. The call adds a fallback
+for characters the other fonts lack. To replace a face, use
+`ui.load_font(mut cx.files, MENU_FONT, .Some(.Title))` or `.Some(.Text)`.
+Keep calling it in `update`: an unchanged file is neither parsed nor hashed
+again. The return is false while it is on its way or refused; a missing or
+broken font is named with its path in `cx.problems`, and the built-in letters
+still work. Show a short loading message with them until the CJK font is
+ready. A corrected file is retried through the normal file-loading path.
+
+Readiness stays beside the UI's decoded fonts, outside snapshots. A restored
+UI reuses its fonts, and a fresh UI decodes a restored file once. Do not save
+a separate `font_loaded` flag in the world. The file is fetched by the browser
+and copied with the other assets by `sack build --web` and `sack pack`.
+If the game already owns bytes, `ui.add_font` and `ui.set_font` remain available.
+
 Adjacent kana voice marks and modern Hangul components select their composed
 glyph where a font has it. Text values and byte offsets stay as supplied;
 copying and editing keep the original Unicode spelling and move by grapheme.

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 172
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 173
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -16,6 +16,7 @@ functions of the package, in the namespace `gui`.
 | `edit` | Typing in a text field: the caret, the selection and the clipboard, as plain data |
 | `field` | Distance fields: small pictures of letters that stay sharp at any size |
 | `font` | Reads TrueType and OpenType fonts: which glyph shows a character, how wide it is, kerning, where marks sit, and outlines |
+| `font_file` | Font assets follow the same lifetime as the UI's decoded fonts, outside snapshots |
 | `fonts` | The fonts of a UI, and the picture that holds the letters in use |
 | `glyphs` | Live glyphs are an asset cache, outside the game's saved state and clock |
 | `lang` | Texts in several languages: looked up by a key, with plurals and numbers the way each language writes them, and a check for what is missing |
@@ -297,6 +298,18 @@ pub fn Font.kerning(f: Font, left: u32, right: u32) -> f32
 /// How far `mark` moves from the start of `base` to sit where the font wants it, in ems with `+Y` up.
 /// `.None` when the font does not say.
 pub fn Font.mark_offset(f: Font, base: u32, mark: u32) -> Option<math.Vec2>
+```
+
+## `font_file.blood`: Font assets follow the same lifetime as the UI's decoded fonts, outside snapshots
+
+```blood
+/// Loads a .ttf or .otf asset for missing characters, or replaces `face` when supplied.
+/// Call before `show` in every update, including while paused. Returns true when ready.
+/// Unchanged files use their host checksum and are neither hashed nor parsed again.
+/// Missing or malformed files are named by `cx.problems`; a malformed font is refused
+/// through `Files`, so a corrected file can be read again. Readiness follows the actual
+/// UI fonts across snapshot restoration; no saved `font_loaded` flag is needed.
+pub fn Ui.load_font(mut u: Ui, mut files: sack.Files, asset: sack.Asset, face: Option<Face> = .None) -> bool
 ```
 
 ## `fonts.blood`: The fonts of a UI, and the picture that holds the letters in use

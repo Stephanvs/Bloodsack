@@ -34,6 +34,7 @@ const WORDS: str = "WORDS_HERE"
 pub struct World {
     pub ids: sack.Entities = sack.Entities.new()
     pub ui: gui.Ui = gui.Ui.new()
+    /// Proof observation, recalculated from actual font assets in every update, never a load guard.
     pub loaded: bool = false
     pub name: str = ""
 }
@@ -43,12 +44,7 @@ fn named(move name: str) -> str { name }
 impl sack.Game for World {
     fn start(mut _cx: sack.Ctx) -> World { World {} }
     fn update(mut w: World, mut cx: sack.Ctx) {
-        if !w.loaded {
-            if cx.files.read(FONT) is .Some(file) && file.ok() {
-                try { w.ui.add_font(file.bytes)?; w.loaded = true }
-                catch { e => cx.problems.note("glyphs", e.why()) }
-            }
-        }
+        w.loaded = w.ui.load_font(mut cx.files, FONT)
         let name = w.name.clone()
         let loaded = w.loaded
         let sent = w.ui.show<str>(mut cx) { mut v =>

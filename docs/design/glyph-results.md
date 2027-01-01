@@ -121,8 +121,7 @@ selection has 11 passes, including the added stamp case. Fresh ordinary 2D and
 the presentation policy. The CPU measurement entry checks, and generated API
 documentation is current. Full repository verification belongs to CI and remains
 pending. The following sections describe kana/Hangul composition, the small
-licensed CJK test subset and IME clause/candidate support. The font-loading
-recipe is a separate following piece.
+licensed CJK test subset and IME clause/candidate support. The final section describes the font-loading recipe.
 
 ## Steady menu cost
 
@@ -243,3 +242,57 @@ The inspector's exhaustive input match also forwards clause events to the
 owner of an open field. Its 51 tests pass; dropping that route fails the
 ownership test. Both fresh ordinary 2D and 3D starter checks pass after the
 inspector match was updated.
+
+
+## Loading font assets and finding the recipe
+
+`ui.load_font(mut cx.files, FONT)` is safe to call in every update, including
+paused pages. It reads a `.ttf` or `.otf` through the normal recorded file
+path and adds a fallback, or replaces an explicitly chosen face. Its source
+checksum, index and font epoch live with the actual decoded font assets.
+Unchanged files return before parsing or field generation; their host checksum
+is already cached. `Fonts.round` is not part of the recipe.
+
+Readiness is not a saved game flag. A live UI retains its assets when a
+snapshot is loaded over it. A fresh UI after restoration decodes the restored
+file once. A missing file or malformed font names its path through the existing
+file problems; built-in letters remain available for the menu. A malformed
+font uses `Files.refuse`, so a corrected file can be retried. The five focused
+cases cover repeated frames, both restoration paths, missing and malformed
+files, corrections, revised assets and direct face replacement. The GUI package
+passes 145 tests. Four private mutations demonstrate that these cases catch
+repeated decoding, readiness without actual fresh-UI assets, missing malformed
+file diagnostics and a stale face epoch.
+
+The guide shows a licensed asset path, the loading call, fallback versus face
+replacement, file errors, pause behavior, packing and the font notice. Both
+2D and 3D `sack new` source and project instructions link to that section.
+The small licensed-font proof fixture also uses this helper; its saved `loaded`
+value is only an observation recalculated every frame.
+
+The desktop caches the final window-point candidate rectangle and field ID.
+A stationary open field does not call `SDL_SetTextInputArea` again. Movement,
+scale conversion, a different field or reopening text input requests a new
+area. A 50-request regression case asks once, then checks each invalidation;
+forcing repeated updates fails its private control. The desktop host package
+passes 172 tests with six Linux-only cases skipped. Full verification remains
+pending in CI.
+
+
+On joined base 521cbc681535a18fa87eaefaccdf84c9f6081ebdb46686b1822dfefc41336256,
+the recipe fixture's unchanged game source runs natively and in wasm. The
+isolated Edge fetch proof matches all 46 raw states, including the original
+24 typed UTF-8 bytes, and all 768,000 final pixels, maximum difference zero.
+Its six static and three typed display characters are nine ink quads. It
+observed 2,244,587 downloaded bytes and a first picture at 1,166.7 ms. This
+is one isolated startup observation, not a benchmark or improvement claim.
+[The retained proof](research/font-recipe-proof.json) records the limits.
+The code measured is dfd9b5da19bfe4063949c61ffcc1f3cab0cc0d197cc2f353fb473a3d0e1819ab;
+the final evidence addition changes no engine or game source.
+
+Both newly generated ordinary 2D and 3D projects pass `blood check` on that
+base before adapting the disposable 2D fixture. Their project instructions
+and source link to the recipe, include the helper and exclude the encoded
+test font. All 141 sack-tool package tests pass with one Linux-only skip.
+The API generator reports zero further changes. The proof closes its own
+browser and processes. Full repository verification remains pending in CI.
