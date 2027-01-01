@@ -2935,9 +2935,9 @@ pub fn Eye3.angle(e: Eye3) -> f32
 /// `frame_aspect: 0.0` keeps the authored angle at every window shape.
 pub fn Eye3.angle_for(e: Eye3, aspect: f32) -> f32
 
-/// Centres a box and moves back until all its corners fit this window, keeping the direction and field of view.
-/// Useful for a fixed board camera when a narrow window cannot show its whole board at a comfortable angle.
-pub fn Eye3.fit(mut e: Eye3, lower: math.Vec3, upper: math.Vec3, aspect: f32)
+/// Centres visible points and moves back until they fit this window, keeping the direction and field of view.
+/// Give the edges of a board and the places where falling objects appear; it leaves a five-percent margin.
+pub fn Eye3.fit(mut e: Eye3, points: [math.Vec3], aspect: f32)
 
 /// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye. A picture of several players has
 /// a place for each of them: see `SceneView.pixel_of`.
@@ -3177,9 +3177,9 @@ pub struct Camera2 {
     pub zoom: f32 = 1.0
     /// Where it is now. Assign it to cut instead of glide.
     pub pos: math.Vec2 = math.Vec2.ZERO
-    /// The view in pixels, kept by the engine. For the camera of a part of the window it is the size of that part.
     /// The whole window's aspect for automatic 3D framing. Hosts keep it; exact and offscreen pictures leave it 0.
     pub window_aspect: f32 = 0.0
+    /// The view in pixels, kept by the engine. For the camera of a part of the window it is the size of that part.
     pub view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
     /// Where the view begins in the window, kept by the engine: zero, or the upper left corner of a part. So `to_world` takes a pixel of the
     /// window for every camera.
