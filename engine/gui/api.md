@@ -431,7 +431,8 @@ pub fn Glyphs.promote(mut g: Glyphs) -> bool
 pub fn Glyphs.finish(mut g: Glyphs, ui: Ui)
 
 /// Resolves each ready field. A pending letter keeps its measured place, but emits no ink.
-pub fn Glyphs.resolve(g: Glyphs, picture: Picture) -> Picture
+/// Keeps completed places for a later picture with the same requests, without scanning the maps.
+pub fn Glyphs.resolve(mut g: Glyphs, picture: Picture) -> Picture
 ```
 
 ## `lang.blood`: Texts in several languages: looked up by a key, with plurals and numbers the way each language writes them, and a check for what is missing

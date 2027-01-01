@@ -11,6 +11,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **A fully prepared live menu reuses its letter places.** Unchanged requests bypass glyph maps and sorting while boxes, images, clips and input keep their current values. New fields, changed fonts and reclaimed pages invalidate the shortcut. Custom painters call `Glyphs.resolve` with mutable cache access. An already emptied idle page is no longer allocated again in every picture at the page cap.
+
 - **Large menus keep earlier letters when their atlas fills.** Letters carry a page number; the shared GPU painter and saved pictures support up to sixteen pages and report exhaustion. Custom painters follow `gui.AtlasPages` and `Letter.page`. Desktop and browser live loops prepare new glyphs automatically for about three milliseconds per frame, newest text first, with exact layout while ink arrives. Completed pictures retain their synchronous atlas slots and pixels. Tests, exact replays and saved pictures still finish every glyph at once; no scheduling policy or cache enters a recording or snapshot.
 
 - **Browser drawing callback errors point to the game.** Bare helper calls and captured values from `main` are refused with the original file, line and what to write. Public qualified helpers, world fields and callback-local values keep their usual drawing loan.

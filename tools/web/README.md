@@ -547,3 +547,14 @@ picture results and the remaining growth-copy hitch. The fixture takes an asset;
 it fetches no font and installs nothing. `menu-prove.mjs --live-glyphs` uses
 preparation-only redraws and requires zero native pixel differences for ordinary
 starter menus.
+
+`python tools/web/prepare-menu-cost.py SACK_NEW_2D_PROJECT --live` adds a CPU
+probe without changing the game. Build `menu_cost.main --release` in that
+project, then run its executable from the project's folder. It times stable
+title and settings pages, separately for `screen.show` lending and for a whole
+paused frame plus lending. Each part has one discarded warm batch and five
+measured batches of 4,000 frames. It opens no graphics or audio device. Build
+without `--live` against a pre-live engine for the baseline. Pin only these
+measurement processes to the same core and alternate their order; include
+normal game frames instead of interpreting a lending-only number as a full
+frame. See the controlled samples linked in the glyph results note.

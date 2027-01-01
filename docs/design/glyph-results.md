@@ -123,3 +123,29 @@ documentation is current. Full repository verification belongs to CI and remains
 pending. Kana/Hangul
 composition, selected IME clauses and candidate positioning, the small licensed
 CJK test subset and a font-loading recipe are separate following pieces.
+
+## Steady menu cost
+
+The first atlas implementation made stable live menus more expensive, despite
+having no fields left to generate. `Glyphs.ask` still scanned maps and
+`resolve` cloned and rebuilt every letter. A controlled same-core comparison
+of the unchanged 2D starter measured title lending at 0.1265 to 3.7180 us/frame
+and a whole paused title frame at 10.1305 to 17.3136 us. Settings lending was
+0.3242 to 8.3404 us, and its whole frame 24.7179 to 35.9788 us.
+
+The baseline source is 3a1bbdf41b6e125de6ee890fe5a456c20e70111fc7832d5bb4f2d6fa8264c8ff;
+the first atlas source is 4228be41fda95226cb3c209e15460ab4a664cf3555391be678cdd4cf64638941.
+Eight native processes ran in BAAB/ABBA order on the same core. Each discarded
+one warm batch and measured five 4,000-frame batches per page and part: twenty
+samples per version, page and part. The GPU simulator supplied no real device;
+the outer clock measured CPU time. [All samples](research/menu-cost-initial.json)
+are retained. `prepare-menu-cost.py` and `menu-cost.blood.in` prepare the probe.
+
+The shortcut retains fully resolved letter places and their range mapping.
+Equal requests skip map lookup and sorting; font changes, new fields,
+promotion and page eviction invalidate it. It still takes the current boxes,
+images and clips. An empty reclaimed page no longer reallocates each frame at
+the page cap. Focused tests cover these cases and fail under deliberate
+mutations. GUI 130 and both painter packages' 102 tests pass. A follow-up
+controlled measurement awaits the next CPU quiet window; no improved timing is
+claimed before that run.
