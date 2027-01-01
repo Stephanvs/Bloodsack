@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 141
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 144
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -1090,6 +1090,14 @@ pub fn Terrain.dig_hole(mut t: Terrain, x: f32, z: f32, radius: f32, open: bool 
 /// Paints a material over the rules, by its place in `materials`. `.None` gives the ground back to the rules.
 pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>)
 
+/// Paints a mix of the first four materials per cell. Negative or non-finite weights count as zero;
+/// the rest are normalised and stored to eight-bit precision. All zero returns cells to automatic rules.
+pub fn Terrain.paint_weights(mut t: Terrain, x: f32, z: f32, radius: f32, weights: math.Vec4)
+
+/// Painted weights of the first four materials in a cell. Zero means automatic placement.
+/// Existing single-material paint is returned as a weight of one in that material.
+pub fn Terrain.painted(t: Terrain, i: i32, j: i32) -> math.Vec4
+
 /// How often a tile of ground changed, so whatever was built from it knows when to build again. A tile has
 /// `GROUND_TILE` cells on a side.
 pub fn Terrain.version(t: Terrain, tile_x: u32, tile_z: u32) -> u64
@@ -1097,6 +1105,9 @@ pub fn Terrain.version(t: Terrain, tile_x: u32, tile_z: u32) -> u64
 /// A cached mark of this tile's heights and holes and its one-cell neighbours. It also distinguishes a
 /// new terrain with the same edit count, so collision and drawing can reuse unchanged geometry safely.
 pub fn Terrain.stamp(t: Terrain, tile_x: u32, tile_z: u32) -> u64
+
+/// A cached mark of painted material weights in a tile. Geometry stamps stay unchanged by painting.
+pub fn Terrain.paint_stamp(t: Terrain, tile_x: u32, tile_z: u32) -> u64
 
 /// Refreshes one tile of a retained copy, including border heights and cached bounds. Returns false
 /// for different sizes or spacing, or an outside tile; in that case the copy is left alone.

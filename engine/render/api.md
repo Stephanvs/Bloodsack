@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 201
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 202
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -456,6 +456,10 @@ pub struct Frame {
 /// it. The host then loads it, and a later frame gets it. While it is on its way, the answer is a picture that
 /// covers nothing.
 pub fn Frame.image(mut f: Frame, path: str) -> Option<gpu.Texture>
+
+/// Requests an image like `image`, but returns None until its pixels arrive. A pass that reads
+/// numeric maps can then use its flat default instead of treating the transparent placeholder as data.
+pub fn Frame.loaded_image(mut f: Frame, path: str) -> Option<gpu.Texture>
 
 /// Reports a mistake of the pass that runs now. The first one of a frame is what `draw` fails with.
 pub fn Frame.refuse(mut f: Frame, why: str)
