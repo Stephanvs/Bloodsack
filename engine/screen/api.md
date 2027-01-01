@@ -24,7 +24,7 @@ pub service Easel { fn lend(ui: gui.Ui) }
 
 /// Name it in `main` after `platform.Native`, and after the layers whose work the menus cover.
 /// A host may supply keep_screen through render.Retained to keep its atlas across provide scopes.
-pub layer Screen: render.Passes, render.Prepares, Easel, render.Loading needs { render.Passes, render.Prepares, render.Loading, gpu.Driver, render.LayerState }
+pub layer Screen: render.Passes, Easel needs { render.Passes, gpu.Driver, render.LayerState }
 
 /// Keeps screen.Screen state for a host whose provide scope ends between pictures.
 pub fn keep_screen() -> u64 fails { gpu.Error }
@@ -48,7 +48,7 @@ pub service Glass {
 }
 
 /// `Screen` for a tool. A game has its own, and the two do not know each other.
-pub layer Over: render.Passes, render.Prepares, Glass needs { render.Passes, render.Prepares, gpu.Driver }
+pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver }
 ```
 
 ## `captions.blood`: The same caption band for window and browser hosts, drawn by Painter below the complete game picture

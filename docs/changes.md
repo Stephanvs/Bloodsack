@@ -1,8 +1,18 @@
 # What to look at after an update
 
-The engine promises no backward compatibility before 1.0. Most changes are refused by the compiler, which says what to write. This page has the others: the ones after which a game still compiles and does something else. The newest is at the top.
+The engine promises no backward compatibility before 1.0. Most changes are refused by the compiler, which says what to write. This page records changes that need a short migration or change what a running game does. The newest is at the top.
 
 ## January 2027
+
+- **Frame layers use one service, `render.Passes`.** It now owns `list`, `run`, `prepare` and `draw_loading`. This removes the compiler cost that multiplied with each atmosphere, lighting, water or menu layer. The removed `render.Prepares` and `render.Loading` services have no adapters. Change both the provided and needs rows, and rename their calls:
+
+  | Before | After |
+  | --- | --- |
+  | `layer Mine: render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver }` | `layer Mine: render.Passes needs { render.Passes, gpu.Driver }` |
+  | `render.Prepares.prepare(mut p)` | `render.Passes.prepare(mut p)` |
+  | `render.Loading.draw_loading(..)` | `render.Passes.draw_loading(..)` |
+
+  A layer that only draws keeps `list`, `run` and adds `..` to forward preparation and loading. A layer that also provides a Shelf or Easel forwards missing operations explicitly, because Blood 0.0.27 permits `..` only with one provided service. [The guide](guide.md#a-frame-layer-of-your-own) shows both forms. `sack check` and `sack build` name uses of the removed services before compiling.
 
 - **Long builds, checks and tests show their progress.** Every ten seconds `sack` reports the task and elapsed time on stderr. `build/sack-progress.log` keeps those lines and the exact commands, with a final status when the task ends. Steps under ten seconds stay quiet. `sack run` builds first and announces the launch once, then stays quiet while you play. Captured compiler answers keep their original stdout.
 

@@ -37,7 +37,7 @@ pub fn light_by_hand(d: render.Dusk, sheet: Sheet, part: u64, m: Mask) -> Vec<f3
 /// Lamps, their shadows and the dark in flat pictures. `platform.Native` holds it. A picture that is as bright as day everywhere and has
 /// no lamps costs nothing: no pass, no texture and no other shader.
 /// A host may supply keep_lamps through render.Retained to keep its card state across provide scopes.
-pub layer Lamps: render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState }
+pub layer Lamps: render.Passes needs { render.Passes, gpu.Driver, render.LayerState }
 
 /// Keeps light2.Lamps state for a host whose provide scope ends between pictures.
 pub fn keep_lamps() -> u64 fails { gpu.Error }

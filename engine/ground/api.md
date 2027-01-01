@@ -65,7 +65,7 @@ pub fn show<T: Shown>(terrain: T, transform: sack.Store<sack.Transform3>, style:
 
 /// Adds terrain to the normal deferred surfaces and the sun's maps, with separate culling for every view.
 /// A game without terrain keeps the ordinary drawing plan and no terrain buffers; its pipeline inventory goes last.
-pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState }
+pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver, render.LayerState }
 
 /// Keeps ground.Show uploads and material images across separate host frame calls.
 pub fn keep_ground() -> u64 fails { gpu.Error }

@@ -36,5 +36,5 @@ pub service Shelf { fn lend(effects: Option<view fx.Stage>, known: Option<view f
 
 ```blood
 /// Name it in `main` after `platform.Native`.
-pub layer Scenery: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver }
+pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver }
 ```

@@ -1801,6 +1801,44 @@ A name over a thing in 3D takes the eye of that player too: `v.over(gui.over3(ey
 
 [`examples/moles`](../examples/moles/moles.blood) is a whole game with a split window in 2D, and [`examples/skates`](../examples/skates/skates.blood) one in 3D.
 
+## A frame layer of your own
+
+An extra drawing pass is a layer of `render.Passes`, named after `platform.Native` in `main`. One service owns the plan, drawing, pipeline preparation and the loading picture. A layer that only draws forwards the other operations with `..`. Blood 0.0.27 permits `..` only when the layer provides one service. A layer that also lends a Shelf or Easel explicitly forwards whichever frame operations it does not change. Both forms are here:
+
+<!-- program: frame_layers -->
+```blood
+namespace guide.frame_layers
+
+layer DrawingOnly: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut plan: render.Plan) { render.Passes.list(mut plan) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        render.Passes.run(mut g, mut c, mut f)?
+    }
+    ..
+}
+
+service Shelf { fn lend(); }
+layer DrawingAndShelf: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
+    fn lend() {}
+    fn list(mut plan: render.Plan) { render.Passes.list(mut plan) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+    fn prepare(mut p: render.Preparation) { render.Passes.prepare(mut p) }
+    fn draw_loading(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, target: gpu.Texture, clear: [f32; 4]) -> bool fails { gpu.Error } { render.Passes.draw_loading(mut g, mut c, mut f, target, clear)? }
+}
+
+test "the inventory reaches both kinds of layer" {
+    provide { gpu.Memory, render.Engine, DrawingOnly, DrawingAndShelf } {
+        let p = render.Preparation {}
+        render.Passes.prepare(mut p)
+        assert !p.wants.is_empty()
+    }
+}
+```
+
+Add the pass in `list`, draw the names it owns in `run`, and hand the others down. [The renderer's example](../engine/render/package.blood) is a complete vignette; [the ray example](../examples/rays_check/mirrors.blood) also declares its pipelines in `prepare`. Call `render.Passes.prepare(mut p)` there to keep the inventory below it.
+
+Forwarding loading preserves the menu below the layer without consuming its loan or advancing frame history. Keep one downward frame service: the old separate `render.Prepares` and `render.Loading` services multiplied the compiler's work with every layer. [Migration examples](changes.md) show how to update an older pass.
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.

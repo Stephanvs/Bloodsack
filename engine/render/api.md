@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 232
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 68 types and 232
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -21,7 +21,6 @@ functions of the package, in the namespace `render`.
 | `kept` | State that a host keeps across separate provide scopes |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
 | `levels` | Simpler versions of a model |
-| `loading` | A layer's loading picture outside the frame plan |
 | `loan` | What a game lends to a pass for one picture |
 | `model` | Models as plain data |
 | `passes` | The engine's own passes |
@@ -417,6 +416,10 @@ pub fn stroke_distance(letter: u8, at: math.Vec2) -> f32
 /// The passes of the renderer. Each layer adds its own to the plan, draws the ones it knows, and hands
 /// the others to the layer below it. `package.blood` shows a complete one.
 pub service Passes {
+    /// Adds the pipelines of this layer, then hands the inventory down.
+    fn prepare(mut p: Preparation);
+    /// Draws a loading picture without advancing frame history or consuming a loan.
+    fn draw_loading(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame, target: gpu.Texture, clear: [f32; 4]) -> bool fails { gpu.Error };
     /// Adds this layer's passes to the plan, and lets the layers below add theirs.
     fn list(mut plan: Plan);
     /// Records the pass that `f.name` names.
@@ -427,7 +430,7 @@ pub service Passes {
 pub layer NoMore: Passes
 
 /// The engine's own passes. `platform.Native` holds it. Name your layers after it.
-pub bundle Engine = { ScopedState, NoPreparation, NoLoading, NoMore, Pictures, Standard }
+pub bundle Engine = { ScopedState, NoMore, Pictures, Standard }
 
 /// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
 ///
@@ -716,20 +719,6 @@ pub fn World.range_of(w: World, model: u64, nth: u64, step: u64) -> (u32, u32)
 pub fn Renderer.bring_levels(mut r: Renderer, path: str, move levels: Levels)
 ```
 
-## `loading.blood`: A layer's loading picture outside the frame plan
-
-```blood
-/// Separate from Passes, so an old custom frame layer cannot hide the loading UI below it.
-pub service Loading default NoLoading {
-    /// Draws a lent loading picture over a plain colour using only already prepared programs.
-    /// False leaves the host's progress picture in place. Advances no frame history and consumes no drawing loan.
-    fn draw_loading(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame, target: gpu.Texture, clear: [f32; 4]) -> bool fails { gpu.Error };
-}
-
-/// The bottom loading hook. Without a supplied picture, the host keeps its own progress display.
-pub layer NoLoading: Loading
-```
-
 ## `loan.blood`: What a game lends to a pass for one picture
 
 ```blood
@@ -890,7 +879,7 @@ pub fn Model.ball_of(radius: f32 = 0.5, rows: u32 = 24, material: Material = Mat
 ## `passes.blood`: The engine's own passes
 
 ```blood
-pub layer Standard: Passes, Prepares needs { Passes, Prepares, gpu.Driver }
+pub layer Standard: Passes needs { Passes, gpu.Driver }
 
 /// The pipelines for see-through models under the light of this shader, for `GlassLight`.
 pub fn Frame.glass_pipelines(mut f: Frame, mut g: gpu.Gpu, name: str, light: () -> gpu.Shader) -> Vec<gpu.Pipeline> needs { gpu.Driver } fails { gpu.Error }
@@ -917,10 +906,10 @@ pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: T
 pub fn Frame.ready_surfaces(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error }
 
 /// The flat passes shared by render.Engine and render.Flat2.
-pub layer Pictures: Passes, Prepares needs { Passes, Prepares, gpu.Driver }
+pub layer Pictures: Passes needs { Passes, gpu.Driver }
 
 /// The engine's flat passes, with a named refusal for a scene that asks for 3D.
-pub bundle Flat2 = { ScopedState, NoPreparation, NoLoading, NoMore, Pictures, OnlyFlat }
+pub bundle Flat2 = { ScopedState, NoMore, Pictures, OnlyFlat }
 ```
 
 ## `plan.blood`: The plan of a frame: which passes run, in which order, and what each one reads and writes
@@ -1245,15 +1234,6 @@ pub fn Order.slots(o: Order) -> Vec<u64>
 ## `preparation.blood`: The pipelines a game's provided layers can need, before play begins
 
 ```blood
-/// Pipeline inventories form their own chain, so a custom drawing layer written before preparation still works.
-pub service Prepares default NoPreparation {
-    /// Adds this layer's complete specifications, then hands the inventory to the provider below it.
-    fn prepare(mut p: Preparation);
-}
-
-/// The bottom inventory, for a host or game with no pipeline families to add.
-pub layer NoPreparation: Prepares { fn prepare(mut _p: Preparation) {} }
-
 /// Loading order: what the first picture needs, other features, and modes the player has switched off.
 @derive(Copy, Eq)
 pub enum LoadOrder { First, Later, Last }
@@ -1264,7 +1244,7 @@ pub enum PipelineWant {
     Computing { name: str, shader: gpu.Shader, order: LoadOrder }
 }
 
-/// A layer adds its inventory in `Prepares.prepare`. Specifications are shared with its ordinary drawing factories.
+/// A layer adds its inventory in `Passes.prepare`. Specifications are shared with its ordinary drawing factories.
 /// A flat game leaves `space` false, so no layer prepares 3D for it. No textures, loans or simulated frames are needed.
 pub struct Preparation {
     /// Colour-attachment bytes allowed in one render pass on the opened device.
@@ -1452,13 +1432,13 @@ pub fn Renderer.draw_flat(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, 
 pub fn Renderer.draw_views(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture, viewers: [Viewer]) needs { gpu.Driver, Passes } fails { gpu.Error }
 
 /// The union for the provided layers. It does not consume loans or change a frame, and flat pictures ask for no 3D.
-pub fn Renderer.preparation(r: Renderer, space: bool, wishes: sack.Wishes = sack.Wishes {}) -> Preparation needs { Prepares }
+pub fn Renderer.preparation(r: Renderer, space: bool, wishes: sack.Wishes = sack.Wishes {}) -> Preparation needs { Passes }
 
 /// Orders the inventory for the first scene, using loaded solid pieces and leaving unused flat lighting behind loading.
-pub fn Renderer.preparation_for(r: Renderer, scene: sack.Scene) -> Preparation needs { Prepares }
+pub fn Renderer.preparation_for(r: Renderer, scene: sack.Scene) -> Preparation needs { Passes }
 
 /// Prepares the provided layers in the device cache before drawing. Hosts schedule this inventory while loading; a tool can call this before its own drawing loop.
-pub fn Renderer.prepare(mut r: Renderer, mut g: gpu.Gpu, space: bool) needs { gpu.Driver, Prepares } fails { gpu.Error }
+pub fn Renderer.prepare(mut r: Renderer, mut g: gpu.Gpu, space: bool) needs { gpu.Driver, Passes } fails { gpu.Error }
 
 /// The host owns the inventory now. Cache misses wait while it prepares, instead of compiling in a draw.
 /// First jobs are checked before planning a frame, so waiting advances no picture or layer clock.

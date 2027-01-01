@@ -134,6 +134,8 @@ status=0
 if selected docs; then
 python3 .github/scripts/test_ci.py || status=1
 python3 docs/design/layer_state.py || status=1
+python3 docs/design/layer_edges_test.py || status=1
+python3 docs/design/layer_edges.py || status=1
 python3 tools/web/layer_inventory_test.py || status=1
 tmp=$(mktemp)
 
@@ -275,6 +277,8 @@ start sack-check "$jobs/sack.exe" check --quick $packages
 finish sack-check
 fi
 if selected tools; then
+start frame-migration python3 tools/sack/frame_layers.py "$jobs/sack.exe"
+finish frame-migration
 start sack-proof python3 tools/core/prove.py "$jobs/sack.exe"
 finish sack-proof
 elif [ "${part#proof-}" != "$part" ]; then

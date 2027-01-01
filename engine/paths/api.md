@@ -119,5 +119,5 @@ pub service Tracer {
     fn inspect_stages(on: bool);
 }
 
-pub layer Traced: render.Passes, render.Prepares, Tracer needs { render.Passes, render.Prepares, rays.Rays, gpu.Driver }
+pub layer Traced: render.Passes, Tracer needs { render.Passes, rays.Rays, gpu.Driver }
 ```

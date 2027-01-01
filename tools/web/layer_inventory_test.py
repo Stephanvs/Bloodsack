@@ -34,10 +34,10 @@ class BrowserInventory(unittest.TestCase):
         found = re.search(r'pub layer ' + layer + r'\b([^{}\n]+) needs \{([^}]+)\}\s*\{(.*?)\n\}', source, re.S)
         self.assertIsNotNone(found, f'{name}: declaration not found')
         provided, needed = found[1], found[2]
-        self.assertIn('render.Prepares', provided, f'{name}: drawing needs an inventory')
-        self.assertIn('render.Prepares', needed, f'{name}: forward the inventory chain')
+        self.assertIn('render.Passes', provided, f'{name}: drawing needs an inventory')
+        self.assertIn('render.Passes', needed, f'{name}: forward the inventory chain')
         self.assertRegex(found[3], r'fn prepare\(mut p: render.Preparation\)')
-        self.assertIn('render.Prepares.prepare(mut p)', found[3])
+        self.assertIn('render.Passes.prepare(mut p)', found[3])
         self.assertRegex(found[3], r'\b(?:prepare_[a-z_]+|p\.(?:draw|compute))\(', f'{name}: name its own programs')
 
     def test_registered_drawing_layers_supply_preparation(self):

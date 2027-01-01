@@ -125,7 +125,7 @@ pub fn show(p: Part, transform: sack.Store<sack.Transform3>) needs { Shelf }
 /// Adds liquids to the engine frame. No pools means the standard plan and no GPU resources.
 /// Glass and pool surfaces share the engine's sorting by centre distance. Intersecting see-through
 /// surfaces have the same ordering limitation as intersecting glass models.
-pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver }
+pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver }
 ```
 
 ## `matter.blood`: What a liquid is made of
