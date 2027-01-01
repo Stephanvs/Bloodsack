@@ -149,3 +149,27 @@ test('device creation enables supported colour and storage attachment budgets', 
     if (usageDescriptor) Object.defineProperty(globalThis, 'GPUTextureUsage', usageDescriptor); else delete globalThis.GPUTextureUsage;
   }
 });
+
+
+test('hidden and closed pages begin no prepared modules or pipelines', () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  try {
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: { hidden: false } });
+    const { host, modules, compiles, shader, graphics } = compilerHost();
+    const v = shader('v', '@vertex fn v() {}'), f = shader('f', '@fragment fn f() {}');
+    document.hidden = true;
+    for (const create of [() => shader('c', '@compute @workgroup_size(1) fn c() {}'), () => host.create(5, graphics(v, f), []), () => host.create(6, [v], [])]) {
+      assert.equal(host.guard(create), 0);
+      assert.equal(host.returnError, PIPELINE_WAIT);
+    }
+    assert.equal(modules.length, 2); assert.equal(compiles.length, 0); assert.deepEqual(host.errors, []);
+    document.hidden = false;
+    const id = shader('a', '@compute @workgroup_size(1) fn a() {}');
+    assert.equal(modules.length, 3);
+    host.closed = true;
+    assert.equal(host.guard(() => host.create(6, [id], [])), 0);
+    assert.equal(compiles.length, 0);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'document', descriptor); else delete globalThis.document;
+  }
+});

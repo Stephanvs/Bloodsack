@@ -76,6 +76,7 @@ export class WebGPUHost {
   create(kind, words, data) {
     const w = Array.from(words), d = this.device;
     if (this.closed || this.lost) throw Error('the WebGPU device was closed or lost');
+    if (this.preparing && kind >= 4 && kind <= 6 && globalThis.document?.hidden) throw new PipelinePending();
     if (kind === 1) {
       let usage = GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
       if (w[1] & 1) usage |= GPUBufferUsage.VERTEX; if (w[1] & 2) usage |= GPUBufferUsage.INDEX;

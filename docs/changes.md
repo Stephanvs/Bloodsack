@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **Optional browser pipelines leave room for play and reloads.** First-picture and active Later requests remain parallel in their phase. Last starts after two seconds of complete active game pictures, compiles one request at a time and waits at least a second of quiet drawing between requests. A slow frame or resumed page restarts that quiet interval; hidden and closing pages begin no prepared modules or pipelines. Unused solid kinds belong to Last.
+
 - **Solid models request only the visible shader kinds.** Ordinary opaque and multisample edge passes compile the kinds their visible pieces use on every backend. Browser frames keep existing pieces drawing while a later kind prepares, using a ready two-sided equivalent when available and otherwise leaving those pieces out quietly until ready. First-scene preparation reads loaded mesh metadata, including custom replacements.
 
 - **A prepared game draws basic light while Dynamic loads.** `light.Dynamic` declares its active families as Later in `render.Prepares`; disabled effects and glass variants stay Last until needed. A host that requests preparation can show the core 3D picture while those shaders compile. Once the active lighting is ready it changes over once, resetting temporal history. Hosts that do not request preparation keep the existing drawing path.

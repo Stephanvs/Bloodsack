@@ -200,3 +200,23 @@ The next scheduling change must keep optional Last work modest and separated
 from full-light startup, and the renderer must request only solid variants that
 its visible pieces use. Until the resulting measurements and picture proof are
 in, the startup targets remain unproven.
+
+
+### Modest optional work
+
+The next implementation keeps the existing inventory and processes only its
+front unfinished Last request. First and Later can still compile in parallel.
+Last begins after two seconds of successful active-ready game pictures; one
+request must finish before another starts, followed by at least one second of
+quiet play. A frame taking more than 33 ms or a gap over 100 ms restarts the
+quiet interval. Hidden or closed pages create no prepared modules or pipelines.
+Unused opaque and multisample solid kinds move to Last. The normal drawing
+passes request only visible kinds and retain the rest of the picture while a
+new kind prepares. First-scene hints read loaded mesh metadata, including a
+custom mesh under a built-in path; unknown arrivals keep a conservative set.
+
+The five scheduling controls reject an early Last start, a missing quiet gap,
+parallel optional requests, a missing resume pause and hidden-page compilation.
+The four solid controls reject eager invisible kinds, a propagated wait that
+loses the frame, a missing safe two-sided substitute and wrong loaded-mesh hints.
+The resulting ordinary-loop timings are still pending.

@@ -32,7 +32,7 @@ priv linear struct Display {
     first_total: u64 = 0
     changing_space: bool = false
     picture_ready: bool = false
-    shown_since: u64 = 0
+    optional: LastPreparation = LastPreparation {}
     awaited: sack.Awaited = sack.Awaited.new()
 }
 
@@ -67,34 +67,65 @@ fn display_close(id: u64) needs { gpu.Driver } {
     match std.hot.try_box_into_inner<Display>(id) { .None => {}, .Some(p) => display_release(move p) }
 }
 
-// Browser.message 11 brackets preparation: one byte, 1 while queueing an inventory turn, 0 afterwards.
-// Ordinary drawing runs with 0, so its backend can promote a demanded request ahead of queued preparation.
+priv struct LastPreparation {
+    settled: u64 = 0
+    quiet: u64 = 0
+    frame: u64 = 0
+    running: bool = false
+}
+
+fn last_due(p: LastPreparation, now: u64) -> bool {
+    p.settled > 0 && now >= p.settled && now - p.settled >= 2_000_000_000 &&
+    p.quiet > 0 && now >= p.quiet && now - p.quiet >= 1_000_000_000
+}
+
+fn note_last(mut p: LastPreparation, now: u64, active: bool, busy: bool) {
+    if !active { p.settled = 0; p.quiet = 0 }
+    else if p.settled == 0 { p.settled = now; p.quiet = now }
+    if active && busy { p.quiet = now }
+    p.frame = now
+}
+
+fn pause_last(mut p: LastPreparation, now: u64) {
+    if p.frame > 0 && now >= p.frame && now - p.frame > 100_000_000 { p.quiet = now }
+}
+
+// Browser.message 11 brackets preparation. Drawing demand keeps mode 0.
 fn prepare_display_jobs(mut p: Display) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, Browser } fails { gpu.Error } {
     if p.jobs.is_empty() { return 0 }
     let now = gpu.Driver.now_ns()
-    let last = last_due(p.shown_since, now)
-    if p.first.is_empty() && p.ready.is_empty() && !last { return 0 }
+    // A resumed or stalled page first earns another second of quiet drawing.
+    pause_last(mut p.optional, now)
     Browser.message(11, [1])
     defer Browser.message(11, [0])
-    prepare_in_order(mut p.first, mut p.ready, mut p.jobs, mut p.card, last)?
+    prepare_in_order(mut p.first, mut p.ready, mut p.jobs, mut p.card, mut p.optional, now)?
 }
 
-fn last_due(shown: u64, now: u64) -> bool { shown > 0 && now >= shown && now - shown >= 2_000_000_000 }
-
-fn prepare_in_order(mut first: Vec<gpu.PipelineJob>, mut ready: Vec<gpu.PipelineJob>, mut all: Vec<gpu.PipelineJob>, mut g: gpu.Gpu, last: bool) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
+fn prepare_in_order(mut first: Vec<gpu.PipelineJob>, mut ready: Vec<gpu.PipelineJob>, mut all: Vec<gpu.PipelineJob>, mut g: gpu.Gpu, mut last: LastPreparation, now: u64) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
     if !first.is_empty() { return render.prepare_turn(mut first, mut g)? }
     if !ready.is_empty() { return render.prepare_turn(mut ready, mut g)? }
-    if last { return render.prepare_turn(mut all, mut g)? }
-    0
+    if !last.running {
+        all.retain { job => !job.is_ready(g) }
+        if all.is_empty() || !last_due(last, now) { return 0 }
+        last.running = true
+    }
+    // Keep the front request while it is pending. Optional work never starts a second request alongside it.
+    if all.is_empty() { last.running = false; return 0 }
+    if !g.prepare_job(all[0]) { return 0 }
+    let _ = try all.remove(0)
+    last.running = false
+    last.quiet = now
+    1
 }
 
 fn display_draw(id: u64, scene: sack.Scene, awaits: sack.Awaits = .Nobody) needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Prepares, Drawing, Browser } fails { gpu.Error } {
     let .Some(p) = std.hot.try_box_take<Display>(id) else { fail gpu.Error { what: "draw the browser frame", why: "the renderer is closed" } }
     let done = try {
+        let begun = gpu.Driver.now_ns()
         let game_picture: bool = false
         let spatial = scene.has_space()
         if p.space < 0 || (spatial && p.space == 0) {
-            p.shown_since = 0
+            p.optional = LastPreparation {}
             let inventory = p.renderer.preparation_for(scene)
             p.jobs = inventory.jobs(p.card)
             p.ready = inventory.jobs_through(p.card, .Later)
@@ -131,9 +162,10 @@ fn display_draw(id: u64, scene: sack.Scene, awaits: sack.Awaits = .Nobody) needs
         }
         c.submit()?
         if game_picture {
-            if p.shown_since == 0 { p.shown_since = gpu.Driver.now_ns() }
             Browser.message(7, [1])
         }
+        let finished = gpu.Driver.now_ns()
+        note_last(mut p.optional, finished, game_picture && p.ready.is_empty(), finished - begun > 33_000_000)
         let paths = p.renderer.take_wanted()
         if !paths.is_empty() { Browser.message(8, std.bytes.of_str(std.json.encode(paths))) }
     }
