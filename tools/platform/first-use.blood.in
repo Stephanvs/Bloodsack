@@ -1,0 +1,155 @@
+namespace sdl_first_use
+
+@derive(std.Json)
+struct Creation { frame: u64, phase: str, kind: str, name: str, variant: str, ns: u64, okay: bool }
+@derive(std.Json)
+struct Picture { frame: u64, phase: str, ns: u64, gap_ns: u64, game_seconds: f64 }
+@derive(std.Json)
+struct Report { creations: Vec<Creation>, pictures: Vec<Picture> }
+struct Seen { frame: u64 = 0, began: u64 = 0, last: u64 = 0, phase: str = "opening", playing: u64 = 0, flat: bool = false, creations: Vec<Creation> = [], pictures: Vec<Picture> = [] }
+
+service Records {
+    fn configure(flat: bool);
+    fn is_flat() -> bool;
+    fn begin();
+    fn end(game_seconds: f64);
+    fn phase(name: str, playing: bool);
+    fn input() -> Vec<sack.InputEvent>;
+    fn creation(kind: str, name: str, variant: str, ns: u64, okay: bool);
+    fn text() -> str;
+}
+fn release_seen(move s: std.sync.Shared<std.sync.Mutex<Seen>>) { std.sync.Shared.release_mutex(move s) }
+layer Recordings: Records {
+    let held: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex(Seen {});
+    defer release_seen(move held);
+    fn configure(flat: bool) { held.with_mutex { mut s => s.flat = flat } }
+    fn is_flat() -> bool { held.with_mutex { mut s => s.flat } }
+    fn begin() { let now = std.perf.now_ns(); held.with_mutex { mut s => s.frame += 1; s.began = now } }
+    fn end(game_seconds: f64) {
+        let now = std.perf.now_ns()
+        held.with_mutex { mut s =>
+            s.pictures.push(Picture { frame: s.frame, phase: s.phase.clone(), ns: now - s.began, gap_ns: if s.last == 0 { 0 } else { now - s.last }, game_seconds })
+            s.last = now
+        }
+    }
+    fn phase(name: str, playing: bool) { held.with_mutex { mut s => s.phase = name.clone(); if playing { s.playing += 1 } } }
+    fn input() -> Vec<sack.InputEvent> {
+        held.with_mutex { mut s =>
+            let events: Vec<sack.InputEvent> = []
+            if s.phase == "Page.Title" && s.frame > 3 && s.frame % 3 == 0 { events.push(.Down(.Enter)); events.push(.Up(.Enter)) }
+            if s.playing == 20 { events.push(.Down(.D)); events.push(.Down(.W)) }
+            if s.playing == 80 { events.push(.Up(.D)); events.push(.Up(.W)); events.push(.Down(.H)); events.push(.Up(.H)) }
+            events
+        }
+    }
+    fn creation(kind: str, name: str, variant: str, ns: u64, okay: bool) { held.with_mutex { mut s => s.creations.push(Creation { frame: s.frame, phase: s.phase.clone(), kind: kind.clone(), name: name.clone(), variant: variant.clone(), ns, okay }) } }
+    fn text() -> str { held.with_mutex { mut s => std.json.encode(Report { creations: s.creations.clone(), pictures: s.pictures.clone() }) } }
+}
+
+layer TimedDriver: gpu.Driver needs { gpu.Driver, Records } {
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        let began = std.perf.now_ns()
+        let made = try gpu.Driver.make_pipeline(device, spec)
+        let ns = std.perf.now_ns() - began
+        let formats = std.text.join(["${o.format}/${o.blend}" for o in spec.outputs], ",")
+        let depth = if spec.depth is .Some(d) { "${d.format}/${d.pass}/${d.write}" } else { "none" }
+        Records.creation("graphics", "${spec.vertex.name}/${spec.fragment.name}", "samples=${spec.samples}, cull=${spec.cull}, mirrored=${spec.mirrored}, depth=$depth, outputs=$formats", ns, made.is_ok())
+        made?
+    }
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
+        let began = std.perf.now_ns()
+        let made = try gpu.Driver.make_compute(device, shader)
+        let ns = std.perf.now_ns() - began
+        Records.creation("compute", shader.name, "", ns, made.is_ok())
+        made?
+    }
+    ..
+}
+
+layer TimedHost: sack.Host needs { sack.Host, Records } {
+    fn boot() -> sack.Boot fails { sack.HostError } {
+        let boot = sack.Host.boot()?
+        boot.saves.push(sack.SaveEntry { key: "first-use-flat", text: if Records.is_flat() { "true" } else { "false" } })
+        boot
+    }
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        let input = sack.Host.next_frame(window)?
+        Records.begin()
+        input.events.append_move(Records.input())
+        input
+    }
+    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; Records.end(out.scene.now) }
+    ..
+}
+
+@derive(sack.World)
+struct Effects { pub ids: sack.Entities = sack.Entities.new(), pub fx: fx.Part = fx.Part {}, pub flat: bool = false, pub kinds: Vec<fx.Kind> = [], pub frame: u64 = 0, pub label: str = "effects opening" }
+
+impl sack.Game for Effects {
+    fn start(mut cx: sack.Ctx) -> Effects {
+        let w = Effects { flat: cx.save.read<bool>("first-use-flat") ?? false }
+        for effect in fx.library() { if (effect.space == .Two) == w.flat { w.kinds.push(w.fx.stage.learn(effect)) } }
+        if !w.flat { w.fx.stage.move_to_card() }
+        w
+    }
+    fn fixed_update(mut w: Effects, mut _cx: sack.Ctx) {
+        if w.frame >= 30 && (w.frame - 30) % 36 == 0 {
+            let index = (w.frame - 30) / 36
+            if index < w.kinds.len() {
+                w.fx.stage.stop_all()
+                let kind = w.kinds[index]
+                w.label = w.fx.stage.name(kind)
+                w.fx.stage.burst(kind, sack.Transform3 { scale: if w.flat { 70.0 } else { 1.0 } })
+            }
+        }
+        w.fx.stage.step()
+        w.frame += 1
+    }
+    fn update(mut w: Effects, mut _cx: sack.Ctx) { if !w.flat { w.fx.stage.hand_over() } }
+    fn draw(w: Effects, mut cx: sack.Ctx) {
+        if w.flat { fx.Unbound_for_draw_discs(mut cx.run, w.fx.stage, mut cx.scene) }
+        else {
+            cx.scene.look(math.Vec3.new(0.0, 4.0, 9.0), math.Vec3.new(0.0, 1.0, 0.0))
+            cx.scene.sun(math.Vec3.new(-0.5, -1.0, -0.5))
+            cx.scene.model(sack.GROUND, sack.Transform3 { scale: 12.0 })
+        }
+    }
+}
+
+/// Measures normal SDL/D3D12 creation in one fresh process. Output stays in scratch.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, platform.Native, Recordings, TimedDriver } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("first_use SCENARIO REPORT.json [FRAMES]"); return 2 }
+        let scenario = args[0]
+        let frames = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 720 } else { if scenario == "flat" || scenario == "fx2d" { 360 } else { 720 } }
+        let how = platform.DesktopOptions { hidden: true, real_time: true, silent: true, frames, report: true, gpu: platform.GpuOptions { backend: .Direct3d12 } }
+        let okay = true
+        try {
+            if scenario == "starter3" {
+                provide { light.Dynamic(light.Options { tier: .Low }), screen.Screen, platform.Desktop(how), TimedHost } {
+                    sack.run_with<STARTER.World> { w => Records.phase("${w.front.page()}", w.front.playing()); screen.show(w.front.ui) }?
+                }
+            } else if scenario == "harbour" {
+                how.assets = "examples/harbour/assets"
+                provide { screen.Screen, platform.Desktop(how), TimedHost } {
+                    sack.run_with<harbour.Harbour> { w => Records.phase("${w.front.page()}", w.front.playing()); screen.show(w.front.ui) }?
+                }
+            } else if scenario == "flat" {
+                how.pictures = first_light.swarm.pictures()
+                how.script = first_light.swarm.script()
+                provide { platform.Desktop(how), TimedHost } { sack.run_with<swarm.Swarm> { _ => Records.phase("flat play", true) }? }
+            } else if scenario == "fx3d" || scenario == "fx2d" {
+                Records.configure(scenario == "fx2d")
+                provide { scenery.Scenery, platform.Desktop(how), TimedHost } {
+                    sack.run_with<Effects> { w => Records.phase(w.label, true); scenery.show(scenery.Shown { effects: if w.flat { .None } else { .Some(w.fx.stage) } }) }?
+                }
+            } else { fail sack.HostError { why: "unknown first-use scenario" } }
+        } catch {
+            platform.Error { what, why } => { std.sys.Stdio.eprintln("platform $what: $why"); okay = false }
+            sack.HostError { why } => { std.sys.Stdio.eprintln("game $why"); okay = false }
+        }
+        std.sys.Fs.write(args[1], std.bytes.of_str(Records.text())) catch { _ => okay = false }
+        if okay { 0 } else { 1 }
+    }
+}
