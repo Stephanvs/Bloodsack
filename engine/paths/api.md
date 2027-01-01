@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 8
+Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 8
 functions of the package, in the namespace `paths`.
 
 | File | What it holds |
@@ -85,10 +85,22 @@ pub struct Progress {
     pub waits_for: str = ""
 }
 
+/// The latest moving sample, for diagnostic captures after submission and before the next frame. The textures belong to
+/// `device`. Its exposed radiance is `signal * response + emission`; none of these three textures has been filtered.
+@derive(Copy)
+pub struct Inspection {
+    pub device: u64
+    pub signal: gpu.Texture
+    pub response: gpu.Texture
+    pub emission: gpu.Texture
+}
+
 /// The path tracer. `Traced` answers.
 pub service Tracer {
     fn set_player(player: Player);
     fn progress() -> Progress;
+    /// The latest unfiltered moving sample, or none when this renderer has no filtered moving picture.
+    fn inspect() -> Option<Inspection>;
 }
 
 pub layer Traced: render.Passes, render.Prepares, Tracer needs { render.Passes, render.Prepares, rays.Rays, gpu.Driver }

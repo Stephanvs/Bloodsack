@@ -124,3 +124,30 @@ bright-sample redistribution may spread rare light over its 8 by 8 block, indepe
 Reproduce the geometry check with `motion camera street raw FOLDER 320 180 72 59 proof` and
 `motion camera street truth FOLDER 320 180 4096 59 proof`. Compare their `59-depth.bin`, `59-surface.bin`,
 `59-albedo.bin` and `59-geometry.json`. The `proof` argument disables jitter in both.
+
+## Moving-only lamp proposal
+
+The original moving estimator resampled 16 uniform candidates by their expected contribution. It was unbiased, but often
+saw no useful candidate among 1000 street lamps. A balanced spatial tree now proposes a lamp at every bounce. Interior
+weights use distance to bounds, source extent, strength, surface response and angle; leaf weights use the existing `worth`
+function. Range rejection is conservative. A positive floor keeps heuristic interior weights from losing support. Each
+actual branch probability is multiplied into the leaf probability, and the sampled contribution is divided by that exact
+probability. Thus the expectation is the sum of all lamp contributions; heuristic bounds change variance, not that sum.
+Still has no tree hook and keeps all seven native shader payloads unchanged.
+
+At street moment 59, with complete geometry, no jitter, and one independently traced path using sample index zero, old raw
+proposal versus new raw proposal has relative RGB L1 1.20584 versus 0.69499 and RMSE 5.40720 versus 1.81300. Relative mean
+light is 1.01660 versus 0.99423. These are unfiltered samples. Depth, surface, albedo and camera/instance proof remain
+byte-identical. [Evidence and hashes](paths-filter-lamps.json). The strip stays under `.scratch/paths-filter/lamp-choice/`.
+
+The native probability control uses 1024 colocated point lamps of unequal strengths, compared with one lamp of their combined
+strength, at one bounce. A complete balanced tree makes this a zero-variance control: sibling geometry factors cancel and
+leaf probability is proportional to strength. Relative RGB L1 is 0.00000016454. Removing the probability division fails with
+relative RGB L1 0.998731. A deliberately duplicated leaf also fails the coverage test. Run `lamp-tree-check` and
+`motion_faults.py --lamp-only --out FILE`. The tree has one leaf per lamp, deterministic median splits, and logarithmic depth.
+Its buffer is rebuilt only when the light words change and is released with the moving resources.
+
+A rough run under shared load, through the card-turn runner, used 24 moving frames after 16 ready warmups at 1280 by 720.
+Median GPU times were sample 1.6384 ms, sparse probes 0.3261 ms, reconstruction 1.1566 ms, all path passes 3.1677 ms and the
+whole frame 8.4799 ms. This was not a quiet accepted measurement and establishes only that quality work has room below 16 ms.
+Exact timing is deferred until the picture is settled.

@@ -56,6 +56,9 @@ Ray ray_at(Light l, float3 from_, float3 end) { return l.kind == SUN ? ray(from_
 float3 sky_from(float3 dir) { return environment.SampleLevel(tile_place(dir, 0), 0).rgb; }
 
 // Light that comes straight from the sun and from lamps, and is reflected along the path.
+#ifdef PATHS_MOVING_TREE
+#include "lamp_tree.slangh"
+#endif
 float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint most, inout uint seed)
 {
     float3 sum = 0, from_ = leave(at, flat_n, 0);
@@ -75,6 +78,9 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
         }
         return sum;
     }
+#ifdef PATHS_MOVING_TREE
+    return sum + tree_lamp(s, at, flat_n, pixel, use, seed);
+#else
     // One lamp, chosen among some by what each would give: Talbot and others, "Importance Resampling", 2005. With few
     // lamps it looks at all of them.
     uint looks = min(mine.lamps, most), chosen = 0;
@@ -90,6 +96,7 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
     float3 f = lamp_from(lamps[chosen], s, at, flat_n, spread(mine.index, pixel, use + 1), point) * (whole / best) * (float(mine.lamps) / looks);
     if (any(f > 0) && open_to(ray_at(lamps[chosen], from_, point))) sum += f;
     return sum;
+#endif
 }
 
 // How likely `onward` chooses a direction.

@@ -1,0 +1,98 @@
+/// A spatial proposal for moving-path lamps. Still keeps its existing reservoir of uniform candidates.
+namespace paths
+
+@derive(Copy)
+priv struct LampNode {
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+    power: f32 = 0.0
+    range: f32 = 0.0
+    link: u32 = 0
+    sun: bool = false
+}
+@derive(Copy)
+priv struct LampSpan { first: u64, count: u64, node: u64 }
+
+struct LampTreeMemory { device: u64 = 0, words: Vec<u32> = [], count: u64 = 0, buffer: Option<gpu.Buffer> = .None }
+
+fn LampTreeMemory.drop(mut tree: LampTreeMemory, mut g: gpu.Gpu) needs { gpu.Driver } {
+    if tree.device == g.id() && tree.buffer is .Some(b) { g.release_buffer(b) }
+    tree.buffer = .None
+    tree.words.clear()
+}
+
+fn LampTreeMemory.prepare(mut tree: LampTreeMemory, mut g: gpu.Gpu, mut c: gpu.Commands, words: [u32], count: u64) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    if tree.device == g.id() && tree.count == count && tree.words == words && tree.buffer is .Some(b) { return b }
+    let data = lamp_tree(words, count)
+    let bytes = (data.len() * 4).to_u32()
+    if tree.device != g.id() || !(tree.buffer is .Some(b) && b.bytes >= bytes) {
+        tree.drop(mut g)
+        tree.buffer = .Some(g.buffer(bytes, gpu.BufferUse { compute_read: true })?)
+        tree.device = g.id()
+    }
+    let .Some(b) = tree.buffer else { fail gpu.Error { what: "make the lamp proposal", why: "its buffer was not made" } }
+    let staging = g.staging(bytes)?
+    staging.u32s(g, b, 0, data)
+    staging.flush(g, mut c)
+    g.release_staging(move staging)
+    tree.words = words.to_vec()
+    tree.count = count
+    b
+}
+
+priv fn lamp_position(words: [u32], i: u32) -> math.Vec3 {
+    let at = i.to_u64() * 16
+    math.Vec3.new(std.f32.from_bits(words[at]), std.f32.from_bits(words[at + 1]), std.f32.from_bits(words[at + 2]))
+}
+priv fn lamp_axis(words: [u32], i: u32, axis: u32) -> f32 { std.f32.from_bits(words[i.to_u64() * 16 + axis.to_u64()]) }
+
+/// Median spatial splits bound traversal depth; one leaf names one lamp and all nonzero lamps remain in the proposal.
+fn lamp_tree(words: [u32], count: u64) -> Vec<u32> {
+    let nodes: Vec<LampNode> = [LampNode {}]
+    let order: Vec<u32> = [i.to_u32() for i in 0..count]
+    let todo: Vec<LampSpan> = if count > 0 { [LampSpan { first: 0, count, node: 0 }] } else { [] }
+    while !todo.is_empty() {
+        let part = todo.pop() catch { _ => break }
+        let n = LampNode { low: math.Vec3.splat(1e30), high: math.Vec3.splat(-1e30) }
+        for at in part.first..part.first + part.count {
+            let i = order[at]
+            let row = words[i.to_u64() * 16..(i.to_u64() + 1) * 16]
+            let pos = lamp_position(words, i)
+            let kind = row[12]
+            let a = std.f32.from_bits(row[11]).abs()
+            let b = std.f32.from_bits(row[14]).abs()
+            let size = if kind == 3 { a } else if kind == 4 { a + b } else if kind == 5 { std.f32.sqrt(a * a + b * b) } else { 0.0 }
+            n.low = n.low.min(pos.sub(math.Vec3.splat(size)))
+            n.high = n.high.max(pos.add(math.Vec3.splat(size)))
+            n.power += std.num.max(0.0, std.f32.from_bits(row[4]) * 0.2126 + std.f32.from_bits(row[5]) * 0.7152 + std.f32.from_bits(row[6]) * 0.0722)
+            let reach = std.f32.from_bits(row[3])
+            n.range = std.num.max(n.range, if reach > 0.0 && kind != 0 { reach } else { 1e20 })
+            n.sun = n.sun || kind == 0
+        }
+        if part.count == 1 { n.link = 0x8000_0000 | order[part.first] }
+        else {
+            let side = n.high.sub(n.low)
+            let axis = if side.x >= side.y && side.x >= side.z { 0u32 } else if side.y >= side.z { 1 } else { 2 }
+            let sorted = order.slice(part.first, part.first + part.count)
+            sorted.sort_by { a, b =>
+                let (x, y) = (lamp_axis(words, a, axis), lamp_axis(words, b, axis))
+                if x < y || x == y && a < b { .Less } else if x > y || a != b { .Greater } else { .Equal }
+            }
+            for i in 0..part.count { order[part.first + i] = sorted[i] }
+            let child = nodes.len()
+            n.link = child.to_u32()
+            nodes.push(LampNode {})
+            nodes.push(LampNode {})
+            let half = part.count / 2
+            todo.push(LampSpan { first: part.first + half, count: part.count - half, node: child + 1 })
+            todo.push(LampSpan { first: part.first, count: half, node: child })
+        }
+        nodes[part.node] = n
+    }
+    let out: Vec<u32> = []
+    for n in nodes {
+        for x in [n.low.x, n.low.y, n.low.z, n.power, n.high.x, n.high.y, n.high.z, n.range] { out.push(x.to_bits()) }
+        for x in [n.link, if n.sun { 1 } else { 0 }, 0, 0] { out.push(x) }
+    }
+    out
+}

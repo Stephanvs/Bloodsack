@@ -42,6 +42,7 @@ def main():
     p.add_argument('--native', action='store_true')
     p.add_argument('--native-only', action='store_true')
     p.add_argument('--spatial-only', action='store_true')
+    p.add_argument('--lamp-only', action='store_true')
     args = p.parse_args()
     results = []
     tests = [
@@ -55,7 +56,7 @@ def main():
          'if a[i * n + at] != b[i * n + at] { return false }',
          'if a[i * n + at] != b[i * n + at] {}', 'topology does'),
     ]
-    for label, name, before, after, test in ([] if args.native_only or args.spatial_only else tests):
+    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only else tests):
         with changed({name: [(before, after)]}):
             code, output = run(['blood', 'test', 'engine/paths', '-k', test])
             caught = code != 0 and 'assert failed' in output and 'refused=0' in output
@@ -106,6 +107,26 @@ def main():
                     print(f'{"PASS" if caught else "FAIL"} caught {label}: {case}', flush=True)
                 if not all(r['caught'] for r in results):
                     raise RuntimeError(output[-2500:])
+    if args.lamp_only:
+        with changed({'engine/paths/lamp_tree.blood': [('n.link = 0x8000_0000 | order[part.first]', 'n.link = 0x8000_0000 | 0')]}):
+            code, output = run(['blood', 'test', 'engine/paths', '-k', 'lamp proposal'])
+            caught = code != 0 and 'assert failed' in output and 'refused=0' in output
+            results.append({'fault': 'duplicate all lamp leaves', 'caught': caught})
+            if not caught:
+                raise RuntimeError(output[-2500:])
+        with changed({'engine/paths/shaders/lamp_tree.slangh': [('return value / probability', 'return value')]},
+                     ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+            for command in (['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths'],
+                            ['blood', 'build', 'paths_check.main', '-o', '.scratch/paths-filter/lamp-fault.exe']):
+                code, output = run(command)
+                if code:
+                    raise RuntimeError(output[-2500:])
+            code, output = run([str((ROOT / '.scratch/paths-filter/lamp-fault.exe').resolve()), 'lamp-tree-check'])
+            caught = code != 0 and '1024 unequal lamps differ' in output
+            results.append({'fault': 'omit division by selection probability', 'caught': caught})
+            if not caught:
+                raise RuntimeError(output[-2500:])
+        print('PASS caught duplicated leaves and missing probability correction', flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({'checks': results, 'restored': True}, indent=2) + '\n')
 
