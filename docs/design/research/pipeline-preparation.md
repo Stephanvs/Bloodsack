@@ -2,7 +2,7 @@
 
 Preparation and drawing use one complete-specification device cache. A rendering layer contributes through `render.Prepares`, independently of its drawing passes. Existing custom drawing layers need no new method. A tool can prepare its provided inventory with `Renderer.prepare`; hosts use `Renderer.preparation_for(scene)` to order it for the first picture.
 
-Native Vulkan compiles immutable C inputs on a persistent worker. Input construction, publication, validation, cancellation and device closure remain on the owner thread. Inputs are constructed in portions of at most eight milliseconds, apart from an indivisible driver call; Later inputs wait until First is ready. A drawing request after First supersedes a queued request or joins only its exact in-flight compilation. It never waits for the remaining inventory. Disabled modes are Last. Exact runs keep on-demand compilation.
+Browser preparation is automatic. Native desktop preparation is experimental and off by default: `DesktopOptions { prepare_pipelines: true }` enables the worker. With it, native Vulkan compiles immutable C inputs on a persistent worker. Input construction, publication, validation, cancellation and device closure remain on the owner thread. Inputs are constructed in portions of at most eight milliseconds, apart from an indivisible driver call; Later inputs wait until First is ready. A drawing request after First supersedes a queued request or joins only its exact in-flight compilation. It never waits for the remaining inventory. Disabled modes are Last. Exact runs keep on-demand compilation.
 
 SDL desktop keeps on-demand compilation. The trial policy that compiled its entire inventory in owner-thread portions made the first picture substantially slower: one cold 3D starter observation rose from 2,442 to 6,981 ms on D3D12. Eight-millisecond portions cannot bound an individual driver call. The native worker and browser async protocol remain enabled; this report makes no claim that SDL compilation became asynchronous.
 
@@ -14,7 +14,7 @@ The engine pins SDL 3.4.22 in `engine/platform/vendor/sdl3/SOURCE.md`. This insp
 
 In `src/gpu/d3d12/SDL_gpu_d3d12.c`, compute creation starts at line 2965 and graphics creation at 3205. Each builds a separate root signature and pipeline object. The graphics PSO device call is at 3288. The staging descriptor pool locks allocation and expansion at 3186 through 3200; other descriptor-pool accesses also have pool locks. Pipeline references use atomics. Deferred destruction uses the renderer's disposal lock. There is no single global creation lock around those two creation functions, and no shared PSO cache in them.
 
-In `src/gpu/vulkan/SDL_gpu_vulkan.c`, descriptor-set layout lookup locks at 3865, graphics pipeline layout lookup at 4001, and compute pipeline layout lookup at 4121. Graphics creation starts at 6333 and compute creation at 6687. Graphics creation uses a separate transient render pass and passes a null pipeline cache to `vkCreateGraphicsPipelines` at 6617; the source explicitly leaves pipeline caching as a TODO. These locks are evidence about particular shared tables. They do not establish a public thread-safety guarantee for every reachable operation, device loss or simultaneous disposal.
+In `src/gpu/vulkan/SDL_gpu_vulkan.c`, descriptor-set layout lookup locks at 3865, graphics pipeline layout lookup at 4001, and compute pipeline layout lookup at 4121. Graphics creation starts at 6333 and compute creation at 6687. Graphics creation uses a separate transient render pass and passes a null pipeline cache to `vkCreateGraphicsPipelines` at 6618; the source explicitly leaves pipeline caching as a TODO. These locks are evidence about particular shared tables. They do not establish a public thread-safety guarantee for every reachable operation, device loss or simultaneous disposal.
 
 No SDL worker use follows from this inspection. The upstream question is whether shader and graphics/compute pipeline creation on an existing device is supported concurrently with rendering, including properties, error handling, device loss and release, and which caller lifetime requirements apply.
 
@@ -24,4 +24,25 @@ Each sample is a fresh process that opens two complete game/device sessions, eac
 
 The host reports elapsed time from opening to its first complete game submission, worst game/CPU work through submission during the first ten seconds, and longest interval between complete game submissions in that interval. Hidden submissions do not measure compositor visibility. A zero interval when the first picture arrives after ten seconds means no comparable interval was observed. Process private and working memory are sampled every five milliseconds. Driver-owned pipeline VRAM is not separately observable through this measurement.
 
-Repaired measurements and final validation are pending.
+## Native gate and resulting default
+
+The three native 3D starter process pairs did not meet the coordinator's gate. Medians in milliseconds:
+
+| Load | Before first / worst / gap | Prepared first / worst / gap |
+|---|---:|---:|
+| Cold process | 749.518 / 35.961 / 37.987 | 839.994 / 52.134 / 48.387 |
+| Warm session | 439.312 / 25.197 / 59.628 | 469.514 / 39.832 / 29.577 |
+
+These measure preparation commit `96158b5214a53b27baf723135b1744fd93c774396d354b129928c59acec9ddd3` against an instrumented `59f2f971686eff9a7fe7b0507103e86cb3d7f5ca8f89da5d9b29cf74d6df01d5` baseline; its rendering sources match integration base `15dfe104f68b1f9018440f1dd51c882e5da79a0acab356934b5d37a794b60b79`. Cold first-picture ranges were 711.012 to 3,035.054 ms before, and 533.984 to 3,181.110 ms prepared. Warm ranges were 389.081 to 566.684 ms before and 422.352 to 498.606 ms prepared. A warm gap improvement alone does not pass the gate. [The CSV](pipeline-preparation.csv) also gives working/private memory and all three-run ranges.
+
+Accordingly, native preparation is opt-in and SDL remains on demand. No native performance improvement is claimed. Optional inventories and disk caching remain later work.
+
+These experimental timing numbers started before SDL initialization. A subsequent delay-load fix moves the host clock read behind `platform.start`: reading SDL's clock before loading SDL crashed a standalone real-card recovery test. Current host first-picture measurements exclude SDL initialization; they must not be mixed with these earlier numbers. Whole process-pair wall time includes both initializations and both 600-frame sessions, rather than isolating first initialization.
+
+An initial rapid-entry recording placed all Enter taps in one frame because it lacked `step` commands. Its title-only samples are excluded. The corrected recording places an Enter tap every two frames; a dump must end on Play. The `played` field is not a suitable assertion because it records persistent-game state only when `keeps` is enabled. No complete accepted three-pair rapid-entry comparison was obtained before native preparation was disabled by default.
+
+## Lifetime regression
+
+The random Vulkan fixture created pipelines with `Gpu.pipeline` and `Gpu.compute`, but released them with raw `Driver.drop`. Equal complete specifications now share a native handle; a raw drop bypasses the device's share count and leaves its cache pointing at a released object. The fixture now uses `Gpu.release_pipeline` and `Gpu.release_compute`. Restoring the raw drops reproduces exactly `384 of 500: seed 0, step 166: could not bind a pipeline: it was released`. With the fix, all 65 Vulkan tests pass, with one additional Linux-only case skipped on Windows. The 46 GPU tests, including last-share and duplicate-publication lifetimes, pass. No production lifetime defect was established by these failures.
+
+Final default-policy sanity measurement and fresh-game checks are pending.
