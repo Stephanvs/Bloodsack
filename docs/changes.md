@@ -5,6 +5,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 ## January 2027
 
 - **Cars keep their last safe wheel sample while fine ground waits.** Component cars retain speed, suspension, steering, contact, slip and rolling state while their bodies are held; controls can change and take effect when the required fine chunks arrive. Another car with ready ground keeps driving, and held runs continue exactly from a snapshot. A deferred transform written before `begin_step` no longer causes a false between-halves warning; an actual intervening change is still named.
+- **The sea's portable shaders contain usable WGSL.** Native wave arithmetic keeps `precise`; the WGSL target omits that unsupported qualifier. A WebGPU test checks every program in the renderer and sea preparation inventory for missing code or a stored translation refusal, and an offscreen draw exercises the generated sea programs.
 
 - **The guide tests Play by page state.** Its bounded helper waits for Title, taps Enter, then waits for `playing()`. It works with immediate and delayed loading, and stops a test whose load never finishes.
 

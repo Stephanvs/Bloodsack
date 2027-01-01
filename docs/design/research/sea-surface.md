@@ -39,7 +39,9 @@ On both Direct3D 12 and Vulkan, 504 actual GPU samples agree with CPU heights an
 
 Liquid's 43 tests, Render's 178 tests and all four liquid example tests pass. Six source mutations are caught: f32 time loss, missing group derivative, missing crest-bend derivative, discarded unresolved energy, a stale sea loan, and drawing before the horizon program arrives. Source bytes are restored after each. API documentation is regenerated.
 
-Pool-only preparation includes no sea programs. A late sea asks for both programs through the shared optional queue, and draws neither half until the pair is ready; the current picture keeps running. Exact captures prepare immediately. Empty pool-only loans discard a preceding sea, and invalid descriptions are named. Baseline four-storage bindings pass in the simulator, with no vertex storage buffer. DXIL, SPIR-V and WGSL are generated; real browser execution remains for the browser stage.
+Pool-only preparation includes no sea programs. A late sea asks for both programs through the shared optional queue, and draws neither half until the pair is ready; the current picture keeps running. Exact captures prepare immediately. Empty pool-only loans discard a preceding sea, and invalid descriptions are named. Baseline four-storage bindings pass in the simulator, with no vertex storage buffer. DXIL and SPIR-V were usable at this checkpoint. The generated WGSL bank instead held Slang E56005 refusals for explicit `precise` declarations in the wave kernel; the earlier wording that WGSL was generated overstated that result. The follow-up omits that unsupported qualifier only for WGSL and adds a test of every browser-reachable renderer and sea preparation program. Deliberately storing a refusal fails that test. Real browser execution remains for the browser stage.
+
+That follow-up passes all 43 liquid and 12 WebGPU tests on Blood 0.0.30. Its actual native WebGPU offscreen test draws a different 160 x 90 picture when the sea is lent, through the generated WGSL, with no renderer diagnostics. This is native WebGPU execution, before the separate browser proof.
 
 ## Limits and next stage
 
