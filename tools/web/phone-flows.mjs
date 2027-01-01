@@ -48,10 +48,33 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   await c.call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
   await c.call('Page.navigate',{url:base+'?manual&mute&test-device=baseline'});
   await c.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const f=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#message-text').textContent)):setTimeout(f,20);f()})`);
-  let state=await until(s=>s.basic&&(!entry.field?s.front==='Title':s.widgets.some(w=>w.kind==='Field')),'first complete UI');
+  let state=await until(s=>s.basic&&(!entry.field?s.front===(entry.controls?'Play':'Title'):s.widgets.some(w=>w.kind==='Field')),'first complete UI');
   const device=await c.evaluate('({request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,bytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage}})');
   assert.deepEqual(device.request,{requiredFeatures:[],requiredLimits:{}});assert.deepEqual(device.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(device.limits,{textures:4,bytes:32,buffers:8});proofs.push({device});
   writeFileSync(join(output,entry.name+'-initial.json'),JSON.stringify(state,null,2));
+  if(entry.controls){
+    const r=await sized(390,844,{top:32,left:0,right:0,bottom:24});
+    const configured=await c.evaluate('sack.windowRequest.touch');
+    assert(configured.left&&configured.right,'existing undeclared stick reads were not detected');
+    assert.deepEqual(configured.buttons,[{button:'PadSouth',label:'Springen'},{button:'PadEast',label:'Pakken'}]);
+    const left={x:r.x+80,y:r.y+r.height-80,id:11},right={x:r.x+r.width-80,y:left.y,id:22};
+    await touch('touchStart',[left,right]);await advance();
+    await touch('touchMove',[{...left,x:left.x+40},{...right,x:right.x-40}]);await advance(5);
+    await touch('touchCancel',[]);state=await advance(2);assert(state.world.resources.used.walk>0&&state.world.resources.used.aim<0);
+    async function action(input){
+      note('action '+input);
+      const p=await c.evaluate(`(()=>{const n=sack.thumbElements.find(n=>n.textContent===${JSON.stringify(input)});if(!n)throw Error('missing touch action '+JSON.stringify({labels:sack.thumbElements.map(n=>n.textContent),request:sack.windowRequest}));const r=n.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);await tap(p.x,p.y);
+    }
+    await action('Springen');state=await advance();assert.equal(state.world.resources.used.jumps,1);
+    await action('Pakken');state=await advance();assert.equal(state.world.resources.used.takes,1);
+    assert.equal(await c.evaluate('sack.windowRequest.touch.buttons[0].button'),'K','touch retained an obsolete gamepad binding');
+    await action('Springen');state=await advance();assert.equal(state.world.resources.used.jumps,2,'rebound touch action did not reach its real key');
+    pictures.push((await screenshot(c,entry.name+'-actions')).picture);
+    await button('Custom controls');await advance(2);assert.deepEqual(await c.evaluate('sack.windowRequest.touch'),{left:false,right:false,buttons:[]});
+    assert(await c.evaluate('sack.thumbElements.length===0'),'author opt-out retained host controls');
+    proofs.push({automaticSticks:true,translatedActions:true,reboundKey:'K',authorOptOut:true,used:state.world.resources.used});
+    await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',proofs,pictures};
+  }
   if(entry.field){
     const field=state.widgets.find(w=>w.kind==='Field'),r=await c.evaluate('(()=>{const r=sack.canvas.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height}})()');
     await tap(r.x+field.x*r.width/state.canvas[0],r.y+field.y*r.height/state.canvas[1]);
@@ -69,7 +92,10 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   let r=await sized(390,844,{top:32,left:0,right:0,bottom:24});
   const left={x:r.x+80,y:r.y+r.height-80,id:11},right={x:r.x+r.width-80,y:left.y,id:22},extra={x:left.x+12,y:left.y,id:33};
   await touch('touchStart',[left,right]);await advance();await touch('touchStart',[left,right,extra]);await advance();
-  assert.equal(await c.evaluate('sack.thumbs.owners.size'),2,'a third finger stole a thumb control');
+  assert.equal(await c.evaluate('sack.thumbs.owners.size'),1,'a third finger stole a thumb control');
+  assert.deepEqual(await c.evaluate('sack.windowRequest.touch'),{left:true,right:false,buttons:[]},'starter advertised an unused input');
+  assert(await c.evaluate("document.querySelector('#page-menu').hidden"),'page menu duplicated the game Pause');
+  assert.equal(r.height,844-32-24,'a header still consumes playable height');
   await touch('touchMove',[{...left,x:left.x+55},{...right,x:right.x-20},extra]);state=await advance(12);
   assert(pos(state)[0]>before[0]+.1,'actual left thumb did not move the basket');
   await touch('touchCancel',[]);state=await advance(2);assert.equal(await c.evaluate('sack.thumbs.owners.size'),0,'cancel left a held thumb');
@@ -78,7 +104,7 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   assert.equal(await c.evaluate("getComputedStyle(sack.canvas).touchAction"),'none');
   assert.equal(await c.evaluate("getComputedStyle(document.body).overscrollBehavior"),'none');
   assert.equal(await c.evaluate("getSelection().toString()"),'');
-  pictures.push((await screenshot(c,entry.name+'-portrait')).picture);proofs.push({touchMovedFrom:before,touchMovedTo:stopped,multitouchOwners:2,cancelReleased:true});
+  pictures.push((await screenshot(c,entry.name+'-portrait')).picture);proofs.push({touchMovedFrom:before,touchMovedTo:stopped,multitouchOwners:1,unusedRightArea:true,cancelReleased:true});
   await c.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:200,y:200});assert(await c.evaluate('sack.lastInput!=="touch"&&sack.thumbElements.every(e=>e.hidden)'),'mouse left touch controls visible');
   await tap(r.x+r.width/2,r.y+40);assert(await c.evaluate('sack.lastInput==="touch"'),'touch did not restore prompts');
   r=await sized(844,390,{top:0,left:32,right:24,bottom:16});

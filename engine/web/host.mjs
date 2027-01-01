@@ -81,23 +81,36 @@ export function phoneQuality(width,height,density,mobile,choice='auto') {
 // One finger owns each thumb stick until release. A second finger can never release its neighbour.
 export class ThumbInput {
   constructor(host){this.host=host;this.owners=new Map();}
-  begin(id,side,x,y){
+  begin(id,side,x,y,button=null){
     if([...this.owners.values()].some(t=>t.side===side))return false;
-    this.owners.set(id,{side,x,y});
-    if(side==='right')this.host.send({kind:'down',button:'PadR2',pad:8});
+    this.owners.set(id,{side,x,y,button});
+    if(button)this.host.send({kind:'down',button,...(button.startsWith('Pad')?{pad:8}:{})});
     return true;
   }
   move(id,x,y,reach){
-    const t=this.owners.get(id);if(!t)return;
+    const t=this.owners.get(id);if(!t||t.button)return;
     const dx=(x-t.x)/reach,dy=(t.y-y)/reach,n=Math.max(1,Math.hypot(dx,dy));
     this.host.send({kind:t.side,x:dx/n,y:dy/n,pad:8});
   }
   end(id){
     const t=this.owners.get(id);if(!t)return;
-    this.owners.delete(id);this.host.send({kind:t.side,x:0,y:0,pad:8});
-    if(t.side==='right')this.host.send({kind:'up',button:'PadR2',pad:8});
+    this.owners.delete(id);
+    if(t.button)this.host.send({kind:'up',button:t.button,...(t.button.startsWith('Pad')?{pad:8}:{})});
+    else this.host.send({kind:t.side,x:0,y:0,pad:8});
   }
   clear(){for(const id of this.owners.keys())this.end(id);}
+}
+
+// The same geometry draws and accepts controls, so invisible areas cannot steal fingers.
+export function touchLayout(width,height,touch={}){
+  const out=[];
+  if(touch.left)out.push({side:'left',x:80,y:height-80,radius:60,label:'↔',button:null});
+  if(touch.right)out.push({side:'right',x:width-80,y:height-80,radius:60,label:'◎',button:null});
+  const positions=touch.right?[[width-54,height-210],[width-119,height-272],[width-54,height-334],[width-184,height-210]]:[[width-54,height-70],[width-119,height-132],[width-54,height-194],[width-184,height-70]];
+  for(const [i,b] of (touch.buttons||[]).slice(0,4).entries()){
+    const [x,y]=positions[i];out.push({side:'button:'+b.button,x,y,radius:30,label:b.label,button:b.button});
+  }
+  return out;
 }
 
 // Checkpoints are opaque engine snapshots, scoped to the exact delivered program.
@@ -380,17 +393,19 @@ export class Host {
     this.paintThumbs?.();
   }
   paintThumbs(){
-    const shown=this.lastInput==='touch'&&this.windowRequest?.playing!==false&&!this.pagePaused&&!this.windowRequest?.typing;
+    const shown=this.lastInput==='touch'&&this.windowRequest?.playing===true&&!this.pagePaused&&!this.windowRequest?.typing;
     if(!shown)this.thumbs?.clear();
-    if(!this.thumbElements&&!shown)return;
-    if(!this.thumbElements){
-      this.thumbElements=['Move','Aim / fire'].map(label=>{
-        const node=document.createElement('div');node.className='thumb';node.textContent=label;node.setAttribute('aria-hidden','true');
-        this.canvas.parentElement?.append(node);this.abort.signal.addEventListener('abort',()=>node.remove(),{once:true});return node;
-      });
-    }
     const r=this.canvas.getBoundingClientRect(),p=this.canvas.parentElement?.getBoundingClientRect()||r;
-    this.thumbElements.forEach((node,i)=>{node.hidden=!shown;node.style.left=`${r.left-p.left+(i?r.width-140:20)}px`;node.style.top=`${r.top-p.top+r.height-140}px`;});
+    const layout=touchLayout(r.width,r.height,this.windowRequest?.touch);
+    const key=JSON.stringify(layout);
+    if(key!==this.thumbKey){
+      this.thumbs.clear();for(const node of this.thumbElements||[])node.remove();
+      this.thumbElements=layout.map(control=>{
+        const node=document.createElement('div');node.className=control.button?'thumb touch-button':'thumb';node.textContent=control.label;node.setAttribute('aria-hidden','true');
+        this.canvas.parentElement?.append(node);this.abort.signal.addEventListener('abort',()=>node.remove(),{once:true});return node;
+      });this.thumbKey=key;
+    }
+    this.thumbElements.forEach((node,i)=>{const t=layout[i];node.hidden=!shown;node.style.width=node.style.height=`${t.radius*2}px`;node.style.left=`${r.left-p.left+t.x-t.radius}px`;node.style.top=`${r.top-p.top+t.y-t.radius}px`;});
   }
   followWindow(want) {
     this.windowRequest=want;
@@ -496,16 +511,18 @@ export class Host {
       this.applyWindow();
       void this.wake(); if(this.windowRequest?.typing)this.textInput.typing(true);else this.canvas.focus(); this.canvas.setPointerCapture(e.pointerId);
       if (e.pointerType === 'touch') {
-        this.used('touch');const p=point(e);this.touches.set(e.pointerId,p);this.send({kind:'touchstart',number:e.pointerId,...p});
+        this.used('touch');const p=point(e);let control=false;
         if(this.windowRequest?.playing!==false&&!this.windowRequest?.typing){
           const r=this.canvas.getBoundingClientRect();
-          for(const [side,x] of [['left',r.left+80],['right',r.right-80]])if(Math.hypot(e.clientX-x,e.clientY-(r.bottom-80))<=60)this.thumbs.begin(e.pointerId,side,p.x,p.y);
+          for(const t of touchLayout(r.width,r.height,this.windowRequest?.touch))if(Math.hypot(e.clientX-r.left-t.x,e.clientY-r.top-t.y)<=t.radius){control=true;this.thumbs.begin(e.pointerId,t.side,p.x,p.y,t.button);break;}
         }
+        this.touches.set(e.pointerId,{...p,control});
+        if(!control)this.send({kind:'touchstart',number:e.pointerId,...p});
       }
       else { this.used('keys');this.send({ kind: 'pointer', ...point(e) }); if (mouse[e.button]) this.send({ kind: 'down', button: mouse[e.button] }); }
     });
     on(this.canvas, 'pointermove', e => {
-      if (e.pointerType === 'touch') { const p = point(e); this.send({ kind: 'touchmove', number: e.pointerId, ...p });this.thumbs.move(e.pointerId,p.x,p.y,60*this.canvas.width/this.canvas.getBoundingClientRect().width); }
+      if (e.pointerType === 'touch') { const p = point(e);if(!this.touches.get(e.pointerId)?.control)this.send({ kind: 'touchmove', number: e.pointerId, ...p });this.thumbs.move(e.pointerId,p.x,p.y,60*this.canvas.width/this.canvas.getBoundingClientRect().width); }
       else if(document.pointerLockElement!==this.canvas){this.used('keys');this.send({ kind: 'pointer', ...point(e) });}
     });
     // Pointer lock supplies relative MouseEvents; pointer events remain the free pointer and touch path.
@@ -515,8 +532,11 @@ export class Host {
     const up = e => {
       if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
         const p=e.type==='pointercancel'||e.type==='lostpointercapture'?{x:-1000000,y:-1000000}:point(e);
-        if(e.type!=='pointerup')this.send({kind:'touchmove',number:e.pointerId,...p});
-        this.send({kind:'touchend',number:e.pointerId,...p});this.thumbs.end(e.pointerId);this.touches.delete(e.pointerId);
+        if(!this.touches.get(e.pointerId).control){
+          if(e.type!=='pointerup')this.send({kind:'touchmove',number:e.pointerId,...p});
+          this.send({kind:'touchend',number:e.pointerId,...p});
+        }
+        this.thumbs.end(e.pointerId);this.touches.delete(e.pointerId);
       }
       else if (mouse[e.button]) this.send({ kind: 'up', button: mouse[e.button] });
       if(this.windowRequest?.typing)this.textInput.typing(true);

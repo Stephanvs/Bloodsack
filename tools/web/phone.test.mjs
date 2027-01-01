@@ -23,7 +23,7 @@ test('the format feature word reports enabled device features rather than adapte
   assert.equal(new Uint32Array(memory.buffer)[10],7);
 });
 
-import {ThumbInput,phoneQuality,Host} from '../../engine/web/host.mjs';
+import {ThumbInput,phoneQuality,Host,touchLayout} from '../../engine/web/host.mjs';
 
 test('phone scene quality leaves desktop alone and bounds high-density scene cost without changing UI pixels',()=>{
   assert.deepEqual(phoneQuality(1280,720,2,false),{level:0,hold:0});
@@ -41,12 +41,31 @@ test('two thumb owners survive a third finger, crossing the screen, and either r
   const n=events.length;t.end(3);assert.equal(events.length,n);
   t.end(1);assert.equal(t.owners.size,1);assert.equal(t.owners.get(2).side,'right');
   t.move(2,-1000,20,60);assert.equal(events.at(-1).x,-1);
-  t.end(2);assert.equal(t.owners.size,0);assert.deepEqual(events.at(-1),{kind:'up',button:'PadR2',pad:8});
+  t.end(2);assert.equal(t.owners.size,0);assert.deepEqual(events.at(-1),{kind:'right',x:0,y:0,pad:8});
 });
-test('cancellation and losing focus release each synthetic axis and fire button once',()=>{
+test('cancellation releases each stick without inventing a trigger binding',()=>{
   const {events,t}=thumb();t.begin(1,'left',0,0);t.begin(2,'right',0,0);t.clear();
-  assert.deepEqual(events.slice(-3),[{kind:'left',x:0,y:0,pad:8},{kind:'right',x:0,y:0,pad:8},{kind:'up',button:'PadR2',pad:8}]);
+  assert.deepEqual(events.slice(-2),[{kind:'left',x:0,y:0,pad:8},{kind:'right',x:0,y:0,pad:8}]);
   const n=events.length;t.clear();t.end(2);assert.equal(events.length,n);
+});
+
+test('only declared sticks and up to four bound action buttons have drawn and hittable areas',()=>{
+  assert.deepEqual(touchLayout(390,788),[]);
+  assert.deepEqual(touchLayout(390,788,{left:true}).map(t=>t.side),['left']);
+  const buttons=['PadSouth','PadEast','PadWest','PadNorth','Space'].map((button,i)=>({button,label:'action '+i}));
+  const layout=touchLayout(390,788,{left:true,right:true,buttons});
+  assert.equal(layout.length,6);assert.deepEqual(layout.slice(2).map(t=>t.button),buttons.slice(0,4).map(t=>t.button));
+  assert.equal(layout[2].label,'action 0');assert(layout.every(t=>t.x-t.radius>=0&&t.y-t.radius>=0));
+  for(const height of [788,374]){
+    const all=touchLayout(height===374?788:390,height,{left:true,right:true,buttons});
+    for(let i=0;i<all.length;i++)for(let j=i+1;j<all.length;j++)assert(Math.hypot(all[i].x-all[j].x,all[i].y-all[j].y)>all[i].radius+all[j].radius,'touch controls overlap');
+  }
+});
+
+test('round buttons send their actual rebound key and independent fingers release once',()=>{
+  const {events,t}=thumb();t.begin(1,'button:PadSouth',0,0,'PadSouth');t.begin(2,'button:K',0,0,'K');
+  t.move(1,100,100,60);assert.equal(events.length,2);t.end(1);t.clear();
+  assert.deepEqual(events,[{kind:'down',button:'PadSouth',pad:8},{kind:'down',button:'K'},{kind:'up',button:'PadSouth',pad:8},{kind:'up',button:'K'}]);
 });
 test('scene quality never resizes the full-density canvas and calls the retained Film only on a choice change',()=>{
   const calls=[],host={exports:{sack_web_quality:(...args)=>calls.push(args)},id:7,quality:'auto'};
