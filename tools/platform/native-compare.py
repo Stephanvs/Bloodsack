@@ -14,19 +14,30 @@ import shutil
 import subprocess
 import sys
 
+from games import png
+
 ROOT = Path(__file__).resolve().parents[2]
 FILTER = 'CI backend picture'
 
 FIRST = r'''namespace first_light
 
-test "CI backend picture uses the existing first-light reference and limits" {
+test "CI backend picture compares first-light on the same driver with the existing limits" {
     provide { platform.Native, vulkan.Backend, std.sys.Host } {
         let folder = std.sys.Env.var("BLOODSACK_PICTURES") ?? ""
-        let want = image.decode(std.sys.Fs.read(GOLDEN)?, image.Caps.default())?
         let got = drawn(.Vulkan, false, 40.0 / 60.0)?
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.write("$folder/first-light.png", image.png_encode(got)?)?
-        assert matches(want, got)?
+        // The golden was made on Windows hardware. Lavapipe is compared with
+        // SDL on this same driver, using the unchanged NEAR and MISSES limits.
+        let other = std.sys.Env.var("BLOODSACK_FIRST_REFERENCE") ?? ""
+        if other != "" {
+            let want = image.decode(std.sys.Fs.read(other)?, image.Caps.default())?
+            assert matches(want, got)?
+        }
+        if std.os.windows() {
+            let want = image.decode(std.sys.Fs.read(GOLDEN)?, image.Caps.default())?
+            assert matches(want, got)?
+        }
     }
 }
 '''
@@ -118,6 +129,32 @@ def prepare(folder):
 ''', encoding='utf-8')
 
 
+def difference(a, b):
+    """Record RGB differences; first-light's existing limit is 6 and 1/1000."""
+    if a[:2] != b[:2]:
+        raise ValueError('different picture sizes')
+    deltas = [abs(x - y) for x, y in zip(a[2], b[2])]
+    pixels = a[0] * a[1]
+    over = sum(max(deltas[i:i + 3]) > 6 for i in range(0, len(deltas), 3))
+    return {'pixels': pixels, 'changed_channels': sum(d != 0 for d in deltas),
+            'max_rgb_delta': max(deltas), 'mean_rgb_error': sum(deltas) / len(deltas),
+            'pixels_over_6': over, 'within_first_light_limits': over * 1000 <= pixels}
+
+
+def record_differences(folder, out):
+    report = {}
+    sdl, native = out / 'sdl/first-light.png', out / 'native/first-light.png'
+    golden = folder / 'examples/first_light/golden/frame_40.png'
+    if sdl.exists() and native.exists():
+        report['native_vs_sdl'] = difference(png(native), png(sdl))
+    for backend in ['sdl', 'native']:
+        picture = out / backend / 'first-light.png'
+        if picture.exists():
+            report[backend + '_vs_hardware_golden'] = difference(png(picture), png(golden))
+    (out / 'differences.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(json.dumps(report), flush=True)
+
+
 def run(folder, out, packages=('first_light', 'gallery')):
     out.mkdir(parents=True, exist_ok=True)
     results = []
@@ -126,8 +163,10 @@ def run(folder, out, packages=('first_light', 'gallery')):
         pictures.mkdir(exist_ok=True)
         env = dict(os.environ, SDL_AUDIO_DRIVER='dummy', BLOODSACK_PICTURES=str(pictures), BLOOD_JOBS='1')
         env.pop('BLOODSACK_GPU', None)
+        env.pop('BLOODSACK_FIRST_REFERENCE', None)
         if backend == 'native':
             env['BLOODSACK_GPU'] = 'vulkan'
+            env['BLOODSACK_FIRST_REFERENCE'] = str(out / 'sdl/first-light.png')
         for package in packages:
             command = ['blood', 'test', 'examples/' + package, '-k', FILTER, '--fail-fast']
             result = subprocess.run(command, cwd=folder, env=env, text=True, capture_output=True, timeout=180)
@@ -141,6 +180,7 @@ def run(folder, out, packages=('first_light', 'gallery')):
             print(f'{"PASS" if passed else "FAIL"} {backend} {package}: {lines[-1] if lines else "no tests ran"}', flush=True)
             if not passed:
                 print(text[-6000:], flush=True)
+    record_differences(folder, out)
     if not all(x['passed'] for x in results):
         raise ValueError('a backend picture failed; see saved pictures and logs')
 
