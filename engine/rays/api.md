@@ -357,7 +357,7 @@ pub struct Options {
 
 /// Answers rays. `platform.Native` holds it. Until a layer asks, its pass does nothing: it makes no buffer, no pipeline and no
 /// tree.
-pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver }
+pub layer Tracing: render.Passes, render.Prepares, Rays needs { render.Passes, render.Prepares, gpu.Driver }
 ```
 
 ## `tree.blood`: Trees of boxes, so that a ray meets a few triangles instead of all

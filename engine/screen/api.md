@@ -48,7 +48,7 @@ pub service Glass {
 }
 
 /// `Screen` for a tool. A game has its own, and the two do not know each other.
-pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver }
+pub layer Over: render.Passes, render.Prepares, Glass needs { render.Passes, render.Prepares, gpu.Driver }
 ```
 
 ## `captions.blood`: The same caption band for window and browser hosts, drawn by Painter below the complete game picture

@@ -424,7 +424,7 @@ pub fn Weather.of(sky: sack.Sky) -> Weather
 pub const BALANCE: math.Vec3 = math.Vec3 { x: 0.937, y: 1.011, z: 1.098 }
 
 /// Name it in `main` after `platform.Native`.
-pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver }
+pub layer Outdoors(how: Options): render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver }
 ```
 
 ## `passes.blood`: The passes on the GPU

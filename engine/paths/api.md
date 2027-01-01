@@ -71,5 +71,5 @@ pub service Tracer {
     fn progress() -> Progress;
 }
 
-pub layer Traced: render.Passes, Tracer needs { render.Passes, rays.Rays, gpu.Driver }
+pub layer Traced: render.Passes, render.Prepares, Tracer needs { render.Passes, render.Prepares, rays.Rays, gpu.Driver }
 ```

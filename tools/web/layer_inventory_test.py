@@ -8,20 +8,42 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
+WEB = {
+    'light2.Lamps': ('engine/light2/lamps.blood', 'Lamps'),
+    'light.Dynamic': ('engine/light/light.blood', 'Dynamic'),
+    'lens.Film': ('engine/lens/passes.blood', 'Lens'),
+    'ground.Show': ('engine/ground/ground.blood', 'Show'),
+    'screen.Screen': ('engine/screen/screen.blood', 'Screen'),
+    '_glazes.Ready': ('engine/glazes/sprites.blood', 'Prepared'),
+    'sack_probe.Captioned': ('engine/web/captions.blood.in', 'CaptionPrograms'),
+}
+NATIVE = {
+    'air.Outdoors': ('engine/air/outdoors.blood', 'Outdoors'),
+    'liquid.Show': ('engine/liquid/look.blood', 'Show'),
+    'paths.Traced': ('engine/paths/tracer.blood', 'Traced'),
+    'rays.Tracing': ('engine/rays/tracing.blood', 'Tracing'),
+    'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
+    'vgeo.Clustered': ('engine/vgeo/clustered.blood', 'Clustered'),
+    'screen.Over': ('engine/screen/screen.blood', 'Over'),
+}
+
 
 class BrowserInventory(unittest.TestCase):
+    def inventory(self, name, file, layer):
+        source = (ROOT / file).read_text(encoding='utf-8')
+        found = re.search(r'pub layer ' + layer + r'\b([^{}\n]+) needs \{([^}]+)\}\s*\{(.*?)\n\}', source, re.S)
+        self.assertIsNotNone(found, f'{name}: declaration not found')
+        provided, needed = found[1], found[2]
+        self.assertIn('render.Prepares', provided, f'{name}: drawing needs an inventory')
+        self.assertIn('render.Prepares', needed, f'{name}: forward the inventory chain')
+        self.assertRegex(found[3], r'fn prepare\(mut p: render.Preparation\)')
+        self.assertIn('render.Prepares.prepare(mut p)', found[3])
+        self.assertRegex(found[3], r'\b(?:prepare_[a-z_]+|p\.(?:draw|compute))\(', f'{name}: name its own programs')
+
     def test_registered_drawing_layers_supply_preparation(self):
         table = (ROOT / 'tools/sack/web_layers.blood').read_text(encoding='utf-8')
         names = re.findall(r'WebLayer\s*\{\s*name:\s*"([^"]+)"', table)
-        sources = {
-            'light2.Lamps': ('engine/light2/lamps.blood', 'Lamps'),
-            'light.Dynamic': ('engine/light/light.blood', 'Dynamic'),
-            'lens.Film': ('engine/lens/passes.blood', 'Lens'),
-            'ground.Show': ('engine/ground/ground.blood', 'Show'),
-            'screen.Screen': ('engine/screen/screen.blood', 'Screen'),
-            '_glazes.Ready': ('engine/glazes/sprites.blood', 'Prepared'),
-            'sack_probe.Captioned': ('engine/web/captions.blood.in', 'CaptionPrograms'),
-        }
+        sources = WEB
         self.assertEqual(set(names), set(sources), 'audit each new browser drawing layer')
         film = (ROOT / 'engine/lens/passes.blood').read_text(encoding='utf-8')
         self.assertRegex(film, r'pub bundle Film\s*=\s*\{\s*Held,\s*Lens\s*\}')
@@ -32,15 +54,42 @@ class BrowserInventory(unittest.TestCase):
         for name in names:
             with self.subTest(layer=name):
                 file, layer = sources[name]
-                source = (ROOT / file).read_text(encoding='utf-8')
-                found = re.search(r'pub layer ' + layer + r'\b([^{}\n]+) needs \{([^}]+)\}\s*\{(.*?)\n\}', source, re.S)
-                self.assertIsNotNone(found, f'{name}: declaration not found')
-                provided, needed = found[1], found[2]
-                self.assertIn('render.Prepares', provided, f'{name}: drawing needs an inventory')
-                self.assertIn('render.Prepares', needed, f'{name}: forward the inventory chain')
-                self.assertRegex(found[3], r'fn prepare\(mut p: render.Preparation\)')
-                self.assertIn('render.Prepares.prepare(mut p)', found[3])
-                self.assertRegex(found[3], r'\b(?:prepare_[a-z_]+|p\.(?:draw|compute))\(', f'{name}: name its own programs')
+                self.inventory(name, file, layer)
+
+    def test_native_optional_drawing_layers_supply_preparation(self):
+        for name, (file, layer) in NATIVE.items():
+            with self.subTest(layer=name):
+                self.inventory(name, file, layer)
+
+    def test_new_engine_frame_layers_require_an_inventory_audit(self):
+        found = set()
+        for file in (ROOT / 'engine').glob('*/*.blood'):
+            if file.name.endswith('_tests.blood') or 'refusals' in file.parent.name:
+                continue
+            source = file.read_text(encoding='utf-8')
+            namespace = re.search(r'^namespace (\w+)', source, re.M)
+            if not namespace:
+                continue
+            for layer in re.finditer(r'^pub layer (\w+)([^\n]+)', source, re.M):
+                head = layer[2].split('needs')[0]
+                if 'render.Passes' in head:
+                    found.add(namespace[1] + '.' + layer[1])
+        expected = set()
+        for file, layer in list(WEB.values()) + list(NATIVE.values()):
+            if not file.endswith('.blood'):
+                continue
+            source = (ROOT / file).read_text(encoding='utf-8')
+            namespace = re.search(r'^namespace (\w+)', source, re.M)[1]
+            expected.add(namespace + '.' + layer)
+        self.assertEqual(found, expected, 'audit each engine frame layer, including native-only layers')
+
+    def test_cloth_and_soft_bodies_use_ordinary_model_drawing(self):
+        # soft owns CPU simulation only. Its example converts cloth and blocks to render.Model.
+        source = '\n'.join(p.read_text(encoding='utf-8') for p in (ROOT / 'engine/soft').glob('*.blood') if not p.name.endswith('_tests.blood'))
+        self.assertNotRegex(source, r'\b(?:gpu\.|render\.Passes)')
+        picture = (ROOT / 'examples/soft_check/picture.blood').read_text(encoding='utf-8')
+        self.assertIn('-> render.Model', picture)
+        self.assertIn('r.add_model(', picture)
 
 
 if __name__ == '__main__':

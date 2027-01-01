@@ -1253,6 +1253,12 @@ pub struct Preparation {
     pub dense: bool = true
     /// A diagnostic texture view can replace the game picture.
     pub inspection: bool = true
+    /// A provided layer asks for the shared scene used by ray queries.
+    pub rays: bool = false
+    /// A declared effects bank contains volume smoke, even before its first burst.
+    pub smoke: bool = false
+    /// A provided atmosphere supplies the fog grid used by shared lighting.
+    pub air: bool = false
     /// The first picture gets deferred surfaces from a layer, so their shared lighting is First too.
     pub surfaces: bool = false
     /// Loaded models have glass, so their lighting programs belong to the chosen inventory too.
