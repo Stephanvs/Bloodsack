@@ -38,8 +38,67 @@ it as a permanent game problem. Ordinary and paged loans accumulate for the pict
 own styles, and share one surface render pass. Both shadow passes keep the depth already drawn by
 models and other ground.
 
+### Landscape and native shadow proof
+
+The formula-only source in [landscape.blood](../../examples/ground_source_check/landscape.blood)
+contains all 21,845 immutable pages of a 16.384 km square, with real checksums and parents derived
+from their children. The resumable baker publishes the index only when its manifest is complete.
+[The runner](../../examples/ground_check/LANDSCAPE.md) uses the real desktop host at 1280 by 720,
+hidden and silent. These full-size PNGs were recompressed without changing any RGB value.
+
+| View | Picture |
+|---|---|
+| Winding valley | [valley](world-pages-pictures/valley.png) |
+| Ridge over kilometres | [ridge](world-pages-pictures/ridge.png) |
+| High overview, including plain and lake bed | [above](world-pages-pictures/above.png) |
+| Low sun, selected casters | [selected](world-pages-pictures/sun-selected.png) |
+| Same ridge with fine page `(64,58)` absent | [missing](world-pages-pictures/missing.png) |
+| Low sun, root casters only | [root](world-pages-pictures/sun-root.png) |
+| Low sun, ordinary finest-terrain casters | [truth](world-pages-pictures/sun-truth.png) |
+
+The three low-sun pictures have the identical paged surface and near shadows. Only their distant
+maps differ. The ordinary truth uses eight 2048-cell, one-metre tiles and refuses a far-map frustum
+outside their region. Its extra oracle memory is outside the paged admission limit.
+Against that truth, root casters differ at 1,823 pixels by over three RGB units, with maximum
+channel difference 27 and mean 0.016599. Selected casters differ at 20 pixels by over three units,
+with maximum 7 and mean 0.002524. Each image contains 921,600 pixels. The conservative low-sun
+bound is 0.817273 texel; this is a geometric upper bound, not a measured raster difference.
+It produces no permanent problem line under the one-texel filtered allowance.
+
+A separate actual D16 readback test compares selected raw pages with ordinary finest terrain on
+Direct3D12 and Vulkan. Each backend compares 516,533 occupied texels, with zero differing values.
+It warms pages using 32 by 18 sunless pictures and captures maps at 128 by 72. Replacing the
+selected raw slot with the root makes the test fail.
+
+Inspection found no open geometry seams or holes in these static views, and the missing-page
+view retained its parent. The source is intentionally smooth and these pictures do not establish
+freedom from popping, shimmer or wrong normals on rough terrain. The overview's regular material
+teeth and the visible outer plate remain explicit limits of this fixture. A rougher, textured
+landscape and a twelve-picture crossing belong to the collision and walking proof.
+
+### Drawing-thread processor time
+
+Engine code measured: `7daeaf77dacb0412b94439d7aefe4f1574698f2aa84a0790a7223983c6df7c70`.
+The optimized [meter](../../examples/ground_check/landscape_meter.blood) uses Windows kernel plus
+user processor time of the drawing thread. Descheduled time and driver waits do not count.
+Three pairs ran beside other work, in still/walk, walk/still, still/walk order, under the shared
+card turn. Each run warmed 400 pictures and sampled the next 240 at 1280 by 720. Per-run averages
+are used because individual thread-time readings have a coarse accounting quantum. No PNG is
+written by the meter. These are full game-update, loan and picture costs, not just ground uploads.
+
+| Mode | Before submit, median / smallest ms | Complete host presentation, median / smallest ms |
+|---|---:|---:|
+| Still | 5.924 / 4.557 | 6.055 / 4.622 |
+| Walking at 8 m/s | 6.315 / 5.404 | 6.315 / 5.469 |
+
+The complete per-run means were 6.055, 4.622 and 6.576 ms still, and 6.445, 5.469 and 6.315 ms
+walking. This is not a quiet elapsed-frame or GPU-time result. The exact timing interval remains
+with the later collision walk. Independently, 100 settled upload preparations make zero driver
+calls and heap allocations; movement within one unchanged selection writes eight bytes per player
+and preserves every other GPU table word. The engine-package gate passed all 124 tests, and
+the edit-check gate passed all three tests.
+
 The earlier measurements below describe the previous implementation at their named commits.
-The landscape and new timing record will accompany the complete follow-up handover.
 
 ## The CPU piece
 

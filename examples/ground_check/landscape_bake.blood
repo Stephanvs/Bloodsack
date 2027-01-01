@@ -1,0 +1,81 @@
+/// Bounded, resumable preparation of the landscape proof. The public sack terrain command uses the same page and parent functions.
+namespace ground_check.landscape_bake
+
+fn address(build: assets.GroundBuild, key: assets.GroundKey) -> u64 {
+    let at: u64 = 0; let side = build.pages.to_u64()
+    for _ in 0..key.level { at += side * side; side /= 2 }
+    at + key.z.to_u64() * side + key.x.to_u64()
+}
+fn empty_index(build: assets.GroundBuild) -> Vec<u8> fails { assets.BadGround } {
+    let table = std.bytes.Bytes.new(); let count: u32 = 0
+    for level in 0..build.levels()? { for z in 0..build.pages >> level { for x in 0..build.pages >> level {
+        table.push_u32_le(level); table.push_u32_le(x); table.push_u32_le(z)
+        for _ in 0..5 { table.push_u32_le(0) }; count += 1
+    } } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0x3158444e49474b53); bytes.push_u32_le(1); bytes.push_u32_le(build.pages); bytes.push_u32_le(build.spacing.to_bits()); bytes.push_u32_le(count)
+    bytes.push_u64_le(std.hash.xxh64(table.view_of(), 0)); for _ in 0..4 { bytes.push_u64_le(0) }; bytes.push_bytes(table.view_of())
+    bytes.into_vec()
+}
+fn entry_bytes(page: assets.GroundPage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(page.key.level); out.push_u32_le(page.key.x.to_u32()); out.push_u32_le(page.key.z.to_u32())
+    out.push_u32_le(page.low.to_bits()); out.push_u32_le(page.high.to_bits()); out.push_u32_le(page.error.to_bits()); out.push_u64_le(page.checksum())
+    out.into_vec()
+}
+fn parent(folder: str, index: assets.GroundIndex, key: assets.GroundKey) -> assets.GroundPage needs { std.sys.Fs } fails { assets.BadGround, std.sys.IoError } {
+    let side = (index.build.pages >> (key.level - 1)).to_i32()
+    let children: Vec<assets.GroundPage> = Vec.with_capacity(16)
+    for z in std.num.max(0, key.z * 2 - 1)..std.num.min(side, key.z * 2 + 3) { for x in std.num.max(0, key.x * 2 - 1)..std.num.min(side, key.x * 2 + 3) {
+        let child = assets.GroundKey { level: key.level - 1, x, z }
+        let entry = index.entry(child) ?? { fail assets.BadGround { at: child.path(), why: "child is not in the build manifest" } }
+        if entry.sum == 0 { fail assets.BadGround { at: child.path(), why: "finish the preceding level before this batch" } }
+        let page = assets.GroundPage.read(std.sys.Fs.read("$folder/${entry.path()}")?, index.build, child)?
+        if !index.accepts(page) { fail assets.BadGround { at: entry.path(), why: "the stored child differs from its manifest" } }
+        children.push(move page)
+    } }
+    assets.GroundPage.parent(index.build, key, children)?
+}
+
+fn batch(folder: str, first: u64, count: u64, pages: u32) -> str needs { std.sys.Fs } fails { assets.BadGround, std.sys.IoError } {
+    let build = assets.GroundBuild { pages }
+    let raw = if std.sys.Fs.exists("$folder/building-index")? { std.sys.Fs.read("$folder/building-index")? } else { empty_index(build)? }
+    let index = assets.GroundIndex.read(raw)?
+    if index.build != build { fail assets.BadGround { at: folder.clone(), why: "this folder belongs to another build size" } }
+    let last = std.num.min(index.entries().len(), first + count)
+    let made: u64 = 0
+    for n in first..last {
+        let entry = index.entries()[n]
+        if entry.sum != 0 { continue }
+        let page = if entry.key.level == 0 { ground_source_check.landscape_page(build, entry.key)? } else { parent(folder, index, entry.key)? }
+        let bytes = entry_bytes(page)
+        // Every page remains immutable. Publish only its real checksum, including all conservative parent metadata.
+        let sum = page.checksum(); let key = page.key
+        let named = assets.GroundEntry { key, low: page.low, high: page.high, error: page.error, sum }
+        std.sys.Fs.make_dir_all("$folder/${key.level}")?
+        std.sys.Fs.write("$folder/${named.path()}", page.bytes().to_vec())?
+        for k in 0..32u64 { raw[64 + n * 32 + k] = bytes[k] }; made += 1
+    }
+    let sum = std.hash.xxh64(raw.view_of()[64..], 0)
+    for n in 0..8u64 { raw[24 + n] = ((sum >> (n * 8).to_u32()) & 255).to_u8() }
+    let checked = assets.GroundIndex.read(raw)?
+    std.sys.Fs.write("$folder/building-index", raw.clone())?
+    let complete = true
+    for e in checked.entries() { if e.sum == 0 { complete = false; break } }
+    if complete { std.sys.Fs.write("$folder/land.ground-index", raw)? }
+    "pages $first..$last: $made written; complete=$complete\n"
+}
+
+/// Writes at most COUNT pages from FIRST in a scratch FOLDER, resuming the manifest; PAGES defaults to 128.
+/// Example: `landscape_bake.exe FOLDER 0 128 128`. Finish fine pages before batches of each parent level.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.len() < 3 { std.sys.Stdio.eprintln("landscape_bake FOLDER FIRST COUNT [PAGES]"); return 2 }
+    let first = std.num.parse_u64(args[1]) ?? 0; let count = std.num.parse_u64(args[2]) ?? 128
+    let pages = if args.len() > 3 { std.num.parse_u32(args[3]) ?? 128 } else { 128 }
+    try { std.sys.Stdio.write_out(batch(args[0], first, count, pages)?)?; 0 }
+    catch {
+        assets.BadGround { at, why } => { std.sys.Stdio.eprintln("landscape build: $at: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("landscape build: file write or read failed"); 1 }
+    }
+}

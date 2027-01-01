@@ -1,0 +1,59 @@
+/// Complete host-picture cost after the landscape has settled. No timing enters the game.
+namespace ground_check.landscape_time
+
+@derive(std.Json)
+struct CostSample { before_submit_ns: u64, complete_ns: u64 }
+struct PictureCost {
+    frame: u64 = 0
+    began: u64 = 0
+    submitted: u64 = 0
+    rows: Vec<CostSample> = []
+}
+service PictureCosts { fn begin(); fn submit(); fn end(); fn rows() -> Vec<CostSample>; }
+fn end_costs(move held: std.sync.Shared<std.sync.Mutex<PictureCost>>) { std.sync.Shared.release_mutex(move held) }
+layer Costs: PictureCosts needs { ThreadTimes } {
+    let held: std.sync.Shared<std.sync.Mutex<PictureCost>> = std.sync.Shared.new_mutex(PictureCost {});
+    defer end_costs(move held);
+    fn begin() { std.sync.Shared.with_mutex(held) { mut x => x.frame += 1; x.submitted = 0; x.began = processor_ns() } }
+    fn submit() { std.sync.Shared.with_mutex(held) { mut x => if x.began != 0 && x.submitted == 0 { x.submitted = processor_ns() } } }
+    fn end() {
+        let now = processor_ns()
+        std.sync.Shared.with_mutex(held) { mut x =>
+            if x.frame > 400 && x.frame <= 640 && x.submitted >= x.began { x.rows.push(CostSample { before_submit_ns: x.submitted - x.began, complete_ns: now - x.began }) }
+            x.began = 0
+        }
+    }
+    fn rows() -> Vec<CostSample> { std.sync.Shared.with_mutex(held) { mut x => x.rows.clone() } }
+}
+layer TimedCommands: gpu.Driver needs { gpu.Driver, PictureCosts } {
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } { PictureCosts.submit(); gpu.Driver.submit(device, c, wait)? }
+    ..
+}
+layer TimedHost: sack.Host needs { sack.Host, PictureCosts } {
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        let input = sack.Host.next_frame(window)?; PictureCosts.begin(); input
+    }
+    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; PictureCosts.end() }
+    ..
+}
+
+/// Prints 240 drawing-thread processor-time samples after 400 warm-up pictures, at 1280 by 720.
+/// Each sample covers update/loan/render recording before submit, then presentation including submit.
+/// Run ASSET_FOLDER [still|walk] under the swarm card turn and aggregate complete runs.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.is_empty() { std.sys.Stdio.eprintln("landscape-time ASSET_FOLDER [still|walk]"); return 2 }
+    if !(std.os.target() is .Windows) { std.sys.Stdio.eprintln("the drawing thread processor clock is unavailable"); return 2 }
+    let site: u32 = if args.len() > 1 && args[1] == "walk" { 5 } else { 1 }
+    try {
+        std.sys.write_text("${args[0]}/landscape-site.txt", "$site")?
+        let how = platform.DesktopOptions { assets: args[0].clone(), frames: 642, hidden: true, silent: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
+        let rows = provide { ThreadTimes, Costs, platform.Native, vulkan.Backend, TimedCommands, std.sys.Threads.Live } {
+            provide { ground.Show, platform.Desktop(how), TimedHost } { sack.run_with<ground_check.landscape.Valley> { w => ground.show(w.land, w.transform, ground_check.landscape.style()) }? }
+            PictureCosts.rows()
+        }
+        if rows.len() != 240 || !rows.any({ row => row.complete_ns > 0 }) { std.sys.Stdio.eprintln("landscape timing did not collect 240 complete processor-clock pictures"); return 1 }
+        std.sys.Stdio.write_out("{\"site\":$site,\"warmup\":400,\"picture\":[1280,720],\"ns_before_submit_and_complete\":${std.json.encode(rows)}}\n")?
+        0
+    } catch { platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, sack.HostError { why } => { std.sys.Stdio.eprintln(why); 1 }, _ => { std.sys.Stdio.eprintln("landscape timing files could not be read or written"); 1 } }
+}

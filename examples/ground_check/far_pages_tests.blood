@@ -1,0 +1,65 @@
+namespace ground_check
+
+priv service TakenFar { fn looks() -> Vec<render.Look>; }
+priv fn end_far_looks(move held: std.sync.Shared<std.sync.Mutex<Vec<render.Look>>>) { std.sync.Shared.release_mutex(move held) }
+priv layer TakeFar: render.Passes, TakenFar needs { render.Passes } {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<render.Look>>> = std.sync.Shared.new_mutex(Vec.new<render.Look>());
+    defer end_far_looks(move held);
+    fn looks() -> Vec<render.Look> { std.sync.Shared.with_mutex(held) { mut x => x.clone() } }
+    fn list(mut plan: render.Plan) { render.Passes.list(mut plan); plan.pass("capture ground far looks", at: .Lens, once: true) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "capture ground far looks" { return render.Passes.run(mut g, mut c, mut f)? }
+        std.sync.Shared.with_mutex(held) { mut x => x = f.world.looks.clone() }
+    }
+}
+
+fn native_far_depth<T: ground.Shown>(mut g: gpu.Gpu, terrain: T, at: sack.Store<sack.Transform3>, after: u32) -> Vec<(math.Mat4, Vec<u8>)> needs { gpu.Driver, render.Passes, ground.Shelf, TakenFar } fails { gpu.Error } {
+    let r = render.Renderer.open(mut g)?
+    r.exact = true
+    let result = try {
+        let out: Vec<(math.Mat4, Vec<u8>)> = []
+        let scene = sack.Scene.new(); scene.look(math.Vec3.new(256.0, 100.0, 600.0), math.Vec3.new(256.0, 0.0, 256.0)); scene.adapts = false
+        for frame in 0..128u32 {
+            ground.show(terrain, at)
+            let shown = scene.clone()
+            if frame >= after { shown.sun(math.Vec3.new(-4.0, -1.0, -0.3)) }
+            let _ = r.snapshot(mut g, shown, if frame < after { 32 } else { 128 }, if frame < after { 18 } else { 72 })?
+            let looks = TakenFar.looks()
+            if frame < after || !looks.any({ look => look.canvas is .Own(_) && look.cleared }) { continue }
+            for look in looks { if look.canvas is .Own(texture) && look.cleared { out.push((look.to_clip, g.read_texture(texture, look.layer)?)) } }
+            break
+        }
+        assert out.len() == 2
+        out
+    }
+    r.close(g)
+    result?
+}
+
+@timeout(ms: 120000)
+test "actual selected raw far maps match ordinary finest terrain on both native backends" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?; defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?; defer g.close()
+            let ids = sack.Entities.new(); let e = ids.spawn()
+            let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3 {})
+            let ordinary: sack.Store<worlds.Terrain> = sack.Store.new(); let full = worlds.Terrain.new(512, 1.0); full.fill { x, z => page_value(x.to_i32(), z.to_i32()).height }; ordinary.add(e, move full)
+            let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); let (source, _, _) = pages_source({ _ => false })?; pages.add(e, move source)
+            let truth = provide { TakeFar, ground.Show } { native_far_depth(mut g, ordinary, at, 0)? }
+            let actual = provide { TakeFar, ground.Show } { native_far_depth(mut g, pages, at, 24)? }
+            let compared: u64 = 0; let worst: u32 = 0; let wrong: u64 = 0
+            for n in 0..2u64 {
+                assert truth[n].0 == actual[n].0 && truth[n].1.len() == actual[n].1.len()
+                for k in 0..actual[n].1.len() / 2 {
+                    let a = std.bytes.load_u16_le(truth[n].1, k * 2); let b = std.bytes.load_u16_le(actual[n].1, k * 2)
+                    let delta = (a.to_i32() - b.to_i32()).abs().to_u32(); worst = std.num.max(worst, delta)
+                    if a != 65535 || b != 65535 { compared += 1 }
+                    if delta > 1 { wrong += 1 }
+                }
+            }
+            dbg("$backend raw far depth: $compared occupied texels, $wrong over one D16 unit, max=$worst")
+            assert compared > 10000 && wrong == 0
+        }
+    }
+}

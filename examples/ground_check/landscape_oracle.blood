@@ -1,0 +1,100 @@
+/// Test-only far casters. The paged surface stays identical in root, selected and ordinary-truth pictures.
+namespace ground_check.landscape
+
+struct OracleTile { buffer: gpu.Buffer, size: u32, spacing: f32, origin: math.Vec3 }
+struct Oracle { device: u64 = 0, tiles: Vec<OracleTile> = [], directory: Option<assets.GroundIndex> = .None, mode: u32 = 0, folder: str = "" }
+
+fn oracle_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground.ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth16, pass: .LessEqual, write: true }), cull: .Back } }
+fn hold_oracle() -> std.sync.Shared<std.sync.Mutex<Oracle>> needs { render.LayerState } { render.hold<Oracle>(render.layer_handle("landscape.reference")) { => Oracle {} } }
+fn end_oracle(move held: std.sync.Shared<std.sync.Mutex<Oracle>>) { std.sync.Shared.release_mutex(move held) }
+
+fn oracle_tile(mut g: gpu.Gpu, mut c: gpu.Commands, n: u32, spacing: f32, origin: math.Vec3) -> OracleTile needs { gpu.Driver } fails { gpu.Error } {
+    let terrain = worlds.Terrain.new(n, spacing)
+    terrain.fill { x, z => ground_source_check.landscape_height(origin.x + x, origin.z + z) }
+    let count = (n.to_u64() + 1) * (n.to_u64() + 1)
+    // The ordinary terrain shader's finest heights and open-cell counts, with every cell solid.
+    // It draws only step 1, so no coarser open-count levels are needed by this oracle.
+    let data: Vec<f32> = Vec.filled(count + n.to_u64() * n.to_u64(), 0.0)
+    std.slice.copy_from(mut data.slice_mut(0, count), terrain.heights())
+    let buffer = g.buffer((data.len() * 4).to_u32(), gpu.BufferUse { storage: true })?
+    let staging = g.staging(buffer.bytes)?
+    staging.f32s(g, buffer, 0, data); staging.flush(g, mut c); g.release_staging(move staging)
+    OracleTile { buffer, size: n, spacing, origin }
+}
+
+fn oracle_numbers(tile: OracleTile, x: u32, z: u32, cells: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..2 { out.append_copy([1.0, 0.0, 0.0, tile.origin.x, 0.0, 1.0, 0.0, tile.origin.y, 0.0, 0.0, 1.0, tile.origin.z]) }
+    out.append_copy([tile.size.to_f32(), tile.spacing, std.f32.from_bits((tile.size + 1) * (tile.size + 1)), tile.size.to_f32()])
+    out.append_copy([x.to_f32(), z.to_f32(), 1.0, cells.to_f32(), 1.0e30, 2.0e30, 0.0, 0.0, 0.0, 0.0, 0.9, 1.0, 1.0, 1.0, 1.0, 0.0])
+    out
+}
+
+fn Oracle.prepare(mut o: Oracle, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if o.device == g.id() { return }
+    o.tiles.clear()
+    if o.directory.is_none() { fail gpu.Error { what: "prepare landscape oracle", why: "its immutable source directory was not supplied" } }
+    if o.mode == 1 { o.tiles.push(oracle_tile(mut g, mut c, 128, 128.0, math.Vec3.ZERO)?) }
+    else {
+        // The entire low-sun caster frustum fits this 8192 by 4096 metre region. Eight ordinary
+        // 2048-cell tiles avoid a buffer larger than baseline WebGPU's 128 MiB binding limit.
+        for z in 0..2u32 { for x in 0..4u32 { o.tiles.push(oracle_tile(mut g, mut c, 2048, 1.0, math.Vec3.new(4096.0 + x.to_f32() * 2048.0, 0.0, 6144.0 + z.to_f32() * 2048.0))?) } }
+    }
+    o.device = g.id()
+}
+
+fn oracle_contains(clip: math.Mat4) -> bool {
+    let inverse = clip.try_inverse() ?? { return false }
+    for z in [0.0f32, 1.0] { for y in [-1.0f32, 1.0] { for x in [-1.0f32, 1.0] {
+        let p = inverse.mul_vec4(math.Vec4.new(x, y, z, 1.0))
+        let u = p.x / p.w; let v = p.z / p.w
+        if u < 4096.0 || u > 12288.0 || v < 6144.0 || v > 10240.0 { return false }
+    } } }
+    true
+}
+
+fn Oracle.draw(mut o: Oracle, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if !f.world.looks.any({ look => look.canvas is .Own(_) && look.cleared }) { return }
+    o.prepare(mut g, mut c)?
+    let pipeline = f.pipeline(mut g, "landscape reference far") { => oracle_spec() }?
+    for look in f.world.looks {
+        let .Own(texture) = look.canvas else { continue }
+        if !look.cleared { continue }
+        if o.mode == 2 && !oracle_contains(look.to_clip) { fail gpu.Error { what: "draw ordinary landscape truth", why: "the caster frustum exceeds the declared ordinary terrain region; extend it before making this comparison" } }
+        let pass = c.render([], .Some(gpu.DepthTarget { texture, clear: .Some(1.0), keep: true, layer: look.layer.to_u8() })); pass.bind(pipeline)
+        c.vertex_uniform(0, f.view.numbers()); c.vertex_uniform(2, gpu.matrix(look.to_clip))
+        for tile in o.tiles {
+            pass.vertex_buffers([tile.buffer])
+            let cells: u32 = 128
+            for z in 0..tile.size / cells { for x in 0..tile.size / cells {
+                let gx = x * cells; let gz = z * cells
+                if o.mode == 2 && o.directory is .Some(index) {
+                    let key = assets.GroundKey { x: (tile.origin.x / 128.0).to_i32() + x.to_i32(), z: (tile.origin.z / 128.0).to_i32() + z.to_i32() }
+                    let entry = index.entry(key) ?? { continue }
+                    let centre = math.Vec3.new(tile.origin.x + gx.to_f32() + 64.0, (entry.low + entry.high) * 0.5, tile.origin.z + gz.to_f32() + 64.0)
+                    if !look.planes.touch(centre, math.Vec3.new(128.0, entry.high - entry.low, 128.0).length() * 0.5) { continue }
+                }
+                c.vertex_uniform(1, oracle_numbers(tile, gx, gz, cells)); pass.draw(cells * cells * 6)
+            } }
+        }
+        pass.end()
+    }
+}
+
+layer Reference: render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState } {
+    let held: std.sync.Shared<std.sync.Mutex<Oracle>> = hold_oracle();
+    defer end_oracle(move held);
+    fn prepare(mut p: render.Preparation) { p.space = true; p.surfaces = true; p.draw("landscape reference far", oracle_spec(), .First); render.Prepares.prepare(mut p) }
+    fn list(mut plan: render.Plan) {
+        // Before the engine's Opaque lighting, and after every Shadow pass, including ground.Show.
+        plan.pass("landscape reference far", at: .Opaque, once: true)
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "landscape reference far" { return render.Passes.run(mut g, mut c, mut f)? }
+        let oracle = std.sync.Shared.with_mutex(held) { mut old => std.mem.replace(mut old, Oracle {}) }
+        let result = try oracle.draw(mut g, mut c, mut f)
+        std.sync.Shared.with_mutex(held) { mut old => old = move oracle }
+        result?
+    }
+}
