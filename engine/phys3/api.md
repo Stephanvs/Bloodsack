@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 164
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 165
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -889,6 +889,11 @@ pub fn Space.set_height(s: Space, mut m: Mover, pos: math.Vec3, height: f32) -> 
 ## `paged_ground.blood`: Bounded local meshes for a paged source
 
 ```blood
+/// Whether this entity's body or mover was held for fine ground in the last completed physics step.
+/// This distinguishes a file wait from rest or a wall. It stays the same through a snapshot;
+/// an ordinary terrain game and an entity that was not held in that step return false.
+pub fn Part.waiting_on_pages(p: Part, e: sack.Id) -> bool
+
 /// Keeps fine paged ground solid before `step` or `begin_step`, through the same Transform3 as `follow` and `ground.show`.
 /// It reserves source pins and collision bytes before allocating, builds at most two chunks per source and holds missing ground safely.
 /// Ordinary Terrain keeps `stand_on(land, transform)` and its read-only borrow. Call this once before every fixed physics step.
