@@ -12,7 +12,7 @@ writeFileSync(join(folder, 'package.blood'), `Package {
  name: "menu_proof"
  entry: "menu_proof.main"
  caps: [.Fs, .Stdio, .Env, .Scheduler]
- deps: [Dep { name: "${name}", allow_ffi: true, caps: [.Fs, .Stdio, .Env, .Scheduler] }, Dep { name: "sack" }, Dep { name: "headless", caps: [.Fs, .Stdio, .Env, .Scheduler] }, Dep { name: "gpu" }, Dep { name: "render" }, Dep { name: "screen" }, Dep { name: "gui" }, Dep { name: "platform", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }, Dep { name: "image", source: .Blood }]
+ deps: [Dep { name: "${name}", allow_ffi: true, caps: [.Fs, .Stdio, .Env, .Scheduler] }, Dep { name: "sack" }, Dep { name: "headless", caps: [.Fs, .Stdio, .Env, .Scheduler] }, Dep { name: "gpu" }, Dep { name: "render" }, Dep { name: "screen" }, Dep { name: "gui" }, Dep { name: "platform", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }, Dep { name: "image", source: .Blood }, Dep { name: "math", source: .Blood }]
 }
 `);
 writeFileSync(join(folder, 'proof.blood'), readFileSync(new URL('./menu-native.blood.in', import.meta.url), 'utf8').replaceAll('GAME.', `${name}.`));

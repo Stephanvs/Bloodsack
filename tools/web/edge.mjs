@@ -64,9 +64,10 @@ export async function pictureReady(cdp) {
   const timeout=cdp.timeoutMs;cdp.timeoutMs=Math.max(timeout||15000,35000);
   try{return await cdp.evaluate(`(async()=>{
     await sack.settled();sack.inspect();const before=sack.snapshotText,frames=sack.frames,deadline=Date.now()+30000;let redraws=0;
-    while(!sack.renderer.lastSubmittedFrame?.basic){
+    for(;;){
       const renderer=sack.renderer;
       const started=[...(renderer.pipelineCache?.values()||[])].filter(ticket=>ticket.state==='pending').map(ticket=>ticket.finished);
+      if(!started.length&&renderer.lastSubmittedFrame?.basic)break;
       if(started.length)await Promise.race([Promise.all(started),new Promise((_,reject)=>setTimeout(()=>reject(Error('started picture compilation timed out')),Math.max(1,deadline-Date.now())))]);
       if(!sack.exports.sack_web_redraw(sack.id))throw Error('the cached game picture could not be redrawn');
       redraws++;await sack.renderer.flush();

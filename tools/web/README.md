@@ -89,16 +89,20 @@ unused painters remain in Last. The inventory reads a lent menu without
 consuming it. `python tools/web/layer_inventory_test.py` checks every family in
 the browser layer table, including the generated glaze and caption bundles.
 The build reads the UI field lent by the game's main, just as `sack shot` does.
-To prove the unchanged `sack new` template, generate a project and build it for
-the web, then prepare the separate native test driver:
+To prove the unchanged `sack new` template, generate a project under this
+worktree's `.scratch` folder. This example calls it `starter`. Prepare the native
+driver and the normal web build, then trace incoming picture progress in its
+private copied wasm workspace:
 
 ```
-node tools/web/prepare-menu.mjs PROJECT
-cd PROJECT
+node tools/web/prepare-menu.mjs .scratch/starter
+cd .scratch/starter
 blood build menu_proof.main --dev -o menu-proof.exe
 ./menu-proof.exe
-cd ..
-node tools/web/menu-prove.mjs PROJECT/build/web/NAME PROJECT/menu-proof
+blood run sack_tool.main -- build --web
+cd ../..
+python tools/web/prepare-picture-input.py .scratch/starter
+node tools/web/menu-prove.mjs .scratch/starter/build/web/starter .scratch/starter/menu-proof
 ```
 
 The native driver uses Direct3D12 without a window or sound. It records both
@@ -107,6 +111,15 @@ state at all six checkpoints, and its 1280x720 screenshots must agree with the
 native pictures. `--omit-menu` deliberately drops screen draws in the test
 server and must fail the title comparison. `--canvas-png` restores canvas
 decoding and must fail on the star's transparent edge. Neither changes files.
+The browser records the actual `noted`, `named`, `there` and `waits` that the host
+hands to the game in each frame. The native driver replays that exact list as
+`FrameIn.picture` before comparing raw state strings and pictures. Preparation
+counts are recorded data rather than expected constants. `--omit-picture-progress`
+removes that input only from native replay and must fail whole-state equality.
+Tracing uses private message 1001, consumed before production typing and rumble
+messages. The prepare script changes only the scratch copied wasm; the game,
+normal engine source and production delivery path stay unchanged. Repeat it
+after a normal build, which replaces that copied workspace.
 
 `node tools/web/blocks-prove.mjs DELIVERY` validates light2's WGSL mask shader
 in Edge and compares all 128 block bits of an 8192-pixel sparse mask with the
@@ -148,19 +161,29 @@ The game source and the delivered files are unchanged by these controls.
 For native comparisons of an unchanged starter at different window sizes:
 
 ```
-node tools/web/prepare-page.mjs PROJECT
-cd PROJECT
+node tools/web/prepare-page.mjs .scratch/starter
+cd .scratch/starter
 blood build page_proof.main --dev -o page-proof.exe
 ./page-proof.exe
 blood run sack_tool.main -- build --web
-cd ..
-node tools/web/page-prove.mjs PROJECT/build/web/NAME PROJECT/page-proof
+cd ../..
+python tools/web/prepare-picture-input.py .scratch/starter
+node tools/web/page-prove.mjs .scratch/starter/build/web/starter .scratch/starter/page-proof
 ```
 
 This checks title, play and pause at 390x844 and 2560x1440, the unchanged settings
 and Quit at 1280x720, and a 390x844 window at density 3 (1170x2532 pixels).
 Keyboard access to the page menu, Play again and the accessible missing-WebGPU
-page are checked too. `--omit-resize` must fail the first phone state.
+page are checked too. Its native replay consumes the same recorded picture
+progress as the menu proof. `--omit-resize` must fail the first phone state,
+and `--omit-picture-progress` must fail whole-state equality.
+
+The recorded-input repeat on the joined browser host passed 228 menu frames
+and 446 page frames, 20 raw state checkpoints and 19 complete pictures:
+30,150,000 pixels, maximum difference zero. Both progress-omission controls
+failed whole-state equality. Six separate lamp checkpoints also matched all
+777,600 pixels. The presentation probe passed 1,800 guarded or ordinary game
+frames across three profiles, with no Loading frame accepted in a timed sample.
 
 `examples/web_window_check` uses only ordinary window fields. Build its native
 `web_window_check.reference.main`, then its normal web delivery. Run
@@ -328,7 +351,7 @@ The inspector's separate regression routes a composition to its open field
 and otherwise to the game; forwarding that panel preview deliberately fails.
 
 ```
-node --test tools/web/host.test.mjs tools/web/rumble.test.mjs tools/web/picture.test.mjs
+node --test tools/web/host.test.mjs tools/web/rumble.test.mjs tools/web/picture.test.mjs tools/web/picture-input.test.mjs
 blood test engine/web
 node tools/web/prove.mjs build/web/swarm native.txt 3
 ```

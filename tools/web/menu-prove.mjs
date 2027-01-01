@@ -4,9 +4,10 @@ import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join, extname, sep } from 'node:path';
 import { withEdge, decodePNG, pictureReady } from './edge.mjs';
+import {recordPictureInput,replayPictureInput} from './picture-input.mjs';
 
 const [delivery, baselines] = process.argv.slice(2);
-assert(delivery && baselines, 'usage: node tools/web/menu-prove.mjs DELIVERY NATIVE_MENU_PROOF [--omit-menu]');
+assert(delivery && baselines, 'usage: node tools/web/menu-prove.mjs DELIVERY NATIVE_MENU_PROOF [--omit-menu] [--omit-picture-progress]');
 const root = resolve(delivery), native = resolve(baselines);
 const runs = JSON.parse(readFileSync(join(native, 'replay.json'), 'utf8'));
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
@@ -31,11 +32,12 @@ const server = createServer((req, res) => {
   } catch { res.writeHead(404).end(); }
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
-const results = [], deliveries = [];
+const results = [], deliveries = [], browserChecks = [], replays = [];
 try {
   for (const run of runs) await withEdge(async cdp => {
     downloadBytes = 0;
     await cdp.call('Emulation.setDeviceMetricsOverride', { width:1280, height:720, deviceScaleFactor:1, mobile:false });
+    await recordPictureInput(cdp);
     await cdp.call('Page.navigate', { url:`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1` });
     await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+14000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#status')?.textContent)):setTimeout(check,20);check()})`);
     assert(downloadBytes <= 4550000, `starter startup exceeds the 4.55 MB size guard: ${downloadBytes}`);
@@ -52,25 +54,36 @@ try {
         }
       }
       await cdp.evaluate('(async()=>{sack.step();await Promise.all(arriving.splice(0));await sack.settled()})()');
+      await pictureReady(cdp);
       const check=run.checks.find(c=>c.frame===frame+1);
       if (!check) continue;
-      await pictureReady(cdp);
-      const state=await cdp.evaluate('sack.inspect()'); assert.deepEqual(state,JSON.parse(check.state),`${check.name}: browser state differs from native`);
+      await cdp.evaluate('sack.inspect()');const state=await cdp.evaluate('sack.snapshotText');
+      assert.equal(JSON.parse(state).world.resources.front.page,JSON.parse(check.state).world.resources.front.page,`${check.name}: the recorded menu action must still reach its intended page`);
       await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
       await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
       const bytes=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');
       writeFileSync(join(root,`${check.name}-edge.png`),bytes);
-      const got=decodePNG(bytes),want=decodePNG(readFileSync(join(native,`${check.name}.png`)));
-      assert.equal(got.width,want.width);assert.equal(got.height,want.height);
-      let mismatched=0,maxDelta=0;
-      for(let pixel=0;pixel<want.width*want.height;pixel++){let delta=0;for(let channel=0;channel<4;channel++)delta=Math.max(delta,Math.abs(want.pixels[pixel*4+channel]-got.pixels[pixel*4+channel]));maxDelta=Math.max(maxDelta,delta);if(delta>6)mismatched++;}
-      const result={name:check.name,frame:check.frame,mismatched,maxDelta,pixels:want.width*want.height}; results.push(result);
-      assert.equal(mismatched,0,`${check.name}: ${mismatched} pixels differ by more than 6, max ${maxDelta}`);
+      browserChecks.push({name:check.name,frame:check.frame,state,bytes});
     }
     assert.deepEqual(await cdp.evaluate('sack.problems'),[]); assert.deepEqual(await cdp.evaluate('sack.renderer.errors'),[]);assert.deepEqual(cdp.errors,[]);
     deliveries.push({ run:run.name, startupBytes, ...await cdp.evaluate('({wasmBytes:sack.wasmBytes,firstPictureMs:sack.renderer.firstPictureMs,firstGamePictureMs:sack.renderer.firstGamePictureMs})') });
+    const progress=await cdp.evaluate('sack.pictureProgress');
+    assert.equal(progress.length,run.frames.length,'run prepare-picture-input.py: every game frame needs its actual incoming picture progress');
+    replays.push({...run,frames:run.frames.map((frame,i)=>({...frame,picture:progress[i]}))});
     await cdp.evaluate('sack.close()');
   });
+  writeFileSync(join(root,'menus-browser.json'),JSON.stringify(browserChecks.map(({bytes,...row})=>row)));
+  const expected=replayPictureInput(native,replays,process.argv.includes('--omit-picture-progress')).flatMap(run=>run.checks);
+  for(const check of browserChecks){
+    const wanted=expected.find(row=>row.name===check.name);assert(wanted,check.name);
+    assert.equal(check.state===wanted.state,true,`${check.name}: raw browser state differs from native with the same picture input`);
+    const got=decodePNG(check.bytes),want=decodePNG(readFileSync(join(native,`${check.name}.png`)));
+    assert.equal(got.width,want.width);assert.equal(got.height,want.height);
+    let mismatched=0,maxDelta=0;
+    for(let pixel=0;pixel<want.width*want.height;pixel++){let delta=0;for(let channel=0;channel<4;channel++)delta=Math.max(delta,Math.abs(want.pixels[pixel*4+channel]-got.pixels[pixel*4+channel]));maxDelta=Math.max(maxDelta,delta);if(delta>6)mismatched++;}
+    results.push({name:check.name,frame:check.frame,mismatched,maxDelta,pixels:want.width*want.height});
+    assert.equal(mismatched,0,`${check.name}: ${mismatched} pixels differ by more than 6, max ${maxDelta}`);
+  }
   assert.equal(results.length,6);
   writeFileSync(join(root,'menus.json'),JSON.stringify({status:'PASS',results,deliveries},null,2));
   console.log(JSON.stringify({status:'PASS',results,deliveries},null,2));
