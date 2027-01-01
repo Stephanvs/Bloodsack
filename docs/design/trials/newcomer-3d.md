@@ -77,3 +77,7 @@ The advanced atmosphere and dynamic lamp-shadow layers were omitted after the bl
 The sea is a visual backdrop; only the pond uses the liquid solver. Models and materials are intentionally simple. The fire can look overbright and the small pond faceted. Sound cues are built-in abstract effects, and their timbre was not auditioned. Physical gamepad hardware and other desktop operating systems were not exercised; recorded and simulated controls were. No game assets were taken from the internet.
 
 Repository-wide verification was not run and remains pending CI. The standalone game's check, actual desktop win, recorded replay, packed release win and cross-process persistence were completed. The early design-document read means these results must not be presented as a pristine guide-only blind test.
+
+## 6. What the review of the pictures found
+
+By day nothing in the pictures casts a shadow: not the walker, not the crates, not the wood. That was a fault of the engine. Drawing the terrain's shadow emptied the shadow map first. It is repaired, and a test now puts a crate on terrain and compares the ground in its shadow with the ground beside it. The trial did not notice it, and neither did the pictures that the engine compares, because none of them had a model standing on terrain in the sun.
