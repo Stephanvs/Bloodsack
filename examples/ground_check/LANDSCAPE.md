@@ -42,9 +42,10 @@ fits their region. Those oracle buffers are extra proof memory outside the paged
 limit; they are not part of the game's 384 MiB claim.
 
 Build `ground_check.landscape_time.main` separately for timings. Its executable takes `assets`
-and `still` or `walk`. It prints 240 per-picture nanosecond pairs after 400 settling pictures and 400 warm-up pictures:
-the complete update, loan and render recording before the first submit, then complete host
-presentation including submit. The Windows-only proof clock reads kernel plus user processor
+and `still` or `walk`. It measures one continuous interval across 240 completed pictures after
+400 settling pictures and 400 warm-up pictures. Divide `processor_ns_total` by 240 for the mean.
+Per-picture pairs cover host input and pacing, update, loan and render recording before the
+first submit, then complete host presentation including submit. The Windows-only proof clock reads kernel plus user processor
 time of the drawing thread, excluding time descheduled or waiting on the driver. Its calls
 are isolated in `landscape_windows.blood`; other systems name the unavailable proof clock.
 The extra settling interval drains initial page uploads before the measured warm-up. The meter
@@ -52,9 +53,10 @@ starts the walk with an ordinary synthetic W press when sampling begins, so move
 only game input and fixed ticks and crosses the intended page boundary. It rejects on-demand
 program misses after preparation. Use the shared graphics-card turn when measuring. Picture writing is absent from this run.
 The same low-overhead meter records drawing-thread cycles for per-picture peaks. Calibrate those
-against the run's aggregate processor time; they remain estimates. Aggregate all 240 pictures
-in a run before comparing the median and minimum of repeated runs,
-because individual thread-time readings can have a coarser accounting quantum.
+against the continuous processor-time and cycle totals of that same run; they remain estimates.
+Compare the median and minimum of repeated complete runs. Do not sum the short nanosecond
+intervals for a headline cost: coarse thread-time accounting and work between pictures can
+make that sum misleading. Waiting contributes neither processor time nor thread cycles.
 
 The meter also accepts a third argument, `none`, `ordinary` or `paged`, for the same spatial host
 and view with no terrain, a 1024-cell ordinary terrain, or the complete paged source. The separate
