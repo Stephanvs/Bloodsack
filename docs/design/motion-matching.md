@@ -3,11 +3,14 @@
 An opt-in selector for the existing animation player, proposed on 2027-01-01. It does not change the
 player, the animator's saved bytes, the foot solver or a game that does not use it.
 
+The implementation, pose strip, measured comparisons and verification record are in
+[motion-matching/results.md](motion-matching/results.md).
+
 ## What an author writes
 
 After loading the ordinary clips, including those from glTF, register the feet with `Rig.add_feet`
 and bake `MotionSet.build(rig, clips)` once. The set is a shared asset. Give the character one new
-component, `anim.Matcher {}`, beside its ordinary `anim.Animator`. In the character's fixed update:
+component, `anim.Matcher.for_entity(entity)`, beside its ordinary `anim.Animator`. In the character's fixed update:
 
 ```blood
 matcher.follow(set, rig, mut animator, anim.Trajectory.velocity(wanted, transform))
@@ -31,7 +34,8 @@ velocities include root travel. Loops continue across their seam; clips that pla
 end. Feet and contacts come from the rig's existing foot descriptions and marks. Missing marks can be
 made by `find_steps` before baking. Additive clips and blend spaces are refused as database sources.
 
-Quantize the features before indexing and scoring. Squared integer distances, fixed weights, and
+Quantize the features at 1/1024, saturating at +/-32767. Path positions have weight 3 before
+quantization, joint velocities 1/8, and positions, directions and contact flags 1. Squared integer distances, fixed weights, and
 ties resolved by original clip/sample order make the choice independent of tree traversal order.
 The query uses the current pose and its previous fixed step for body features, and replaces the
 future path with the author's request. Search on the first step and then every six fixed steps;
@@ -50,6 +54,7 @@ indistinguishable data. No claim of a constant worst-case time is made. Baking c
 sorting work plus clip sampling. A sample needs about 144 bytes and a binary tree about 35 more per
 sample at full leaves: roughly 0.32 MiB for a minute, shared by every character. These are layout
 estimates; the measurements will report sample counts, visits, bytes and timings separately.
+Clips must last at least one fixed step, and a set is limited to one million samples.
 
 The set has no mutable simulation state. The matcher saves its fixed-step search counter, lane, last
 wish and diagnostic state through the normal component snapshot machinery. Its inspector fields name
