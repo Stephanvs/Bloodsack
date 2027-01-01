@@ -131,6 +131,7 @@ pub fn show(p: Part, transform: sack.Store<sack.Transform3>) needs { Shelf }
 
 /// Lends one endless water surface for this picture, under `liquid.Show`. Its time comes from the gathered
 /// scene, which interpolates game time and stands still when paused. At a fixed step it agrees with `Sea.height`.
+/// With default coastal water, take the seabed about 8 m below the mean surface before ending its mesh; multiply by `clearness`.
 pub fn show_sea(s: Sea) needs { Shelf }
 
 /// Adds liquids to the engine frame. No pools means the standard plan and no GPU resources.
@@ -266,7 +267,10 @@ pub struct Sea {
     pub wind: f32 = 6.0
     pub direction: math.Vec2 = math.Vec2.new(1.0, 0.35)
     pub seed: u32 = 1
-    pub matter: Matter = Matter.water()
+    /// Coastal water hides its bed at about 8 m. A factor of 4 gives clear tropical water and needs about 32 m of bed.
+    /// This scales the default matter's absorption distance; custom matter can change that rule. Finite, 0.1..100.
+    pub clearness: f32 = 1.0
+    pub matter: Matter = Matter { absorb: math.Vec3.new(2.4, 1.1, 0.9) }
 }
 
 /// Surface height and its X/Z derivatives, in world metres. The upward normal is `(-slope.x, 1, -slope.y)` normalised.

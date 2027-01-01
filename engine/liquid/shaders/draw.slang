@@ -30,6 +30,7 @@ FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler3D, air, 5);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 6);
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
+#include "water.slangh"
 
 struct Seen { float4 pos : SV_Position; float3 at : TEXCOORD0; float3 normal : TEXCOORD1; float distance : TEXCOORD2; float tube : TEXCOORD3; float progress : TEXCOORD4; };
 #ifdef SACK_WGSL
@@ -192,12 +193,6 @@ float4 liquid_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
         foam = material.effects.x * smoothstep(0.35, 1, i.progress) * 0.12;
     }
     foam = saturate(foam);
-    float3 view = normalize(frame.eye.xyz - i.at);
-    n = normalize(n + view * max(0, 0.001 - dot(n, view)));
-    bool opaque = material.glow_opaque.w > 0;
-    float3 base = lerp(opaque ? material.color_rough.rgb : 0, float3(0.82, 0.9, 0.86), foam);
-    Surface s = surface_of(base, 0, lerp(material.color_rough.w, 0.5, foam), n, view, energy);
-    float3 lit = (light_direct(frame, shadows, shadow, far_map, lights, s, i.at, n, i.distance) + light_around(environment, s)) * frame.expose.x;
     float hot = 1;
     if (i.tube <= 0 && any(material.glow_opaque.rgb > 0)) {
         float2 p = i.at.xz;
@@ -208,35 +203,9 @@ float4 liquid_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
         float fine = 1 - smoothstep(0.005, 0.012, abs(noise_at(p * 6.7 + warp * 2) - 0.5));
         hot = 0.0012 + cracks * (0.55 + noise_at(p * 3.1) * 0.8) + fine * 0.04 + heat * 0.6;
     }
-    lit += material.glow_opaque.rgb * hot * glow_shown(frame);
     float2 uv = i.pos.xy * frame.size.zw;
-    float4 fog = veil_before(air, uv, i.distance);
-    if (opaque) return float4(min(lit * fog.a + fog.rgb, 60000), 1);
     float deep = scene_depth.SampleLevel(uv, 0).r;
     float thickness = i.tube > 0 ? i.tube : min(10, max(0, view_distance(frame, deep) - i.distance));
-    float f0 = pow((material.absorb_ior.w - 1) / (material.absorb_ior.w + 1), 2);
-    float fresnel = f0 + (1 - f0) * pow(1 - saturate(dot(n, view)), 5);
-    float3 passes = exp(-material.absorb_ior.rgb * thickness) * (1 - fresnel) * (1 - foam);
-    float3 screen_n = mul((float3x3)frame.to_view, n);
-    float bend = i.tube > 0 ? min(0.025, thickness * 0.6) : min(0.02, thickness * 0.02);
-    float2 offset = float2(screen_n.x, -screen_n.y) * bend * (material.absorb_ior.w - 1);
-    // Refraction cannot pull a nearer opaque object across the liquid's silhouette.
-    float2 bent = saturate(uv + offset);
-    if (scene_depth.SampleLevel(bent, 0).r > i.pos.z) bent = uv;
-    float3 back = behind.SampleLevel(bent, 0).rgb;
-    float3 scattered = material.color_rough.rgb * (1 - passes) * (1 - foam) * even_light(environment, n) * frame.expose.x;
-    // A thick translucent liquid has a lit body even when the floor is in shadow. Transmission
-    // still carries the floor, while depth builds the material's own colour under the surface.
-    float body = material.effects.w;
-    float3 from_above = even_light(environment, float3(0, 1, 0));
-    from_above += frame.sun_light.rgb * max(0, -frame.sun_toward.y) * sun_left(frame, i.at) / PI;
-    scattered += material.color_rough.rgb * (1 - exp(-thickness * 2.2)) * from_above
-               * (body * 0.7 * (1 - fresnel) * (1 - foam) * frame.expose.x);
-    passes *= exp(-body * thickness * 0.35);
-    if (i.tube > 0) {
-        // Aerated edges scatter skylight as well as reflecting a narrow sun highlight.
-        float rim = pow(1 - saturate(dot(n, view)), 2);
-        lit += even_light(environment, float3(0, 1, 0)) * (0.05 + rim * 0.25) * material.effects.x * frame.expose.x;
-    }
-    return float4(min((lit + scattered) * fog.a + fog.rgb * (1 - passes) + back * passes, 60000), 1);
+    WaterMatter m = water_matter(material.color_rough,material.absorb_ior,material.glow_opaque,material.effects.w,material.effects.x);
+    return water_color(m,i.at,n,0,i.pos,i.distance,thickness,foam,hot,i.tube,false);
 }

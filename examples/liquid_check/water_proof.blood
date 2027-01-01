@@ -1,0 +1,73 @@
+namespace liquid_check
+
+// The probe runs after the picture. Keep its two inputs alive beyond Through; ordinary temporary slots may be reused by Lens.
+priv layer WaterWitness: render.Passes needs { render.Passes } {
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        for pass in mut plan.passes { for make in mut pass.makes {
+            if make.name == "liquid depth" || make.name == "liquid behind" { make.keep = true }
+        } }
+    }
+    ..
+}
+
+/// Real screen hits, misses and camera-facing wet normals, separate from direct lamp glints and sky reflection.
+pub fn water_proof(mut g: gpu.Gpu, broken: bool  =  false) needs { gpu.Driver, render.Passes, liquid.Shelf, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+    let r = render.Renderer.open(mut g)?
+    defer r.close(g)
+    r.exact = true
+    let scene = sack.Scene.new()
+    scene.look(math.Vec3.new(0.0, 2.0, 3.0), math.Vec3.new(0.0, 0.5, -5.0))
+    scene.day(12.0)
+    scene.sky.clouds = 0.0; scene.sky.fog = 0.0; scene.sky.haze = 0.0
+    scene.model(sack.BOX, sack.Transform3.at(math.Vec3.new(-1.0, 1.0, -5.0)), stretch: math.Vec3.new(1.0, 2.0, 1.0), color: sack.Color.rgb(0.95, 0.02, 0.01))
+    scene.model(sack.BOX, sack.Transform3.at(math.Vec3.new(1.0, 1.0, -5.0)), stretch: math.Vec3.new(1.0, 2.0, 1.0), color: sack.Color.rgb(0.01, 0.02, 0.95))
+    for _ in 0..8 { liquid.show_sea(liquid.Sea { wind: 0.0 }); let _ = r.snapshot(mut g, scene, 640, 360)? }
+    let blank = g.texture(gpu.TextureSpec { width: 1, height: 1, format: .R32Float, uses: gpu.TextureUse { sampled: true, target: true } })?
+    defer g.release_texture(blank)
+    let clear = g.commands()?
+    clear.render([gpu.ColorTarget { texture: blank, clear: .Some([0.0, 0.0, 0.0, 0.0]) }]).end()
+    clear.submit()?
+    let input = g.buffer(4*2*16, compute_read: true)?
+    defer g.release_buffer(input)
+    let output = g.buffer(76*16, compute_write: true)?
+    defer g.release_buffer(output)
+    let staging = g.staging(4*2*16)?
+    defer g.release_staging(move staging)
+    let numbers: Vec<f32>=[]
+    for x in [-0.6666667f32, 0.6666667, 0.0, 3.0] { for n in [x, 0.0, -2.3333333, 0.06, 0.0, 1.0, 0.0, 0.0] { numbers.push(n) } }
+    staging.f32s(g, input, 0, numbers)
+    let shader = g.compute(water_probe_cs())?
+    defer g.release_compute(shader)
+    let .Some(depth) = r.texture("liquid depth") else { fail gpu.Error { what: "retain the water witness depth", why: "the depth copy is missing" } }
+    let .Some(behind) = r.texture("liquid behind") else { fail gpu.Error { what: "retain the water witness colour", why: "the colour copy is missing" } }
+    let c = g.commands()?
+    staging.flush(g, mut c)
+    c.compute_floats(0, r.frame.view.numbers())
+    let p = c.compute([], [output])
+    p.bind(shader)
+    p.textures([gpu.Sampled { texture: if broken { blank } else { depth }, sampler: r.frame.sharp }, gpu.Sampled { texture: behind, sampler: r.frame.smooth }, r.frame.veil()])
+    p.buffers([input])
+    p.dispatch(68)
+    p.end()
+    c.submit()?
+    let actual = g.read_f32(output, 0, 304)?
+    let good = true
+    for i in 0..4u64 {
+        std.sys.Stdio.write_out("water witness $i: ${actual[i*4]}, ${actual[i*4+1]}, ${actual[i*4+2]}, trust ${actual[i*4+3]}\n")?
+        for j in 0..4 { good = good && actual[i*4+j].is_finite() }
+    }
+    good = good && actual[3]>0.5 && actual[0]>actual[2]*2.0
+    good = good && actual[7]>0.5 && actual[6]>actual[4]*2.0
+    good = good && actual[11]==0.0 && actual[15]==0.0
+    let wrong_normals: u64 = 0
+    for i in 12..76u64 {
+        if actual[i*4].abs()>0.03 || actual[i*4+1].abs()>0.03 || actual[i*4+2]<0.99 { wrong_normals += 1 }
+    }
+    good = good && wrong_normals == 0
+    std.sys.Stdio.write_out("wet vertical face normals: ${64-wrong_normals}/64 face the camera without a flip\n")?
+    if !good {
+        for i in 4..12u64 { std.sys.Stdio.write_out("water diagnostic $i: ${actual[i*4]}, ${actual[i*4+1]}, ${actual[i*4+2]}, ${actual[i*4+3]}\n")? }
+        fail gpu.Error { what: "prove water screen reflections", why: "coloured hits, empty rays or vertical wet normals disagreed with the rendered scene" }
+    }
+}

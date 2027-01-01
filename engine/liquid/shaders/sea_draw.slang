@@ -19,6 +19,7 @@ FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler3D, air, 5);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 6);
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
+#include "water.slangh"
 
 static const float SEA_REACH = 65536;
 struct SeaSeen { float4 pos : SV_Position; float3 at : TEXCOORD0; float2 local : TEXCOORD1; float distance : TEXCOORD2; };
@@ -68,46 +69,71 @@ Cover liquid_sea_horizon_vs(uint id : SV_VertexID)
     return o;
 }
 
-float4 sea_color(float3 at, float3 n, float variance, float4 pos, float distance)
+float4 sea_color(float3 at, float3 n, float variance, float4 pos, float distance, float grain, float resolved, float depth_aa)
 {
-    float3 view = normalize(frame.eye.xyz - at);
-    n = normalize(n + view * max(0, 0.001 - dot(n, view)));
-    float roughness = sqrt(saturate(material.color_rough.w * material.color_rough.w + variance));
-    Surface s = surface_of(0, 0, roughness, n, view, energy);
-    float3 mirror = normalize(lerp(reflect(-view,n), n, roughness*roughness*0.5));
-    // A downward reflected ray meets more water, not the environment's dark ground hemisphere.
-    mirror = normalize(float3(mirror.x,max(0.01,mirror.y),mirror.z));
-    float3 around = reflect_around(s,even_light(environment,n),sharp_light(environment,mirror,roughness));
-    float3 lit = (light_direct(frame, shadows, shadow, far_map, lights, s, at, n, distance) + around) * frame.expose.x;
-    float2 uv = pos.xy * frame.size.zw;
-    float4 fog = veil_before(air, uv, distance);
-    float deep = scene_depth.SampleLevel(uv, 0).r;
-    float thickness = min(40, max(0, view_distance(frame, deep) - distance));
-    float f0 = pow((material.absorb_ior.w - 1) / (material.absorb_ior.w + 1), 2);
-    float fresnel = f0 + (1 - f0) * pow(1 - saturate(dot(n, view)), 5);
-    float3 passes = exp(-material.absorb_ior.rgb * thickness) * (1 - fresnel);
-    float3 screen_n = mul((float3x3)frame.to_view, n);
-    float2 bent = saturate(uv + float2(screen_n.x, -screen_n.y) * min(0.02, thickness * 0.02) * (material.absorb_ior.w - 1));
-    if (scene_depth.SampleLevel(bent, 0).r > pos.z) bent = uv;
-    float3 back = behind.SampleLevel(bent, 0).rgb;
-    float3 scattered = material.color_rough.rgb * (1 - passes) * even_light(environment, n) * frame.expose.x;
-    if (material.glow_opaque.w > 0) return float4(min((lit + material.color_rough.rgb * even_light(environment, n) * frame.expose.x + material.glow_opaque.rgb * glow_shown(frame)) * fog.a + fog.rgb, 60000), 1);
-    return float4(min((lit + scattered) * fog.a + fog.rgb * (1 - passes) + back * passes, 60000), 1);
+    float deep=scene_depth.SampleLevel(pos.xy*frame.size.zw,0).r;
+    float foam=0;
+    float3 bottom=world_at(frame,pos.xy*frame.size.zw,max(deep,frame.lens.x/1000000));
+    // Geometric path length is never shorter than the vertical depth, at any camera angle above water.
+    float thickness=min(128*material.body.w,length(bottom-at));
+    float water_depth=max(0,at.y-bottom.y);
+    float aa=clamp(depth_aa,0.003,0.018);
+    if (deep>0 && water_depth<0.32) {
+        // Thin moving depth contours follow sand and object contacts instead of filling the shallow zone.
+        float edge=1-smoothstep(0.003,0.01+aa*0.5,abs(water_depth-0.008));
+        float band1=1-smoothstep(0.008,0.019+aa,abs(water_depth-0.11));
+        float band2=1-smoothstep(0.01,0.024+aa,abs(water_depth-0.24));
+        float lace=lerp(0.3,smoothstep(-0.06,0.18,grain),resolved);
+        float floorlike=smoothstep(0.2,0.6,water_depth_normal(pos.xy*frame.size.zw,bottom).y);
+        foam=(edge*1.8+(band1*0.28+band2*0.14)*floorlike)*lace;
+        foam*=smoothstep(0,0.008,thickness)*smoothstep(2,10,material.body.z);
+        foam=saturate(foam);
+    }
+    WaterMatter m=water_matter(material.color_rough,material.absorb_ior,material.glow_opaque,material.body.x,1);
+    return water_color(m,at,n,variance,pos,distance,thickness,foam,1,0,true);
 }
 
 [shader("fragment")]
 float4 liquid_sea_fs(SeaSeen i) : SV_Target
 {
     float footprint = max(length(ddx(i.local)), length(ddy(i.local)));
+    // Derivatives stay in uniform entry flow, including on WGSL. The distant analytic plane needs no foam derivative.
+    float deep=scene_depth.SampleLevel(i.pos.xy*frame.size.zw,0).r;
+    float bottom_y=world_at(frame,i.pos.xy*frame.size.zw,max(deep,frame.lens.x/1000000)).y;
+    float depth_aa=fwidth(max(0,i.at.y-bottom_y));
     float4 value = sea_at(sea, i.local, footprint);
-    float3 detail = sea_detail(sea, i.local, footprint);
-    return sea_color(i.at, normalize(float3(-value.y-detail.x, 1, -value.z-detail.y)), value.w+detail.z, i.pos, i.distance);
+    float4 detail = sea_detail(sea, i.local, footprint);
+    return sea_color(i.at, normalize(float3(-value.y-detail.x, 1, -value.z-detail.y)), value.w+detail.z, i.pos, i.distance,detail.w,ripple_weight(footprint,sea.ripples[1].z),depth_aa);
 }
 
-struct SeaHorizon { float4 color : SV_Target; float depth : SV_Depth; };
 [shader("fragment")]
-SeaHorizon liquid_sea_horizon_fs(Cover i)
+float4 liquid_sea_horizon_fs(Cover i) : SV_Target
 {
+    float opaque_depth=scene_depth.SampleLevel(i.uv,0).r;
+    if (opaque_depth>0) {
+        float distance=view_distance(frame,opaque_depth);
+        float3 ground=world_at(frame,i.uv,opaque_depth);
+        float bound=material.body.y+0.25;
+        if (distance<96 && abs(ground.y-sea.origin_level.z)<bound) {
+            float2 local=ground.xz-sea.origin_level.xy;
+            float level=sea_at(sea,local,0).x;
+            // A stable wash band stays wet between crests; it is presentation, not an erosion simulation.
+            float wet=1-smoothstep(0.03,0.2,ground.y-max(level,sea.origin_level.z+0.06));
+            if (wet>0 && ground.y>=level) {
+                float3 source=behind.SampleLevel(i.uv,0).rgb;
+                float4 fog=veil_before(air,i.uv,distance);
+                float3 local_light=max(0,(source-fog.rgb)/max(fog.a,0.05));
+                float3 n=water_depth_normal(i.uv,ground);
+                float3 view=normalize(frame.eye.xyz-ground);
+                Surface film=surface_of(0,0,0.14,n,view,energy);
+                float3 mirror=reflect(-view,n);
+                mirror=normalize(float3(mirror.x,max(0.01,mirror.y),mirror.z));
+                float3 film_light=light_direct(frame,shadows,shadow,far_map,lights,film,ground,n,distance);
+                film_light+=reflect_around(film,even_light(environment,n),sharp_light(environment,mirror,film.roughness));
+                return float4(min((local_light*lerp(1,0.66,wet)+film_light*(wet*0.4*frame.expose.x))*fog.a+fog.rgb,60000),1);
+            }
+        }
+    }
     float3 ray = world_at(frame, i.uv, 1) - frame.eye.xyz;
     // There is no far clipping plate. A ray meets the infinite mean plane or keeps the real sky.
     if (abs(ray.y) < 1e-10) discard;
@@ -118,11 +144,10 @@ SeaHorizon liquid_sea_horizon_fs(Cover i)
     if (max(abs(local.x), abs(local.y)) < SEA_REACH) discard;
     float4 clip = mul(frame.to_clip, float4(at, 1));
     float depth = clip.z / clip.w;
+    // Reversed depth: nearer opaque geometry hides the infinite plane without a depth attachment.
+    if (depth<=0 || opaque_depth>depth) discard;
     float variance = 0;
     [loop] for (int k = 0; k < 12; k++) { float4 v = sea.waves[k]; variance += 0.5 * v.z * v.z * dot(v.xy, v.xy) * 0.5025; }
     [unroll] for (int k = 0; k < 2; k++) variance += 0.35 * sea.ripples[k].w * sea.ripples[k].w * 0.65 * 0.65;
-    SeaHorizon o;
-    o.depth = depth;
-    o.color = sea_color(at, float3(0,1,0), variance, float4(i.pos.xy, depth, 1), clip.w);
-    return o;
+    return sea_color(at, float3(0,1,0), variance, float4(i.pos.xy, depth, 1), clip.w,0,0,0.01);
 }

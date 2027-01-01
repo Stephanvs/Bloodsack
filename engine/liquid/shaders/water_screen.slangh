@@ -1,0 +1,94 @@
+// Bounded screen reflection against the opaque depth copy. Misses keep the same sky reflection.
+// It uses this picture, not a delayed GPU result or a saved game value.
+#ifndef WATER_SCREEN
+#define WATER_SCREEN 1
+#endif
+float3 water_depth_normal(float2 uv,float3 at)
+{
+    // At a silhouette take the neighbour on the same surface, not the remote background.
+    float3 right=world_at(frame,saturate(uv+float2(frame.size.z,0)),max(scene_depth.SampleLevel(saturate(uv+float2(frame.size.z,0)),0).r,frame.lens.x/1000000))-at;
+    float3 left=at-world_at(frame,saturate(uv-float2(frame.size.z,0)),max(scene_depth.SampleLevel(saturate(uv-float2(frame.size.z,0)),0).r,frame.lens.x/1000000));
+    float3 down=world_at(frame,saturate(uv+float2(0,frame.size.w)),max(scene_depth.SampleLevel(saturate(uv+float2(0,frame.size.w)),0).r,frame.lens.x/1000000))-at;
+    float3 up=at-world_at(frame,saturate(uv-float2(0,frame.size.w)),max(scene_depth.SampleLevel(saturate(uv-float2(0,frame.size.w)),0).r,frame.lens.x/1000000));
+    float3 dx=dot(left,left)<dot(right,right) ? left : right;
+    float3 dy=dot(up,up)<dot(down,down) ? up : down;
+    float3 flat=cross(dy,dx);
+    float3 n=dot(flat,flat)>1e-10 ? normalize(flat) : float3(0,1,0);
+    return dot(n,frame.eye.xyz-at)<0 ? -n : n;
+}
+struct WaterHit { float3 light; float trust; };
+float2 water_project(float3 at, out float distance)
+{
+    float4 clip=mul(frame.to_clip,float4(at,1));
+    distance=clip.w;
+    return float2(clip.x/clip.w*0.5+0.5,0.5-clip.y/clip.w*0.5);
+}
+float water_support(float2 uv,float z,float tolerance)
+{
+    float d=scene_depth.SampleLevel(uv,0).r;
+    return d>0 ? 1-smoothstep(tolerance*0.25,tolerance,abs(view_distance(frame,d)-z)) : 0;
+}
+WaterHit water_screen(float3 at,float3 n,float3 view,float roughness,float distance,bool open)
+{
+    WaterHit hit; hit.light=0; hit.trust=0;
+    if (WATER_SCREEN==0) return hit;
+    if (roughness>=0.45 || distance>96) return hit;
+    float3 way=reflect(-view,n);
+    if (open && way.y<0) return hit;
+    float3 start=at+n*0.025;
+    float previous=0;
+    float previous_gap=-1;
+    float reach=open ? 56 : 20;
+    [loop] for (int step=0;step<19;step++) {
+        float travel=0.12*(exp2((step+1)*0.465668)-1);
+        if (travel>reach) break;
+        float z;
+        float2 uv=water_project(start+way*travel,z);
+        if (z<frame.lens.x || any(uv<=0) || any(uv>=1)) break;
+        float depth=scene_depth.SampleLevel(uv,0).r;
+        float scene_z=view_distance(frame,depth);
+        float gap=z-scene_z;
+        if (depth>0 && gap>=0 && previous_gap<0) {
+            float low=previous,high=travel;
+            [unroll] for (int refine=0;refine<4;refine++) {
+                float middle=(low+high)*0.5;
+                float probe_z;
+                float2 probe=water_project(start+way*middle,probe_z);
+                float d=scene_depth.SampleLevel(probe,0).r;
+                if (d>0 && probe_z>=view_distance(frame,d)) high=middle;
+                else low=middle;
+            }
+            float hit_z;
+            uv=water_project(start+way*high,hit_z);
+            depth=scene_depth.SampleLevel(uv,0).r;
+            scene_z=view_distance(frame,depth);
+            float error=hit_z-scene_z;
+            // Thin foreground silhouettes cannot pull a remote background onto the water.
+            float thickness=max(0.06,high*0.018);
+            if (depth<=0 || error<0 || error>thickness) return hit;
+            float2 original=water_project(at,z);
+            float separation=length((uv-original)*frame.size.xy);
+            float edge=min(min(uv.x,uv.y),min(1-uv.x,1-uv.y));
+            float4 fog=veil_before(air,uv,scene_z);
+            float trust=smoothstep(0,0.08,edge)*(1-smoothstep(reach*0.6,reach,high));
+            trust*=1-smoothstep(0.2,0.45,roughness);
+            trust*=smoothstep(0.02,0.2,fog.a);
+            trust*=1-smoothstep(0.5*thickness,thickness,error);
+            trust*=smoothstep(1,5,separation)*(1-smoothstep(72,96,distance));
+            // Nearby reflected rays must see the same surface. Fade before the source silhouette ends.
+            float tolerance=max(0.08,scene_z*0.012);
+            float2 dx=float2(frame.size.z*2,0),dy=float2(0,frame.size.w*2);
+            float right=water_support(uv+dx,scene_z,tolerance),left=water_support(uv-dx,scene_z,tolerance);
+            float down=water_support(uv+dy,scene_z,tolerance),up=water_support(uv-dy,scene_z,tolerance);
+            trust*=smoothstep(0.35,0.95,min(right,left)*min(down,up));
+            if (open) trust*=smoothstep(0,0.12,way.y);
+            // The source is already exposed and seen through camera air. Restore its local radiance once.
+            hit.light=max(0,(behind.SampleLevel(uv,0).rgb-fog.rgb)/max(fog.a,0.05))/max(frame.expose.x,1e-6);
+            hit.trust=saturate(trust);
+            return hit;
+        }
+        previous=travel;
+        previous_gap=gap;
+    }
+    return hit;
+}
