@@ -4,6 +4,41 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+**Engine systems have plain calls taking the context first.** For example,
+`sack.draw_meshes(mut cx, w.transform, w.mesh)` and
+`sack.move3(mut cx, mut w.transform, w.velocity)`. Their inspector, schedule and
+profile records keep the earlier system names and signatures. Replace the old
+`mut cx.run` argument with `mut cx`, and omit `cx.time`, `cx.camera` and
+`mut cx.scene`; the call reads them from the context. Other stores and resources
+remain explicit. The earlier raw functions are private; direct callers migrate
+by the same table. A game's own `System` and `Unbound` derives stay as they are.
+
+| Earlier generated call | Plain call |
+|---|---|
+| `sack.Unbound_for_motion` | `sack.move2` |
+| `sack.Unbound_for_motion3` | `sack.move3` |
+| `sack.Unbound_for_carry2` | `sack.carry2` |
+| `sack.Unbound_for_carry3` | `sack.carry3` |
+| `sack.Unbound_for_draw_sprites` | `sack.draw_sprites` |
+| `sack.Unbound_for_draw_meshes` | `sack.draw_meshes` |
+| `sack.Unbound_for_draw_lights` | `sack.draw_lights` |
+| `sack.Unbound_for_draw_lights2` | `sack.draw_lights2` |
+| `sack.Unbound_for_look_through` | `sack.look_through` |
+| `anim.Unbound_for_carry` | `anim.carry` |
+| `anim.Unbound_for_trail` | `anim.trail` |
+| `cine.Unbound_for_film2` | `cine.film2` |
+| `cine.Unbound_for_film3` | `cine.film3` |
+| `cine.Unbound_for_fade_meshes` | `cine.fade_meshes` |
+| `fx.Unbound_for_follow2` | `fx.follow2` |
+| `fx.Unbound_for_follow3` | `fx.follow3` |
+| `fx.Unbound_for_simulate` | `fx.simulate` |
+| `fx.Unbound_for_draw_discs` | `fx.draw_discs` |
+| `fx.Unbound_for_draw_glows` | `fx.draw_glows` |
+| `nav.Unbound_for_place_flat` | `nav.place_flat` |
+| `nav.Unbound_for_place_solid` | `nav.place_solid` |
+| `clusters.Unbound_for_follow` | `clusters.follow` |
+
+
 - **Cars keep their last safe wheel sample while fine ground waits.** Component cars retain speed, suspension, steering, contact, slip and rolling state while their bodies are held; controls can change and take effect when the required fine chunks arrive. Another car with ready ground keeps driving, and held runs continue exactly from a snapshot. A deferred transform written before `begin_step` no longer causes a false between-halves warning; an actual intervening change is still named.
 - **Sea and pools share clear-water optics.** Visible opaque things can reflect in clear water through a bounded screen search; a miss keeps the sky. The sea wets visible surfaces near its waterline and adds narrow wave-driven foam. Its default coastal absorption hides a seabed about 8 metres down; `Sea.clearness: 4.0` gives clearer tropical water that needs about 32 metres with the default matter. Pool defaults and gameplay waves stay the same.
 

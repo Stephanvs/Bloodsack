@@ -809,6 +809,43 @@ A test beside it plays one recording twice, with all threads and with one, and b
 
 When the job is not done in time, the frame waits for it, and the terminal says so when that takes long. So ask for twice the time that it needs on your computer. In `update` the seconds go on while the game is paused.
 
+### Engine systems
+
+Engine systems take `mut cx` first, then the stores and resources that the call needs.
+They read the step time and picture from it and keep their usual system records for
+the inspector, order checks and profiler. For example,
+`sack.move3(mut cx, mut w.transform, w.velocity)` moves the 3D entities, and
+`sack.draw_meshes(mut cx, w.transform, w.mesh)` draws them.
+
+The module helpers such as `fx.step3` and `cine.step3` already run their systems in
+order. Call an individual system when writing that order yourself. Each call below
+takes `mut cx` first; its written signature is in [the API](api.md).
+
+| Call | When to use it |
+|---|---|
+| `sack.move2(mut cx, ..)` | 2D velocity moves transforms in `fixed_update`. |
+| `sack.move3(mut cx, ..)` | 3D velocity moves transforms in `fixed_update`. |
+| `sack.carry2(mut cx, ..)` | 2D children follow their parents after those parents move. |
+| `sack.carry3(mut cx, ..)` | 3D children follow their parents after those parents move. |
+| `sack.draw_sprites(mut cx, ..)` | Entities with a 2D transform and sprite appear in `draw`. |
+| `sack.draw_meshes(mut cx, ..)` | Entities with a 3D transform and mesh appear in `draw`. |
+| `sack.draw_lights(mut cx, ..)` | Entity lights illuminate a 3D picture in `draw`. |
+| `sack.draw_lights2(mut cx, ..)` | Entity lights illuminate a flat picture in `draw`. |
+| `sack.look_through(mut cx, ..)` | The first `Camera3` of each player chooses their view in `draw`. |
+| `anim.carry(mut cx, ..)` | Animation travel moves transforms after animation; physics games move bodies instead. |
+| `anim.trail(mut cx, ..)` | Loose bones follow world movement, last before animation skinning. |
+| `cine.film2(mut cx, ..)` | 2D camera components advance and choose the live camera. |
+| `cine.film3(mut cx, ..)` | 3D camera components advance, change shots and request wall tests. |
+| `cine.fade_meshes(mut cx, ..)` | Meshes between a cinematic camera and its subject fade after visibility settles. |
+| `fx.follow2(mut cx, ..)` | 2D entity effects follow transforms after entities move. |
+| `fx.follow3(mut cx, ..)` | 3D entity effects follow transforms after entities move. |
+| `fx.simulate(mut cx, ..)` | Particles advance after their emitters move. |
+| `fx.draw_discs(mut cx, ..)` | CPU particles appear as flat discs in `draw`. |
+| `fx.draw_glows(mut cx, ..)` | Particle lights enter the picture in `draw`. |
+| `nav.place_flat(mut cx, ..)` | Navigation walkers write 2D transforms after `nav.step`. |
+| `nav.place_solid(mut cx, ..)` | Navigation walkers write 3D transforms after `nav.step`. |
+| `clusters.follow(mut cx, ..)` | Shown cluster models follow world transforms before cluster selection. |
+
 ## 7. Say that something happened, and change the screen
 
 A system sends an event through a `sack.Events` field. Every hook sees each event once, after the hook that sent it. A `sack.State` field says which screen the game is in, and three gates in a hook run systems by it.
@@ -957,8 +994,8 @@ impl sack.Game for Crane {
     }
     fn fixed_update(mut w: Crane, mut cx: sack.Ctx) {
         // The engine's own systems take their stores one by one. First the parents move, then the children.
-        sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
-        sack.Unbound_for_carry2(mut cx.run, mut w.transform, w.offset, w.links)
+        sack.move2(mut cx, mut w.transform, w.velocity)
+        sack.carry2(mut cx, mut w.transform, w.offset, w.links)
     }
 }
 
@@ -1221,7 +1258,7 @@ impl sack.Game for Yard {
         phys3.step(mut w.phys, mut w.transform, mut cx)
     }
     fn draw(w: Yard, mut cx: sack.Ctx) {
-        sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
+        sack.draw_meshes(mut cx, w.transform, w.mesh)
         System_for_show(w, mut cx)
     }
 }
@@ -1330,7 +1367,7 @@ impl sack.Game for Driving {
         phys3.step(mut w.phys, mut w.transform, mut cx)
     }
     fn draw(w: Driving, mut cx: sack.Ctx) {
-        sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
+        sack.draw_meshes(mut cx, w.transform, w.mesh)
         sack.read2(w.phys.car, w.transform) { _e, car, t =>
             for wheel in car.wheels {
                 cx.scene.model(sack.BALL, wheel.pose(t), stretch: math.Vec3.new(0.28, wheel.radius * 2.0, wheel.radius * 2.0), color: sack.Color.BLACK)
@@ -1739,7 +1776,7 @@ impl sack.Game for Stroll {
     fn update(mut w: Stroll, mut cx: sack.Ctx) { w.people.exchange(w.mesh, mut cx) }
     fn draw(w: Stroll, mut cx: sack.Ctx) {
         System_for_light_up(w, mut cx)
-        sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
+        sack.draw_meshes(mut cx, w.transform, w.mesh)
         for line in w.people.problems() { cx.scene.ui.text(line) }
     }
 }
@@ -1755,7 +1792,7 @@ impl sack.Game for Stroll {
 | `figure.step(..)` | Plays every character on by a step and bends its mesh. It stands in `fixed_update`, after your own systems |
 | `w.people.exchange(..)` | Loads the files that the meshes name. It stands in `update`, which goes on while the game is paused |
 | `scene.look`, `scene.sun` | The camera and the light. The game sets both again for every picture |
-| `sack.Unbound_for_draw_meshes(..)` | Draws every entity with a mesh. In 3D nothing draws itself |
+| `sack.draw_meshes(..)` | Draws every entity with a mesh. In 3D nothing draws itself |
 | `w.people.problems()` | What is wrong: a file that is missing, a clip that is not in it |
 
 A character in a file looks along `+Z`, and up is `+Y`. A unit is a metre.
@@ -1864,9 +1901,9 @@ impl sack.Game for Matching {
     fn fixed_update(mut w: Matching, mut cx: sack.Ctx) {
         System_for_follow(mut w, mut cx)
         anim.System_for_animate(mut w.anim, mut cx)
-        anim.Unbound_for_carry(mut cx.run, mut w.transform, w.anim.animator)
+        anim.carry(mut cx, mut w.transform, w.anim.animator)
         System_for_feet(mut w, mut cx)
-        anim.Unbound_for_trail(mut cx.run, mut w.anim.animator, w.anim.rigs, w.transform, cx.time)
+        anim.trail(mut cx, mut w.anim.animator, w.anim.rigs, w.transform)
         anim.System_for_skin(mut w.anim, mut cx)
     }
     fn draw(w: Matching, mut cx: sack.Ctx) { System_for_draw(w, mut cx) }

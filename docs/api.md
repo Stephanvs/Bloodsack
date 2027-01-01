@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 201 types and 522 functions, in the namespace `sack`.
+Every game has it. These are its 202 types and 523 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -733,10 +733,10 @@ pub fn turned(v: math.Vec2, radians: f32) -> math.Vec2
 
 /// Puts every child that has an `Offset2` where its parent carries it. Call it after the systems that
 /// move the parents. A child of a child follows in the same call.
-pub fn carry2(mut transform: Store<Transform2>, offset: Store<Offset2>, links: Links)
+pub fn carry2(mut cx: Ctx, mut transform: Store<Transform2>, offset: Store<Offset2>, links: Links)
 
 /// `sack.carry2` in 3D, for children with an `Offset3`.
-pub fn carry3(mut transform: Store<Transform3>, offset: Store<Offset3>, links: Links)
+pub fn carry3(mut cx: Ctx, mut transform: Store<Transform3>, offset: Store<Offset3>, links: Links)
 ```
 
 ## `between.blood`: What moves in steps, shown between two of them
@@ -1078,9 +1078,10 @@ pub fn Schedule.when(mut s: Schedule, cond: bool) -> bool
 /// A function with `@derive(sack.Unbound)` gains a twin, `Unbound_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
 ///
-/// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
+/// `Unbound_for_glide(mut cx.run, mut w.spot, w.drift)`
 ///
-/// This is for a system that no world is named for, such as the engine's own. A game's systems and a
+/// This is for a system that no world is named for. The engine's built-in systems have plain calls
+/// such as `sack.move2(mut cx, mut w.transform, w.velocity)`. A game's systems and a
 /// module's use a trait of their own, and then a hook does not repeat their parameters: see
 /// `sack.derive_wired`. There a game can also lend a module what only its world has. To kill, a module
 /// needs only `mut kills: sack.Kills`.
@@ -1094,7 +1095,17 @@ pub trait Unbound {
     fn system(probe: Option<Self>)
 }
 
+/// Implementation detail for the engine's Ctx calls. A private `raw_name` gains a scheduled twin
+/// that records `name`, preserving the system names used by inspectors and profiles.
+@deriver(sack.derive_engine_system, uses: [sack.Schedule])
+pub trait EngineSystem {
+    fn system(probe: Option<Self>)
+}
+
 pub fn derive_unbound(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+
+/// Emits the engine's scheduled implementation with its original system name.
+pub fn derive_engine_system(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 
 /// Derives a game's systems. The game declares one trait that names its world:
 ///
@@ -1143,9 +1154,9 @@ pub fn Transform2.at(pos: math.Vec2) -> Transform2
 
 /// How fast a 2D thing moves, in units a second. This line in `fixed_update` applies it:
 ///
-/// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
+/// `sack.move2(mut cx, mut w.transform, w.velocity)`
 ///
-/// In 3D that is `Velocity3` with `Unbound_for_motion3`.
+/// In 3D that is `Velocity3` with `move3`.
 @derive(Copy, Component)
 pub struct Velocity2 {
     pub linear: math.Vec2 = math.Vec2.ZERO
@@ -1225,7 +1236,7 @@ pub fn Transform3.to_local(t: Transform3, p: math.Vec3) -> math.Vec3
 
 /// How fast a 3D thing moves, in metres a second. This line in `fixed_update` applies it:
 ///
-/// `sack.Unbound_for_motion3(mut cx.run, mut w.transform, w.velocity, cx.time)`
+/// `sack.move3(mut cx, mut w.transform, w.velocity)`
 ///
 /// For things that fall, push and stop at walls, take the package `phys3`: a `phys3.Body` has a velocity of its own.
 @derive(Copy, Component)
@@ -1323,23 +1334,23 @@ pub struct Camera3 {
 pub fn Id.key(e: Id) -> u64
 
 /// Moves everything that has a velocity by one step.
-pub fn motion(mut transform: Store<Transform2>, velocity: Store<Velocity2>, time: Time)
+pub fn move2(mut cx: Ctx, mut transform: Store<Transform2>, velocity: Store<Velocity2>)
 
 /// Moves every 3D thing that has a velocity by one step.
-pub fn motion3(mut transform: Store<Transform3>, velocity: Store<Velocity3>, time: Time)
+pub fn move3(mut cx: Ctx, mut transform: Store<Transform3>, velocity: Store<Velocity3>)
 
 /// Draws every entity that has a transform and a sprite.
-pub fn draw_sprites(transform: Store<Transform2>, sprite: Store<Sprite>, mut scene: Scene)
+pub fn draw_sprites(mut cx: Ctx, transform: Store<Transform2>, sprite: Store<Sprite>)
 
 /// Draws every entity that has a 3D transform and a mesh.
-pub fn draw_meshes(transform: Store<Transform3>, mesh: Store<Mesh>, mut scene: Scene)
+pub fn draw_meshes(mut cx: Ctx, transform: Store<Transform3>, mesh: Store<Mesh>)
 
 /// Puts every light in the picture.
-pub fn draw_lights(transform: Store<Transform3>, light: Store<Light>, mut scene: Scene)
+pub fn draw_lights(mut cx: Ctx, transform: Store<Transform3>, light: Store<Light>)
 
 /// Shows the 3D picture through the first camera. When players have parts of the window, each part shows what the first `Camera3` of its player
 /// sees.
-pub fn look_through(transform: Store<Transform3>, camera: Store<Camera3>, mut scene: Scene)
+pub fn look_through(mut cx: Ctx, transform: Store<Transform3>, camera: Store<Camera3>)
 ```
 
 ## `collide.blood`: Shapes and collision queries
@@ -1406,7 +1417,7 @@ pub fn TouchFinder.touching<A, B>(mut f: TouchFinder, ids: Entities, transform: 
 ///
 /// A hook is a list of systems, top to bottom in the order they run. The game's own are called as
 /// `System_for_chase(mut w, mut cx)`, which `sack.derive_wired` explains. The engine's are called with
-/// their arguments: `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`.
+/// their arguments: `sack.move2(mut cx, mut w.transform, w.velocity)`.
 ///
 /// A run is a function of its seed, its saves and its input: the same build gives the same state, byte
 /// for byte, on the same kind of processor. Two checks hold that up. A hook cannot declare `needs`, so a
@@ -4051,7 +4062,7 @@ pub fn Lamp2.entity(l: Lamp2) -> Option<Id>
 pub fn Scene.light2(mut s: Scene, light: Light, place: Transform2)
 
 /// Puts every light of a flat game in the picture. How dark it is without them says `Scene.ambient`.
-pub fn draw_lights2(transform: Store<Transform2>, light: Store<Light>, mut scene: Scene)
+pub fn draw_lights2(mut cx: Ctx, transform: Store<Transform2>, light: Store<Light>)
 
 /// Whether the flat things of the picture are lit by anything but even white light. Without that a renderer has nothing to work out.
 pub fn Scene.is_dusky(s: Scene) -> bool
