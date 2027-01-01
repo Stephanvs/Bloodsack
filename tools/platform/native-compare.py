@@ -91,7 +91,7 @@ def prepare(folder):
         target = folder / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, target)
-    for name in ['engine/platform/vendor/sdl3', 'engine/vulkan/vendor']:
+    for name in ['engine/platform/vendor/sdl3']:
         shutil.copytree(ROOT / name, folder / name, dirs_exist_ok=True)
     spec = importlib.util.spec_from_file_location('everywhere', ROOT / 'engine/vulkan/everywhere.py')
     sys.path.insert(0, str(ROOT / 'engine/vulkan'))

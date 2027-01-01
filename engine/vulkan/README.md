@@ -2,7 +2,7 @@
 
 A second way to the graphics card for `engine/gpu`: the engine's own Vulkan backend, without SDL between. It needs Windows or Linux and a driver with Vulkan 1.3, 16-bit numbers in shaders, and shaders that read and write textures without naming their format.
 
-On Linux, build SDL as [the Linux guide](../../docs/linux.md) says, then run `sh tools/platform/link-vulkan.sh` once. It copies a regular file of the system loader for the linker; a shipped game uses its player's `libvulkan.so.1`. Both X11 and Wayland window handles are supported. A Wayland swapchain uses the SDL drawable size, clamped to the surface limits, rather than Vulkan's unspecified-size sentinel. The message buffer uses SDL's four-byte spinlock there, in the same reserved space as the Windows lock. Linux runtime validation is reported separately from the Windows tests.
+On Linux, build SDL as [the Linux guide](../../docs/linux.md) says. The native backend opens `libvulkan.so.1` at run time, or `vulkan-1.dll` on Windows. It links neither library and needs no Vulkan SDK or headers. Every entry point is resolved through the loader for its own instance or device. A card keeps immutable device functions, so recording takes no loader lock and searches no handle table. A missing loader does not prevent `main`: an explicit native request gives a readable error and a normal exit. With fallback allowed, SDL is tried and `gpu_note()` records a successful handover. On Linux SDL also needs a Vulkan loader, so a system without it cannot draw through either backend. Both X11 and Wayland window handles are supported; visible Linux behaviour remains subject to CI and physical-desktop checks.
 
 It is a choice and never the default. It has not run under Vulkan's validation layer yet, and its windows have only been tried hidden. Direct3D 12 through SDL stays what a game gets when it names nothing.
 
@@ -89,4 +89,4 @@ The judge is no validation layer. It knows the rules that somebody wrote into it
 | `calls.blood`, `structs.blood`, `codes.blood`, `system.blood` | Vulkan and C as Blood sees them |
 | `trace.blood` | A layer that writes down every call, for the judge. No game names it |
 | `guarded.blood` | The only file with `std.Unsafe`: calls through addresses that the driver gives |
-| `vendor/vulkan/` | The list of functions for the linker. No code of others is in this package |
+| `loader.blood` | Opens the loader, resolves functions and copies an immutable device table into each card |

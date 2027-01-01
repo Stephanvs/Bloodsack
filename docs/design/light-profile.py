@@ -231,7 +231,7 @@ def prepare(folder):
         target = folder / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, target)
-    for name in ['engine/platform/vendor/sdl3', 'engine/vulkan/vendor']:
+    for name in ['engine/platform/vendor/sdl3']:
         if (ROOT / name).exists():
             shutil.copytree(ROOT / name, folder / name, dirs_exist_ok=True)
     package = folder / 'examples/light_check/package.blood'

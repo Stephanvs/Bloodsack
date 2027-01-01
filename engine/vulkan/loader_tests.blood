@@ -1,0 +1,435 @@
+/// The real dispatch layer with an absent or incomplete library. No system file or real GPU changes.
+namespace vulkan
+
+@derive(Copy)
+priv struct LibraryCounts { opened: u64 = 0, closed: u64 = 0, symbols: u64 = 0 }
+priv service LibrarySeen { fn counts() -> LibraryCounts; }
+priv fn close_counts(move held: std.sync.Shared<std.sync.Mutex<LibraryCounts>>) { std.sync.Shared.release_mutex(move held) }
+
+priv layer TestLibrary(module: u64, getter: u64): Library, LibrarySeen {
+    let held: std.sync.Shared<std.sync.Mutex<LibraryCounts>> = std.sync.Shared.new_mutex(LibraryCounts {});
+    defer close_counts(move held);
+    fn open() -> u64 { std.sync.Shared.with_mutex(held) { mut c => { c.opened += 1 } }; module }
+    fn symbol(at: u64, name: std.ffi.CStr) -> u64 {
+        assert at == module && (name.to_str() ?? "") == "vkGetInstanceProcAddr"
+        std.sync.Shared.with_mutex(held) { mut c => { c.symbols += 1 } }
+        getter
+    }
+    fn close(at: u64) { assert at == module; std.sync.Shared.with_mutex(held) { mut c => { c.closed += 1 } } }
+    fn counts() -> LibraryCounts { std.sync.Shared.with_mutex(held) { mut c => c } }
+}
+
+test "the runtime loader stays lazy and a missing library permits SDL with its reason" {
+    provide { std.sys.Host, platform.Plain, System, Exports, TestLibrary(0, 0), Loaded, Guarded, RaysByAddress } {
+        provide { gpu.Memory, SdlCandidate, Beside } {
+            let p = platform.start(.{})?
+            defer platform.stop(move p)
+            assert LibrarySeen.counts().opened == 0
+            let g = platform.open_gpu(p)?
+            assert g.caps().driver == "sim"
+            g.close()
+            assert LibrarySeen.counts().opened == 0 && p.gpu_note() is .None
+            let g = platform.open_gpu(p, backend: .NativeVulkan)?
+            assert g.caps().driver == "sim"
+            g.close()
+            assert LibrarySeen.counts().opened == 1 && LibrarySeen.counts().symbols == 0 && LibrarySeen.counts().closed == 0
+            assert p.gpu_note() == .Some("the native Vulkan backend is not used: could not start Vulkan: this computer has no Vulkan driver. SDL draws instead")
+            let result = try platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)
+            match move result {
+                .Ok(g) => { g.close(); assert false }
+                .Err(e) => assert e.what == "start Vulkan" && e.why == "this computer has no Vulkan driver"
+            }
+            assert LibrarySeen.counts().opened == 2 && p.gpu_note() is .None
+        }
+    }
+}
+
+test "a library without the bootstrap symbol is closed and may be tried again" {
+    provide { System, Exports, TestLibrary(17, 0) } {
+        provide { Loaded } {
+            assert !Vk.load() && !Vk.load()
+            assert LibrarySeen.counts().opened == 2 && LibrarySeen.counts().symbols == 2 && LibrarySeen.counts().closed == 2
+        }
+        assert LibrarySeen.counts().closed == 2
+    }
+}
+
+test "dispatch ownership keeps instance and device tables apart" {
+    let d = Dispatch {}
+    for (instance, card, device) in [(1u64, 11u64, 21u64), (2, 12, 22)] {
+        let table = EntryTable { id: instance }
+        table.on[ENTRY_LIST_CARDS] = instance * 100
+        d.instances.push(table)
+        let table = EntryTable { id: device, parent: instance }
+        table.on[ENTRY_DESTROY_DEVICE] = device * 100
+        d.devices.push(table)
+        bind_child(mut d.cards, card, instance)
+    }
+    assert dispatch_point(d, 1, parent_of(d.cards, 11), ENTRY_LIST_CARDS) == 100
+    assert dispatch_point(d, 1, parent_of(d.cards, 12), ENTRY_LIST_CARDS) == 200
+    dispatch_forget_device(mut d, 21)
+    dispatch_forget_instance(mut d, 1)
+    assert dispatch_address(d, 1, 1, ENTRY_LIST_CARDS) == 0 && dispatch_address(d, 2, 21, ENTRY_DESTROY_DEVICE) == 0
+    assert parent_of(d.cards, 11) == 0
+    assert dispatch_point(d, 1, parent_of(d.cards, 12), ENTRY_LIST_CARDS) == 200
+    assert dispatch_point(d, 2, 22, ENTRY_DESTROY_DEVICE) == 2200
+    dispatch_forget_device(mut d, 22)
+    dispatch_forget_instance(mut d, 2)
+    assert d.cards.is_empty() && d.instances.is_empty() && d.devices.is_empty()
+}
+
+// The unused entries resolve to a nonzero sentinel function that tests never call.
+// Called entries have the exact C signatures, including reference and pointer outputs.
+/// A test-only Vulkan empty entry point.
+@c_fn("bloodsack_vk_fake_loader_empty")
+pub fn fake_loader_empty() -> u64 {
+    0
+}
+
+/// A test-only Vulkan version entry point.
+@c_fn("bloodsack_vk_fake_loader_version")
+pub fn fake_loader_version(mut out: u32) -> i32 {
+    out = 0x403000; 0
+}
+
+/// A test-only Vulkan instance entry point.
+@c_fn("bloodsack_vk_fake_loader_instance")
+pub fn fake_loader_instance(info: InstanceInfo, _allocator: u64, mut out: u64) -> i32 {
+    out = info.flags.to_u64(); 0
+}
+
+/// A test-only Vulkan destroy entry point.
+@c_fn("bloodsack_vk_fake_loader_destroy")
+pub fn fake_loader_destroy(x: u64, allocator: u64) needs { System } {
+    if allocator != 0 { let _ = System.put_u64(Address { raw: allocator }, [x], size(8)) }
+}
+
+/// A test-only Vulkan cards entry point.
+@c_fn("bloodsack_vk_fake_loader_cards")
+pub fn fake_loader_cards(instance: u64, mut n: u32, out: Address) -> i32 needs { System } {
+    n = 1; let _ = System.put_u64(out, [instance + 1000], size(8)); 0
+}
+
+/// A test-only Vulkan device entry point.
+@c_fn("bloodsack_vk_fake_loader_device")
+pub fn fake_loader_device(card: u64, _info: DeviceInfo, _allocator: u64, mut out: u64) -> i32 {
+    out = card + 1000; 0
+}
+
+/// A test-only Vulkan queue entry point.
+@c_fn("bloodsack_vk_fake_loader_queue")
+pub fn fake_loader_queue(device: u64, _family: u32, _index: u32, mut out: u64) {
+    out = device + 1000
+}
+
+/// A test-only Vulkan commands entry point.
+@c_fn("bloodsack_vk_fake_loader_commands")
+pub fn fake_loader_commands(device: u64, info: CommandsInfo, mut out: u64) -> i32 {
+    assert info.pool == 7 && info.count == 1; out = device + 3000; 0
+}
+
+/// A test-only Vulkan pool entry point.
+@c_fn("bloodsack_vk_fake_loader_pool")
+pub fn fake_loader_pool(_device: u64, _pool: u64, _allocator: u64) {
+    
+}
+
+/// A test-only Vulkan idle_a entry point.
+@c_fn("bloodsack_vk_fake_loader_idle_a")
+pub fn fake_loader_idle_a(device: u64) -> i32 {
+    assert device == 2011; 11
+}
+
+/// A test-only Vulkan idle_b entry point.
+@c_fn("bloodsack_vk_fake_loader_idle_b")
+pub fn fake_loader_idle_b(device: u64) -> i32 {
+    assert device == 2012; 12
+}
+
+/// A test-only Vulkan end_a entry point.
+@c_fn("bloodsack_vk_fake_loader_end_a")
+pub fn fake_loader_end_a(command: u64) -> i32 {
+    assert command == 5011; 41
+}
+
+/// A test-only Vulkan end_b entry point.
+@c_fn("bloodsack_vk_fake_loader_end_b")
+pub fn fake_loader_end_b(command: u64) -> i32 {
+    assert command == 5012; 42
+}
+
+/// A test-only Vulkan map entry point.
+@c_fn("bloodsack_vk_fake_loader_map")
+pub fn fake_loader_map(device: u64, _memory: u64, offset: u64, bytes: u64, flags: u32, out: Address) -> i32 needs { System } {
+    assert offset == 16 && bytes == 32 && flags == 0; let _ = System.put_u64(out, [device + 5000], size(8)); 0
+}
+
+/// A test-only Vulkan gipa entry point.
+@c_fn("bloodsack_vk_fake_loader_gipa")
+pub fn fake_loader_gipa(instance: u64, name: std.ffi.CStr) -> u64 needs { LoaderFakes } {
+    let word = name.to_str() ?? ""
+    if instance == 13 && word == "vkGetPhysicalDeviceProperties" { return 0 }
+    match word {
+        "vkGetInstanceProcAddr" => loader_gipa_address()
+        "vkEnumerateInstanceVersion" => loader_version_address()
+        "vkCreateInstance" => loader_instance_address()
+        "vkDestroyInstance" | "vkDestroyDevice" => loader_destroy_address()
+        "vkGetDeviceProcAddr" => loader_gdpa_address()
+        "vkEnumeratePhysicalDevices" => loader_cards_address()
+        "vkCreateDevice" => loader_device_address()
+        _ => loader_empty_address()
+    }
+}
+
+/// A test-only Vulkan gdpa entry point.
+@c_fn("bloodsack_vk_fake_loader_gdpa")
+pub fn fake_loader_gdpa(device: u64, name: std.ffi.CStr) -> u64 needs { LoaderFakes } {
+    let word = name.to_str() ?? ""
+    if device == 2014 && word == "vkCreateBuffer" { return 0 }
+    match word {
+        "vkDestroyDevice" => loader_destroy_address()
+        "vkDeviceWaitIdle" => if device == 2011 { loader_idle_a_address() } else { loader_idle_b_address() }
+        "vkGetDeviceQueue" => loader_queue_address()
+        "vkAllocateCommandBuffers" => loader_commands_address()
+        "vkDestroyCommandPool" => loader_pool_address()
+        "vkEndCommandBuffer" => if device == 2011 { loader_end_a_address() } else { loader_end_b_address() }
+        "vkMapMemory" => loader_map_address()
+        _ => loader_empty_address()
+    }
+}
+
+@derive(Copy) @repr(C) priv struct LoaderBox_empty { f: std.ffi.CFn<fn() -> u64> }
+@derive(Copy) @repr(C) priv struct LoaderBox_version { f: std.ffi.CFn<fn(mut u32) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_instance { f: std.ffi.CFn<fn(InstanceInfo, u64, mut u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_destroy { f: std.ffi.CFn<fn(u64, u64) -> ()> }
+@derive(Copy) @repr(C) priv struct LoaderBox_cards { f: std.ffi.CFn<fn(u64, mut u32, Address) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_device { f: std.ffi.CFn<fn(u64, DeviceInfo, u64, mut u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_queue { f: std.ffi.CFn<fn(u64, u32, u32, mut u64) -> ()> }
+@derive(Copy) @repr(C) priv struct LoaderBox_commands { f: std.ffi.CFn<fn(u64, CommandsInfo, mut u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_pool { f: std.ffi.CFn<fn(u64, u64, u64) -> ()> }
+@derive(Copy) @repr(C) priv struct LoaderBox_idle_a { f: std.ffi.CFn<fn(u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_idle_b { f: std.ffi.CFn<fn(u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_end_a { f: std.ffi.CFn<fn(u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_end_b { f: std.ffi.CFn<fn(u64) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_map { f: std.ffi.CFn<fn(u64, u64, u64, u64, u32, Address) -> i32> }
+@derive(Copy) @repr(C) priv struct LoaderBox_gipa { f: std.ffi.CFn<fn(u64, std.ffi.CStr) -> u64> }
+@derive(Copy) @repr(C) priv struct LoaderBox_gdpa { f: std.ffi.CFn<fn(u64, std.ffi.CStr) -> u64> }
+priv extern service LoaderFakes {
+    @c_symbol("bloodsack_vk_fake_loader_empty")
+    fn empty() -> std.ffi.CFn<fn() -> u64>;
+    fn keep_empty(@ptr mut to: [u64], from_: LoaderBox_empty, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_version")
+    fn version() -> std.ffi.CFn<fn(mut u32) -> i32>;
+    fn keep_version(@ptr mut to: [u64], from_: LoaderBox_version, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_instance")
+    fn instance() -> std.ffi.CFn<fn(InstanceInfo, u64, mut u64) -> i32>;
+    fn keep_instance(@ptr mut to: [u64], from_: LoaderBox_instance, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_destroy")
+    fn destroy() -> std.ffi.CFn<fn(u64, u64) -> ()>;
+    fn keep_destroy(@ptr mut to: [u64], from_: LoaderBox_destroy, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_cards")
+    fn cards() -> std.ffi.CFn<fn(u64, mut u32, Address) -> i32>;
+    fn keep_cards(@ptr mut to: [u64], from_: LoaderBox_cards, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_device")
+    fn device() -> std.ffi.CFn<fn(u64, DeviceInfo, u64, mut u64) -> i32>;
+    fn keep_device(@ptr mut to: [u64], from_: LoaderBox_device, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_queue")
+    fn queue() -> std.ffi.CFn<fn(u64, u32, u32, mut u64) -> ()>;
+    fn keep_queue(@ptr mut to: [u64], from_: LoaderBox_queue, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_commands")
+    fn commands() -> std.ffi.CFn<fn(u64, CommandsInfo, mut u64) -> i32>;
+    fn keep_commands(@ptr mut to: [u64], from_: LoaderBox_commands, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_pool")
+    fn pool() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    fn keep_pool(@ptr mut to: [u64], from_: LoaderBox_pool, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_idle_a")
+    fn idle_a() -> std.ffi.CFn<fn(u64) -> i32>;
+    fn keep_idle_a(@ptr mut to: [u64], from_: LoaderBox_idle_a, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_idle_b")
+    fn idle_b() -> std.ffi.CFn<fn(u64) -> i32>;
+    fn keep_idle_b(@ptr mut to: [u64], from_: LoaderBox_idle_b, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_end_a")
+    fn end_a() -> std.ffi.CFn<fn(u64) -> i32>;
+    fn keep_end_a(@ptr mut to: [u64], from_: LoaderBox_end_a, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_end_b")
+    fn end_b() -> std.ffi.CFn<fn(u64) -> i32>;
+    fn keep_end_b(@ptr mut to: [u64], from_: LoaderBox_end_b, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_map")
+    fn map() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, Address) -> i32>;
+    fn keep_map(@ptr mut to: [u64], from_: LoaderBox_map, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_gipa")
+    fn gipa() -> std.ffi.CFn<fn(u64, std.ffi.CStr) -> u64>;
+    fn keep_gipa(@ptr mut to: [u64], from_: LoaderBox_gipa, bytes: std.ffi.CSize) -> Address = "memcpy";
+    @c_symbol("bloodsack_vk_fake_loader_gdpa")
+    fn gdpa() -> std.ffi.CFn<fn(u64, std.ffi.CStr) -> u64>;
+    fn keep_gdpa(@ptr mut to: [u64], from_: LoaderBox_gdpa, bytes: std.ffi.CSize) -> Address = "memcpy";
+}
+
+priv fn loader_empty_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_empty(mut at, LoaderBox_empty { f: LoaderFakes.empty() }, size(8))
+    at[0]
+}
+
+priv fn loader_version_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_version(mut at, LoaderBox_version { f: LoaderFakes.version() }, size(8))
+    at[0]
+}
+
+priv fn loader_instance_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_instance(mut at, LoaderBox_instance { f: LoaderFakes.instance() }, size(8))
+    at[0]
+}
+
+priv fn loader_destroy_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_destroy(mut at, LoaderBox_destroy { f: LoaderFakes.destroy() }, size(8))
+    at[0]
+}
+
+priv fn loader_cards_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_cards(mut at, LoaderBox_cards { f: LoaderFakes.cards() }, size(8))
+    at[0]
+}
+
+priv fn loader_device_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_device(mut at, LoaderBox_device { f: LoaderFakes.device() }, size(8))
+    at[0]
+}
+
+priv fn loader_queue_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_queue(mut at, LoaderBox_queue { f: LoaderFakes.queue() }, size(8))
+    at[0]
+}
+
+priv fn loader_commands_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_commands(mut at, LoaderBox_commands { f: LoaderFakes.commands() }, size(8))
+    at[0]
+}
+
+priv fn loader_pool_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_pool(mut at, LoaderBox_pool { f: LoaderFakes.pool() }, size(8))
+    at[0]
+}
+
+priv fn loader_idle_a_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_idle_a(mut at, LoaderBox_idle_a { f: LoaderFakes.idle_a() }, size(8))
+    at[0]
+}
+
+priv fn loader_idle_b_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_idle_b(mut at, LoaderBox_idle_b { f: LoaderFakes.idle_b() }, size(8))
+    at[0]
+}
+
+priv fn loader_end_a_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_end_a(mut at, LoaderBox_end_a { f: LoaderFakes.end_a() }, size(8))
+    at[0]
+}
+
+priv fn loader_end_b_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_end_b(mut at, LoaderBox_end_b { f: LoaderFakes.end_b() }, size(8))
+    at[0]
+}
+
+priv fn loader_map_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_map(mut at, LoaderBox_map { f: LoaderFakes.map() }, size(8))
+    at[0]
+}
+
+priv fn loader_gipa_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_gipa(mut at, LoaderBox_gipa { f: LoaderFakes.gipa() }, size(8))
+    at[0]
+}
+
+priv fn loader_gdpa_address() -> u64 needs { LoaderFakes } {
+    let at: [u64; 1] = [0]
+    let _ = LoaderFakes.keep_gdpa(mut at, LoaderBox_gdpa { f: LoaderFakes.gdpa() }, size(8))
+    at[0]
+}
+
+test "loaded C pointers resolve globals instances and two devices without cross routing" {
+    provide { System, Exports, LoaderFakes } {
+        provide { TestLibrary(17, loader_gipa_address()) } {
+            provide { Loaded } {
+                assert Vk.load() && Vk.load() && LibrarySeen.counts().opened == 1
+                let version: u32 = 0
+                assert Vk.instance_version(mut version) == 0 && version == 0x403000
+                for number in [11u32, 12] {
+                    let instance: u64 = 0
+                    assert Vk.create_instance(InstanceInfo { flags: number, application: 0, layer_count: 0, layers: 0, extension_count: 0, extensions: 0 }, 0, mut instance) == 0
+                    let count: u32 = 1
+                    let cards: [u64; 1] = [0]
+                    assert Vk.list_cards(instance, mut count, mut cards) == 0 && cards[0] == instance + 1000
+                    let device: u64 = 0
+                    assert Vk.create_device(cards[0], DeviceInfo { next: 0, queues: 0 }, 0, mut device) == 0
+                }
+                let calls_a = Vk.device_calls(2011)
+                let calls_b = Vk.device_calls(2012)
+                // Both are alive before either is used; process-global latest-device pointers would fail.
+                for (device, want, end) in [(2011u64, 11i32, 41i32), (2012, 12, 42), (2011, 11, 41)] {
+                    let calls = if device == 2011 { calls_a } else { calls_b }
+                    assert Vk.wait_idle(device, calls) == want
+                    let queue: u64 = 0
+                    Vk.get_queue(device, 0, 0, mut queue, calls)
+                    assert queue == device + 1000
+                    let command: u64 = 0
+                    assert Vk.allocate_commands(device, CommandsInfo { pool: 7 }, mut command, calls) == 0
+                    assert Vk.end(command, calls) == end
+                    let mapped: Option<Address> = .None
+                    assert Vk.map(device, 71, 16, 32, 0, mut mapped, calls) == 0
+                    assert mapped is .Some(at) && at.raw == device + 5000
+                    Vk.destroy_pool(device, 7, 0, calls)
+                }
+                for device in [2011u64, 2012] { Vk.destroy_device(device, 0, Vk.device_calls(device)) }
+                for instance in [11u64, 12] { Vk.destroy_instance(instance, 0) }
+                assert LibrarySeen.counts().closed == 0
+            }
+            assert LibrarySeen.counts().closed == 1
+        }
+    }
+}
+
+test "incomplete global instance and device entry tables close what they opened" {
+    provide { System, Exports, LoaderFakes } {
+        provide { TestLibrary(17, loader_gipa_address()) } {
+            provide { Loaded } {
+                assert Vk.load()
+                let .Some(signal) = System.malloc(size(8)) else { assert false; return }
+                defer System.free(signal)
+                let instance: u64 = 0
+                assert Vk.create_instance(InstanceInfo { flags: 13, application: 0, layer_count: 0, layers: 0, extension_count: 0, extensions: 0 }, signal.raw, mut instance) == -3 && instance == 0
+                let seen: [u32; 2] = [0; 2]
+                let _ = System.get_u32(mut seen, signal, size(8))
+                assert seen[0] == 13
+                assert Vk.create_instance(InstanceInfo { flags: 14, application: 0, layer_count: 0, layers: 0, extension_count: 0, extensions: 0 }, 0, mut instance) == 0
+                let count: u32 = 1
+                let cards: [u64; 1] = [0]
+                assert Vk.list_cards(instance, mut count, mut cards) == 0
+                let device: u64 = 0
+                assert Vk.create_device(cards[0], DeviceInfo { next: 0, queues: 0 }, signal.raw, mut device) == -3 && device == 0
+                let _ = System.get_u32(mut seen, signal, size(8))
+                assert seen[0] == 2014
+                Vk.destroy_instance(instance, 0)
+            }
+            assert LibrarySeen.counts().closed == 1
+        }
+        provide { TestLibrary(17, loader_empty_address()) } {
+            provide { Loaded } { assert !Vk.load() }
+            assert LibrarySeen.counts().opened == 1 && LibrarySeen.counts().closed == 1
+        }
+    }
+}

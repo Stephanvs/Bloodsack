@@ -56,8 +56,16 @@ def test_environment(package, step=False):
     env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS="1")
     if package.replace("\\", "/").rstrip("/") in ("engine/vulkan", "vulkan"):
         env.pop("BLOODSACK_GPU", None)
+        env["BLOODSACK_TEST_VULKAN"] = "1"
     else:
         env["BLOODSACK_GPU"] = "vulkan-step" if step else "vulkan"
+    return env
+
+
+def compile_environment():
+    """Compilation preparation never requests the physical tests, even when the caller opted in."""
+    env = dict(os.environ, BLOODSACK_GPU="none", BLOOD_NO_VERDICT_CACHE="1")
+    env.pop("BLOODSACK_TEST_VULKAN", None)
     return env
 
 
@@ -131,7 +139,7 @@ def main():
         # The cache of verdicts would skip what passed before.
         store = judge.store_of()
         # Compiles with all workers first. No backend has that name, so every test that wants the card fails at once.
-        ready = dict(os.environ, BLOODSACK_GPU="none", BLOOD_NO_VERDICT_CACHE="1")
+        ready = compile_environment()
         for package in wanted: subprocess.run(["blood", *store, "test", package, *only], cwd=to, env=ready, capture_output=True)
         print(f"compiled in {time.time() - start:.0f} s", flush=True)
         for f in os.listdir(traces): os.remove(os.path.join(traces, f))
