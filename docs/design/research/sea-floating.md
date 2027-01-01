@@ -36,4 +36,4 @@ The actual phys3 crate and hull settle within 1.5 cm of their analytic half-imme
 
 Six deliberate source faults each fail the selected runtime test: centre-only height sampling, doubled pool/sea lift, ignored sea choice, physics before lift, rendering clearness changing lift, and exchange while paused. Every source is restored byte for byte. API documentation is regenerated. No service operation or retained engine field was added.
 
-The next checkpoint is this sea on ordinary and baseline browser devices, under the sky already available there. Atmosphere integration remains separate.
+The following [browser checkpoint](sea-browser.md) checks this sea on ordinary and baseline devices, under the sky already available there. Atmosphere integration remains separate.
