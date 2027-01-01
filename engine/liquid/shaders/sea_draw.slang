@@ -3,6 +3,7 @@
 #include "veil.slangh"
 #include "sea_waves.slangh"
 #include "sea_detail.slangh"
+#include "water_depth.slangh"
 
 struct SeaMatter { float4 color_rough; float4 absorb_ior; float4 glow_opaque; float4 body; };
 VERTEX_FRAME;
@@ -15,7 +16,7 @@ FRAGMENT_SAMPLED(Sampler2DArrayShadow, shadow, 0);
 FRAGMENT_SAMPLED(Sampler2D, environment, 1);
 FRAGMENT_SAMPLED(Sampler2D, energy, 2);
 FRAGMENT_SAMPLED(Sampler2D, behind, 3);
-FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
+FRAGMENT_SAMPLED(WATER_DEPTH_MAP, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler3D, air, 5);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 6);
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
@@ -71,7 +72,7 @@ Cover liquid_sea_horizon_vs(uint id : SV_VertexID)
 
 float4 sea_color(float3 at, float3 n, float variance, float4 pos, float distance, float grain, float resolved, float depth_aa)
 {
-    float deep=scene_depth.SampleLevel(pos.xy*frame.size.zw,0).r;
+    float deep=WATER_DEPTH(scene_depth, pos.xy*frame.size.zw);
     float foam=0;
     float3 bottom=world_at(frame,pos.xy*frame.size.zw,max(deep,frame.lens.x/1000000));
     // Geometric path length is never shorter than the vertical depth, at any camera angle above water.
@@ -98,7 +99,7 @@ float4 liquid_sea_fs(SeaSeen i) : SV_Target
 {
     float footprint = max(length(ddx(i.local)), length(ddy(i.local)));
     // Derivatives stay in uniform entry flow, including on WGSL. The distant analytic plane needs no foam derivative.
-    float deep=scene_depth.SampleLevel(i.pos.xy*frame.size.zw,0).r;
+    float deep=WATER_DEPTH(scene_depth, i.pos.xy*frame.size.zw);
     float bottom_y=world_at(frame,i.pos.xy*frame.size.zw,max(deep,frame.lens.x/1000000)).y;
     float depth_aa=fwidth(max(0,i.at.y-bottom_y));
     float4 value = sea_at(sea, i.local, footprint);
@@ -109,7 +110,7 @@ float4 liquid_sea_fs(SeaSeen i) : SV_Target
 [shader("fragment")]
 float4 liquid_sea_horizon_fs(Cover i) : SV_Target
 {
-    float opaque_depth=scene_depth.SampleLevel(i.uv,0).r;
+    float opaque_depth=WATER_DEPTH(scene_depth, i.uv);
     if (opaque_depth>0) {
         float distance=view_distance(frame,opaque_depth);
         float3 ground=world_at(frame,i.uv,opaque_depth);

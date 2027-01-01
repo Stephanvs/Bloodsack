@@ -1,4 +1,5 @@
 #include "pass.slangh"
+#include "water_depth.slangh"
 #include "../../render/shaders/lighting.slangh"
 #include "veil.slangh"
 struct Look {
@@ -26,7 +27,7 @@ FRAGMENT_SAMPLED(Sampler2DArrayShadow, shadow, 0);
 FRAGMENT_SAMPLED(Sampler2D, environment, 1);
 FRAGMENT_SAMPLED(Sampler2D, energy, 2);
 FRAGMENT_SAMPLED(Sampler2D, behind, 3);
-FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
+FRAGMENT_SAMPLED(WATER_DEPTH_MAP, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler3D, air, 5);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 6);
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
@@ -204,7 +205,7 @@ float4 liquid_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
         hot = 0.0012 + cracks * (0.55 + noise_at(p * 3.1) * 0.8) + fine * 0.04 + heat * 0.6;
     }
     float2 uv = i.pos.xy * frame.size.zw;
-    float deep = scene_depth.SampleLevel(uv, 0).r;
+    float deep = WATER_DEPTH(scene_depth, uv);
     float thickness = i.tube > 0 ? i.tube : min(10, max(0, view_distance(frame, deep) - i.distance));
     WaterMatter m = water_matter(material.color_rough,material.absorb_ior,material.glow_opaque,material.effects.w,material.effects.x);
     return water_color(m,i.at,n,0,i.pos,i.distance,thickness,foam,hot,i.tube,false);

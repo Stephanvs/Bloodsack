@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 60
+Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 62
 functions of the package, in the namespace `liquid`.
 
 | File | What it holds |
@@ -143,10 +143,16 @@ pub fn show(p: Part, transform: sack.Store<sack.Transform3>) needs { Shelf }
 /// With default coastal water, take the seabed about 8 m below the mean surface before ending its mesh; multiply by `clearness`.
 pub fn show_sea(s: Sea) needs { Shelf }
 
-/// Adds liquids to the engine frame. No pools means the standard plan and no GPU resources.
+/// Keeps liquid.Show's pool uploads and fixed-step orders across separate host frame calls.
+pub fn keep_liquid() -> u64 fails { gpu.Error }
+
+/// Releases kept liquid.Show state after its GPU and provide scopes have closed.
+pub fn drop_liquid(kept: u64)
+
+/// Adds liquids to the engine frame. Without pools or a sea it keeps the standard plan and adds no GPU resources.
 /// Glass and pool surfaces share the engine's sorting by centre distance. Intersecting see-through
 /// surfaces have the same ordering limitation as intersecting glass models.
-pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver }
+pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver, render.LayerState }
 ```
 
 ## `matter.blood`: What a liquid is made of

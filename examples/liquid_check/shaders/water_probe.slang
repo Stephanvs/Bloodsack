@@ -1,7 +1,8 @@
 #include "pass.slangh"
 #include "veil.slangh"
+#include "../../../engine/liquid/shaders/water_depth.slangh"
 COMPUTE_FRAME;
-COMPUTE_SAMPLED(Sampler2D, scene_depth, 0);
+COMPUTE_SAMPLED(WATER_DEPTH_MAP, scene_depth, 0);
 COMPUTE_SAMPLED(Sampler2D, behind, 1);
 COMPUTE_SAMPLED(Sampler3D, air, 2);
 COMPUTE_READ(StructuredBuffer<float4>, queries, 3);
@@ -16,7 +17,7 @@ void water_probe_cs(uint3 id : SV_DispatchThreadID)
         float3 face=float3((sample<32 ? -1 : 1)+(float(sample%8)/7-0.5)*0.6,0.2+float((sample%32)/8)*0.22,-4.5);
         float z;
         float2 uv=water_project(face,z);
-        float3 at=world_at(frame,uv,scene_depth.SampleLevel(uv,0).r);
+        float3 at=world_at(frame,uv,WATER_DEPTH(scene_depth, uv));
         answers[sample+12]=float4(water_depth_normal(uv,at),1);
         return;
     }
@@ -30,5 +31,5 @@ void water_probe_cs(uint3 id : SV_DispatchThreadID)
     float probe_z;
     float2 probe=water_project(q.xyz+n*0.025+way*2.5,probe_z);
     answers[id.x+4]=float4(way.y,q.w,distance,frame.eye.y);
-    answers[id.x+8]=float4(probe,scene_depth.SampleLevel(probe,0).r,probe_z);
+    answers[id.x+8]=float4(probe,WATER_DEPTH(scene_depth, probe),probe_z);
 }
