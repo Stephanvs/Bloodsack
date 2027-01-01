@@ -467,7 +467,7 @@ export class Host {
 
 // The browser owns composition and its keyboard. Only committed text enters the game's Typed stream.
 export class TextInput {
-  constructor(host,on) {this.host=host;this.on=on;this.active=false;this.composing=false;this.preview='';this.trailing=null;}
+  constructor(host,on) {this.host=host;this.on=on;this.active=false;this.composing=false;this.preview='';this.trailing=null;this.lastRange=null;}
   owns(target) {return !!this.element && target===this.element;}
   ensure() {
     if(this.element)return;
@@ -477,12 +477,14 @@ export class TextInput {
     input.style.cssText='position:absolute;left:50%;top:50%;width:1px;height:1px;padding:0;border:0;opacity:0;resize:none;pointer-events:none;font:16px/1 system-ui;';
     (this.host.canvas.parentElement||document.body).append(input);this.reset();
     this.host.abort.signal.addEventListener('abort',()=>input.remove(),{once:true});
-    this.on(input,'compositionstart',()=>{if(!this.active)return;this.cancelled=false;this.composing=true;this.preview='';this.host.send({kind:'composition',text:''});});
-    this.on(input,'compositionupdate',e=>{if(!this.active)return;this.preview=e.data||'';this.host.send({kind:'composition',text:this.preview});});
+    this.on(input,'compositionstart',()=>{if(!this.active)return;this.cancelled=false;this.composing=true;this.preview='';this.lastRange=null;this.host.send({kind:'composition',text:''});});
+    this.on(input,'compositionupdate',e=>{if(!this.active)return;this.preview=e.data||'';this.lastRange=null;this.host.send({kind:'composition',text:this.preview});});
     this.on(input,'compositionend',e=>this.end(e.data||''));
     this.on(input,'beforeinput',e=>this.before(e));
     this.on(input,'input',e=>this.input(e));
     this.on(input,'paste',e=>this.paste(e));
+    // Selection belongs to the new DOM value after input, not to compositionupdate's old value.
+    this.on(document,'selectionchange',()=>this.range());
     // The engine owns its field selection, so copying this empty browser buffer would copy the sentinel.
     this.on(input,'copy',e=>e.preventDefault());this.on(input,'cut',e=>e.preventDefault());
   }
@@ -500,6 +502,19 @@ export class TextInput {
     const r=this.host.canvas.getBoundingClientRect(),p=this.element.parentElement.getBoundingClientRect();
     this.element.style.left=`${r.left-p.left+where.x*r.width/this.host.canvas.width}px`;
     this.element.style.top=`${r.top-p.top+where.y*r.height/this.host.canvas.height}px`;
+    const height=Math.max(1,(where.height||1)*r.height/this.host.canvas.height);
+    this.element.style.width=`${Math.max(1,(where.width||1)*r.width/this.host.canvas.width)}px`;
+    this.element.style.height=`${height}px`;this.element.style.fontSize=`${height}px`;this.element.style.lineHeight=`${height}px`;
+  }
+  range() {
+    if(!this.active||!this.composing||!this.preview||!this.element||this.host.pagePaused)return;
+    const value=this.element.value,at=value.lastIndexOf(this.preview);if(at<0)return;
+    const boundary=(n,end)=>{n=Math.max(0,Math.min(this.preview.length,n));if(n>0&&n<this.preview.length&&/[\uDC00-\uDFFF]/.test(this.preview[n])&&/[\uD800-\uDBFF]/.test(this.preview[n-1]))n+=end?1:-1;return n;};
+    const a=boundary(this.element.selectionStart-at,false),b=boundary(this.element.selectionEnd-at,this.element.selectionEnd!==this.element.selectionStart);
+    const count=text=>[...text].filter(c=>c.codePointAt(0)>=32&&c.codePointAt(0)!==127).length;
+    const start=count(this.preview.slice(0,a)),length=count(this.preview.slice(a,Math.max(a,b)));
+    const key=`${start}:${length}`;if(key===this.lastRange)return;this.lastRange=key;
+    this.host.send({kind:'compositionrange',start,length});
   }
   key(e) {
     if(this.composing||e.isComposing||e.keyCode===229)return 'ignore';
@@ -512,10 +527,10 @@ export class TextInput {
   end(text) {
     if(this.cancelled){this.cancelled=false;this.trailing=text;queueMicrotask(()=>{this.trailing=null;});this.reset();return;}
     if(!this.active||this.host.pagePaused){this.cancel();return;}
-    this.composing=false;this.preview='';this.host.send({kind:'composition',text:''});this.commit(text);
+    this.composing=false;this.preview='';this.lastRange=null;this.host.send({kind:'composition',text:''});this.commit(text);
     this.trailing=text;queueMicrotask(()=>{this.trailing=null;});this.reset();
   }
-  cancel() {if(this.composing||this.preview){this.cancelled=true;this.host.send({kind:'composition',text:''});}this.composing=false;this.preview='';this.trailing=null;this.reset();}
+  cancel() {if(this.composing||this.preview){this.cancelled=true;this.host.send({kind:'composition',text:''});}this.composing=false;this.preview='';this.lastRange=null;this.trailing=null;this.reset();}
   paste(e) {if(!this.active)return;e.preventDefault();this.cancel();this.commit(e.clipboardData?.getData('text/plain')||'');this.reset();}
   before(e) {
     if(!this.active||this.host.pagePaused)return;
@@ -525,7 +540,7 @@ export class TextInput {
   input(e) {
     if(!this.active||this.host.pagePaused)return;
     if(!this.composing&&this.trailing!==null&&e.data===this.trailing){this.trailing=null;this.reset();return;}
-    if(this.composing||e.isComposing){if(typeof e.data==='string'&&e.data!==this.preview){this.preview=e.data;this.host.send({kind:'composition',text:this.preview});}return;}
+    if(this.composing||e.isComposing){if(typeof e.data==='string'&&e.data!==this.preview){this.preview=e.data;this.lastRange=null;this.host.send({kind:'composition',text:this.preview});}this.range();return;}
     if(e.inputType?.startsWith('delete'))this.host.send({kind:'typed',number:8});
     else this.commit(e.data??this.element.value.replace(/^\u200b/,''));
     this.reset();

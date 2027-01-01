@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 192 types and 513 functions, in the namespace `sack`.
+Every game has it. These are its 192 types and 514 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2194,6 +2194,9 @@ pub enum InputEvent {
     Typed(u32)
     /// An input method's uncommitted text. Zero starts an empty composition; following Unicode scalars append to it.
     Composition(u32)
+    /// The selected clause in the current composition, in Unicode scalars. Zero length is its caret.
+    /// Without this event the caret follows the entire preview, as in older recordings.
+    CompositionRange { start: u32, length: u32 }
     /// `finger` tells fingers apart while they touch. `at` counts like `Pointer`.
     Touch { finger: u32, phase: TouchPhase, at: math.Vec2 }
     Scroll(f32)
@@ -2276,6 +2279,10 @@ pub fn Input.type_into(i: Input, mut text: str)
 
 /// The input method's current preview, or none after committed text. It never becomes typed text by itself.
 pub fn Input.composition(i: Input) -> Option<str>
+
+/// The selected clause's start and length in Unicode scalars, or none when the host supplies only text.
+/// It belongs to the current uncommitted composition and never inserts or changes typed text.
+pub fn Input.composition_range(i: Input) -> Option<(u32, u32)>
 
 /// A stick with its dead zone removed: `+Y` is up, and the length is at most 1.
 pub fn Input.stick(i: Input, side: Side) -> math.Vec2
@@ -4186,6 +4193,9 @@ pub struct Widget {
     pub focused: bool = false
     /// Its middle, in pixels.
     pub at: math.Vec2 = math.Vec2.ZERO
+    /// The painted caret of an open field: x, y, width and height in view pixels.
+    /// Hosts use this presentation detail to position input-method candidates.
+    pub caret: Option<math.Vec4> = .None
     pub reach: Reach = Reach.Here
     /// For a voice that reads it: `slider`, `70%`, `2 of 6` and an explanation, in the language in use. See `aloud.blood`.
     pub role: str = ""

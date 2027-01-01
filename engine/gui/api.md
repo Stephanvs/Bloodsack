@@ -788,6 +788,8 @@ pub enum Event {
     /// Text that an input method is still working on. It replaces what was sent this way before, and
     /// `Text` or an empty one ends it.
     Compose(str)
+    /// The preview's selected clause in Unicode scalars. Zero length places its caret.
+    ComposeRange { start: u32, length: u32 }
     /// The window lost the focus. Everything held is let go.
     FocusLost
 }

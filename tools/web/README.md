@@ -568,3 +568,12 @@ small-fixture mode makes no glyph scheduling-budget claim and cannot combine
 with `--force-exact`; the default 3,000-glyph proof keeps its budget guard.
 The test-only licensed font and subset recipe are described in
 [`engine/gui/fonts/README.md`](../../engine/gui/fonts/README.md).
+
+`text-prove.mjs DELIVERY NATIVE_EXE OUTPUT` exercises the unchanged
+`web_text_check.Game` in a private headless Edge profile at desktop and phone
+densities. It compares raw native states, exact screenshots and candidate
+rectangles against the painted caret. It checks selected clauses,
+selection-only changes, cancel, commit, event paste and editable focus.
+`--omit-range` and `--omit-caret` are failure controls for clause forwarding
+and candidate placement. The proof uses local event paste, never the owner's
+clipboard. Phone emulation does not prove a physical keyboard or OS candidate list.

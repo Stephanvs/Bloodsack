@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **An input method shows its selected clause and places candidates by the painted caret.** A composition preview visually replaces selected text; cancelling restores that text, and only committed text changes its value. Browser UTF-16 ranges and SDL scalar ranges become whole-grapheme highlights. New recordings retain clause events; older recordings keep a caret after the preview. Candidate rectangles are presentation data and stay out of snapshots.
+
 - **Decomposed kana and modern Hangul use their composed glyphs when a font has them.** GUI text keeps its original UTF-8 bytes, saved values and grapheme editing boundaries. Games still supply their CJK font assets. A renamed 10,564-byte OFL font is included only in tests; it is excluded from copied games.
 
 - **SDL prepares chosen programs behind loading.** The host submits its small loading picture first, then makes programs on the drawing thread in portions. The loading page waits for the current settings, menus, loaded model materials and declared effects. Other settings stay on demand. A spatial example without pages keeps its clock still after the first scene identifies itself, until its first game picture is ready. A flat game without pages keeps its existing opening path. `DesktopOptions.prepare_pipelines: false` opts out; exact screenshots and replays keep their synchronous route.

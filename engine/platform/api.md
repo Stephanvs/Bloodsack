@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 52
+The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 53
 functions of the package, in the namespace `platform`.
 
 | File | What it holds |
@@ -630,6 +630,9 @@ pub fn Window.set_cursor(w: Window, cursor: sack.Cursor) needs { Sdl }
 
 /// Starts or ends text input. While it is on, a phone shows its keyboard.
 pub fn Window.set_typing(w: Window, on: bool) needs { Sdl }
+
+/// Positions input-method candidates by the painted caret, given in drawable pixels.
+pub fn Window.set_typing_area(w: Window, caret: math.Vec4) needs { Sdl }
 
 /// Nanoseconds between two pictures on the window's display. 60 Hz when the display does not say.
 pub fn Window.refresh_ns(w: Window) -> u64 needs { Sdl }

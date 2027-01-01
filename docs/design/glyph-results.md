@@ -120,9 +120,9 @@ selection has 11 passes, including the added stamp case. Fresh ordinary 2D and
 3D starters both pass `blood check`; the recording derive explicitly excludes
 the presentation policy. The CPU measurement entry checks, and generated API
 documentation is current. Full repository verification belongs to CI and remains
-pending. Kana/Hangul
-composition, selected IME clauses and candidate positioning, the small licensed
-CJK test subset and a font-loading recipe are separate following pieces.
+pending. The following sections describe kana/Hangul composition, the small
+licensed CJK test subset and IME clause/candidate support. The font-loading
+recipe is a separate following piece.
 
 ## Steady menu cost
 
@@ -191,3 +191,55 @@ breaking remain outside this text layout support, as stated in the guide.
 The completed package run passes all 137 GUI tests and 102 screen/shot tests.
 Fresh ordinary 2D and 3D starters both pass `blood check` on the joined base.
 Full repository verification remains pending in CI.
+
+
+## Selected IME clauses and candidates
+
+Composition range events use Unicode scalar offsets, separate from preview
+text. Existing text-only recordings still parse and place their caret at the
+preview end; new `compose_range` lines retain the selected clause. Browser
+UTF-16 selections are read after the DOM input value changes, including
+selection-only updates. SDL forwards its scalar start and length. GUI ranges
+expand to whole graphemes, and a preview visually replaces the committed
+selection. Cancel preserves that selection and its bytes; only typed text
+commits. A clause underline and highlight do not mutate the field's value.
+
+The painted caret is carried as presentation-only `Widget.caret` metadata,
+without entering snapshots. Native SDL converts drawable pixels to window
+points for `SDL_SetTextInputArea`. The browser positions its real editable
+textarea with the caret's rectangle, mapping canvas pixels through CSS scale;
+both hosts include the caption fit. No OS candidate list is simulated.
+
+The actual isolated Edge proof replays the unchanged `web_text_check.Game`
+source at 640x360 density 1 and 390x844 density 2. All 18 desktop and 19 phone
+raw states match native. Six captures at each size include selected clauses,
+selection-only range changes, committed replacement, paste and ending the edit.
+All 9,282,240 pixels match exactly, maximum difference zero. Ten editable DOM
+candidate rectangles match their native painted carets within 0.1 pixel.
+[The proof counts and limits](research/ime-proof.json) are retained.
+Phone emulation proves editable focus and placement, not a physical phone
+keyboard. The browser uses its own private headless profile, muted audio and
+local event paste; it never accesses the owner's clipboard and closes itself.
+This functional replay does not claim a startup timing measurement.
+
+Focused input/GUI cases pass, including old and new recording round trips,
+clamped scalar offsets, supplementary scalars and combining/Jamo boundaries.
+The SDL device tests call the actual hidden-window candidate-area setter and
+getter, and inject editing offsets without touching desktop input. Node's
+12 host cases include surrogate-pair conversion and CSS/parent-offset mapping.
+Three deliberate private GUI defects fail: appending the preview to selected
+text, suppressing the clause highlight and omitting painted caret metadata.
+Two browser controls fail by assertion when clause forwarding is omitted or
+the candidate anchor is moved. These private controls restore their sources.
+
+
+The GUI/core package run covered 600 cases. Its only failure was the exhaustive
+recording test's old event count after adding `CompositionRange`; the count
+was corrected and all 12 recording cases then passed. This covers 140 GUI
+and 460 core cases. The desktop host passes 171 tests with six Linux-only
+skips; screen/shot passes 102 and the browser host 11. Generated API docs
+are current. Full repository verification remains pending in CI.
+The inspector's exhaustive input match also forwards clause events to the
+owner of an open field. Its 51 tests pass; dropping that route fails the
+ownership test. Both fresh ordinary 2D and 3D starter checks pass after the
+inspector match was updated.

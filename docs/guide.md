@@ -1988,6 +1988,13 @@ copying and editing keep the original Unicode spelling and move by grapheme.
 Wrapping follows Unicode 16.0 UAX #14. Strict Japanese locale tailoring and
 dictionary line breaking are outside the current text layout support.
 
+Normal GUI fields show an input method's selected clause without committing
+its preview. The preview replaces selected text on screen, and cancelling
+keeps that text. Desktop and browser hosts place candidates by the painted
+caret, including the field's horizontal scroll and the display's scale.
+Custom hosts can send `gui.Event.ComposeRange { start, length }` after
+`Compose`, in Unicode scalars, and use `ui.caret()` for their candidate area.
+
 ## Menus that are read aloud
 
 The pages can read themselves aloud with the voice of Windows. The player's settings have `Read aloud` and its speed. F6 turns it on and reads the screen again; holding F6 for a second turns it off. A running screen reader turns it on by default. A host without a voice stays silent.

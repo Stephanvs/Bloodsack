@@ -11,6 +11,26 @@ test('physical keyboard codes have engine button names', () => {
 
 function textInput(){const events=[],host={send:e=>events.push(e)},input=new TextInput(host,()=>{});input.active=true;return {input,events};}
 
+test('DOM clause ranges become scalars after input and selection-only changes still arrive',()=>{
+  const {input,events}=textInput();input.composing=true;input.preview='🐑か\u3099x';
+  input.element={value:'\u200b🐑か\u3099x',selectionStart:3,selectionEnd:5};
+  input.input({isComposing:true,data:input.preview});
+  assert.deepEqual(events,[{kind:'compositionrange',start:1,length:2}]);
+  input.range();assert.equal(events.length,1);
+  input.element.selectionStart=2;input.element.selectionEnd=2;input.range();
+  assert.deepEqual(events.at(-1),{kind:'compositionrange',start:0,length:0},'a surrogate half is never a scalar');
+  input.element.selectionStart=6;input.element.selectionEnd=6;input.range();
+  assert.deepEqual(events.at(-1),{kind:'compositionrange',start:4,length:0});
+});
+
+test('the browser candidate anchor follows caret pixels through CSS scale and parent offsets',()=>{
+  const {input}=textInput();input.element={style:{},setAttribute(){},parentElement:{getBoundingClientRect:()=>({left:11,top:17})}};
+  input.host.canvas={width:800,height:600,getBoundingClientRect:()=>({left:31,top:47,width:400,height:300})};
+  input.place({name:'Name',language:'ja',x:200,y:120,width:2,height:30});
+  assert.equal(input.element.style.left,'120px');assert.equal(input.element.style.top,'90px');
+  assert.equal(input.element.style.width,'1px');assert.equal(input.element.style.height,'15px');assert.equal(input.element.lang,'ja');
+});
+
 test('composition previews never type and the final native input commits only once',async()=>{
   const {input,events}=textInput();input.composing=true;
   input.input({isComposing:true,data:'é',inputType:'insertCompositionText'});

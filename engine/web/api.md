@@ -46,6 +46,9 @@ pub struct Event {
     pub pad: u8 = 0
     /// Committed text or the input method's current preview, according to kind.
     pub text: str = ""
+    /// A composition selection's Unicode-scalar offset and length. Absent for older text-only hosts.
+    pub start: Option<u32> = .None
+    pub length: u32 = 0
 }
 
 /// Turns browser messages into the engine's input. Unknown event names are refused.
