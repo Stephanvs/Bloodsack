@@ -152,7 +152,11 @@ the global crowd hold, the former whole-physics cap or accumulating wait diagnos
 corresponding focused test fail; all three deliberate faults were restored. Edit-check passes 3/3.
 Two added regressions cover independent source refresh and newly added direct/ECS bodies and movers
 inside a refused footprint, while an outside body continues. The refusal-only follow-up is later
-than the measured source above and has not been retimed. Full verification remains with CI.
+than the measured source above and has not been retimed. Both refusal-specific regressions fail
+with the corresponding fault in an isolated source fixture; the root sources stay unchanged.
+The inspector-copy proof and new-3D-game proof pass with the fresh development tool, as do the
+three-package `sack check --quick`, whole-project compilation, API freshness and diff checks.
+The quick check finds no clock or counter reachable from those packages. Full verification remains with CI.
 
 ## Follow-up to the read-only drawing piece
 
