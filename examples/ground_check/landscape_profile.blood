@@ -7,15 +7,17 @@ struct Sample {
     loan_cycles: u64 = 0, prepare_cycles: u64 = 0, surface_cycles: u64 = 0, near_cycles: u64 = 0, far_cycles: u64 = 0
     first_cycles: u64 = 0, numbers_cycles: u64 = 0, driver_cycles: u64 = 0
     draws_surface: u64 = 0, draws_near: u64 = 0, draws_far: u64 = 0, uniforms: u64 = 0
-    read_cycles: u64 = 0, buffer_cycles: u64 = 0, pipeline_cycles: u64 = 0
+    read_cycles: u64 = 0, buffer_cycles: u64 = 0, pipeline_cycles: u64 = 0, misses: u64 = 0
 }
 struct State {
     frame: u64 = 0, began: u64 = 0, began_cycles: u64 = 0, submitted: u64 = 0, submitted_cycles: u64 = 0
     group: u32 = 0, anchor: u64 = 0, first: bool = true
     current: Sample = Sample {}, rows: Vec<Sample> = []
+    drawn: bool = false
 }
 service Metrics {
     fn begin(); fn submit(); fn end(); fn rows() -> Vec<Sample>;
+    fn drawn(misses: u64); fn done() -> bool;
     fn phase(which: u32, cycles: u64); fn group(name: str); fn buffers(at: u64);
     fn uniform(stage: gpu.Stage, slot: u32, at: u64); fn sent(at: u64, cycles: u64, draw: bool);
 }
@@ -25,12 +27,15 @@ fn close(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.re
 layer Collect: Metrics needs { ground_check.landscape_time.ThreadTimes } {
     let held: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State {});
     defer close(move held);
-    fn begin() { std.sync.Shared.with_mutex(held) { mut x => x.frame += 1; x.current = Sample {}; x.submitted = 0; x.submitted_cycles = 0; x.began = cpu(); x.began_cycles = ticks(); x.anchor = 0 } }
+    fn begin() { std.sync.Shared.with_mutex(held) { mut x => x.drawn = false; x.current = Sample {}; x.submitted = 0; x.submitted_cycles = 0; x.began = cpu(); x.began_cycles = ticks(); x.anchor = 0 } }
+    fn drawn(misses: u64) { std.sync.Shared.with_mutex(held) { mut x => x.drawn = true; x.current.misses = misses } }
+    fn done() -> bool { std.sync.Shared.with_mutex(held) { mut x => x.rows.len() >= 240 } }
     fn submit() { std.sync.Shared.with_mutex(held) { mut x => if x.began_cycles != 0 && x.submitted_cycles == 0 { x.submitted_cycles = ticks(); x.submitted = cpu() } } }
     fn end() {
         let ended = cpu(); let end_cycles = ticks()
         std.sync.Shared.with_mutex(held) { mut x =>
-            if x.frame > 400 && x.frame <= 640 && x.submitted_cycles >= x.began_cycles {
+            if x.drawn { x.frame += 1 }
+            if x.drawn && x.frame > 400 && x.frame <= 640 && x.submitted_cycles >= x.began_cycles {
                 x.current.cpu_ns = ended - x.began; x.current.record_cpu_ns = x.submitted - x.began
                 x.current.cycles = end_cycles - x.began_cycles; x.current.record_cycles = x.submitted_cycles - x.began_cycles
                 x.rows.push(x.current)
@@ -91,7 +96,7 @@ layer SubmitOnly: gpu.Driver needs { gpu.Driver, Metrics, ground_check.landscape
 layer Passes: render.Passes needs { render.Passes, Metrics, ground_check.landscape_time.ThreadTimes } {
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
         let which: u32 = match f.name { "ground prepare" => 0, "ground surface" => 1, "ground shadows" => 2, "ground far shadows" => 3, _ => 9 }
-        if which == 9 { return render.Passes.run(mut g, mut c, mut f)? }
+        if which == 9 { render.Passes.run(mut g, mut c, mut f)?; if f.name == "lens_film" { Metrics.drawn(g.pipeline_misses()) }; return }
         let before = ticks(); let result = try render.Passes.run(mut g, mut c, mut f)
         Metrics.phase(which, ticks() - before); result?
     }
@@ -102,7 +107,7 @@ layer Shelf: ground.Shelf needs { ground.Shelf, Metrics, ground_check.landscape_
     fn lend_pages(terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: ground.Style) { let before = ticks(); ground.Shelf.lend_pages(terrain, transform, style); Metrics.phase(4, ticks() - before) }
 }
 layer Host: sack.Host needs { sack.Host, Metrics } {
-    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } { let input = sack.Host.next_frame(window)?; Metrics.begin(); input }
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } { let input = sack.Host.next_frame(window)?; if Metrics.done() { input.ends = true }; Metrics.begin(); input }
     fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; Metrics.end() }
     ..
 }
@@ -118,7 +123,7 @@ pub fn main() -> u8 needs { platform.Computer } {
     let detailed = args.len() > 3 && args[3] == "fine"
     try {
         std.sys.write_text("${args[0]}/landscape-site.txt", "$site$kind")?
-        let how = platform.DesktopOptions { assets: args[0].clone(), frames: 642, hidden: true, silent: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
+        let how = platform.DesktopOptions { assets: args[0].clone(), hidden: true, silent: true, real_time: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
         let rows = provide { ground_check.landscape_time.ThreadTimes, Collect, platform.Native, vulkan.Backend, std.sys.Threads.Live } {
             if detailed {
                 provide { Calls, ground_check.landscape_time.SameSpace, ground.Show, Shelf, Passes, platform.Desktop(how), Host } {
@@ -132,6 +137,7 @@ pub fn main() -> u8 needs { platform.Computer } {
             Metrics.rows()
         }
         if rows.len() != 240 { std.sys.Stdio.eprintln("profile did not collect 240 complete pictures"); return 1 }
+        if rows.any({ row => row.misses != 0 }) { std.sys.Stdio.eprintln("the host compiled programs on demand after preparation"); return 1 }
         std.sys.Stdio.write_out("{\"site\":$site,\"kind\":$kind,\"fine\":$detailed,\"rows\":${std.json.encode(rows)}}\n")?; 0
     } catch { platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, sack.HostError { why } => { std.sys.Stdio.eprintln(why); 1 }, _ => { std.sys.Stdio.eprintln("profile files could not be read or written"); 1 } }
 }

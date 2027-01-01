@@ -8,21 +8,27 @@ struct PictureCost {
     began: u64 = 0
     submitted: u64 = 0
     rows: Vec<CostSample> = []
+    drawn: bool = false
+    misses: u64 = 0
 }
-service PictureCosts { fn begin(); fn submit(); fn end(); fn rows() -> Vec<CostSample>; }
+service PictureCosts { fn begin(); fn submit(); fn end(); fn drawn(misses: u64); fn done() -> bool; fn rows() -> Vec<CostSample>; fn misses() -> u64; }
 fn end_costs(move held: std.sync.Shared<std.sync.Mutex<PictureCost>>) { std.sync.Shared.release_mutex(move held) }
 layer Costs: PictureCosts needs { ThreadTimes } {
     let held: std.sync.Shared<std.sync.Mutex<PictureCost>> = std.sync.Shared.new_mutex(PictureCost {});
     defer end_costs(move held);
-    fn begin() { std.sync.Shared.with_mutex(held) { mut x => x.frame += 1; x.submitted = 0; x.began = processor_ns() } }
+    fn begin() { std.sync.Shared.with_mutex(held) { mut x => x.drawn = false; x.submitted = 0; x.began = processor_ns() } }
+    fn drawn(misses: u64) { std.sync.Shared.with_mutex(held) { mut x => x.drawn = true; x.misses = misses } }
+    fn done() -> bool { std.sync.Shared.with_mutex(held) { mut x => x.rows.len() >= 240 } }
     fn submit() { std.sync.Shared.with_mutex(held) { mut x => if x.began != 0 && x.submitted == 0 { x.submitted = processor_ns() } } }
     fn end() {
         let now = processor_ns()
         std.sync.Shared.with_mutex(held) { mut x =>
-            if x.frame > 400 && x.frame <= 640 && x.submitted >= x.began { x.rows.push(CostSample { before_submit_ns: x.submitted - x.began, complete_ns: now - x.began }) }
+            if x.drawn { x.frame += 1 }
+            if x.drawn && x.frame > 400 && x.frame <= 640 && x.submitted >= x.began { x.rows.push(CostSample { before_submit_ns: x.submitted - x.began, complete_ns: now - x.began }) }
             x.began = 0
         }
     }
+    fn misses() -> u64 { std.sync.Shared.with_mutex(held) { mut x => x.misses } }
     fn rows() -> Vec<CostSample> { std.sync.Shared.with_mutex(held) { mut x => x.rows.clone() } }
 }
 layer TimedCommands: gpu.Driver needs { gpu.Driver, PictureCosts } {
@@ -31,9 +37,15 @@ layer TimedCommands: gpu.Driver needs { gpu.Driver, PictureCosts } {
 }
 layer TimedHost: sack.Host needs { sack.Host, PictureCosts } {
     fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
-        let input = sack.Host.next_frame(window)?; PictureCosts.begin(); input
+        let input = sack.Host.next_frame(window)?; if PictureCosts.done() { input.ends = true }; PictureCosts.begin(); input
     }
     fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; PictureCosts.end() }
+    ..
+}
+layer CountPictures: render.Passes needs { render.Passes, PictureCosts } {
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        render.Passes.run(mut g, mut c, mut f)?; if f.name == "lens_film" { PictureCosts.drawn(g.pipeline_misses()) }
+    }
     ..
 }
 layer SameSpace: render.Passes needs { render.Passes } {
@@ -54,12 +66,13 @@ pub fn main() -> u8 needs { platform.Computer } {
     let kind: u32 = if args.len() > 2 && args[2] == "none" { 0 } else if args.len() > 2 && args[2] == "ordinary" { 1 } else { 2 }
     try {
         std.sys.write_text("${args[0]}/landscape-site.txt", "$site$kind")?
-        let how = platform.DesktopOptions { assets: args[0].clone(), frames: 642, hidden: true, silent: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
+        let how = platform.DesktopOptions { assets: args[0].clone(), hidden: true, silent: true, real_time: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
         let rows = provide { ThreadTimes, Costs, platform.Native, vulkan.Backend, TimedCommands, std.sys.Threads.Live } {
-            provide { SameSpace, ground.Show, platform.Desktop(how), TimedHost } { sack.run_with<ground_check.landscape.Valley> { w =>
+            provide { SameSpace, ground.Show, CountPictures, platform.Desktop(how), TimedHost } { sack.run_with<ground_check.landscape.Valley> { w =>
                 if w.kind == 2 { ground.show(w.land, w.transform, ground_check.landscape.style()) }
                 else { ground.show(w.ordinary, w.transform, ground_check.landscape.style()) }
             }? }
+            if PictureCosts.misses() != 0 { std.sys.Stdio.eprintln("the host compiled programs on demand after preparation"); return 1 }
             PictureCosts.rows()
         }
         if rows.len() != 240 || !rows.any({ row => row.complete_ns > 0 }) { std.sys.Stdio.eprintln("landscape timing did not collect 240 complete processor-clock pictures"); return 1 }
