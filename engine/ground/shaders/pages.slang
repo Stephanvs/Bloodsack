@@ -35,9 +35,9 @@ WGSL_INLINE float3 page_point_with(uint id, Ground choice, PageField selected, o
         uint word = raw[at + 17177 + cell_at / 2], count = (word >> ((cell_at & 1) * 16)) & 65535;
         open = count > 0 && count * 2 >= stride * stride;
         if (grid.y == uint(choice.patch.y)) grid.x = grid.x / uint(choice.grid.z) * uint(choice.grid.z);
-        if (grid.y == uint(choice.patch.y) + 128) grid.x = grid.x / uint(choice.grid.w) * uint(choice.grid.w);
+        if (grid.y == uint(choice.patch.y) + cells * step) grid.x = grid.x / uint(choice.grid.w) * uint(choice.grid.w);
         if (grid.x == uint(choice.patch.x)) grid.y = grid.y / uint(choice.morph.w) * uint(choice.morph.w);
-        if (grid.x == uint(choice.patch.x) + 128) grid.y = grid.y / uint(choice.color.w) * uint(choice.color.w);
+        if (grid.x == uint(choice.patch.x) + cells * step) grid.y = grid.y / uint(choice.color.w) * uint(choice.color.w);
         uv = float2(grid);
         float height = page_halo(raw, slot, uv / stride - float2(page) * 128);
         return float3(uv.x * choice.grid.y, height, uv.y * choice.grid.y);

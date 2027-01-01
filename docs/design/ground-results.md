@@ -254,6 +254,12 @@ run. These cover near, far and eye-height views, three lighting conditions, and 
 surfaces. A separate native regression compares complete decorated paged pictures with the same
 forced fallback on both backends. Cross-backend equality is a separate check.
 
+Distant maps combine adjacent tiles only when they use the same immutable raw page and each
+outer edge has one neighbour stride. Mixed edges split again, preserving every old snapped
+vertex. The owner tree is charged to the source limit. Error bounds use the nearest tile in
+such a rectangle and are compared with the independent finest-tile oracle. A root-only world
+therefore submits one 128-by-128 raw patch instead of walking every finest tile per cleared map.
+
 The current host meter allows 400 settling pictures, warms 400 successfully completed
 `lens_film` pictures, then samples 240. A synthetic W input begins the walk at the first sample;
 recorded positions must cross the fine-page boundary.
