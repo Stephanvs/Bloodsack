@@ -11,6 +11,7 @@ const [caseFile,output]=process.argv.slice(2);assert(caseFile&&output,'need CASE
 const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1],breakMotion=process.argv.includes('--break-motion'),omitModels=process.argv.includes('--omit-model-files'),brokenModel=process.argv.includes('--broken-model');
 const cases=JSON.parse(readFileSync(caseFile,'utf8')).filter(c=>!only||c.name===only),rows=[];
 const modelsOnly=process.argv.includes('--models-only');
+const software=process.argv.includes('--software');
 const fault=process.argv.find(a=>['--break-thumbs','--break-checkpoint','--break-page-pause','--break-density','--break-checkpoint-policy','--break-storage-identity','--break-control-consumption'].includes(a)),servedFaults=new Set();
 assert(cases.length,'no cases');mkdirSync(output,{recursive:true});
 let root,mutateMotion=false,coreFilm=false;
@@ -37,7 +38,8 @@ const server=createServer((request,response)=>{
       bytes=Buffer.from(source);servedFaults.add(fault);
     }
     if(name==='/wgpu.mjs'){
-      const source=bytes.toString(),seam='if (op === 1) { const b =';
+      let source=bytes.toString();const seam='if (op === 1) { const b =';
+      if(software){const adapter="requestAdapter({ powerPreference: 'high-performance' })";assert(source.includes(adapter),'software adapter seam disappeared');source=source.replace(adapter,'requestAdapter({ forceFallbackAdapter: true })');}
       assert(source.includes(seam),'the uniform comparison lost its command seam');
       bytes=Buffer.from(source.replace(seam,"if(op===4&&w[0]===0&&w[1]===0&&w[3]>=512)this.proofUniforms=Array.from(new Float32Array(data.buffer,data.byteOffset+w[2],128)); "+seam));
     }
@@ -82,6 +84,8 @@ async function compareSolids(c,entry){
     for(let i=0;i<150;i++){
       state=await c.evaluate(inspect);
       if(state.ready){
+        // Native references contain the game canvas alone, without the browser host's menu chrome.
+        await c.evaluate("document.querySelector('#page-menu').style.visibility='hidden'");
         await c.evaluate('sack.step();sack.settled()');state=await c.evaluate(inspect);
         warmup.push({step:state.frames,basic:state.basic,models:state.models.length,renderedFrame:await c.evaluate('sack.renderer.proofUniforms?.[118]')});
         if((entry.compare==='still'||state.models.length===5)&&state.basic){
@@ -177,7 +181,7 @@ try{
       await c.evaluate('sack.pagePaused=true;cancelAnimationFrame(sack.animation);sack.settled()');
       const got=await screenshot(c,entry.name+'-portrait');
       await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',picture:got.picture,colours:got.colours,...state,resources:undefined};
-    });}catch(error){row={name:entry.name,status:'FAIL',why:error.message};}
+    },{software});}catch(error){row={name:entry.name,status:'FAIL',why:error.message};}
     rows.push(row);writeFileSync(join(output,'phone.json'),JSON.stringify({method:modelsOnly?'Fresh muted Edge, ordinary device, 390x844 points, DPR 2, native animated-model and recovery comparison. Not a physical phone.':'Fresh muted Edge; phone flows use 390x844 and 844x390 points, DPR 3, touch, native safe-area emulation and frozen/active lifecycle with focus emulation. The test device requests default limits and no optional features. Not a physical phone.',servedFaults:[...servedFaults],rows},null,2));
     console.log(JSON.stringify({name:row.name,status:row.status,picture:row.picture,differences:row.differences,why:row.why}));
   }

@@ -64,7 +64,7 @@ pub struct Event {
 pub fn input(events: Vec<Event>) -> Vec<sack.InputEvent> fails { std.Malformed }
 
 /// Starts a game with the page's saved entries. The opaque handle belongs to this wasm instance.
-pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32) -> u64 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing }
+pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32, touch_left: bool = false, touch_right: bool = false) -> u64 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing }
 
 /// The kept driver state for an export to provide before it calls this host.
 pub fn driver<G: sack.Game + sack.World + std.Storable>(id: u64) -> u64

@@ -6,10 +6,14 @@ import {readFileSync,writeFileSync,mkdirSync,readdirSync,statSync} from 'node:fs
 import {resolve,join,extname,sep} from 'node:path';
 import {gzipSync,brotliCompressSync} from 'node:zlib';
 import {withEdge} from './edge.mjs';
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 
 const [caseFile,output]=process.argv.slice(2),checkpointOnly=process.argv.includes('--checkpoint-only');
 assert(caseFile&&output);mkdirSync(output,{recursive:true});
-const cases=JSON.parse(readFileSync(caseFile,'utf8')),results=[];
+const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1];
+const cases=JSON.parse(readFileSync(caseFile,'utf8')).filter(c=>!only||c.name===only),results=[];
+const sourceSHA=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
 let root;
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.png':'image/png'};
 const server=createServer((req,res)=>{
@@ -29,14 +33,15 @@ function downloads(folder){
 try{
   for(const entry of cases){
     root=resolve(entry.delivery);
-    const row={name:entry.name,delivery:entry.delivery,downloads:checkpointOnly?undefined:downloads(root),runs:[]};
+    const hashes=Object.fromEntries(['game.wasm','host.mjs','wgpu.mjs'].map(name=>[name,createHash('sha256').update(readFileSync(join(root,name))).digest('hex')]));
+    const row={name:entry.name,delivery:entry.delivery,sourceSHA,hashes,quality:entry.quality||'auto',downloads:checkpointOnly?undefined:downloads(root),runs:[]};
     for(const rate of [1,4])for(let repeat=0;repeat<3;repeat++){
       const run=await withEdge(async c=>{
         await c.call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:3,mobile:true});
         await c.call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
         await c.call('Emulation.setCPUThrottlingRate',{rate});
         await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?manual&mute&test-device=baseline`});
-        const first=await c.evaluate(`(async()=>{const end=performance.now()+60000;while(!window.sack?.ready){if(performance.now()>end)throw Error('load timed out');await new Promise(r=>setTimeout(r,10));}for(let i=0;i<180;i++){sack.step(0n);await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();if(sack.renderer.lastSubmittedFrame?.basic){sack.inspect();return performance.now();}await new Promise(r=>setTimeout(r,10));}throw Error('no complete first picture');})()`);
+        const first=await c.evaluate(`(async()=>{const end=performance.now()+60000;while(!window.sack?.ready){if(performance.now()>end)throw Error('load timed out');await new Promise(r=>setTimeout(r,10));}sack.setQuality(${JSON.stringify(entry.quality||'auto')});for(let i=0;i<180;i++){sack.step(0n);await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();if(sack.renderer.lastSubmittedFrame?.basic){sack.inspect();return performance.now();}await new Promise(r=>setTimeout(r,10));}throw Error('no complete first picture');})()`);
         if(entry.play){
           const target=await c.evaluate(`(async()=>{for(let i=0;i<120;i++){sack.step(0n);await sack.settled();sack.inspect();const w=sack.widgets?.find(w=>w.label==='Play'&&w.enabled);if(w){const r=sack.canvas.getBoundingClientRect();return {x:r.x+w.x*r.width/sack.canvas.width,y:r.y+w.y*r.height/sack.canvas.height};}await new Promise(r=>setTimeout(r,10));}throw Error('no Play button');})()`);
           await c.call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{...target,id:1}]});await c.evaluate('sack.step();sack.settled()');

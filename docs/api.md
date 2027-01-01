@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 192 types and 516 functions, in the namespace `sack`.
+Every game has it. These are its 194 types and 516 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3130,6 +3130,13 @@ pub enum Cursor {
 
 /// The window the game wants. Assign a field and the host follows.
 pub struct Window {
+    /// Host-drawn touch controls. Automatic stick defaults come from the web build's reachable input calls.
+    /// Set `touch.enabled = false` to draw controls yourself. Explicit stick choices override those defaults.
+    pub touch: TouchControls = TouchControls {}
+    /// The host asks pages for touch bindings. Native hosts leave it off and build no touch button list.
+    pub touch_host: bool = false
+    /// The game supplies its own pause button. Pages keep this; a browser then hides its extra menu during play.
+    pub game_menu: bool = false
     /// A one-shot request to copy text to the system clipboard. A tool clears it after handing it to the host.
     pub clipboard: Option<str> = .None
     pub title: str = "Bloodsack"
@@ -3154,6 +3161,19 @@ pub struct Window {
     pub scale: f32 = 1.0
     // private state
 }
+
+/// What a touch host offers. `None` uses the build's detected stick; buttons send the actual bound input.
+@derive(Eq)
+pub struct TouchControls {
+    pub enabled: bool = true
+    pub left: Option<bool> = .None
+    pub right: Option<bool> = .None
+    pub buttons: Vec<TouchButton> = []
+}
+
+/// One round touch button, with a sign or a name already translated by the game.
+@derive(Eq)
+pub struct TouchButton { pub button: Button, pub label: str }
 
 /// The window as it opens, before a game changes it.
 pub fn Window.new() -> Window

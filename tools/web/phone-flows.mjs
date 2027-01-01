@@ -52,6 +52,10 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   let state=await until(s=>s.basic&&(!entry.field?s.front===(entry.controls?'Play':'Title'):s.widgets.some(w=>w.kind==='Field')),'first complete UI');
   const device=await c.evaluate('({request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,bytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage}})');
   assert.deepEqual(device.request,{requiredFeatures:[],requiredLimits:{}});assert.deepEqual(device.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(device.limits,{textures:4,bytes:32,buffers:8});proofs.push({device});
+  if(process.argv.includes('--software')){
+    const adapter=await c.evaluate('(()=>{const a=sack.renderer.adapter,i=a.info;return {vendor:i?.vendor,architecture:i?.architecture,description:i?.description,fallback:i?.isFallbackAdapter??a.isFallbackAdapter}})()');
+    assert(adapter.fallback||/swiftshader|software/i.test(JSON.stringify(adapter)),'software run selected a hardware adapter');proofs.push({softwareAdapter:adapter});
+  }
   writeFileSync(join(output,entry.name+'-initial.json'),JSON.stringify(state,null,2));
   if(entry.controls){
     const r=await sized(390,844,{top:32,left:0,right:0,bottom:24});

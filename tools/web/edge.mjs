@@ -9,11 +9,11 @@ import { tmpdir } from 'node:os';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Every proof gets a new process, profile and private debugging port, and leaves none of them running.
-export async function withEdge(use) {
+export async function withEdge(use,{software=false}={}) {
   const executable = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
   assert(existsSync(executable), 'Set EDGE to an absolute Microsoft Edge or Chrome executable path');
   const profile = mkdtempSync(join(tmpdir(), 'sack-edge-'));
-  const browser = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--mute-audio', '--enable-unsafe-webgpu', ...(process.platform === 'win32' ? ['--use-angle=d3d11'] : []), 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+  const browser = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--mute-audio', '--enable-unsafe-webgpu', ...(software?['--use-angle=swiftshader','--use-vulkan=swiftshader','--enable-features=Vulkan','--enable-unsafe-swiftshader']:process.platform === 'win32' ? ['--use-angle=d3d11'] : []), 'about:blank'], { windowsHide: true, stdio: 'ignore' });
   let cdp, browserCdp;
   try {
     const active = join(profile, 'DevToolsActivePort'), deadline = Date.now() + 15000;
