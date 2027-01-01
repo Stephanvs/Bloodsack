@@ -453,6 +453,7 @@ export class Host {
   paintThumbs(){
     const shown=this.lastInput==='touch'&&this.windowRequest?.playing===true&&!this.pagePaused&&!this.windowRequest?.typing;
     if(!shown)this.thumbs?.clear();
+    if(!shown&&!this.thumbElements?.length)return;
     const r=this.canvas.getBoundingClientRect(),p=this.canvas.parentElement?.getBoundingClientRect()||r;
     const layout=touchLayout(r.width,r.height,this.windowRequest?.touch);
     const key=JSON.stringify(layout);
