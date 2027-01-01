@@ -328,9 +328,11 @@ all three deterministic games, with every system reached. The field fixture's
 missing deterministic test was added when this gate correctly named it.
 
 
-The final silent SDL Direct3D12 camera control also passes: 16:9, wider and
+The earlier shadow-only SDL Direct3D12 camera control passes: 16:9, wider and
 explicit fixed-square routing remains unchanged, and all seven saved native
-camera PNGs are byte-identical across the shadow-budget addition. The actual
+camera PNGs are byte-identical across that addition. The later box-fit change
+intentionally expands the starter framing bounds; its current measurements are
+below. The actual
 3D phone flow verifies Automatic uses 1024-square shadow arrays, Full resolution
 restores 2048, and Automatic restores 1024 again without changing canvas density.
 
@@ -391,3 +393,16 @@ web 14, render 161, GUI 145, inspector 52, platform 173 and tool 154. Platform
 has six Linux-only skips and the tool one. Each of the field, touch-control and
 checkpoint fixtures passes its deterministic test, and all 71 Node web tests
 pass. The full-device 3D and baseline-device 2D touch/lifecycle flows pass.
+
+All three `sack check --quick` fixtures pass after the rebase. Regenerated
+baseline-device field/storage and translated/rebound action-control flows also
+pass, including safe areas, input consumption, save isolation and actual text
+entry.
+
+The rebuilt silent native camera fixture passes its seven portrait captures
+and asserts byte equality between authored and live-window routing at 16:9,
+wider windows and an explicit fixed square.
+
+The core `in_3d` gate passes on the rebuilt tool: a fresh generated game checks
+with and without its empty asset folder, profiles, produces byte-identical
+repeated pictures, and diagnoses the deliberately omitted system package.
