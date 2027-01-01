@@ -103,7 +103,13 @@ export class WebGPUHost {
     throw Error(`unknown create kind ${kind}`);
   }
   blend(mode) {
-    return { color: { operation: 'add', srcFactor: mode === 1 ? 'src-alpha' : mode === 4 ? 'dst' : 'one', dstFactor: mode === 3 ? 'one' : mode === 4 ? 'zero' : mode === 5 ? 'one-minus-src' : 'one-minus-src-alpha' }, alpha: { operation: 'add', srcFactor: mode === 4 ? 'dst-alpha' : 'one', dstFactor: mode === 3 ? 'one' : mode === 4 ? 'zero' : 'one-minus-src-alpha' } };
+    const color = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
+    const alpha = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
+    if (mode === 1 || mode === 3) color.srcFactor = 'src-alpha';
+    if (mode === 3) { color.dstFactor = 'one'; alpha.srcFactor = 'zero'; alpha.dstFactor = 'one'; }
+    if (mode === 4) { color.srcFactor = 'zero'; color.dstFactor = 'src'; alpha.srcFactor = 'zero'; alpha.dstFactor = 'one'; }
+    if (mode === 5) color.dstFactor = 'one-minus-src';
+    return { color, alpha };
   }
   drop(kind, id) {
     if (!kind && !id) { this.close(); return; }

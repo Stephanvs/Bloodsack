@@ -332,14 +332,17 @@ static WGPUBlendState blend(uint32_t n) {
     b.color.operation = b.alpha.operation = WGPUBlendOperation_Add;
     b.color.srcFactor = b.alpha.srcFactor = WGPUBlendFactor_One;
     b.color.dstFactor = b.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    if (n == 1)
+    if (n == 1 || n == 3)
         b.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-    if (n == 3)
+    if (n == 3) {
         b.color.dstFactor = b.alpha.dstFactor = WGPUBlendFactor_One;
+        b.alpha.srcFactor = WGPUBlendFactor_Zero;
+    }
     if (n == 4) {
-        b.color.srcFactor = WGPUBlendFactor_Dst;
-        b.alpha.srcFactor = WGPUBlendFactor_DstAlpha;
-        b.color.dstFactor = b.alpha.dstFactor = WGPUBlendFactor_Zero;
+        b.color.srcFactor = WGPUBlendFactor_Zero;
+        b.color.dstFactor = WGPUBlendFactor_Src;
+        b.alpha.srcFactor = WGPUBlendFactor_Zero;
+        b.alpha.dstFactor = WGPUBlendFactor_One;
     }
     if (n == 5) {
         b.color.dstFactor = WGPUBlendFactor_OneMinusSrc;

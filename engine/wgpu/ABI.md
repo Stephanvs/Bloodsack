@@ -74,6 +74,9 @@ an earlier draw. Do not retain pointers into wasm memory.
 Shader binding groups: vertex reads0/uniforms1, fragment reads2/uniforms3;
 compute reads0/writes1/uniforms2. Stages are vertex0,fragment1,compute2.
 Resource slot n uses binding 2*n, sampler 2*n+1; uniform slot n uses binding n.
+Blend modes follow `gpu.Blend`, including alpha used as metadata: Add uses
+source-alpha/one for colour, Multiply uses zero/source-colour, and both use
+zero/one for alpha so they preserve the destination value, even above one.
 Read slots count sampled textures first, then read textures, then buffers.
 Compute write slots count textures first, then buffers. Bind only bindings that
 the WGSL actually declares: Slang eliminates unused declarations. Preserve the

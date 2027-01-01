@@ -430,8 +430,8 @@ working-effect claim.
 | Solid 3D gallery, engine passes | Yes | Windows and Linux comparisons and window resize above |
 | Smoke crossing a wall and foreground box, engine puffs | Yes for the exercised pipelines | Windows exact first frame at time 0 and 480x270; zero pixels over 6/255, maximum difference 1 against Direct3D 12 |
 | A pool over submerged models, including its depth colour copy | Thirteen liquid entries are included in the expanded audit | Windows exact first frame at time 0 and 480x270; zero pixels over 6/255, maximum difference 1 against Direct3D 12 |
-| Dynamic light at Low tier with default film, solid and evening galleries | Yes for the exercised pipelines | Windows, first exact frame at time 0 and 480x270; zero pixels over 6/255, maximum differences 1 and 2 against Direct3D 12 |
-| Other light tiers, frames with history, panes and ray-shadow cases | Yes in the module audit | Not yet |
+| Dynamic light at Low tier with default film, solid and evening galleries | Yes for the exercised pipelines | Windows, three exact 480x270 frames at 0, 1/60 and 2/60 across separate scopes with retained handles; zero pixels over 6/255, maximum differences 1 and 2 against Direct3D 12 |
+| Other light tiers, longer history, panes and ray-shadow cases | Yes in the module audit | Not yet |
 | Other lens choices: mirrors, focus, motion blur and streaks | Yes in the module audit | Not yet |
 | Atmosphere, fog and clouds | Yes in the module audit | Not yet |
 | 2D lamps and bounce | Yes in the module audit | Not yet |
@@ -514,6 +514,21 @@ Full CI and multi-frame Edge Dynamic pictures remain pending.
 
 ## Browser Dynamic construction and later-frame gate
 
+The later-frame defect below is fixed in the native and browser host blend
+mapping. Add uses source-alpha/one for colour, and zero/one for alpha.
+Multiply uses zero/source-colour for colour and zero/one for alpha. Both keep
+the destination alpha, which holds object identities in the ambient texture.
+The old mapping reduced every saved identity to 1. Readback of the TAA metadata
+found identical depth, locks and thin-surface values across backends, but native
+identities such as 0, 181, 520 and 1023 were all replaced by 1 through WebGPU.
+
+With that correction, the default Low Dynamic and Film settings pass the
+three-scope, three-frame comparison for both solid and evening scenes. All six
+480x270 pictures have zero pixels over 6/255, with maxima 1, 1, 1 and 2, 2, 1.
+The shader bytes, depth reads, jitter, history and tolerance stay unchanged.
+The earlier diagnostic splits below explain how the blend error was isolated;
+they are not rendering downgrades.
+
 The single `WEB_LAYERS` table now includes `light.Dynamic` only when the game's
 desktop main provides it. The original constructor text supplies both
 `keep_dynamic` and Dynamic, so Low does not silently become High. The same
@@ -546,8 +561,19 @@ with a maximum of 1. Removing Film does too. Disabling exposure adaptation or
 ray shadows leaves the original failure unchanged. Lens steady reads actual
 depth through `Frame.whole`, which supplies a sharp sampler; its integer depth
 fetches therefore correctly use nearest clamped texels. Jitter and temporal
-history are being split next. These diagnostic runs do not establish browser
+history were split as recorded above. These diagnostic runs do not establish browser
 parity for default temporal antialiasing.
+
+After the blend correction, all sixteen WebGPU driver and picture tests pass on
+Windows, including the six retained-frame pictures and the hidden resize
+checks. A separate real draw checks fractional-alpha colour and keeps a half-
+float object key of 181 through both blend modes. Seven JavaScript host tests
+and two Blood browser-host protocol tests pass. Restoring the original native
+mapping fails both the colour/alpha and later-frame picture tests. Breaking
+only Add alpha or only Multiply alpha also fails the draw regression; restoring
+the original browser mapping fails its object-key regression. All original
+source is restored after these four controls. Edge 3D pictures and full CI
+remain pending.
 
 With temporal antialiasing still enabled but jitter forced to zero, the later
 solid frames have 51 and 50 pixels over tolerance, with maxima 14 and 13.
