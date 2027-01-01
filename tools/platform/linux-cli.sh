@@ -21,6 +21,7 @@ echo 'PASS sack check --quick'
 "$work/sack" pack
 test -x build/demo/demo
 test -f build/demo/SDL3-LICENSE.txt
+test -s build/demo/THIRD_PARTY.md
 test ! -e build/demo/SDL3.dll
 mkdir "$work/empty"
 cd "$work/empty"

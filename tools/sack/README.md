@@ -198,7 +198,7 @@ The first lines of [`engine/play/package.blood`](../../engine/play/package.blood
 
 ## What `pack` puts in the folder
 
-The program built for release, SDL's licence, and the assets with the baked form of every model and picture. Windows packs also contain `SDL3.dll`. The desktop host links Microsoft's VC runtime statically and uses the Universal CRT supplied by Windows 10 and 11, so the player needs no Visual C++ Redistributable. `pack` refuses an older engine or SDL library that still imports the optional runtime, before replacing the output. It then starts the program once from another folder.
+The program built for release, SDL's licence, `THIRD_PARTY.md` with the licences of everything else that others made, such as the fonts of the menus, and the assets with the baked form of every model and picture. Windows packs also contain `SDL3.dll`. The desktop host links Microsoft's VC runtime statically and uses the Universal CRT supplied by Windows 10 and 11, so the player needs no Visual C++ Redistributable. `pack` refuses an older engine or SDL library that still imports the optional runtime, before replacing the output. It then starts the program once from another folder.
 
 It also writes `sack-pack.txt`, a list of the files that it has put there. The next pack replaces the files on that list and nothing else, so what you add to the folder stays. `pack` refuses a folder that has something in it and no such list, a folder that holds the project, and one that holds or lies in `game`, `assets`, `engine`, `tools` or `build/assets`. A pack from before this list has none, so delete that folder yourself before you pack again.
 
