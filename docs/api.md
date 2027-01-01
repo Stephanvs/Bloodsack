@@ -4160,7 +4160,7 @@ pub trait HeightGround {
 
 ```blood
 /// A 32-cell collision chunk in the global fine grid.
-@derive(Copy, Eq, Hash, Saved)
+@derive(Copy, Eq, Hash, Saved, Dump)
 pub struct GroundChunkKey { pub x: u32 = 0, pub z: u32 = 0 }
 
 /// Source geometry and the collision room left after source and drawing reservations.

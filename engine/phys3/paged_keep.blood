@@ -1,0 +1,88 @@
+/// A paged mesh checkpoint holds canonical fine samples, never expanded triangles or a BVH.
+namespace phys3
+
+const PAGE_HEAD: u32 = 0x3350_4b0e
+
+fn page_loan_valid(g: sack.GroundChunk) -> bool {
+    if g.cells < 32 || g.cells % 32 != 0 || g.key.x >= g.cells / 32 || g.key.z >= g.cells / 32 || !(g.spacing > 0.0 && g.spacing.is_finite()) { return false }
+    let x = g.key.x * 32; let z = g.key.z * 32
+    let ax = x - std.num.min(x, 1); let az = z - std.num.min(z, 1)
+    if g.from_x != ax || g.from_z != az || g.width != std.num.min(x + 33, g.cells) - ax + 1 || g.deep != std.num.min(z + 33, g.cells) - az + 1 { return false }
+    for n in 0..(g.width * g.deep).to_u64() { if !g.heights[n].is_finite() { return false } }
+    for n in 0..((g.width - 1) * (g.deep - 1)).to_u64() { if g.open[n] > 1 { return false } }
+    true
+}
+
+fn page_mesh_at(s: Space, index: u32) -> Option<u64> {
+    for n in 0..s.page_meshes.len() { if s.page_meshes[n].mesh.index == index { return .Some(n) } }; .None
+}
+
+fn page_mesh_room(p: PageMesh) -> u64 {
+    if p.data is .Some(data) { let g = data.view(); 44 + (g.width * g.deep).to_u64() * 4 + ((g.width - 1) * (g.deep - 1)).to_u64() } else { 0 }
+}
+
+fn page_put_mesh(p: PageMesh, mut out: Vec<u8>) {
+    let .Some(data) = p.data else { return }
+    let g = data.view()
+    Keep.keep(p.scale, mut out)
+    for n in [g.key.x, g.key.z, g.cells] { Keep.keep(n, mut out) }
+    Keep.keep(g.spacing, mut out); Keep.keep(g.stamp, mut out)
+    for n in [g.from_x, g.from_z, g.width, g.deep] { Keep.keep(n, mut out) }
+    for n in 0..(g.width * g.deep).to_u64() { Keep.keep(g.heights[n], mut out) }
+    for n in 0..((g.width - 1) * (g.deep - 1)).to_u64() { out.push(g.open[n]) }
+}
+
+fn page_read_mesh(mut r: Source, mesh: MeshId) -> PageMesh {
+    let scale: f32 = back_one(mut r)
+    let (x, z, cells): (u32, u32, u32) = (back_one(mut r), back_one(mut r), back_one(mut r))
+    let spacing: f32 = back_one(mut r); let stamp: u64 = back_one(mut r)
+    let (from_x, from_z, width, deep): (u32, u32, u32, u32) = (back_one(mut r), back_one(mut r), back_one(mut r), back_one(mut r))
+    let g = sack.GroundChunk { key: sack.GroundChunkKey { x, z }, cells, spacing, stamp, from_x, from_z, width, deep }
+    if width < 33 || width > 35 || deep < 33 || deep > 35 || !(scale > 0.0 && scale.is_finite()) { r.short = true; return PageMesh { mesh, scale: 1.0 } }
+    for n in 0..(width * deep).to_u64() { g.heights[n] = back_one(mut r) }
+    for n in 0..((width - 1) * (deep - 1)).to_u64() {
+        if r.at >= r.bytes.len() { r.short = true; break }
+        g.open[n] = r.bytes[r.at]; r.at += 1
+    }
+    if !page_loan_valid(g) { r.short = true }
+    PageMesh { mesh, scale, data: .Some(Box.new(g)) }
+}
+
+fn page_write_meshes(s: Space, mut out: Vec<u8>) {
+    if s.page_meshes.is_empty() { Keep.keep(s.lib.meshes, mut out); return }
+    out.push_u32_le(s.lib.meshes.len().to_u32())
+    for n in 0..s.lib.meshes.len() {
+        if page_mesh_at(s, n.to_u32()) is .Some(k) {
+            let p = s.page_meshes[k]
+            out.push_u32_le(if p.data.is_some() { 2 } else { 1 })
+            page_put_mesh(p, mut out)
+        } else { out.push_u32_le(0); Keep.keep(s.lib.meshes[n], mut out) }
+    }
+}
+
+fn page_read_meshes(mut s: Space, mut r: Source) {
+    let count = r.word()
+    for n in 0..count {
+        if r.short { break }
+        let kind = r.word()
+        if kind == 0 { s.lib.meshes.push(back_one(mut r)); continue }
+        let id = MeshId { index: n }
+        if kind > 2 { r.short = true; break }
+        let p = if kind == 1 { PageMesh { mesh: id, scale: 1.0 } } else { page_read_mesh(mut r, id) }
+        if r.short { break }
+        let made: Option<Mesh> = if p.data is .Some(data) { let g = data.get(); ground_mesh(g, g.key.x, g.key.z, p.scale) } else { .None }
+        s.lib.meshes.push(if made is .Some(mesh) { move mesh } else { empty_ground_mesh() })
+        s.page_meshes.push(move p)
+    }
+}
+
+fn page_meshes_room(s: Space) -> u64 {
+    if s.page_meshes.is_empty() { return Keep.room(s.lib.meshes) }
+    let bytes: u64 = 4
+    for n in 0..s.lib.meshes.len() {
+        bytes += 4
+        if page_mesh_at(s, n.to_u32()) is .Some(k) { bytes += page_mesh_room(s.page_meshes[k]) }
+        else { bytes += Keep.room(s.lib.meshes[n]) }
+    }
+    bytes
+}

@@ -1,5 +1,254 @@
 namespace phys3
 
+/// A fine source with late and failed chunks, independent of worlds and every host.
+@derive(sack.Component)
+pub struct OwnPages {
+    pub ready: bool = false
+    pub late_x: u32 = std.u32.MAX
+    pub revision: u64 = 1
+    pub height: f32 = 0.0
+    pub room: u64 = 67108864
+    pub followed: Option<u64> = .Some(0)
+    pub pins: Vec<sack.GroundChunkKey> = []
+    pub bytes: u64 = 0
+}
+impl sack.PagedGround for OwnPages {
+    fn ground_info(g: OwnPages) -> sack.PagedGroundInfo { sack.PagedGroundInfo { cells: 128, spacing: 1.0, revision: g.revision, followed: g.followed, room: g.room } }
+    fn pin_ground(mut g: OwnPages, chunks: [sack.GroundChunkKey], bytes: u64) -> bool {
+        if bytes > g.room { return false }
+        g.pins.clear(); g.pins.reserve(chunks.len()); for key in chunks { g.pins.push(key) }; g.bytes = bytes
+        true
+    }
+    fn ground_chunk(g: OwnPages, key: sack.GroundChunkKey) -> sack.GroundChunkRead {
+        if key.x >= 4 || key.z >= 4 { return .Outside }
+        if !g.ready || key.x == g.late_x { return .Waiting }
+        let chunk = paged_test_chunk(key); chunk.stamp = g.revision
+        for n in 0..(chunk.width * chunk.deep).to_u64() { chunk.heights[n] += g.height }
+        .Ready(chunk)
+    }
+}
+
+@derive(sack.World)
+pub struct PagesWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub land: sack.Store<OwnPages> = sack.Store.new()
+    pub phys: Part = Part {}
+}
+
+fn pages_world() -> (PagesWorld, sack.Id, sack.Id) {
+    let w = PagesWorld {}; let land = w.ids.spawn(); let item = w.ids.spawn()
+    w.transform.add(land, sack.Transform3 {})
+    w.land.add(land, OwnPages {})
+    w.transform.add(item, sack.Transform3.at(math.Vec3.new(16.0, 3.0, 16.0)))
+    w.phys.body.add(item, Body { velocity: math.Vec3.new(1.0, 0.0, 0.0), time: 0.3 })
+    w.phys.collider.add(item, Collider.of(Shape.box(math.Vec3.ONE)))
+    (w, land, item)
+}
+
+test "late fine ground holds a body's own velocity and resumes without accumulated force" {
+    let (w, land, item) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    for _ in 0..10 {
+        w.phys.stand_on_pages(mut w.land, w.transform)
+        if w.phys.body_of(item) is .Some(id) { w.phys.space.add_force(id, math.Vec3.new(0.0, -900.0, 0.0)) }
+        step(mut w.phys, mut w.transform, mut cx)
+        assert (w.transform.get(item) ?? sack.Transform3 {}).pos == math.Vec3.new(16.0, 3.0, 16.0)
+        assert (w.phys.body.get(item) ?? Body {}).velocity == math.Vec3.X
+    }
+    assert w.phys.problems().is_empty()
+    let id = w.phys.body_of(item) ?? NO_BODY
+    let before = w.phys.space.bodies[id.index.to_u64()]
+    assert before.time == 0.3 && !before.off
+    w.land.edit(land) { mut g => g.ready = true }
+    w.phys.stand_on_pages(mut w.land, w.transform)
+    step(mut w.phys, mut w.transform, mut cx)
+    assert w.phys.space.pose(id).pos.x > 16.0 && w.phys.space.pose(id).pos.y > 2.99
+    assert w.phys.space.velocity(id).y > -0.1
+    assert w.phys.problems().is_empty()
+}
+
+test "paged chunks share the terrain entity and warm selection allocates nothing" {
+    let (w, land, _) = pages_world(); w.land.edit(land) { mut g => g.ready = true }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    let .Some(hit) = w.phys.space.ray(math.Vec3.new(31.99, 2.0, 16.0), math.Vec3.new(31.99, -2.0, 16.0)) else { return assert false }
+    assert hit.distance == 2.0 && w.phys.entity_of(hit.body) == .Some(land)
+    let allocs = std.perf.heap_allocs()
+    for _ in 0..10 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    assert std.perf.heap_allocs() == allocs
+    assert w.phys.owners.paged.rows[0].chunks.len() == 16
+    assert (w.land.get(land) ?? OwnPages {}).bytes <= 64 * 1024 * 1024
+}
+
+test "a game without paged ground retains the same physics bytes and allocations" {
+    let w = PagesWorld {}; let before = w.phys.space.to_bytes(); let allocations = std.perf.heap_allocs()
+    for _ in 0..100 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    assert std.perf.heap_allocs() == allocations && w.phys.space.to_bytes() == before
+}
+
+test "one missing chunk holds its complete joint group and leaves unrelated and disabled bodies alone" {
+    let (w, land, item) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.land.edit(land) { mut g => g.ready = true; g.late_x = 2 }
+    w.transform.edit(item) { mut t => t.pos = math.Vec3.new(40.0, 3.0, 16.0) }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    step(mut w.phys, mut w.transform, mut cx)
+    let id = w.phys.body_of(item) ?? NO_BODY
+    let other = w.phys.space.put(Body { velocity: math.Vec3.new(0.0, 0.0, 2.0), spin: math.Vec3.new(0.2, 0.3, 0.4), time: 0.7 }, Collider.of(Shape.ball(0.5)), Pose.at(math.Vec3.new(63.8, 3.0, 16.0)))
+    let joint = w.phys.space.join(id, other, Joint.distance(math.Vec3.ZERO, math.Vec3.ZERO, 23.8))
+    let loose = w.phys.space.put(Body {}, Collider.of(Shape.ball(0.5)), Pose.at(math.Vec3.new(16.0, 5.0, 80.0)))
+    let close = w.phys.space.put(Body {}, Collider.of(Shape.ball(0.5)), Pose.at(math.Vec3.new(50.0, 5.0, 16.0)))
+    let off = w.phys.space.put(Body { enabled: false, velocity: math.Vec3.Z }, Collider.of(Shape.ball(0.5)), Pose.at(math.Vec3.new(80.0, 5.0, 80.0)))
+    let (a, b, j) = (w.phys.space.bodies[id.index.to_u64()], w.phys.space.bodies[other.index.to_u64()], w.phys.space.joints[joint.index.to_u64()])
+    let kept: Vec<u8> = []; Keep.keep(j, mut kept)
+    for _ in 0..5 {
+        w.phys.stand_on_pages(mut w.land, w.transform)
+        begin_step(mut w.phys, w.transform, mut cx)
+        end_step(mut w.phys, mut w.transform, mut cx)
+        assert w.phys.space.pose(id) == a.pose && w.phys.space.pose(other) == b.pose
+        assert w.phys.space.bodies[id.index.to_u64()].velocity == a.velocity && w.phys.space.bodies[other.index.to_u64()].spin == b.spin
+        let now: Vec<u8> = []; Keep.keep(w.phys.space.joints[joint.index.to_u64()], mut now); assert now == kept
+        assert !w.phys.space.enabled(off) && w.phys.space.velocity(off) == math.Vec3.Z
+    }
+    assert w.phys.space.pose(loose).pos.y < 5.0 && w.phys.space.pose(close).pos.y < 5.0
+    assert w.phys.owners.ahead == 0.0 && w.phys.space.has_joint(joint)
+}
+
+test "an authored teleport waits at the safe pose and is applied when fine data arrives" {
+    let (w, land, item) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.land.edit(land) { mut g => g.ready = true; g.late_x = 2 }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    step(mut w.phys, mut w.transform, mut cx)
+    let id = w.phys.body_of(item) ?? NO_BODY; let safe = w.phys.space.pose(id)
+    w.transform.edit(item) { mut t => t.pos.x = 80.0 }
+    for _ in 0..4 {
+        w.phys.stand_on_pages(mut w.land, w.transform)
+        step(mut w.phys, mut w.transform, mut cx)
+        assert w.phys.space.pose(id) == safe && (w.transform.get(item) ?? sack.Transform3 {}).pos == safe.pos
+    }
+    w.land.edit(land) { mut g => g.late_x = std.u32.MAX }
+    for _ in 0..3 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    assert w.phys.space.pose(id).pos.x >= 80.0
+}
+
+test "late first pages have no omission warning and missing follow or adapter is named once" {
+    let (w, land, _) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.land.edit(land) { mut g => g.followed = .None }
+    w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx)
+    assert w.phys.problems().is_empty()
+    for frame in 1..5u64 {
+        cx.time.frame = frame
+        w.land.edit(land) { mut g => g.followed = .Some(frame) }
+        w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx)
+        assert w.phys.problems().is_empty()
+    }
+    cx.time.frame = 5
+    for _ in 0..3 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    let lines = w.phys.problems().filter { p => p.contains("has not been followed") }
+    assert lines.len() == 1 && lines[0].contains("w.land.follow")
+    for _ in 0..3 { step(mut w.phys, mut w.transform, mut cx) }
+    assert w.phys.problems().filter({ p => p.contains("was not refreshed") }).len() == 1
+}
+
+test "paged snapshots keep compact fine samples and restore the same mesh slots before stepping" {
+    let (w, land, _) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.land.edit(land) { mut g => g.ready = true }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    for _ in 0..3 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    let encoded = w.phys.space.to_bytes()
+    assert encoded.len() == space_byte_room(w.phys.space) && encoded.len() < 128 * 1024
+    let plain = w.phys.space.clone(); plain.page_meshes.clear()
+    assert plain.to_bytes().len() > encoded.len() * 20
+    let copy = PagesWorld {}; let other = sack.Ctx {}
+    sack.restore(mut copy, mut other, sack.snapshot(w, cx)?)?
+    assert copy.phys.space.to_bytes() == encoded
+    assert copy.phys.space.lib.meshes.len() == w.phys.space.lib.meshes.len()
+    for _ in 0..5 {
+        w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx)
+        copy.phys.stand_on_pages(mut copy.land, copy.transform); step(mut copy.phys, mut copy.transform, mut other)
+        assert copy.phys.space.to_bytes() == w.phys.space.to_bytes()
+    }
+}
+
+test "a held solid mover keeps its stand-in and resumes across a fine chunk border" {
+    let (w, land, item) = pages_world(); w.phys.body.remove(item); w.phys.collider.remove(item)
+    w.phys.mover.add(item, Mover { velocity: math.Vec3.new(8.0, -1.0, 0.0) })
+    w.transform.edit(item) { mut t => t.pos = math.Vec3.new(63.8, 0.91, 16.0) }
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.land.edit(land) { mut g => g.ready = true; g.late_x = 2 }
+    for _ in 0..8 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    assert (w.transform.get(item) ?? sack.Transform3 {}).pos.x == 63.8
+    assert (w.phys.mover.get(item) ?? Mover {}).velocity.x == 8.0
+    w.land.edit(land) { mut g => g.late_x = std.u32.MAX }
+    for _ in 0..12 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    let m = (w.phys.mover.get(item) ?? Mover {}).to_owned()
+    assert (w.transform.get(item) ?? sack.Transform3 {}).pos.x > 65.0 && m.grounded && m.stand_in.is_some()
+    assert w.phys.owners.walkers.len() == 1
+}
+
+test "sleeping contacts survive a late page and a refused reservation keeps all old ground" {
+    let (w, land, item) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.phys.body.edit(item) { mut b => b.velocity = math.Vec3.ZERO; b.time = 1.0 }
+    w.transform.edit(item) { mut t => t.pos.y = 0.5 }
+    w.land.edit(land) { mut g => g.ready = true; g.late_x = 2 }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    for _ in 0..90 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    let id = w.phys.body_of(item) ?? NO_BODY
+    assert w.phys.space.asleep(id)
+    let before: Vec<u8> = []; Keep.keep(w.phys.space.groups, mut before)
+    let held = w.phys.space.bodies[id.index.to_u64()]
+    let meshes = w.phys.space.lib.meshes.len()
+    let pins = (w.land.get(land) ?? OwnPages {}).pins.clone()
+    w.land.edit(land) { mut g => g.room = 1 }
+    for _ in 0..4 {
+        w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx)
+        let now: Vec<u8> = []; Keep.keep(w.phys.space.groups, mut now)
+        assert now == before && w.phys.space.asleep(id) && w.phys.space.pose(id) == held.pose
+    }
+    assert (w.land.get(land) ?? OwnPages {}).pins == pins && w.phys.space.lib.meshes.len() == meshes
+    assert w.phys.problems().any({ line => line.contains("cannot fit") })
+}
+
+test "a directly teleported body waits at its prior safe pose and keeps the requested target" {
+    let (w, land, _) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.land.edit(land) { mut g => g.ready = true; g.late_x = 2 }
+    let id = w.phys.space.put(Body {}, Collider.of(Shape.ball(0.5)), Pose.at(math.Vec3.new(16.0, 3.0, 80.0)))
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    step(mut w.phys, mut w.transform, mut cx)
+    let safe = w.phys.space.pose(id); let wanted = Pose.at(math.Vec3.new(80.0, 3.0, 80.0))
+    w.phys.space.teleport(id, wanted)
+    for _ in 0..3 {
+        w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx)
+        assert w.phys.space.pose(id) == safe
+    }
+    w.land.edit(land) { mut g => g.late_x = std.u32.MAX }
+    for _ in 0..6 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    assert w.phys.space.pose(id).pos.x == wanted.pos.x
+}
+
+test "custom physics seconds must be covered by the paged selection" {
+    let (w, land, item) = pages_world(); let cx = sack.Ctx {}
+    w.land.edit(land) { mut g => g.ready = true }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    step_for(mut w.phys, mut w.transform, mut cx, 0.1)
+    let id = w.phys.body_of(item) ?? NO_BODY; let safe = w.phys.space.pose(id)
+    assert safe.pos == math.Vec3.new(16.0, 3.0, 16.0)
+    assert w.phys.problems().any({ line => line.contains("same seconds") })
+    w.phys.stand_on_pages(mut w.land, w.transform, 0.1)
+    step_for(mut w.phys, mut w.transform, mut cx, 0.1)
+    assert w.phys.space.pose(id).pos.x > safe.pos.x
+}
+
+test "a rider's raised fine ground waits for every required replacement chunk" {
+    let (w, land, item) = pages_world(); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    w.phys.body.edit(item) { mut b => b.velocity = math.Vec3.ZERO; b.time = 1.0 }
+    w.transform.edit(item) { mut t => t.pos = math.Vec3.new(32.0, 0.5, 32.0) }
+    w.land.edit(land) { mut g => g.ready = true }
+    for _ in 0..9 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    for _ in 0..80 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    w.land.edit(land) { mut g => g.revision += 1; g.height = 2.0 }
+    for _ in 0..5 { w.phys.stand_on_pages(mut w.land, w.transform); step(mut w.phys, mut w.transform, mut cx) }
+    assert (w.transform.get(item) ?? sack.Transform3 {}).pos.y >= 2.49
+}
+
 fn paged_test_chunk(key: sack.GroundChunkKey, pattern: u32 = 0) -> sack.GroundChunk {
     let cells: u32 = 128; let x0 = key.x * 32; let z0 = key.z * 32
     let ax = if x0 > 0 { x0 - 1 } else { 0 }; let az = if z0 > 0 { z0 - 1 } else { 0 }

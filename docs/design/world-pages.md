@@ -56,8 +56,44 @@ tests after the corrected old-shape case, and ground has 47.
 For the existing 32-cell mesh builder, nine interior/edge and flat/rough/holed cases keep retained
 mesh capacities plus 16 KiB below 480 KiB. All bytes ever allocated during each build, plus
 64 bytes per allocation, stay below 7 MiB; this also bounds the builder's peak. A 121-chunk cache
-and this builder allowance total 63.719 MiB before the remaining bookkeeping. The solver adapter,
-complete-group holds and finished walking proof are not yet claimed by this foundation.
+and this builder allowance total 63.719 MiB before the remaining bookkeeping. Those were provisional
+builder-only figures. The adapter now reserves 15 MiB: 7 MiB for one mesh build and 8 MiB for bounded
+checkpoint scratch, plus 480 KiB per retained chunk and a conservative metadata allowance.
+The prepared square shrinks to the available capacity; actual walking acceptance remains to be proved.
+
+### Fine collision adapter
+
+`w.phys.stand_on_pages(mut w.land, w.transform)` reserves fine chunk pins and collision bytes
+before it grows its workspace. It builds at most two meshes per source per call. Stable mesh
+slots and reusable actor, key and wish arrays prevent growth with the travelled distance.
+Body bounds include the solver's maximum per-step travel, turning radius and authored moves.
+Custom step durations pass the same seconds as the third argument.
+
+A transient solver mask holds complete contact and joint groups without changing `Body.time`,
+enabled state, velocity, spin, sleeping groups or joint memory. Existing contact manifolds are
+copied exactly while other groups solve. Per-step forces do not accumulate through a wait.
+Movers keep their stand-ins; car queries leave held cars alone. A first cold step has no omission
+warning, and a later omitted follow or adapter call is named once with the line to write.
+The optional warning for a source that has never been attached to physics is omitted: scenery
+may share a world with unrelated bodies. Source, drawing and collision comments name the needed call.
+
+Paged physics bytes retain canonical fine samples, global chunk keys and immutable stamps in
+stable mesh slots, rather than expanded triangles, adjacency and BVHs. Restore rebuilds these
+derived caches before the next step. Ordinary space bytes keep their existing format.
+`sack.snapshot` checks the exact encoded physics size before allocating its output; a large whole
+source checkpoint is likewise refused before copying its directory or resident page bytes.
+The 8 MiB scratch allowance covers the accepted compact outputs and their copies. These are bounded
+whole checkpoints, not an incremental save of the complete explored source.
+
+The focused adapter suite passes 13 cases, including exact continued stepping after snapshot,
+sleeping contact preservation, disabled and directly added bodies, a connected joint group,
+late first data, delayed teleports, movers, custom seconds and raised replacement chunks.
+The finished rough-landscape walk and speed/I/O measurements are not yet claimed.
+The full physics package passes 267 cases and sack passes 463. Worlds passes its previous 99 cases
+and the corrected checkpoint preflight case separately. The paged-to-ordinary stand_on refusal
+passes. Disabling the solver mask or writing expanded checkpoint meshes makes the intended focused
+test fail; both deliberate faults were restored. API generation and diff checks pass. These are
+CPU correctness and capacity checks, with no processor-time or finished-walk claim.
 
 ## Follow-up to the read-only drawing piece
 
@@ -456,13 +492,13 @@ explicitly exclude a general distant-shadow claim. It is the largest unresolved 
 Proposed names, following the current terrain store and `Transform3` pattern. Put one
 `worlds.GroundStream.open("valley/land.ground-index")` component in `w.land` instead of `worlds.Terrain`.
 The normal hooks then add these lines; existing physics and rendering setup stays beside them.
-`follow` and `show` are implemented. The collision call is still planned, using the ordinary terrain name:
+The three calls are:
 
 ```blood
 // update: file work also goes on behind the loading page.
 w.land.follow(mut cx, w.transform, [player_place])
-// fixed_update, before the existing phys3.step call, in the collision piece:
-w.phys.stand_on(w.land, w.transform)
+// fixed_update, after authored moves and before the existing phys3.step call:
+w.phys.stand_on_pages(mut w.land, w.transform)
 // The existing play_with callback:
 ground.show(w.land, w.transform)
 ```

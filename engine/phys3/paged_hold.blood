@@ -1,0 +1,152 @@
+/// A missing fine page pauses connected moving bodies without changing their physical properties.
+namespace phys3
+
+@inline
+fn page_held(s: Space, body: u32) -> bool { body.to_u64() < s.page_holds.len() && s.page_holds[body.to_u64()] }
+
+@inline
+fn page_pair_held(s: Space, p: Pair) -> bool { page_held(s, p.body_a) || page_held(s, p.body_b) }
+
+fn page_entity_held(o: Owners, e: sack.Id) -> bool {
+    if !o.paged.enabled { return false }
+    if o.paged.cold { return true }
+    for a in o.paged.actors { if a.entity == .Some(e) { return a.held } }
+    false
+}
+
+fn page_authored_pose(s: Space, mut o: Owners, e: sack.Id, given: sack.Transform3) -> sack.Transform3 {
+    if !o.paged.enabled { return given }
+    if o.paged.cold {
+        if o.body_of(e) is .Some(id) && s.has(id) {
+            let safe = s.pose(id); let wanted = Pose { pos: given.pos, rotation: given.rotation }
+            if wanted != safe { for actor in mut o.paged.actors { if actor.entity == .Some(e) { actor.target = .Some(wanted); break } } }
+            return sack.Transform3 { pos: safe.pos, rotation: safe.rotation, ..given }
+        }
+    }
+    for actor in mut o.paged.actors { if actor.entity == .Some(e) {
+        if actor.held || o.paged.cold {
+            let safe = if actor.body is .Some(id) && s.has(id) { s.pose(id) } else { actor.at }
+            return sack.Transform3 { pos: safe.pos, rotation: safe.rotation, ..given }
+        }
+        if actor.target is .Some(t) { actor.target = .None; return sack.Transform3 { pos: t.pos, rotation: t.rotation, ..given } }
+    } }
+    given
+}
+
+fn page_place_pending(mut s: Space, mut o: Owners) {
+    if !o.paged.enabled { return }
+    for actor in mut o.paged.actors { if actor.body is .Some(id) && s.has(id) {
+        if actor.held || o.paged.cold { if s.pose(id) != actor.at { s.teleport(id, actor.at) } }
+        else if actor.entity.is_none() && actor.target is .Some(target) {
+            if s.pose(id) != target { s.teleport(id, target) }
+            actor.target = .None
+        }
+    } }
+}
+
+fn page_lift_ready(mut s: Space, mut o: Owners) {
+    if o.paged.cold { return }
+    for actor in mut o.paged.actors {
+        if !actor.held && actor.lift != math.Vec3.ZERO && actor.body is .Some(id) && s.has(id) {
+            if actor.target is .Some(target) { actor.target = .Some(Pose { pos: target.pos.add(actor.lift), ..target }) }
+            let pose = s.pose(id); s.teleport(id, Pose { pos: pose.pos.add(actor.lift), ..pose })
+            actor.at = s.pose(id); actor.lift = math.Vec3.ZERO
+        }
+    }
+}
+
+fn page_follow(mut o: Owners, frame: u64) {
+    if !o.paged.enabled { return }
+    for row in o.paged.rows { if row.alive && row.followed != .Some(frame) {
+        o.paged.cold = true
+        if frame > 0 { note_in(mut o.paged.noted, "paged ground has not been followed in update. Write `w.land.follow(mut cx, w.transform, [player_place])` once in update before physics") }
+    } }
+}
+
+/// Extends a pause only across live moving bodies. A shared fixed floor cannot pause a whole world.
+fn page_link(s: Space, mut holds: Vec<bool>, a: u32, b: u32) -> bool {
+    let (x, y) = (a.to_u64(), b.to_u64())
+    if x >= holds.len() || y >= holds.len() || s.bodies[x].off || s.bodies[y].off || s.bodies[x].kind == .Fixed || s.bodies[y].kind == .Fixed { return false }
+    if holds[x] == holds[y] { return false }
+    holds[x] = true; holds[y] = true
+    true
+}
+
+fn page_mark_holds(mut s: Space, mut o: Owners) {
+    if !o.paged.enabled { s.page_holds.clear(); return }
+    let holds = std.mem.replace(mut s.page_holds, [])
+    holds.clear(); holds.reserve(s.bodies.len())
+    for b in s.bodies { holds.push(o.paged.cold && b.alive && !b.off && b.kind != .Fixed) }
+    for n in 0..o.paged.actors.len() {
+        let actor = o.paged.actors[n]
+        if actor.entity is .Some(e) && o.body_of(e) is .Some(id) { actor.body = .Some(id) }
+        if actor.body is .Some(id) && s.has(id) && actor.held && !s.bodies[id.index.to_u64()].off { holds[id.index.to_u64()] = true }
+        o.paged.actors[n] = actor
+    }
+    if holds.any({ h => h }) {
+        let changed = true
+        while changed {
+            changed = false
+            for p in s.pairs { if !p.sensor && p.count > 0 { changed = page_link(s, mut holds, p.body_a, p.body_b) || changed } }
+            for group in s.groups { if !group.bodies.is_empty() { for b in group.bodies { changed = page_link(s, mut holds, group.bodies[0], b) || changed } } }
+            for j in s.joints { if j.alive { changed = page_link(s, mut holds, j.a, j.b) || changed } }
+            for t in s.treads { changed = page_link(s, mut holds, t.car, t.below) || changed }
+            // A newcomer can meet the held group during this step too. Swept spheres include turning,
+            // and deliberately err on the safe side while data is unavailable.
+            for a in o.paged.actors { for b in o.paged.actors {
+                if a.body is .Some(x) && b.body is .Some(y) && x != y && s.has(x) && s.has(y) && (holds[x.index.to_u64()] || holds[y.index.to_u64()]) {
+                    let aa = Bounds.around(a.at.pos, math.Vec3.splat(a.reach)).join(Bounds.around(a.next.pos, math.Vec3.splat(a.reach)))
+                    let bb = Bounds.around(b.at.pos, math.Vec3.splat(b.reach)).join(Bounds.around(b.next.pos, math.Vec3.splat(b.reach)))
+                    if aa.overlaps(bb) { changed = page_link(s, mut holds, x.index, y.index) || changed }
+                }
+            } }
+        }
+    }
+    for actor in mut o.paged.actors { if actor.body is .Some(id) && s.has(id) && holds[id.index.to_u64()] { actor.held = true } }
+    s.page_holds = move holds
+}
+
+fn page_accept_step(mut o: Owners, seconds: f32) {
+    if !o.paged.enabled { return }
+    if !o.paged.called {
+        o.paged.cold = true
+        note_in(mut o.paged.noted, "paged ground collision was not refreshed before physics. Write `w.phys.stand_on_pages(mut w.land, w.transform)` once before each step")
+    }
+    o.paged.called = false
+    if seconds > o.paged.seconds {
+        o.paged.cold = true
+        note_in(mut o.paged.noted, "the physics step is longer than its paged collision selection. Pass the same seconds to `stand_on_pages(mut land, transform, seconds)` and `step_for` or `begin_step_for`")
+    }
+}
+
+fn page_remember_safe(s: Space, mut o: Owners) {
+    if !o.paged.enabled { return }
+    for actor in mut o.paged.actors { if actor.body is .Some(id) && s.has(id) {
+        actor.at = s.pose(id)
+        if page_held(s, id.index) { actor.held = true }
+        if !actor.held { actor.target = .None }
+    } }
+}
+
+/// A force or a new contact can join a previously unrelated body before the solver loads it.
+fn page_expand_holds(mut s: Space) {
+    if s.page_holds.is_empty() || !s.page_holds.any({ h => h }) { return }
+    let holds = std.mem.replace(mut s.page_holds, [])
+    let changed = true
+    while changed {
+        changed = false
+        for p in s.pairs { if !p.sensor && p.count > 0 { changed = page_link(s, mut holds, p.body_a, p.body_b) || changed } }
+        for group in s.groups { if !group.bodies.is_empty() { for b in group.bodies { changed = page_link(s, mut holds, group.bodies[0], b) || changed } } }
+        for j in s.joints { if j.alive { changed = page_link(s, mut holds, j.a, j.b) || changed } }
+        for t in s.treads { changed = page_link(s, mut holds, t.car, t.below) || changed }
+    }
+    s.page_holds = move holds
+}
+
+/// Forces are commands for one step. Waiting must not store many frames of force and release them at once.
+fn page_after_step(mut s: Space) {
+    for n in 0..s.page_holds.len() { if s.page_holds[n] && n < s.bodies.len() {
+        s.bodies[n].force = math.Vec3.ZERO; s.bodies[n].torque = math.Vec3.ZERO
+        s.bodies[n].moved = math.Vec3.ZERO; s.bodies[n].turned = math.Vec3.ZERO
+    } }
+}

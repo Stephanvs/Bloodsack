@@ -61,6 +61,7 @@ pub trait Shown {
 
 /// Shows all ordinary or paged terrain entities at their Transform3, once per picture under platform.play_with.
 /// Positive scale, rotation, edits and holes have the same placement as Part.stand_on.
+/// Bodies on paged land also need `phys.stand_on_pages(mut land, transform)` before each physics step.
 pub fn show<T: Shown>(terrain: T, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf }
 
 /// Adds terrain to the normal deferred surfaces and the sun's maps, with separate culling for every view.

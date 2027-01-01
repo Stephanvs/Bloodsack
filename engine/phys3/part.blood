@@ -111,6 +111,7 @@ pub struct Owners {
     priv places: Vec<u32> = []
     priv ties: Vec<KnownTie> = []
     priv ground: GroundCache = GroundCache {}
+    priv paged: PagedGroundCache = PagedGroundCache {}
     priv step: u64 = 0
     /// The seconds of the step that `begin_step` began.
     @sack.Saved(skip: "no step is on its way between two hooks")
@@ -173,6 +174,7 @@ pub fn Owners.entity_of(o: Owners, s: Space, b: BodyId) -> Option<sack.Id> { ent
 /// The entity that a tag stands for.
 @inline
 priv fn entity_for(o: Owners, tag: u64) -> Option<sack.Id> {
+    if tag > PAGED_GROUNDS { let k = tag - PAGED_GROUNDS - 1; return if k < o.paged.rows.len() && o.paged.rows[k].alive { .Some(o.paged.rows[k].entity) } else { .None } }
     if tag > GROUNDS {
         let k = tag - GROUNDS - 1
         return if k < o.ground.rows.len() && o.ground.rows[k].alive { .Some(o.ground.rows[k].entity) } else { .None }
@@ -226,6 +228,7 @@ pub fn step_for(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx:
 
 priv fn move_on(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
     p.owners.absent.look(cx)
+    page_follow(mut p.owners, cx.time.frame)
     Unbound_for_simulate(mut cx.run, mut p.space, mut p.owners, mut p.bumps, mut transform, mut p.body, p.collider, p.colliders, p.tie, mut p.car, seconds)
     Unbound_for_walk(mut cx.run, mut p.space, mut p.owners, mut p.mover, mut transform, p.body, seconds)
     cx.problems.pass_on("phys3", p.problems())
@@ -264,6 +267,7 @@ pub fn begin_step_for(mut p: Part, transform: sack.Store<sack.Transform3>, mut c
 priv fn begin_with(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
     p.owners.ahead = seconds
     p.owners.absent.look(cx)
+    page_follow(mut p.owners, cx.time.frame)
     Unbound_for_take_in(mut cx.run, mut p.space, mut p.owners, transform, p.body, p.collider, p.colliders, p.tie, seconds)
     Unbound_for_drive_cars(mut cx.run, mut p.space, mut p.owners, mut p.car, p.body, seconds)
     p.space.begin(seconds)
@@ -277,8 +281,10 @@ pub fn end_step(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx:
     let seconds = p.owners.ahead
     undo_writes(mut p.owners, mut transform, mut p.body)
     Unbound_for_solve(mut cx.run, mut p.space)
+    page_after_step(mut p.space)
     Unbound_for_give_back(mut cx.run, p.space, mut p.owners, mut p.bumps, mut transform, mut p.body)
     Unbound_for_walk(mut cx.run, mut p.space, mut p.owners, mut p.mover, mut transform, p.body, seconds)
+    p.owners.ahead = 0.0
     cx.problems.pass_on("phys3", p.problems())
 }
 
@@ -291,6 +297,7 @@ pub fn simulate(
     take_in(mut space, mut owners, transform, body, collider, colliders, tie, seconds)
     drive_cars(mut space, mut owners, mut car, body, seconds)
     space.step(seconds)
+    page_after_step(mut space)
     give_back(space, mut owners, mut bumps, mut transform, mut body)
 }
 
@@ -301,9 +308,11 @@ pub fn take_in(
     collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, tie: sack.Store<Tie>, seconds: f32,
 ) {
     owners.step += 1
+    page_accept_step(mut owners, seconds)
     take_changes(mut space, mut owners, transform, body, collider, colliders, seconds)
     forget_gone(mut space, mut owners)
     take_ties(mut space, mut owners, tie)
+    page_mark_holds(mut space, mut owners)
 }
 
 /// Does what is left of the step. That is nothing after `heavy(mut w)`, and all of it without.
@@ -331,6 +340,7 @@ pub fn give_back(space: Space, mut owners: Owners, mut bumps: Bumps, mut transfo
         if a is .Some(ea) && b is .Some(eb) { bumps.list.push(Bump { phase: t.phase, a: ea, b: eb, sensor: t.sensor, point: t.point, normal: t.normal, speed: t.speed }) }
     }
     owners.gone.clear()
+    page_remember_safe(space, mut owners)
 }
 
 /// The entity of a body, also when both are gone since the last step.
@@ -344,6 +354,10 @@ priv fn was_entity(o: Owners, s: Space, b: BodyId) -> Option<sack.Id> {
 @derive(sack.Unbound)
 pub fn walk(mut space: Space, mut owners: Owners, mut mover: sack.Store<Mover>, mut transform: sack.Store<sack.Transform3>, body: sack.Store<Body>, seconds: f32) {
     sack.both2(mut mover, mut transform) { e, mut m, mut t =>
+        if page_entity_held(owners, e) {
+            if m.stand_in is .Some(id) { keep_walker(mut space, mut owners, e, id) }
+            return
+        }
         if body.has(e) {
             // The game gave it a body of its own. Others see that one, and the walk looks past it.
             m.solid = false
@@ -372,6 +386,7 @@ pub fn walk(mut space: Space, mut owners: Owners, mut mover: sack.Store<Mover>, 
         owners.walkers.truncate(owners.walkers.len() - 1)
         if k < owners.walkers.len() { space.set_tag(last.body, WALKERS + k + 1) }
     }
+    space.page_holds.clear()
 }
 
 priv fn keep_walker(mut space: Space, mut owners: Owners, e: sack.Id, id: BodyId) {
@@ -393,6 +408,7 @@ priv fn take_changes(
     let count: u64 = 0
     let outlined: u64 = 0
     sack.read2(body, transform) { e, b, t =>
+        let t = page_authored_pose(space, mut owners, e, t)
         count += 1
         let outline = outline_of(collider, e)
         if outline.is_some() { outlined += 1 }
@@ -680,7 +696,12 @@ impl sack.Dump for Space {
         // Text, because JSON readers round large numbers.
         out.push(",\"digest\":\"${s.digest()}\"}")
     }
-    fn save(s: Space, mut out: sack.Saver) fails { sack.BadSnapshot } { out.bytes(s.to_bytes()) }
+    fn save(s: Space, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        if !s.page_meshes.is_empty() && space_byte_room(s) > 768 * 1024 {
+            fail sack.BadSnapshot { at: "paged collision", why: "the whole physics checkpoint exceeds its reserved snapshot scratch; reduce active bodies or use an incremental checkpoint" }
+        }
+        out.bytes(s.to_bytes())
+    }
     fn load(mut from: sack.Loader) -> Space fails { sack.BadSnapshot } {
         let bytes = from.bytes()?
         Space.from_bytes(bytes) catch { BadBytes { why } => fail sack.BadSnapshot { at: "", why } }

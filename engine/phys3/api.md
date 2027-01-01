@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 163
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 164
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -19,6 +19,7 @@ functions of the package, in the namespace `phys3`.
 | `measure` | Numbers about a space, for tests, config and debug displays |
 | `mesh` | Triangle worlds: meshes of any shape and height fields on a grid |
 | `mover` | A character that a player steers |
+| `paged_ground` | Bounded local meshes for a paged source |
 | `problems` | What a space refuses, and what it says about it |
 | `query` | Questions about a space: what a line meets, what a shape would meet, what is here and what is near |
 | `shape` | The shapes a body can have, and the store of hulls, meshes and height fields behind them |
@@ -883,6 +884,16 @@ pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec3, dt: f32) -> math.V
 pub fn Space.set_height(s: Space, mut m: Mover, pos: math.Vec3, height: f32) -> math.Vec3
 ```
 
+## `paged_ground.blood`: Bounded local meshes for a paged source
+
+```blood
+/// Keeps fine paged ground solid before `step` or `begin_step`, through the same Transform3 as `follow` and `ground.show`.
+/// It reserves source pins and collision bytes before allocating, builds at most two chunks per source and holds missing ground safely.
+/// Ordinary Terrain keeps `stand_on(land, transform)` and its read-only borrow. Call this once before every fixed physics step.
+/// With `step_for` or `begin_step_for`, pass those same seconds as the third argument. Call after authored moves and before car queries.
+pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut ground: sack.Store<G>, transform: sack.Store<sack.Transform3>, seconds: f32 = sack.TICK)
+```
+
 ## `problems.blood`: What a space refuses, and what it says about it
 
 ```blood
@@ -1346,6 +1357,7 @@ pub fn Space.step_on_threads(mut s: Space, dt: f32) needs { std.tasks.Tasks }
 /// first height at local X=0,Z=0 in drawing and collision alike. Scale must be positive and finite.
 /// Changed chunks rebuild; unchanged chunks allocate nothing. Removing either component removes its ground.
 /// The cache and its physics shapes save with Part; no extra field is needed in the game's world.
+/// A paged source instead uses `stand_on_pages(mut land, transform)`, which pins fine data and bounds its local cache.
 pub fn Part.stand_on<G: sack.HeightGround + std.Storable>(mut p: Part, ground: sack.Store<G>, transform: sack.Store<sack.Transform3>)
 ```
 

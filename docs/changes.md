@@ -32,6 +32,10 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 - **Plain terrain draws in the browser.** Ordinary terrain without material layers now supplies the full uniform declared by its shaders. The baseline browser gate includes ordinary and paged terrain, with and without layers, on both ordinary and baseline Edge devices. Build `examples/web_ground_modes` with the other gate fixtures; `baseline-prove.mjs` accepts its delivery as a fourth argument.
 
 - **Headless recordings keep file arrivals.** `Sim.record()` now writes the same file sizes, checksums and arrival frames as a real run, without retaining asset bodies. Replay uses the recorded source or baked bytes even when another preferred form is present. Both native hosts read the alternatives separately during preflight. A folder with only incompatible baked files is refused before the game starts; include the original files or record the packaged game again. Older headless recordings without `files recorded` remain input scripts whose loading depends on the asset folder.
+- **Moving bodies can stand on fine paged ground.** Call `w.phys.stand_on_pages(mut w.land, w.transform)`
+  before physics. Missing fine chunks hold connected bodies at their safe poses; ordinary Terrain keeps
+  `stand_on`. Paged collision snapshots keep compact fine samples and rebuild the same mesh slots.
+  A whole checkpoint that exceeds its reserved scratch is refused before its large copies are allocated.
 
 - **Players can choose reflections of unseen things on the desktop.** `lens.Player { reflections: .ScreenAndRays }` uses the scene already shared by `rays.Tracing` and borrows Dynamic's light field. `platform.Native` supplies the adapter. Screen stays the default; Low quality and small devices join no ray scene. One local source witness checks scene hits and sky without global resets. [Pictures, costs and known bias](design/research/mirrors-rays.md).
 
