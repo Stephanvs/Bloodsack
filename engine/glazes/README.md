@@ -39,7 +39,7 @@ In `draw`, bind the store before the usual sprite drawing:
 
 ```blood
 glazes.bind(w.ember, mut cx.scene)
-sack.Unbound_for_draw_sprites(mut cx.run, w.transform, w.sprite, mut cx.scene)
+sack.draw_sprites(mut cx, w.transform, w.sprite)
 ```
 
 Several glaze stores may be bound before that one draw. An entity may have one glaze; a duplicate is named in the scene's problems. A sprite uses either a built-in `Paint` or a glaze; combining them names the conflict. Binding follows the ordinary sprite traversal, including sprites with no glaze. The generated component has the normal save and inspector fields, so `sack run --inspect` can edit its numbers.

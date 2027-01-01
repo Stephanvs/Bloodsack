@@ -573,10 +573,10 @@ pub fn animate(mut animator: sack.Store<Animator>, mut scratch: Scratch, rigs: R
 pub fn skin(mut animator: sack.Store<Animator>, rigs: Rigs)
 
 /// Moves every 3D entity by the travel of its motion. A game with physics moves its body instead.
-pub fn carry(mut transform: sack.Store<sack.Transform3>, animator: sack.Store<Animator>)
+pub fn carry(mut cx: sack.Ctx, mut transform: sack.Store<sack.Transform3>, animator: sack.Store<Animator>)
 
 /// Lets the loose bones of every 3D entity trail behind. Call it last before `skin`.
-pub fn trail(mut animator: sack.Store<Animator>, rigs: Rigs, transform: sack.Store<sack.Transform3>, time: sack.Time)
+pub fn trail(mut cx: sack.Ctx, mut animator: sack.Store<Animator>, rigs: Rigs, transform: sack.Store<sack.Transform3>)
 ```
 
 ## `sprite.blood`: Sprite strips and sheets

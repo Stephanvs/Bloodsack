@@ -141,17 +141,11 @@ pub trait System {
 }
 
 /// Moves every 2D camera and picks the one that is live.
-pub fn film2(
-    mut cam2: sack.Store<Cam2>, mut live2: Live2, mut script: Script, mut feel: Feel,
-    subject: sack.Store<Subject>, transform: sack.Store<sack.Transform2>, camera: sack.Camera2, time: sack.Time,
-)
+pub fn film2(mut cx: sack.Ctx, mut cam2: sack.Store<Cam2>, mut live2: Live2, mut script: Script, mut feel: Feel, subject: sack.Store<Subject>, transform: sack.Store<sack.Transform2>)
 
 /// Moves every 3D camera, picks the one that is live, changes between cameras, and writes down what
 /// to ask about walls.
-pub fn film3(
-    mut cam3: sack.Store<Cam3>, mut live3: Live3, mut sight: Sight, mut script: Script, rails: Rails,
-    subject: sack.Store<Subject>, transform: sack.Store<sack.Transform3>, camera: sack.Camera2, time: sack.Time,
-)
+pub fn film3(mut cx: sack.Ctx, mut cam3: sack.Store<Cam3>, mut live3: Live3, mut sight: Sight, mut script: Script, rails: Rails, subject: sack.Store<Subject>, transform: sack.Store<sack.Transform3>)
 
 /// Takes the answers about walls, and puts shakes on top.
 pub fn settle3(mut live3: Live3, mut sight: Sight, mut feel: Feel, time: sack.Time)
@@ -172,7 +166,7 @@ pub fn show2(live2: Live2, mut views: sack.Views, time: sack.Time)
 pub fn show3(live3: Live3, mut scene: sack.Scene, time: sack.Time)
 
 /// Fades the meshes that stand between the camera and its subject, through the alpha of their colour.
-pub fn fade_meshes(mut mesh: sack.Store<sack.Mesh>, sight: Sight)
+pub fn fade_meshes(mut cx: sack.Ctx, mut mesh: sack.Store<sack.Mesh>, sight: Sight)
 
 /// Runs the cameras of a 2D game for one step. Call it from `fixed_update`, after what moves things.
 pub fn step2(mut part: Part, transform: sack.Store<sack.Transform2>, mut cx: sack.Ctx)

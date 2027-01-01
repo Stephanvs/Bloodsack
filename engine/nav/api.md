@@ -209,10 +209,10 @@ pub fn move_walkers(mut walker: sack.Store<Walker>, ground: Ground, time: sack.T
 pub fn step(mut part: Part, mut cx: sack.Ctx)
 
 /// Copies where the walkers are to the engine's 2D transforms, and turns them the way they walk.
-pub fn place_flat(mut transform: sack.Store<sack.Transform2>, walker: sack.Store<Walker>)
+pub fn place_flat(mut cx: sack.Ctx, mut transform: sack.Store<sack.Transform2>, walker: sack.Store<Walker>)
 
 /// Copies where the walkers are to the engine's 3D transforms, and lets them face the way they walk.
-pub fn place_solid(mut transform: sack.Store<sack.Transform3>, walker: sack.Store<Walker>)
+pub fn place_solid(mut cx: sack.Ctx, mut transform: sack.Store<sack.Transform3>, walker: sack.Store<Walker>)
 
 /// The ground a grid describes, for characters that walk straight lines and not from cell to cell. Cell
 /// `(x, y)` covers `x` to `x + 1` and `y` to `y + 1`, times `cell`, on the mesh's `x` and `z`.

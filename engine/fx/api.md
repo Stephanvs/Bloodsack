@@ -64,13 +64,13 @@ pub trait System {
 }
 
 /// Starts, moves and stops the effects of entities in 2D.
-pub fn follow2(mut stage: Stage, playing: sack.Store<Playing>, transform: sack.Store<sack.Transform2>)
+pub fn follow2(mut cx: sack.Ctx, mut stage: Stage, playing: sack.Store<Playing>, transform: sack.Store<sack.Transform2>)
 
 /// Starts, moves and stops the effects of entities in 3D.
-pub fn follow3(mut stage: Stage, playing: sack.Store<Playing>, transform: sack.Store<sack.Transform3>)
+pub fn follow3(mut cx: sack.Ctx, mut stage: Stage, playing: sack.Store<Playing>, transform: sack.Store<sack.Transform3>)
 
 /// Moves all particles by one step.
-pub fn simulate(mut stage: Stage)
+pub fn simulate(mut cx: sack.Ctx, mut stage: Stage)
 
 /// Runs this module's systems for a 2D game. Call it from `fixed_update`, after what moves things.
 pub fn step2(mut part: Part, transform: sack.Store<sack.Transform2>, mut cx: sack.Ctx)
@@ -80,10 +80,10 @@ pub fn step3(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sac
 
 /// Shows the effects of a 2D game in the engine's picture, a disc for each particle. This is for
 /// tests and for a renderer that has no particles. `Stage.picture` has everything.
-pub fn draw_discs(stage: Stage, mut scene: sack.Scene)
+pub fn draw_discs(mut cx: sack.Ctx, stage: Stage)
 
 /// Puts the lights that particles cast in the engine's picture.
-pub fn draw_glows(stage: Stage, mut scene: sack.Scene)
+pub fn draw_glows(mut cx: sack.Ctx, stage: Stage)
 ```
 
 ## `bake.blood`: Turns the description of an effect into its flat form

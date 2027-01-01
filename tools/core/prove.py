@@ -171,7 +171,7 @@ def in_3d(program, tmp):
     # A game that calls `phys3.step` has called all there is, and one that has the part and calls nothing hears of it.
     sack(program, folder, "add", "phys3")
     game = read(f"{folder}/game/game.blood")
-    field, move = "    pub score: Score = Score {}\n", "        sack.Unbound_for_motion3(mut cx.run, mut w.transform, w.velocity, cx.time)\n"
+    field, move = "    pub score: Score = Score {}\n", "        sack.move3(mut cx, mut w.transform, w.velocity)\n"
     if game.count(field) != 1 or game.count(move) != 1:
         return ["the new game in 3D has another world, so this script needs another place for its physics"]
     game = game.replace(field, field + "    pub phys: phys3.Part = phys3.Part {}\n")

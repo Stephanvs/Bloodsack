@@ -91,8 +91,8 @@ pub trait System {
 pub fn choose(shown: sack.Store<Shown>, library: Library, camera: Camera, mut picked: Picked)
 
 /// Puts every shown model where its entity is. The transforms belong to the world and not to this
-/// module, so a game hands them over: `clusters.Unbound_for_follow(mut cx.run, mut w.clusters.shown, w.transform)`.
-pub fn follow(mut shown: sack.Store<Shown>, transform: sack.Store<sack.Transform3>)
+/// module, so a game hands them over: `clusters.follow(mut cx, mut w.clusters.shown, w.transform)`.
+pub fn follow(mut cx: sack.Ctx, mut shown: sack.Store<Shown>, transform: sack.Store<sack.Transform3>)
 ```
 
 ## `bake.blood`: A packed model as bytes, for a file

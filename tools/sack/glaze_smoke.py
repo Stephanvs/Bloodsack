@@ -46,8 +46,8 @@ def main():
                             f'    pub star: Star = Star {{}}\n    pub ember: {name}_glazes.Ember = {name}_glazes.Ember {{ heat: 0.3, tint: math.Vec3.ONE, grain: STAR, bands: STAR }}')
     source = source.replace('    pub star: sack.Store<Star> = sack.Store.new()',
                             f'    pub star: sack.Store<Star> = sack.Store.new()\n    pub ember: sack.Store<{name}_glazes.Ember> = sack.Store.new()')
-    source = source.replace('        sack.Unbound_for_draw_sprites',
-                            '        glazes.bind(w.ember, mut cx.scene)\n        sack.Unbound_for_draw_sprites')
+    source = source.replace('        sack.draw_sprites',
+                            '        glazes.bind(w.ember, mut cx.scene)\n        sack.draw_sprites')
     source = source.replace('provide { platform.Native, screen.Screen }',
                             f'provide {{ platform.Native, {name}_glazes.Ready, screen.Screen }}')
     assert f'{name}_glazes.Ready' in source and 'glazes.bind(w.ember' in source
