@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {proveStorage} from './phone-storage.mjs';
+import {scoreContrast,horizonBands} from './phone-pixels.mjs';
 
 export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   const proofs=[],pictures=[];
@@ -34,6 +35,18 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   }
   async function dom(id){note('page '+id);const p=await c.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(id)});e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,height:visualViewport.height,visibility:document.visibilityState,focus:document.hasFocus()}})()`);writeFileSync(join(output,entry.name+'-page-target.json'),JSON.stringify(p));assert(p.x>0&&p.y>0&&p.y<p.height,'page control outside viewport: '+JSON.stringify(p));await tap(p.x,p.y);}
   const pos=s=>Object.values(s.world.entities[0]||{}).find(v=>v&&Array.isArray(v.pos))?.pos;
+  async function scorePicture(orientation){
+    const state=await read(),score=state.widgets.find(w=>w.kind==='Text'&&/^Stars .*Missed /.test(w.label));
+    assert(score,'the painted score is missing');
+    const frame=await screenshot(c,entry.name+'-'+orientation);
+    const where=await c.evaluate('(()=>{const r=sack.canvas.getBoundingClientRect();return {origin:[r.x*sack.canvas.width/r.width,r.y*sack.canvas.height/r.height],width:sack.canvas.width,height:sack.canvas.height}})()');
+    const contrast=scoreContrast(frame.decoded,{...where,score});
+    const bands=entry.spatial?horizonBands(frame.decoded,{...where,uniforms:await c.evaluate('sack.renderer.proofUniforms')}):null;
+    writeFileSync(join(output,entry.name+'-'+orientation+'-pixels.json'),JSON.stringify({contrast,bands},null,2));
+    assert(contrast.ratio>=4.5,'score contrast below 4.5:1: '+JSON.stringify(contrast));
+    if(bands)assert(bands.maxChannelStep<=4,'visible horizon band: '+JSON.stringify(bands));
+    proofs.push({orientation,scoreContrast:contrast,horizonBands:bands});pictures.push(frame.picture);
+  }
   async function sized(width,height,insets){
     await c.call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:3,mobile:true});
     if(safeCommand)await c.call('Emulation.'+safeCommand.name,{insets});
@@ -115,12 +128,12 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   assert.equal(await c.evaluate("getSelection().toString()"),'');
   await c.evaluate('sack.lastCheckpoint=-100000');await advance(2,'0');
   assert.equal(await c.evaluate('sack.lastCheckpoint'),-100000,'checkpoint interrupted ordinary play without a save event');
-  pictures.push((await screenshot(c,entry.name+'-portrait')).picture);proofs.push({touchMovedFrom:before,touchMovedTo:stopped,multitouchOwners:1,unusedRightArea:true,cancelReleased:true});
+  await scorePicture('portrait');proofs.push({touchMovedFrom:before,touchMovedTo:stopped,multitouchOwners:1,unusedRightArea:true,cancelReleased:true});
   await c.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:200,y:200});assert(await c.evaluate('sack.lastInput!=="touch"&&sack.thumbElements.every(e=>e.hidden)'),'mouse left touch controls visible');
   await tap(r.x+r.width/2,r.y+40);assert(await c.evaluate('sack.lastInput==="touch"'),'touch did not restore prompts');
   r=await sized(844,390,{top:0,left:32,right:24,bottom:16});
   note('landscape');
-  await until(s=>s.basic,'landscape complete picture',{zero:true});pictures.push((await screenshot(c,entry.name+'-landscape')).picture);
+  await until(s=>s.basic,'landscape complete picture',{zero:true});await scorePicture('landscape');
   if(entry.spatial){
     const view=await c.evaluate('sack.renderer.proofUniforms');assert(view[88]<view[122]&&view[89]<view[123],'automatic scene stayed at full high-density size');
     const shadow=()=>c.evaluate("sack.renderer.memoryReport().largest.find(x=>x.format==='depth32float'&&x.layers===4)?.size");
