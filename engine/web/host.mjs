@@ -114,6 +114,18 @@ export function touchLayout(width,height,touch={}){
   return out;
 }
 
+function fitTouchLabel(node,label,diameter,measure){
+  const room=Math.max(1,diameter-12),width=(text,size)=>{measure.font=`${size}px system-ui`;return measure.measureText(text).width;};
+  let text=label.trim().normalize('NFC'),size=14;
+  while(size>10&&width(text,size)>room)size--;
+  if(width(text,size)>room){
+    text=text.split(/[\s\p{Dash_Punctuation}]+/u).filter(Boolean).map(word=>Array.from(word)[0]).join('').toLocaleUpperCase();size=14;
+    while(size>10&&width(text,size)>room)size--;
+    let letters=Array.from(text);while(letters.length>1&&width(letters.join(''),size)>room)letters.pop();text=letters.join('');
+  }
+  node.textContent=text;node.style.fontSize=`${size}px`;node.title=label;
+}
+
 // Checkpoints are opaque engine snapshots, scoped to the exact delivered program.
 export function runFile(build,bytes){
   if(bytes.length>2*1024*1024)throw Error('The current run exceeds the 2 MiB checkpoint limit.');
@@ -467,6 +479,7 @@ export class Host {
       this.thumbs.clear();for(const node of this.thumbElements||[])node.remove();
       this.thumbElements=layout.map(control=>{
         const node=document.createElement('div');node.className=control.button?'thumb touch-button':'thumb';node.textContent=control.label;node.setAttribute('aria-hidden','true');
+        if(control.button){this.touchText ||= document.createElement('canvas').getContext('2d');fitTouchLabel(node,control.label,control.radius*2,this.touchText);}
         this.canvas.parentElement?.append(node);this.abort.signal.addEventListener('abort',()=>node.remove(),{once:true});return node;
       });this.thumbKey=key;
     }

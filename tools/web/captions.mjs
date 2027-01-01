@@ -52,7 +52,7 @@ export async function proveCaptions(c,{entry,base,output,inspect,screenshot}){
     await c.call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:r.x+r.width/2,y:r.y+r.height/2,id:1}]});await advance();
     await c.call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await advance();
   }
-  const geometry=()=>c.evaluate(`(()=>{const q=captionProof.quads,r=sack.canvas.getBoundingClientRect();return {image:q.filter(x=>x[16]===2).map(x=>x.slice(0,4)),boxes:q.filter(x=>x[16]===0).map(x=>x.slice(0,4)),letters:q.filter(x=>x[16]===1).map(x=>x.slice(0,4)),bottom:sack.captionBottom||0,canvas:[sack.canvas.width,sack.canvas.height],rect:{x:r.x,y:r.y,width:r.width,height:r.height},controls:(sack.thumbElements||[]).filter(n=>!n.hidden).map(n=>{const b=n.getBoundingClientRect();return {x:b.x,y:b.y,width:b.width,height:b.height};})};})()`);
+  const geometry=()=>c.evaluate(`(()=>{const q=captionProof.quads,r=sack.canvas.getBoundingClientRect();return {image:q.filter(x=>x[16]===2).map(x=>x.slice(0,4)),boxes:q.filter(x=>x[16]===0).map(x=>x.slice(0,4)),letters:q.filter(x=>x[16]===1).map(x=>x.slice(0,4)),bottom:sack.captionBottom||0,canvas:[sack.canvas.width,sack.canvas.height],rect:{x:r.x,y:r.y,width:r.width,height:r.height},controls:(sack.thumbElements||[]).filter(n=>!n.hidden).map(n=>{const b=n.getBoundingClientRect(),style=getComputedStyle(n),range=document.createRange();range.selectNodeContents(n);return {x:b.x,y:b.y,width:b.width,height:b.height,text:n.textContent,title:n.title,font:parseFloat(style.fontSize),whiteSpace:style.whiteSpace,lines:range.getClientRects().length};})};})()`);
   function ink(g){
     assert(g.letters.length>10,'caption letters were not submitted');
     assert(Math.max(...g.letters.map(r=>r[3]))>=40*density,'caption glyphs lost the requested doubled size');
@@ -67,7 +67,15 @@ export async function proveCaptions(c,{entry,base,output,inspect,screenshot}){
   await key('Enter');await until('Play');await advance();
   await touch();
   const plate=await capture('plate');full(plate);ink(plate);assert.equal(plate.boxes.length,1);
+  assert(Math.abs(plate.boxes[0][0]+plate.boxes[0][2]/2-plate.canvas[0]/2)<=1,'caption plate is not centred');
+  if(!mobile||width>height)assert(plate.boxes[0][2]<plate.canvas[0]*.95,'short caption still spans the full width');
   if(mobile){assert.equal(plate.controls.length,6);assert(plate.bottom>0);assert(plate.boxes[0][1]+plate.boxes[0][3]<=plate.canvas[1]-plate.bottom+1);}
+  if(mobile){
+    const recover=plate.controls.find(n=>n.title==='Recover'),long=plate.controls.find(n=>n.title==='Recover abandoned vehicle');
+    assert(recover&&recover.text==='Recover'&&recover.font>=10&&recover.font<14,'Recover did not shrink before abbreviating');
+    assert(long&&long.text==='RAV','a long round action did not use its initials');
+    for(const n of [recover,long])assert(n.whiteSpace==='nowrap'&&n.lines===1,'round action wrapped its name');
+  }
   await key('C');await advance();for(let i=0;i<4;i++)await advance('1000000000');
   await touch();const quiet=await capture('quiet');full(quiet);assert.deepEqual(quiet.boxes,[]);assert.deepEqual(quiet.letters,[]);
   await key('B');await advance();await key('C');await advance();await advance();

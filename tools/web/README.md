@@ -50,6 +50,10 @@ controls above the caption area. The saved reserved-band choice instead fits
 the complete picture above captions and thumbs; `sack.CaptionPointer` maps
 live input back into that picture. Presses outside it stay outside the game;
 releases still reach it.
+Short caption plates hug their longest visible line plus padding and remain
+centred. Round touch labels measure the actual system font, shrink from 14 to
+10 px if needed, then use initials; CSS keeps them on one line and the title
+keeps the original full name.
 The caption UI and atlas allocate only while captions are enabled. The build
 selects its adapter automatically from the same layer table for menus, or from
 wishes and speech in the game's packages. Plain games link no GUI or font data.

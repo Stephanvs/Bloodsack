@@ -77,6 +77,22 @@ test('visible thumb clearance reaches captions at physical density and landscape
   }
 });
 
+test('round action names shrink before initials and preserve the original label without wrapping',()=>{
+  const saved=globalThis.document,nodes=[],r={left:0,top:0,width:390,height:844};
+  globalThis.document={createElement(type){
+    if(type==='canvas')return {getContext:()=>({font:'',measureText(text){return {width:Array.from(text).length*parseFloat(this.font)*.6};}})};
+    return {style:{},setAttribute(){},remove(){}};
+  }};
+  try{
+    const buttons=[{button:'Space',label:'Recover'},{button:'K',label:'Recover abandoned vehicle'}];
+    const fake={lastInput:'touch',windowRequest:{playing:true,touch:{buttons}},thumbs:{clear(){}},abort:{signal:{addEventListener(){}}},canvas:{height:2532,getBoundingClientRect:()=>r,parentElement:{getBoundingClientRect:()=>r,append(node){nodes.push(node);}}}};
+    Host.prototype.paintThumbs.call(fake);
+    assert.equal(nodes[0].textContent,'Recover');assert.equal(nodes[0].style.fontSize,'11px');
+    assert.equal(nodes[1].textContent,'RAV');assert.equal(nodes[1].style.fontSize,'14px');
+    assert.equal(nodes[0].title,'Recover');assert.equal(nodes[1].title,'Recover abandoned vehicle');
+  }finally{if(saved===undefined)delete globalThis.document;else globalThis.document=saved;}
+});
+
 test('round buttons send their actual rebound key and independent fingers release once',()=>{
   const {events,t}=thumb();t.begin(1,'button:PadSouth',0,0,'PadSouth');t.begin(2,'button:K',0,0,'K');
   t.move(1,100,100,60);assert.equal(events.length,2);t.end(1);t.clear();

@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Caption plates fit their words; round touch labels stay on one line.** One centred plate follows the longest visible caption line plus padding, growing only as far as the text needs. Round action names first reduce their letter size, then use initials if the full name still cannot fit. The full label remains available as the element's title.
+
 - **Sound captions use a temporary plate by default.** Desktop and browser keep the full-sized game picture and show a dark plate only while words remain. It clears the safe area, visible phone controls and the pages' buttons, including at twice text size. Landscape touch actions use a row between the sticks. **Reserve a caption band** retains the permanent band below a fitted complete picture; `sack.Wishes.caption_band` makes the same choice without pages. Older saved settings default to plates.
 
 - **Arriving terrain refreshes its distant shadow.** A terrain family waiting for drawing programs no longer publishes a shadow caster or a paged accuracy note. Once drawable, its caster joins the list and invalidates the cached far maps even with a still sun and camera.
