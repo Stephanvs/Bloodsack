@@ -16,6 +16,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`detail`](../engine/detail/package.blood) | Simpler versions of a model, for wherever it is far away | [list](../engine/detail/api.md) |
 | [`figure`](../engine/figure/package.blood) | Characters from glTF files, in a game | [list](../engine/figure/api.md) |
 | [`fx`](../engine/fx/package.blood) | Particle effects: described as plain data, baked to a flat binary form, and simulated from it | [list](../engine/fx/api.md) |
+| [`glazes`](../engine/glazes/package.blood) | Sprite functions written in Slang, with generated component fields and the engine's drawing, light and ordering | [list](../engine/glazes/api.md) |
 | [`gpu`](../engine/gpu/package.blood) | The engine's own GPU contract | [list](../engine/gpu/api.md) |
 | [`ground`](../engine/ground/package.blood) | Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows | [list](../engine/ground/api.md) |
 | [`gui`](../engine/gui/package.blood) | The UI kit: menus, settings, inventories, score displays, and labels over things in the game | [list](../engine/gui/api.md) |
@@ -74,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 190 types and 506 functions, in the namespace `sack`.
+Every game has it. These are its 191 types and 510 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -123,6 +124,7 @@ Every game has it. These are its 190 types and 506 functions, in the namespace `
 | `eyes` | Colours for people who do not see all of them |
 | `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
+| `glaze` | The optional data of a sprite function |
 | `ground` | Height ground shared by terrain authors and physics, without a dependency on either package |
 | `inspection` | A tool can ask a resource for its editor without the engine knowing the package that owns it |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
@@ -2575,6 +2577,8 @@ pub struct Scene {
     /// The parts of the picture, for several who look. Empty, `camera` and `eye` have all of it.
     pub views: Vec<SceneView> = []
     pub draws2: Vec<Draw2> = []
+    /// Optional per-entity sprite functions. Ordinary draws keep their original layout.
+    pub glazes: Vec<SpriteGlaze> = []
     pub draws3: Vec<Draw3> = []
     pub lights: Vec<Lamp> = []
     /// Lamps of a flat picture. See `light2`.
@@ -3982,6 +3986,31 @@ pub fn Framing.rest(f: Framing, needs: f32, least: f32, most: f32) -> (f32, f32)
 
 /// The place nearest to `at` from which the picture shows nothing outside of the level. It is the middle of a level that is smaller.
 pub fn Framing.place(f: Framing, at: math.Vec2, tall: f32) -> math.Vec2
+```
+
+## `glaze.blood`: The optional data of a sprite function
+
+```blood
+/// A sprite function attached to an entity or to a draw. `engine/glazes` makes these from generated components.
+pub struct SpriteGlaze {
+    pub program: u64
+    pub values: [f32; 16] = [0.0; 16]
+    pub images: [u32; 2] = [std.u32.MAX; 2]
+    pub entity: u64 = 0
+    pub draw: u64 = std.u64.MAX
+}
+
+/// Draws one sprite, as `draw_sprites` does for a store. A generated sprite function uses this same path for an immediate draw.
+pub fn Scene.sprite(mut s: Scene, sprite: Sprite, place: Transform2)
+
+/// Adds a sprite function for an entity before `draw_sprites`. Two functions on the same entity are named rather than silently mixed.
+pub fn Scene.glaze_entity(mut s: Scene, move g: SpriteGlaze)
+
+/// Binds a complete component store in linear time, naming entities that were bound twice.
+pub fn Scene.glaze_store(mut s: Scene, bound: Vec<SpriteGlaze>)
+
+/// Attaches a sprite function to the sprite just drawn.
+pub fn Scene.glaze_last(mut s: Scene, move g: SpriteGlaze)
 ```
 
 ## `ground.blood`: Height ground shared by terrain authors and physics, without a dependency on either package

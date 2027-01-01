@@ -1,0 +1,335 @@
+/// The optional compiler of a game's sprite functions. Nothing here runs when no reachable package has glazes.
+namespace sack_tool
+
+const GLAZE_ABI: str = "sprite-colour-glow-1/slang-2026.24.2"
+const GLAZE_OUT: str = "glazes.blood"
+
+struct GlazeField { name: str, lanes: u64 }
+struct GlazeSchema { numbers: Vec<GlazeField> = [], textures: Vec<str> = [] }
+
+fn glaze_error(path: str, why: str) -> Stop { Stop { code: FAILED, why: "$path: $why" } }
+
+fn glaze_quote(text: str) -> str { std.json.encode(text).replace("$$", "$$$$") }
+
+fn glaze_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+fn glaze_number(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+fn glaze_schema(facts: std.json.Value, path: str) -> GlazeSchema fails { Stop } {
+    let bad = glaze_error(path, "Slang did not reflect the Values and Textures structs")
+    let reserved: Vec<str> = ["namespace", "pub", "priv", "const", "let", "mut", "move", "view", "fn", "type", "struct", "enum", "impl", "trait", "service", "layer", "bundle", "provide", "needs", "fails", "return", "fail", "match", "if", "else", "for", "in", "while", "loop", "break", "continue", "true", "false", "Self", "test", "defer", "errdefer", "try", "catch", "is", "from", "as", "where", "_"]
+    let parameters = facts.get_view("parameters") ?? { fail bad }
+    let result = GlazeSchema {}
+    let found = false
+    for i in 0..parameters.len() {
+        let p = parameters.at_view(i) ?? { continue }
+        if glaze_text(p, "name") != "glaze_schema" { continue }
+        let type_ = p.get_view("type") ?? { fail bad }
+        let element = type_.get_view("elementType") ?? { fail bad }
+        let fields = element.get_view("fields") ?? { fail bad }
+        for j in 0..fields.len() {
+            let f = fields.at_view(j) ?? { continue }
+            let t = f.get_view("type") ?? { fail bad }
+            let members = t.get_view("fields") ?? { fail bad }
+            for k in 0..members.len() {
+                let m = members.at_view(k) ?? { continue }
+                let name = glaze_text(m, "name")
+                if reserved.contains(name) { fail glaze_error(path, "${if glaze_text(f, "name") == "textures" { "Textures" } else { "Values" }}.$name uses a Blood keyword; choose another component field name") }
+                let kind = m.get_view("type") ?? { fail bad }
+                if glaze_text(f, "name") == "textures" {
+                    if glaze_text(kind, "name") != "ColourTexture" { fail glaze_error(path, "Textures.$name must be a ColourTexture; data and normal textures belong to the later normal/coverage hook") }
+                    result.textures.push(name)
+                } else {
+                    let scalar = if glaze_text(kind, "kind") == "scalar" { kind.clone() } else if glaze_text(kind, "kind") == "vector" { (kind.get_view("elementType") ?? { fail bad }).clone() } else { fail glaze_error(path, "Values.$name must be float or float2/3/4") }
+                    if glaze_text(scalar, "scalarType") != "float32" { fail glaze_error(path, "Values.$name must be float or float2/3/4") }
+                    let lanes = if glaze_text(kind, "kind") == "scalar" { 1 } else { glaze_number(kind, "elementCount") }
+                    if lanes < 1 || lanes > 4 { fail glaze_error(path, "Values.$name must have one to four float lanes") }
+                    if result.numbers.any({ n => n.name == name }) { fail glaze_error(path, "Values repeats $name") }
+                    result.numbers.push(GlazeField { name, lanes })
+                }
+            }
+        }
+        found = true
+    }
+    if !found { fail bad }
+    let lanes: u64 = 0
+    for f in result.numbers { lanes += f.lanes }
+    if lanes > 16 { fail glaze_error(path, "Values has $lanes float lanes; the limit is 16") }
+    if result.textures.len() > 2 { fail glaze_error(path, "Textures has ${result.textures.len()} fields; the limit is two") }
+    for t in result.textures { if result.numbers.any({ n => n.name == t }) { fail glaze_error(path, "Values and Textures both name $t; component fields need different names") } }
+    result
+}
+
+fn glaze_schema_source(facts: std.json.Value, path: str, source: str) -> GlazeSchema fails { Stop } {
+    glaze_schema(facts, path) catch { e => {
+        let b = bones(source)
+        let block = if e.why.contains("Textures") && !e.why.contains("Values") { "Textures" } else { "Values" }
+        let at = b.find("struct $block") ?? 0
+        let mark = e.why.find("$block.") ?? e.why.len()
+        if mark < e.why.len() {
+            let first = mark + block.len() + 1
+            let end = first
+            while end < e.why.len() && in_name(e.why.byte(end)) { end += 1 }
+            let field = e.why[first..end]
+            let open = b.find_from("{", at) ?? at
+            let close = closed_at(b, open) ?? b.len()
+            let i = open + 1
+            while i < close {
+                if !in_name(b.byte(i)) { i += 1; continue }
+                let begin = i
+                while i < close && in_name(b.byte(i)) { i += 1 }
+                if b[begin..i] == field { at = begin; break }
+            }
+        }
+        fail Stop { code: e.code, why: e.why.replace("$path:", "$path:${glaze_line(source, at)}:") }
+    } }
+}
+
+/// Maps fields tightly into the optional record, independently of uniform-buffer alignment.
+fn glaze_assign(schema: GlazeSchema) -> (str, str) {
+    let (values, textures) = ("", "")
+    let lane: u64 = 0
+    for f in schema.numbers {
+        let parts: Vec<str> = []
+        for _ in 0..f.lanes {
+            parts.push("input.${["a", "b", "c", "d"][lane / 4]}[${lane % 4}]")
+            lane += 1
+        }
+        values.push("    values.${f.name} = ${if f.lanes == 1 { parts[0].clone() } else { "float${f.lanes}(${std.text.join(parts, ", ")})" }};\n")
+    }
+    for i in 0..schema.textures.len() { textures.push("    textures.${schema.textures[i]}.slot = ${6 + i};\n") }
+    (values, textures)
+}
+
+fn glaze_component(name: str, id: u64, schema: GlazeSchema) -> str {
+    let fields = ""
+    let numbers = ""
+    let lane: u64 = 0
+    for f in schema.numbers {
+        fields.push("    pub ${f.name}: ${if f.lanes == 1 { "f32 = 0.0" } else { "math.Vec${f.lanes} = math.Vec${f.lanes}.ZERO" }}\n")
+        for i in 0..f.lanes {
+            numbers.push("        n[$lane] = p.${f.name}${if f.lanes == 1 { "" } else { ".${["x", "y", "z", "w"][i]}" }}\n")
+            lane += 1
+        }
+    }
+    for t in schema.textures { fields.push("    pub $t: sack.Image = sack.Image { path: \"\" }\n") }
+    let images = std.text.join(["p.$t.clone()" for t in schema.textures], ", ")
+    "\n/// The typed fields of this package's `$name` sprite function. Bind its store before ordinary sprite drawing.\n@derive(sack.Component)\npub struct $name {\n$fields}\nimpl glazes.Sprite for $name {\n    fn program(p: $name) -> u64 { $id }\n    fn numbers(p: $name) -> [f32; 16] {\n        let n = [0.0f32; 16]\n${numbers}        n\n    }\n    fn images(p: $name) -> Vec<sack.Image> { [$images] }\n}\n"
+}
+
+fn glaze_type(file: str) -> str fails { Stop } {
+    let name = file[0..file.len() - ".sprite.slang".len()]
+    if name.contains("/") || name.is_empty() { fail glaze_error(file, "put sprite files directly in glazes/, named with small letters, digits and underscores") }
+    let out = std.bytes.Bytes.new()
+    let upper = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' { upper = true; continue }
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' && i > 0) { fail glaze_error(file, "use small letters, digits and underscores, beginning with a letter") }
+        out.push_byte(if upper && c >= 'a' && c <= 'z' { c - 32 } else { c })
+        upper = false
+    }
+    out.to_str() ?? ""
+}
+
+fn glaze_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_byte(digits.byte((b >> 4).to_u64())); out.push_byte(digits.byte((b & 15).to_u64())) }
+    out.to_str() ?? ""
+}
+
+fn glaze_literal(bytes: [u8]) -> str {
+    let out = "b\""
+    for b in bytes { out.push("\\x${glaze_hex([b])}") }
+    "$out\""
+}
+
+/// The original path and line accompany contract refusals as well as Slang's own diagnostics.
+fn glaze_guard(source: str, path: str) fails { Stop } {
+    // Restrict author code, never engine headers. Loops, bindings and derivatives stay with the engine.
+    let forbidden: Vec<str> = ["for", "while", "do", "goto", "discard", "clip", "ddx", "ddy", "fwidth", "register", "cbuffer", "tbuffer", "Texture1D", "Texture2D", "Texture3D", "Sampler2D", "SamplerState", "StructuredBuffer", "RWStructuredBuffer", "RWTexture2D", "ByteAddressBuffer", "RWByteAddressBuffer", "groupshared", "__include", "import", "module"]
+    let engine: Vec<str> = ["frame", "vframe", "lit", "view", "light", "Out", "Frame", "Cover", "Lit", "View", "letters", "image0", "image1", "image2", "image3", "image4", "image5", "image6", "image7", "texel_of", "color_of", "size_of", "light_at", "world_at", "sun_left", "view_distance", "glow_shown", "without_bands", "to_middle", "slot"]
+    let clean = bones(source)
+    let at: u64 = 0
+    while at < clean.len() {
+        if !in_name(clean.byte(at)) { at += 1; continue }
+        let from = at
+        while at < clean.len() && in_name(clean.byte(at)) { at += 1 }
+        let token = clean[from..at]
+        if forbidden.contains(token) || engine.contains(token) || token.starts_with("RW") || token.starts_with("Texture") && token != "Textures" || token.starts_with("Sampler") || token.starts_with("FRAGMENT_") || token.starts_with("VERTEX_") || token.starts_with("COMPUTE_") || token == "shader" {
+            fail glaze_error("$path:${glaze_line(source, from)}", "`$token` is outside the sprite hook. Use arithmetic and glaze_sample(texture, input); the engine owns loops, bindings, derivatives, scene reads and coverage")
+        }
+    }
+    for i in 0..source.lines().len() {
+        let l = source.lines()[i].trim()
+        if l.starts_with("#") && !l.starts_with("#include \"") { fail glaze_error("$path:${i + 1}", "only quoted includes are allowed in a sprite hook") }
+        if l.contains("/*") || l.contains("*/") { fail glaze_error("$path:${i + 1}", "use // comments in a sprite hook") }
+        if l.contains("[[") || l.contains("[shader") { fail glaze_error("$path:${i + 1}", "shader attributes and bindings belong to the engine") }
+    }
+}
+
+fn glaze_follow(path: str, mut seen: Vec<str>, mut inputs: std.bytes.Bytes) needs { std.sys.Fs } fails { Stop } {
+    if seen.contains(path) { return }
+    seen.push(path.clone())
+    let text = text_of(path)?
+    glaze_guard(text, path)?
+    inputs.push_str(path); inputs.push_str(text)
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with("#include") { continue }
+        let parts = l.split("\"")
+        if parts.len() != 3 { fail glaze_error(path, "write includes as #include \"file.slangh\"") }
+        if parts[1] == "sack/glaze.slangh" { continue }
+        let next = std.path.normalize("${std.path.parent(path) ?? "."}/${parts[1]}")
+        glaze_follow(next, mut seen, mut inputs)?
+    }
+}
+
+fn glaze_slang() -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    if std.sys.Env.var("SLANGC") is .Some(path) {
+        if std.sys.Fs.exists(path) ?? false { return path }
+        if std.sys.which(path, .BinaryOnly) is .Some(found) { return found }
+        fail Stop { code: MISSING, why: "SLANGC names `$path`, which is missing. Run `sack shaders install`, or set SLANGC to Slang v2026.24.2" }
+    }
+    let path = "tools/sack/slang/bin/slangc${if std.os.windows() { ".exe" } else { "" }}"
+    if std.sys.Fs.exists(path) ?? false { return path }
+    fail Stop { code: MISSING, why: "sprite shaders need Slang v2026.24.2. Run `sack shaders install`, or set SLANGC to that version. Ordinary games and current generated shaders need no compiler" }
+}
+
+fn glaze_invoke(slang: str, source: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let c = std.sys.command(slang)
+    c.args = [source.clone(), "-I", "engine/glazes/include", "-I", "engine/render/shaders", "-I", "tools/shaders/include", "-matrix-layout-column-major", "-O2", "-fp-mode", "precise", "-warnings-as-errors", "all"]
+    c.args.append_move(args.clone())
+    let made = start(c)?
+    if !went_well(made) { fail Stop { code: FAILED, why: "${made.stdout}${made.stderr}" } }
+}
+
+fn glaze_target(slang: str, source: str, base: str, entry: str, stage: str, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let args: Vec<str> = ["-target", target.clone()]
+    if target == "spirv" { args.append_move(["-profile", "spirv_1_3"]) }
+    if target == "dxil" { args.append_move(["-profile", "sm_6_0"]) }
+    if target == "wgsl" { args.push("-DSACK_WGSL=1") }
+    if target == "metal" { args.append_move(["-line-directive-mode", "none"]) }
+    if std.sys.Env.var("DXC_DIR") is .Some(dxc) { args.append_move(["-dxc-path", dxc]) }
+    else if target == "dxil" && std.os.windows() {
+        let root = "C:/Program Files (x86)/Windows Kits/10/bin"
+        let best = ""
+        for e in std.sys.Fs.list(root) ?? [] { if e.name.starts_with("10.0.") && e.name > best && (std.sys.Fs.exists("$root/${e.name}/x64/dxcompiler.dll") ?? false) { best = e.name.clone() } }
+        if best.is_empty() { fail Stop { code: MISSING, why: "DXIL needs dxcompiler.dll. Set DXC_DIR to the compiler's library folder, or install the Windows SDK" } }
+        args.append_move(["-dxc-path", "$root/$best/x64"])
+    }
+    args.append_move(["-entry", entry.clone(), "-stage", stage.clone(), "-o", "$base.$target"])
+    glaze_invoke(slang, source, args)?
+}
+
+fn glaze_wgsl(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        let clean = line.clone()
+        if !line.contains("@location(") && !line.contains("@builtin(") {
+            while clean.contains("@interpolate(") {
+                let at = clean.find("@interpolate(") ?? 0
+                let end = clean.find_from(")", at) ?? (clean.len() - 1)
+                clean = "${clean[0..at]}${clean[end + 1..clean.len()]}"
+            }
+        }
+        lines.push(clean)
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+fn glaze_line(source: str, at: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0..at { if source.byte(i) == '\n' { line += 1 } }
+    line
+}
+
+fn glaze_hook_line(source: str) -> u64 {
+    let b = bones(source)
+    let at = b.find("sprite(") ?? (b.find("sprite (") ?? (b.find("void ") ?? 0))
+    glaze_line(source, at)
+}
+
+fn forget_glazes(folder: str) needs { std.sys.Fs } fails { Stop } {
+    let path = "$folder/$GLAZE_OUT"
+    if (std.sys.Fs.read_text(path) ?? "").starts_with("// glazes ") { std.sys.Fs.remove(path) catch { e => fail cannot("remove $path", e) } }
+}
+
+fn glaze_build(p: Package, files: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let inputs = std.bytes.Bytes.new()
+    inputs.push_str(GLAZE_ABI)
+    let seen: Vec<str> = []
+    for file in files { glaze_follow("${p.folder}/glazes/$file", mut seen, mut inputs)? }
+    for path in ["tools/sack/glaze_compile.blood", "engine/glazes/include/sack/glaze.slangh", "engine/glazes/include/sprite.slang.in", "engine/render/shaders/flat.slangh", "engine/render/shaders/flat_light.slangh"] { inputs.push_bytes(get(path)?) }
+    for name in ["sdl.slangh", "pass.slangh"] {
+        let root = if std.sys.Fs.exists("tools/shaders/include/$name") ?? false { "tools/shaders/include" } else { "engine/glazes/include" }
+        inputs.push_bytes(get("$root/$name")?)
+    }
+    let stamp = "// glazes ${glaze_hex(std.hash.blake3(inputs))}"
+    let destination = "${p.folder}/$GLAZE_OUT"
+    let prior = std.sys.Fs.read_text(destination) ?? ""
+    if prior.starts_with(stamp) { return }
+    if (std.sys.Fs.exists(destination) ?? false) && !prior.starts_with("// glazes ") { fail glaze_error(destination, "this file was not generated by sack. Rename it before generating sprite components") }
+    let slang = glaze_slang()?
+    let version = std.sys.command(slang)
+    version.args = ["-version"]
+    let known = start(version)?
+    if !went_well(known) || !"${known.stdout}${known.stderr}".contains("2026.24.2") { fail Stop { code: MISSING, why: "sprite shaders are pinned to Slang v2026.24.2. Run `sack shaders install`, or set SLANGC to that version" } }
+    let body = ""
+    let catalog: Vec<str> = []
+    let names: Vec<str> = []
+    for file in files {
+        let name = glaze_type(file)?
+        if names.contains(name) { fail glaze_error(file, "two files make the component $name") }
+        names.push(name.clone())
+        let original = std.sys.Fs.resolve("${p.folder}/glazes/$file") ?? "${p.folder}/glazes/$file"
+        let include = original.replace("\\", "/")
+        let base = "build/.glazes/${p.name}/$name"
+        let wrapper = "$base.slang"
+        put_text(wrapper, "#include \"sack/glaze.slangh\"\n#include \"$include\"\nstruct GlazeSchema { Values values; Textures textures; };\nConstantBuffer<GlazeSchema> glaze_schema;\nRWStructuredBuffer<float4> glaze_output;\n[shader(\"compute\")] [numthreads(1,1,1)]\nvoid schema_cs() { glaze_output[0] = 0; }\n")?
+        glaze_invoke(slang, wrapper, ["-target", "spirv", "-preserve-params", "-reflection-json", "$base.json", "-entry", "schema_cs", "-stage", "compute", "-o", "$base.schema.spv"])?
+        let facts = std.json.Value.parse(text_of("$base.json")?) catch { _ => fail glaze_error(file, "Slang wrote invalid reflection") }
+        let schema = glaze_schema_source(facts, "${p.folder}/glazes/$file", text_of(original)?)?
+        let (values, textures) = glaze_assign(schema)
+        let text = text_of("engine/glazes/include/sprite.slang.in")?.replace("GLAZE_SOURCE", include).replace("GLAZE_HOOK_LINE", "${glaze_hook_line(text_of(original)?)}").replace("GLAZE_VALUES", values).replace("GLAZE_TEXTURES", textures)
+        put_text(wrapper, text)?
+        let digest = std.hash.blake3(std.bytes.of_str("$stamp/${p.name}/$file"))
+        let id: u64 = 0
+        for i in 0..8 { id |= digest[i].to_u64() << (i * 8).to_u32() }
+        body.push(glaze_component(name, id, schema))
+        let arguments: Vec<str> = []
+        for (entry, stage) in [("glaze_vs", "vertex"), ("glaze_fs", "fragment")] {
+            let out = "$base-$stage"
+            for target in ["dxil", "spirv", "wgsl", "metal"] { glaze_target(slang, wrapper, out, entry, stage, target)? }
+            for target in ["dxil", "spirv"] {
+                let bytes = get("$out.$target")?
+                let constant = "${name}_${stage}_$target"
+                body.push("priv const $constant: [u8; ${bytes.len()}] = ${glaze_literal(bytes)}\n")
+                arguments.push("if std.os.target() is .Wasm { [] } else { $constant.to_vec() }")
+            }
+            arguments.push(glaze_quote(glaze_wgsl(text_of("$out.wgsl")?)))
+            arguments.push(glaze_quote(text_of("$out.metal")?))
+        }
+        catalog.push("glazes.compiled($id, ${std.text.join(arguments, ", ")})")
+    }
+    body.push("\n/// All precompiled programs of this package, as plain data.\npub fn catalog() -> Vec<glazes.Program> { [${std.text.join(catalog, ", ")}] }\n\n/// Supplies this package's plain-data catalog.\npub layer Contents: glazes.Catalog {\n    fn name() -> str { \"glazes ${p.name}\" }\n    fn programs() -> Vec<glazes.Program> { catalog() }\n}\n\n/// Name after platform.Native to prepare sprite programs before their first use.\npub bundle Ready = { Contents, glazes.Prepared }\n")
+    put_text(destination, "$stamp\n/// Generated by sack. Edit glazes/*.sprite.slang.\nnamespace ${p.name}_glazes\n$body")?
+}
+
+fn prepare_glazes(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let packages = Packages {}
+    let root = packages.at(folder)?
+    for p in packages.below([root], "", { _ => true })? {
+        if is_engines(p.folder) { continue }
+        if !(std.sys.Fs.exists("${p.folder}/glazes") ?? false) { forget_glazes(p.folder)?; continue }
+        let files = files_below("${p.folder}/glazes")?.filter { f => f.ends_with(".sprite.slang") }
+        if files.is_empty() { forget_glazes(p.folder)?; continue }
+        if !p.deps.contains("glazes") { fail glaze_error("${p.folder}/package.blood", "sprite functions need Dep { name: \"glazes\" }. `sack add glazes` brings the package and its headers") }
+        glaze_build(p, files)?
+    }
+}

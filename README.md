@@ -60,6 +60,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/rays/`](engine/rays/package.blood) ([list](engine/rays/api.md)) | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
 | [`engine/paths/`](engine/paths/package.blood) ([list](engine/paths/api.md)) | Path traced pictures while a game stands still, switched on with one line. Namespace `paths` |
 | [`engine/render/`](engine/render/package.blood) ([list](engine/render/api.md)) | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
+| [`engine/glazes/`](engine/glazes/package.blood) ([list](engine/glazes/api.md)) | Custom sprite colour and glow from small Slang functions, with generated component fields. Namespace `glazes` |
 | [`engine/light/`](engine/light/package.blood) ([list](engine/light/api.md)) | Light that follows whatever moves: many soft lamps, and light that bounces. Namespace `light` |
 | [`engine/light2/`](engine/light2/package.blood) ([list](engine/light2/api.md)) | Light in flat games: lamps with soft shadows, and the dark between them. `platform.Native` has it. Namespace `light2` |
 | [`engine/lens/`](engine/lens/package.blood) ([list](engine/lens/api.md)) | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |

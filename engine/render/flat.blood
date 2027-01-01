@@ -34,6 +34,10 @@ pub struct Flat {
     priv letters: gpu.Texture
     priv blank: gpu.Texture
     priv quads: gpu.Buffer
+    glazed: Vec<f32> = []
+    glaze_buffer: Option<gpu.Buffer> = .None
+    glaze_ids: Vec<u64> = []
+    glaze_pipes: Vec<GlazePipes> = []
     priv staging: gpu.Staging
     /// 16 floats per quad, in the order `flat.slang` reads them.
     priv data: Vec<f32>
@@ -147,6 +151,8 @@ pub fn Flat.begin(mut f: Flat, width: f32, height: f32) {
     f.size = math.Vec2.new(width, height)
     f.data.clear()
     f.painted.clear()
+    f.glazed.clear()
+    f.glaze_ids.clear()
     f.runs.clear()
     f.parts.clear()
     f.shaded = false
@@ -163,7 +169,7 @@ priv fn Flat.opened(f: Flat) -> u64 { if f.parts.is_empty() { 0 } else { f.parts
 pub fn Flat.batches(f: Flat) -> u64 { f.runs.len() }
 
 /// Quads added since `begin`.
-pub fn Flat.count(f: Flat) -> u64 { f.data.len() / FLOATS + f.painted.len() / PAINTED_FLOATS }
+pub fn Flat.count(f: Flat) -> u64 { f.data.len() / FLOATS + f.painted.len() / PAINTED_FLOATS + f.glazed.len() / GLAZE_FLOATS }
 
 /// Draws an image. `at` is its centre in pixels, and `half` is half its size. A negative `half` mirrors it.
 pub fn Flat.image(mut f: Flat, image: gpu.Texture, at: math.Vec2, half: math.Vec2, how: ImageStyle = ImageStyle {}) {
@@ -223,7 +229,7 @@ fn Flat.open_batch(mut f: Flat, way: u64) {
 }
 
 /// The place that the next quad of a pipeline gets. Painted ones are counted apart.
-priv fn Flat.next_of(f: Flat, way: u64) -> u32 { if way >= PAINTED { (f.painted.len() / PAINTED_FLOATS).to_u32() } else { (f.data.len() / FLOATS).to_u32() } }
+priv fn Flat.next_of(f: Flat, way: u64) -> u32 { if way >= GLAZED { (f.glazed.len() / GLAZE_FLOATS).to_u32() } else if way >= PAINTED { (f.painted.len() / PAINTED_FLOATS).to_u32() } else { (f.data.len() / FLOATS).to_u32() } }
 
 /// Opens a batch like the last one, without its images.
 fn Flat.next_batch(mut f: Flat) {
@@ -239,7 +245,7 @@ fn Flat.slot_of(mut f: Flat, image: gpu.Sampled) -> u64 {
         let k = f.runs[last].used - 1 - i
         if f.runs[last].images[k].texture == image.texture && f.runs[last].images[k].sampler == image.sampler { return k }
     }
-    if f.runs[last].used == IMAGES {
+    if f.runs[last].used == if f.runs[last].way >= GLAZED { 6 } else { IMAGES } {
         f.next_batch()
         last += 1
     }
@@ -274,14 +280,17 @@ pub fn Flat.upload(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu
         f.quads = larger
     }
     if more > 0 { f.make_brushes(mut g, more)? }
-    // Both go through it, one after the other.
-    let need = (bytes + more).to_u64() + 1024
+    let glazed = (f.glazed.len() * 4).to_u32()
+    if glazed > 0 { f.make_glaze_room(mut g, glazed)? }
+    // All share staging, one after the other.
+    let need = (bytes + more + glazed).to_u64() + 1024
     if need > f.staging.bytes {
         let staging = g.staging((need + need / 2).to_u32())?
         g.release_staging(std.mem.replace(mut f.staging, move staging))
     }
     if bytes > 0 { f.staging.f32s(g, f.quads, 0, f.data) }
     if f.brushes is .Some(b) && more > 0 { f.staging.f32s(g, b, 0, f.painted) }
+    if f.glaze_buffer is .Some(b) && glazed > 0 { f.staging.f32s(g, b, 0, f.glazed) }
     f.staging.flush(g, mut c)
 }
 
@@ -302,6 +311,7 @@ priv fn Flat.draw_runs(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, size
     let bound: Option<u64> = .None
     for r in f.runs[from_..to] {
         if r.count == 0 { continue }
+        if r.way >= GLAZED { f.draw_glaze(r, mut c, mut p, light, part); bound = .None; continue }
         if bound != .Some(r.way) {
             let is_lit = light is .Some(_)
             p.bind(match r.way { 0 => if is_lit { f.lit ?? f.pipeline } else { f.pipeline }, 1 | 2 => f.filters[r.way - 1] ?? f.pipeline, _ => f.paints[if r.way == PAINTED && is_lit { 3 } else { r.way - PAINTED }] ?? f.pipeline })
@@ -371,10 +381,12 @@ pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, vi
     }
     f.begin(view.x, view.y)
     f.dusky = dusky
+    let glazes: Map<u64, sack.SpriteGlaze> = Map.new()
+    for x in scene.glazes { if x.draw < scene.draws2.len() { glazes.insert(x.draw, x.clone()) } }
     if scene.views.is_empty() {
         // The background again, over the one that `clear` left: this one is lit.
         if dusky { f.lay_wall(scene.background, view) }
-        f.lay_draws(scene, scene.draws2, images, scene.camera, view)
+        f.lay_draws(scene, scene.draws2, images, scene.camera, view, glazes)
     } else {
         let (width, height) = (view.x.to_u32(), view.y.to_u32())
         for v in scene.views {
@@ -383,7 +395,7 @@ pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, vi
             let size = math.Vec2.new(area[2].to_f32(), area[3].to_f32())
             f.open_part(area)
             if !scene.has_space() { f.lay_wall(scene.background, size) }
-            f.lay_draws(scene, scene.draws2, images, v.camera, size)
+            f.lay_draws(scene, scene.draws2, images, v.camera, size, glazes)
             f.lay_draws(scene, v.over, images, v.camera, size)
         }
         f.open_part([0, 0, width, height])
@@ -399,10 +411,12 @@ priv fn Flat.lay_wall(mut f: Flat, color: sack.Color, size: math.Vec2) {
 }
 
 /// The draws that a camera sees on a canvas of this size.
-priv fn Flat.lay_draws(mut f: Flat, scene: sack.Scene, draws: [sack.Draw2], images: Vec<gpu.Texture>, camera: sack.Camera2, view: math.Vec2) {
+priv fn Flat.lay_draws(mut f: Flat, scene: sack.Scene, draws: [sack.Draw2], images: Vec<gpu.Texture>, camera: sack.Camera2, view: math.Vec2, glazes: Map<u64, sack.SpriteGlaze> = Map.new()) {
     let camera = camera
     camera.view = view
-    for d in draws {
+    for index in 0..draws.len() {
+        let d = draws[index]
+        let glaze: Option<sack.SpriteGlaze> = if glazes.is_empty() { .None } else { glazes.lookup(index) }
         // Light that adds or passes a filter is no surface, and a word has to be read.
         f.shaded = f.dusky && d.blend == .Cover && !d.glows && !(d.look is .Text(_))
         let at = camera.to_view(d.pos)
@@ -416,7 +430,9 @@ priv fn Flat.lay_draws(mut f: Flat, scene: sack.Scene, draws: [sack.Draw2], imag
                 let reach = half.x.abs() + half.y.abs()
                 if d.paint != .Plain { reach += paint_room(d.paint) * std.num.max(d.scale.x.abs(), d.scale.y.abs()) * camera.zoom.abs() }
                 if at.x + reach < 0.0 || at.y + reach < 0.0 || at.x - reach > view.x || at.y - reach > view.y { continue }
-                if d.paint == .Plain {
+                if glaze is .Some(g) && d.paint == .Plain && f.output != .R8 {
+                    f.glazed_image(g, t, at, half, ImageStyle { turn: -d.rotation, color: d.color, part: part_of(d.area, t), blend: d.blend, smooth: !f.blocky }, images)
+                } else if d.paint == .Plain {
                     f.image(t, at, half, turn: -d.rotation, color: d.color, part: part_of(d.area, t), blend: d.blend, smooth: !f.blocky)
                 } else {
                     f.painted_image(t, at, half, ImageStyle { turn: -d.rotation, color: d.color, part: part_of(d.area, t), blend: d.blend, smooth: !f.blocky }, d.paint, images, scene.now)

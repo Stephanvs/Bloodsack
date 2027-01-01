@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 199
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 201
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -16,6 +16,7 @@ functions of the package, in the namespace `render`.
 | `flat_light` | The light on flat things, between the scene that says it and the layer that works it out |
 | `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
 | `frame` | The frame while it is drawn: what a pass may use, and short ways to do what most passes do |
+| `glaze` | The optional sprite path |
 | `kept` | State that a host keeps across separate provide scopes |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
 | `levels` | Simpler versions of a model |
@@ -230,6 +231,10 @@ pub struct Flat {
     painted: Vec<f32> = []
     /// Shows whole pixels, for pixel art.
     pub blocky: bool = false
+    glazed: Vec<f32> = []
+    glaze_buffer: Option<gpu.Buffer> = .None
+    glaze_ids: Vec<u64> = []
+    glaze_pipes: Vec<GlazePipes> = []
     // private state
 }
 
@@ -530,6 +535,16 @@ pub fn Frame.far_shadow(f: Frame) -> gpu.Sampled
 
 /// The air before see-through things, to bind where a shader calls `veil_before`. It is there in every frame.
 pub fn Frame.veil(f: Frame) -> gpu.Sampled
+```
+
+## `glaze.blood`: The optional sprite path
+
+```blood
+/// Prepares all blend states of a sprite program at load. Values and textures never enter these keys.
+pub fn Flat.ready_glaze(mut f: Flat, mut g: gpu.Gpu, id: u64, vertex: gpu.Shader, fragment: gpu.Shader) needs { gpu.Driver } fails { gpu.Error }
+
+/// The first sprite program that was drawn without its generated preparation layer.
+pub fn Flat.missing_glaze(f: Flat) -> Option<u64>
 ```
 
 ## `kept.blood`: State that a host keeps across separate provide scopes
