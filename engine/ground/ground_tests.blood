@@ -66,7 +66,7 @@ test "unchanged loans keep the terrain copy and buffers and edits refresh them" 
     let allocs = std.perf.heap_allocs()
     for _ in 0..10 { s.keep(terrain, transform, Style {}) }
     assert std.perf.heap_allocs() == allocs
-    assert s.lands.len() == 1 && !s.lands[0].cut
+    assert s.lands.len() == 1
     provide { gpu.Sim } {
         let g = gpu.simulated()
         defer g.close()
@@ -80,7 +80,7 @@ test "unchanged loans keep the terrain copy and buffers and edits refresh them" 
         let old = s.lands[0].mark
         terrain.edit(e) { mut t => t.dig_hole(4.5, 4.5, 1.0) }
         s.keep(terrain, transform, Style {})
-        assert s.lands[0].dirty && s.lands[0].cut && s.lands[0].mark != old
+        assert s.lands[0].dirty && !s.lands[0].cut && s.lands[0].cuts == [0] && s.lands[0].mark != old
         s.prepare(mut g, mut c)?
         assert s.lands[0].buffer == before
         terrain.remove(e)
@@ -90,6 +90,106 @@ test "unchanged loans keep the terrain copy and buffers and edits refresh them" 
         }
         c.submit()?
         result?
+    }
+}
+
+test "edited chunk rows match a full rebuild including borders and every hole parent" {
+    let (terrain, transform, e) = land()
+    let s = Picture {}
+    s.keep(terrain, transform, Style {})
+    provide { gpu.Sim, gpu.Summed } {
+        let g = gpu.simulated()
+        defer g.close()
+        let c = g.commands()?
+        let result = try {
+            s.prepare(mut g, mut c)?
+            let buffer = s.lands[0].buffer
+            for at in [(8.5f32, 12.5f32), (31.5, 32.5), (63.5, 63.5)] {
+                terrain.edit(e) { mut t => t.dig_hole(at.0, at.1, 0.4); t.edit(at.0 + 0.5, at.1 + 0.5, 2.0, .Raise(3.0)) }
+                s.keep(terrain, transform, Style {})
+                let expected = ground_data(terrain.get(e) ?? worlds.Terrain.new(32, 1.0))
+                assert s.lands[0].data.view_of()[0..expected.len()] == expected.view_of()
+                assert !s.lands[0].cut && !s.lands[0].cuts.is_empty()
+                s.prepare(mut g, mut c)?
+                assert s.lands[0].buffer == buffer
+                if buffer is .Some(b) {
+                    let actual = g.read_buffer(b, 0, (expected.len() * 4).to_u32())?
+                    for i in 0..expected.len() {
+                        let k = i * 4
+                        let bits = actual[k].to_u32() | actual[k + 1].to_u32() << 8 | actual[k + 2].to_u32() << 16 | actual[k + 3].to_u32() << 24
+                        assert bits == expected[i].to_bits()
+                    }
+                }
+                if buffer is .Some(b) {
+                    let actual = g.read_buffer(b, 0, (expected.len() * 4).to_u32())?
+                    for i in 0..expected.len() {
+                        let k = i * 4
+                        let bits = actual[k].to_u32() | actual[k + 1].to_u32() << 8 | actual[k + 2].to_u32() << 16 | actual[k + 3].to_u32() << 24
+                        assert bits == expected[i].to_bits()
+                    }
+                }
+            }
+        }
+        c.submit()?
+        result?
+    }
+}
+
+test "one hole uploads a chunk and history flags then unchanged ground sends nothing" {
+    let ids = sack.Entities.new(); let e = ids.spawn()
+    let terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+    let transform: sack.Store<sack.Transform3> = sack.Store.new()
+    terrain.add(e, worlds.Terrain.new(1024, 1.0)); transform.add(e, sack.Transform3 {})
+    let s = Picture {}; s.keep(terrain, transform, Style {})
+    provide { gpu.Sim, gpu.Summed } {
+        let g = gpu.simulated(); defer g.close()
+        let c = g.commands()?
+        let result = try {
+            s.prepare(mut g, mut c)?
+            terrain.edit(e) { mut t => t.dig_hole(8.5, 12.5, 0.4) }
+            s.keep(terrain, transform, Style {})
+            let flags = history_at(1024)
+            assert s.lands[0].data[flags] == 1.0 && s.lands[0].data[flags + 1] == 0.0 && !s.lands[0].cut
+            let before = gpu.Sums.taken().bytes
+            s.prepare(mut g, mut c)?
+            let sent = gpu.Sums.taken().bytes - before
+            assert sent > 8000 && sent < 12000
+            s.keep(terrain, transform, Style {})
+            assert s.lands[0].data[flags] == 0.0
+            let cleared = gpu.Sums.taken().bytes
+            s.prepare(mut g, mut c)?
+            assert gpu.Sums.taken().bytes - cleared == 4
+            let unchanged = gpu.Sums.taken()
+            let allocs = std.perf.heap_allocs()
+            for _ in 0..4 { s.keep(terrain, transform, Style {}); s.prepare(mut g, mut c)? }
+            assert std.perf.heap_allocs() == allocs && gpu.Sums.taken() == unchanged
+            assert s.lands[0].rows.is_empty() && !s.lands[0].dirty
+        }
+        c.submit()?
+        result?
+    }
+}
+
+test "resizing and reopening a device upload complete terrain and reset its history" {
+    let (terrain, transform, e) = land()
+    let s = Picture {}; s.keep(terrain, transform, Style {})
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let c = g.commands()?
+        let result = try {
+            s.prepare(mut g, mut c)?
+            terrain.add(e, worlds.Terrain.new(128, 2.0))
+            s.keep(terrain, transform, Style {})
+            assert s.lands[0].full && s.lands[0].cut
+            s.prepare(mut g, mut c)?
+            assert s.lands[0].data.len() == history_at(128) + 16
+        }
+        c.submit()?; result?
+        let other = gpu.simulated(); defer other.close()
+        let c2 = other.commands()?
+        let rebuilt = try s.prepare(mut other, mut c2)
+        c2.submit()?; rebuilt?
+        assert s.device == other.id() && s.lands[0].cut && !s.lands[0].dirty
     }
 }
 

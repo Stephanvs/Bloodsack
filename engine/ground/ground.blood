@@ -26,6 +26,10 @@ struct Land {
     cut: bool = true
     mark: u64 = 1
     buffer: Option<gpu.Buffer> = .None
+    data: Vec<f32> = []
+    rows: Vec<(u64, u64)> = []
+    cuts: Vec<u64> = []
+    full: bool = true
 }
 
 struct Picture {
@@ -33,13 +37,6 @@ struct Picture {
     style: Style = Style {}
     device: u64 = 0
     notes: Vec<str> = []
-}
-
-fn same_ground(a: worlds.Terrain, b: worlds.Terrain) -> bool {
-    if a.size() != b.size() || a.spacing() != b.spacing() { return false }
-    let tiles = a.size() / worlds.GROUND_TILE
-    for z in 0..tiles { for x in 0..tiles { if a.stamp(x, z) != b.stamp(x, z) { return false } } }
-    true
 }
 
 @overflow(wrap)
@@ -63,13 +60,83 @@ fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: 
         let found: Option<u64> = .None
         for i in 0..s.lands.len() { if s.lands[i].entity == e { found = .Some(i); break } }
         if found is .Some(i) {
-            let changed = !same_ground(s.lands[i].terrain, t)
             s.lands[i].before = s.lands[i].at
             s.lands[i].at = at
             s.lands[i].active = true
-            s.lands[i].cut = changed
-            if changed { s.lands[i].terrain = t.clone(); s.lands[i].dirty = true; s.lands[i].mark = mark_of(t) }
+            s.lands[i].refresh(t)
         } else { s.lands.push(Land { entity: e, terrain: t.clone(), at, before: at, mark: mark_of(t) }) }
+    }
+}
+
+fn history_at(n: u32) -> u64 {
+    let at = ((n + 1) * (n + 1)).to_u64()
+    let side = n.to_u64()
+    loop { at += side * side; if side == 1 { return at }; side /= 2 }
+}
+
+fn Land.refresh(mut land: Land, t: worlds.Terrain) {
+    land.cut = land.buffer.is_none()
+    if land.terrain.size() != t.size() || land.terrain.spacing() != t.spacing() {
+        land.terrain = t.clone(); land.data.clear(); land.rows.clear(); land.cuts.clear()
+        land.full = true; land.dirty = true; land.cut = true; land.mark = mark_of(t)
+        return
+    }
+    let flags = history_at(t.size())
+    for k in land.cuts {
+        if !land.data.is_empty() { land.data[flags + k] = 0.0; land.rows.push((flags + k, 1)); land.dirty = true }
+    }
+    land.cuts.clear()
+    let tiles = t.size() / worlds.GROUND_TILE
+    let changed: Vec<(u32, u32)> = []
+    for z in 0..tiles { for x in 0..tiles {
+        let geometry = land.terrain.stamp(x, z) != t.stamp(x, z)
+        if geometry || land.terrain.version(x, z) != t.version(x, z) { changed.push((x, z)) }
+        if geometry { land.cuts.push((z * tiles + x).to_u64()) }
+    } }
+    for (x, z) in changed {
+        land.terrain.copy_tile(t, x, z)
+        if !land.data.is_empty() { land.patch_rows(x, z) }
+        land.dirty = true
+    }
+    if land.terrain.materials != t.materials { land.terrain.materials = t.materials.clone() }
+    if !land.cuts.is_empty() {
+        land.mark = mark_of(t)
+        for k in land.cuts { if !land.data.is_empty() { land.data[flags + k] = 1.0; land.rows.push((flags + k, 1)) } }
+    }
+}
+
+// Refreshes just this tile's rows and the parents of its open-cell counts. Ancestors above the
+// 32-cell tile are a single cell each; no level scans the rest of the terrain.
+fn Land.patch_rows(mut land: Land, x: u32, z: u32) {
+    let t = land.terrain
+    let n = t.size().to_u64()
+    let x0 = (x * worlds.GROUND_TILE).to_u64()
+    let z0 = (z * worlds.GROUND_TILE).to_u64()
+    for j in z0..z0 + 33 {
+        let first = j * (n + 1) + x0
+        std.slice.copy_from(mut land.data.slice_mut(first, first + 33), t.heights()[first..first + 33])
+        land.rows.push((first, 33))
+    }
+    let offset = (n + 1) * (n + 1)
+    for j in z0..z0 + 32 {
+        let first = offset + j * n + x0
+        for i in 0..32 { land.data[first + i] = if t.is_open((x0 + i).to_i32(), j.to_i32()) { 1.0 } else { 0.0 } }
+        land.rows.push((first, 32))
+    }
+    let side = n
+    let a = x0; let b = z0; let edge: u64 = 32
+    while side > 1 {
+        let next = offset + side * side
+        a /= 2; b /= 2; edge = std.num.max(edge / 2, 1)
+        for j in b..b + edge {
+            let first = next + j * (side / 2) + a
+            for i in 0..edge {
+                let at = offset + j * 2 * side + (a + i) * 2
+                land.data[first + i] = land.data[at] + land.data[at + 1] + land.data[at + side] + land.data[at + side + 1]
+            }
+            land.rows.push((first, edge))
+        }
+        offset = next; side /= 2
     }
 }
 
@@ -126,21 +193,30 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
 }
 
 fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
-    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true }; s.device = g.id() }
+    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; s.device = g.id() }
     for land in mut s.lands {
         if !land.active { if land.buffer is .Some(b) { g.release_buffer(b) }; land.buffer = .None; continue }
         if !land.dirty { continue }
-        let data = ground_data(land.terrain)
-        let bytes = (data.len() * 4).to_u32()
+        if land.data.is_empty() {
+            land.data = ground_data(land.terrain)
+            let tiles = land.terrain.size() / worlds.GROUND_TILE
+            land.data.append_copy(Vec.filled((tiles * tiles).to_u64(), 0.0))
+            let flags = history_at(land.terrain.size())
+            for k in land.cuts { land.data[flags + k] = 1.0 }
+        }
+        let bytes = (land.data.len() * 4).to_u32()
         if land.buffer is .Some(b) && b.bytes != bytes { g.release_buffer(b); land.buffer = .None }
         if land.buffer is .None { land.buffer = .Some(g.buffer(bytes, gpu.BufferUse { storage: true })?) }
         if land.buffer is .Some(b) {
-            let staging = g.staging(bytes)?
-            staging.f32s(g, b, 0, data)
+            let room: u64 = if land.full { bytes.to_u64() } else { 0 }
+            if !land.full { for row in land.rows { room = (room + 511) / 512 * 512 + row.1 * 4 } }
+            let staging = g.staging(std.num.max(room, 4).to_u32())?
+            if land.full { staging.f32s(g, b, 0, land.data) }
+            else { for (first, count) in land.rows { staging.f32s(g, b, (first * 4).to_u32(), land.data.view_of()[first..first + count]) } }
             staging.flush(g, mut c)
             g.release_staging(move staging)
         }
-        land.dirty = false
+        land.dirty = false; land.full = false; land.rows.clear()
     }
     s.lands.retain { land => land.active }
 }
@@ -228,12 +304,12 @@ fn numbers(land: Land, p: worlds.Patch, eye: math.Vec3, style: Style) -> Vec<f32
     out.append_copy([p.x.to_f32(), p.z.to_f32(), p.step.to_f32(), p.cells.to_f32()])
     out.append_copy([p.morph_from, p.morph_to, std.num.max(eye.y - height(land.terrain, eye), 0.0), if land.cut { 0.0 } else { 1.0 }])
     out.append_copy([eye.x, eye.z, style.roughness, (land.entity.key() % 1023 + 1).to_f32()])
-    out.append_copy([style.color.r, style.color.g, style.color.b, 0.0])
+    out.append_copy([style.color.r, style.color.g, style.color.b, std.f32.from_bits(history_at(n).to_u32())])
     out
 }
 
 fn Picture.surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
-    let pipeline = f.pipeline(mut g, "ground surface") { => gpu.GraphicsSpec { vertex: ground_vs(), fragment: ground_fs(), outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back } }?
+    let pipeline = f.pipeline(mut g, "ground surface") { => surface_spec() }?
     let pass = f.render(mut c, ["surface", "albedo", "glow", "motion"], "depth")
     pass.bind(pipeline)
     c.vertex_uniform(2, gpu.matrix(f.view.to_clip))
@@ -242,6 +318,7 @@ fn Picture.surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
         let .Some(buffer) = land.buffer else { continue }
         let eye = land.at.to_local(f.view.eye)
         pass.vertex_buffers([buffer])
+        pass.buffers([buffer])
         for patch in land.terrain.patches(eye, s.style.detail) {
             if !visible(land.terrain, patch, land.at, f.view.to_clip) { continue }
             let nums = numbers(land, patch, eye, s.style)
@@ -254,7 +331,7 @@ fn Picture.surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
 }
 
 fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
-    let pipeline = f.pipeline(mut g, if far { "ground far" } else { "ground shadow" }) { => gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: if far { .Depth16 } else { .Depth32 }, pass: .LessEqual, write: true }), cull: .Back } }?
+    let pipeline = f.pipeline(mut g, if far { "ground far" } else { "ground shadow" }) { => if far { far_spec() } else { shadow_spec() } }?
     for look in f.world.looks {
         let other = look.canvas is .Own(_)
         if far != other || (!far && (!(look.canvas is .Shadow) || look.layer >= 4)) || look.idle { continue }
@@ -280,3 +357,9 @@ fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
         pass.end()
     }
 }
+
+fn surface_spec() -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec { vertex: ground_vs(), fragment: ground_fs(), outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back }
+}
+fn shadow_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth32, pass: .LessEqual, write: true }), cull: .Back } }
+fn far_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth16, pass: .LessEqual, write: true }), cull: .Back } }

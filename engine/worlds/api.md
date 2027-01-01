@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 140
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 141
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -1097,6 +1097,11 @@ pub fn Terrain.version(t: Terrain, tile_x: u32, tile_z: u32) -> u64
 /// A cached mark of this tile's heights and holes and its one-cell neighbours. It also distinguishes a
 /// new terrain with the same edit count, so collision and drawing can reuse unchanged geometry safely.
 pub fn Terrain.stamp(t: Terrain, tile_x: u32, tile_z: u32) -> u64
+
+/// Refreshes one tile of a retained copy, including border heights and cached bounds. Returns false
+/// for different sizes or spacing, or an outside tile; in that case the copy is left alone.
+/// Compare all stamps before copying tiles, since their border heights overlap.
+pub fn Terrain.copy_tile(mut t: Terrain, source: Terrain, tile_x: u32, tile_z: u32) -> bool
 
 /// The lowest and the highest place of the ground.
 pub fn Terrain.range(t: Terrain) -> (f32, f32)

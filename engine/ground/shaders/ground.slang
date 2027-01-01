@@ -15,6 +15,7 @@ VERTEX_UNIFORM(float4x4, shadow_clip, 2);
 VERTEX_STORAGE(StructuredBuffer<float>, heights, 0);
 FRAGMENT_FRAME;
 FRAGMENT_UNIFORM(Ground, material, 1);
+FRAGMENT_STORAGE(StructuredBuffer<float>, history, 0);
 
 float at(int x, int z)
 {
@@ -47,7 +48,7 @@ float3 normal(float2 uv)
 float3 move(float4 rows[3], float3 p) { return float3(dot(rows[0], float4(p, 1)), dot(rows[1], float4(p, 1)), dot(rows[2], float4(p, 1))); }
 float3 turn(float4 rows[3], float3 p) { return float3(dot(rows[0].xyz, p), dot(rows[1].xyz, p), dot(rows[2].xyz, p)); }
 
-struct Seen { float4 pos : SV_Position; float3 normal : TEXCOORD0; float3 now : TEXCOORD1; float3 last : TEXCOORD2; };
+struct Seen { float4 pos : SV_Position; float3 normal : TEXCOORD0; float3 now : TEXCOORD1; float3 last : TEXCOORD2; float2 grid : TEXCOORD3; };
 
 // The same vertex rule as worlds.Terrain.vertex: odd grid points approach the next coarser triangle.
 float3 point(uint id, out bool open, out float2 uv)
@@ -79,7 +80,7 @@ Seen ground_vs(uint id : SV_VertexID)
     o.normal = turn(ground.now, normal(uv));
     o.now = mul(vframe.to_clip_now, float4(world, 1)).xyw;
     o.last = mul(vframe.to_clip_last, float4(move(ground.last, local), 1)).xyw;
-    if (ground.morph.w == 0) o.last = float3(o.now.xy + 16 * o.now.z, o.now.z);
+    o.grid = uv;
     return o;
 }
 
@@ -100,5 +101,8 @@ Out ground_fs(Seen i)
     o.albedo = float4(material.color.rgb, 0);
     o.glow = float4(0, 0, 0, material.eye.w);
     o.motion = (i.last.xy / i.last.z - i.now.xy / i.now.z) * float2(0.5, -0.5);
+    uint tiles = uint(material.grid.x) / 32;
+    uint2 tile = min(uint2(max(i.grid, 0)) / 32, tiles - 1);
+    if (material.morph.w == 0 || history[asuint(material.color.w) + tile.y * tiles + tile.x] != 0) o.motion = float2(8, -8);
     return o;
 }
