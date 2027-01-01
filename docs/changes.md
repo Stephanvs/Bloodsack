@@ -4,6 +4,15 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+**Stopped things have placement handles in the inspector.** Run `sack run --inspect`,
+Stop, and choose a thing. Move works in 2D and 3D; Turn works in 2D. Shift snaps,
+arrows nudge, and each gesture has Undo/Redo. Go or Step keeps the edits as recorded
+input and ends that undo list. Copy Blood gives a transform or local offset;
+Copy level appears for an unambiguous root placement and gives a pose snippet.
+Physics bodies teleport when play resumes. This step writes no level files and
+adds no code to an ordinary game. 3D Turn and saving placements remain for the
+next step. [Evidence and limits](design/research/design-view-step-one.md).
+
 **Engine systems have plain calls taking the context first.** For example,
 `sack.draw_meshes(mut cx, w.transform, w.mesh)` and
 `sack.move3(mut cx, mut w.transform, w.velocity)`. Their inspector, schedule and

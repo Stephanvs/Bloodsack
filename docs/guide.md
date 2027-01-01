@@ -2480,7 +2480,22 @@ Both `headless.files` and `shot` read the disk, so these lines stand in `provide
 | Did I forget to call a system? | `sack check` |
 | Can this level be finished, and where do players get stuck? | `sack play`. It plays by itself and keeps the run that won |
 
-With `sack run --inspect`, **Effects** lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Changes follow Back and replay with `--inspect --replay`. The preview loops after a half-second pause and waits with a stopped game. Layout, shapes, forces and looks stay fixed.
+With `sack run --inspect`, press **Stop** and choose a thing to move it. Drag an
+arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a
+3D thing's rotation. **Turn** rotates a 2D thing. Hold Shift to snap to **Grid**
+or **Degrees**. Escape cancels a drag; Ctrl+Z and Ctrl+Y undo and redo. A second
+click at the same place chooses the thing behind it, within that player's view.
+The panel shows the parent chain; moving a child changes its local offset.
+Game time and physics stay stopped. **Go** or **Step** applies the changes as
+recorded input, teleports moved physics bodies, and ends this undo list.
+
+**Copy Blood** copies one exact transform or local offset. **Copy level** appears
+when a root placement's kind is unambiguous; its pose snippet supplies `at`,
+`turn`, and 3D `scale`. Keep the original placement's other fields. Nested or
+ambiguous placements still offer their component text. Placement controls write
+no source or level file. 3D turning, scaling, and saving placements come later.
+
+In **Effects**, the inspector lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Changes follow Back and replay with `--inspect --replay`. The preview loops after a half-second pause and waits with a stopped game. Layout, shapes, forces and looks stay fixed.
 
 A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once, and that a file is missing when it has `files`:
 
