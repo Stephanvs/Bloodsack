@@ -51,6 +51,16 @@ def with_backend(package, platform):
     return package.replace(platform, platform + DEP)
 
 
+def test_environment(package, step=False):
+    """The backend's own tests choose their policy, including whether SDL may replace software Vulkan."""
+    env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS="1")
+    if package.replace("\\", "/").rstrip("/") in ("engine/vulkan", "vulkan"):
+        env.pop("BLOODSACK_GPU", None)
+    else:
+        env["BLOODSACK_GPU"] = "vulkan-step" if step else "vulkan"
+    return env
+
+
 def copy(to, layers):
     """The workspace with the backend in it. Gives the packages that got it, and those of them whose tests open the card."""
     shutil.copytree(ROOT, to, ignore=lambda folder, names: [x for x in names if x in SKIPPED or folder == ROOT and x in SKIPPED_AT_THE_ROOT])
@@ -119,7 +129,6 @@ def main():
         missing = [x for x in wanted if x.startswith("examples/") and x not in changed]
         if missing: sys.exit("everywhere.py: these never open a card with the platform: " + ", ".join(missing))
         # The cache of verdicts would skip what passed before.
-        env = dict(os.environ, BLOODSACK_GPU="vulkan-step" if step else "vulkan", BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS="1")
         store = judge.store_of()
         # Compiles with all workers first. No backend has that name, so every test that wants the card fails at once.
         ready = dict(os.environ, BLOODSACK_GPU="none", BLOOD_NO_VERDICT_CACHE="1")
@@ -128,7 +137,7 @@ def main():
         for f in os.listdir(traces): os.remove(os.path.join(traces, f))
         for package in wanted:
             since, began = time.strftime("%Y-%m-%dT%H:%M:%S"), time.time()
-            run = subprocess.run(["blood", *store, "test", package, "--fail-fast", *only], cwd=to, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            run = subprocess.run(["blood", *store, "test", package, "--fail-fast", *only], cwd=to, env=test_environment(package, step), capture_output=True, text=True, encoding="utf-8", errors="replace")
             time.sleep(1)
             lines = driver_log(since)
             told = [x for x in run.stdout.splitlines() + run.stderr.splitlines() if "listed=" in x]
