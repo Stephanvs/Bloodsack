@@ -23,7 +23,7 @@ functions of the package, in the namespace `web`.
 /// | 4 | Developer problem |
 /// | 5 | Play a sound file |
 /// | 6 | Inspector state snapshot |
-/// | 7 | Reserved |
+/// | 7 | A complete game picture was submitted, one byte 1; excludes loading pictures |
 /// | 8 | Fetch image paths |
 /// | 9 | Discard a partial picture |
 /// | 10 | Window request |

@@ -40,6 +40,7 @@ export class CDP {
       const m = JSON.parse(event.data), call = this.pending.get(m.id);
       if (call) { this.pending.delete(m.id); clearTimeout(call.timer); m.error ? call.reject(Error(m.error.message)) : call.resolve(m.result); }
       if (m.method === 'Runtime.exceptionThrown') this.errors.push(JSON.stringify(m.params.exceptionDetails));
+      if (m.method) this.onEvent?.(m.method, m.params);
     };
   }
   static async connect(url) { const ws = new WebSocket(url); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; }); return new CDP(ws); }
