@@ -82,10 +82,20 @@ FRAGMENT_UNIFORM(Sheet, sheet, 1);
 float4 seen(CardOut i)
 {
     float4 color = i.color;
+#ifdef SACK_WGSL
+    // WebGPU needs derivatives before the varying shape branch. Keep the same clamped sample footprint.
+    float2 inset = 0.5 / sheet.size;
+    float2 place = clamp(i.uv.xy, i.part.xy + select(i.part.xy > 0, inset, 0), i.part.zw - select(i.part.zw < 1, inset, 0));
+    float2 across = ddx(place), down = ddy(place);
+#endif
     if (i.kind.x == 1) {
+#ifdef SACK_WGSL
+        color *= image.SampleGrad(place, across, down);
+#else
         // Half a pixel inside of the part, where it has a neighbour: see `color_of` in `flat.slangh`.
         float2 inset = 0.5 / sheet.size;
         color *= image.Sample(clamp(i.uv.xy, i.part.xy + select(i.part.xy > 0, inset, 0), i.part.zw - select(i.part.zw < 1, inset, 0)));
+#endif
     } else {
         // A glow without an edge: 1 in the middle, and 0 with no slope at its rim.
         float r2 = i.kind.x == 2 ? i.uv.z * i.uv.z : dot(i.uv.zw, i.uv.zw);

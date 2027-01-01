@@ -39,12 +39,20 @@ PaintOut paint_vs(Quad q, uint id : SV_VertexID)
 [shader("fragment")]
 float4 paint_fs(PaintOut i) : SV_Target
 {
+#ifdef SACK_WGSL
+    PaintGrad grad = paint_grad(i);
+#endif
     float way = floor(i.shape.z / 4);
-    float4 c = laid(painted(i), 1);
+    float4 c = laid(painted(i PAINT_GRAD_ARG), 1);
     if (way == 2) return float4(1 - c.a + c.rgb, 1);
     return float4(c.rgb, way == 1 ? 0 : c.a);
 }
 
 // How much the image covers. A line around it throws no shadow.
 [shader("fragment")]
-float4 paint_mask_fs(PaintOut i) : SV_Target { return mask_cover(i); }
+float4 paint_mask_fs(PaintOut i) : SV_Target {
+#ifdef SACK_WGSL
+    PaintGrad grad = paint_grad(i);
+#endif
+    return mask_cover(i PAINT_GRAD_ARG);
+}

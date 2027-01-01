@@ -1,11 +1,12 @@
 # WebGPU fit and native experiment
 
-The [browser startup investigation](webgpu-startup.md) records three cold/warm
-pairs, all 49 first-frame pipeline requests, and three parallel async batches.
-Cold first pictures take 16.1 to 18.2 seconds in the frozen starter; the same
-49 pipelines compile asynchronously together in 2.36 to 2.75 seconds, without
-a shader change. The latter is a compilation experiment, not yet a first-picture
-result from the integrated host.
+The [browser startup investigation](webgpu-startup.md) now records six repeated
+cold/warm pairs after async preparation, recovery and captions. The measured
+starter reaches the game in 2.385 s cold and 0.382 s warm medians, with full
+light at 4.533 s cold and a largest observed basic-to-full compositor gap of
+66.667 ms. The timer follows the guarded offscreen picture through its canvas
+copy. Earlier 16 to 18 second startup and compilation-only numbers remain in
+the history there.
 
 Base: ef1ed50cd1a7b4887757f1ad8031dcdeaac70bffb2dff39d791804300e699cc1.
 Swarm and the solid 3D gallery have been drawn and compared on Windows and Linux.
@@ -687,3 +688,92 @@ pass on Windows. All twelve WebGPU tests pass, including the previous 2D,
 solids, exact lit scenes, format fallback and hidden resize checks. Shader
 freshness passes. Full CI remains pending; the old-base far/light shadow
 integration command was stopped before the base move and has no claimed result.
+
+
+## Every generated entry checked in actual Edge
+
+This audit follows source `6aa6b9eb78b94c0add6d8d5acea9ea6473ec22b82c9e02e55be9d4c725979d8e`
+with the WGSL-only card, paint-gradient and liquid helper-IO fixes. The
+[entry-by-entry data](webgpu-edge-audit.json) accounts for all 274 registry
+entries, with exact keys and outcomes. Edge 159 enables the same optional
+features and limits as the game host: eight storage textures and buffers per
+shader stage and 128 colour bytes per sample on the measured adapter.
+
+235 entries translate with pinned Slang. Edge accepts 231 shader modules and
+113 implicit-layout compute pipelines. All 66 complete pipeline states pass:
+49 captured from the unchanged 3D starter and 17 taken from the shared card,
+paint and liquid factories. These are module/layout and pipeline proofs; they
+do not replace each effect's image comparison. The earlier native Naga audit
+alone did not establish browser validity.
+
+| Package | Registry entries | Slang translates | Edge modules accepted | Compute pipelines accepted |
+|---|---:|---:|---:|---:|
+| `air` | 21 | 21 | 21 | 19 |
+| `air_check` | 5 | 5 | 5 | 0 |
+| `far_check` | 1 | 1 | 1 | 1 |
+| `first_light` | 5 | 4 | 4 | 0 |
+| `gallery` | 4 | 4 | 4 | 1 |
+| `gpu` | 1 | 1 | 1 | 0 |
+| `gpu_check` | 10 | 9 | 9 | 3 |
+| `ground` | 5 | 5 | 5 | 0 |
+| `lens` | 19 | 19 | 19 | 11 |
+| `light` | 32 | 32 | 32 | 21 |
+| `light2` | 13 | 13 | 13 | 10 |
+| `light_check` | 4 | 3 | 3 | 2 |
+| `liquid` | 13 | 13 | 13 | 8 |
+| `paths` | 3 | 1 | 1 | 0 |
+| `platform` | 2 | 2 | 2 | 0 |
+| `rays` | 4 | 4 | 4 | 3 |
+| `rays_check` | 3 | 0 | 0 | 0 |
+| `render` | 35 | 35 | 35 | 2 |
+| `screen` | 2 | 2 | 2 | 0 |
+| `vfx` | 54 | 35 | 33 | 25 |
+| `vfx_check` | 10 | 7 | 7 | 0 |
+| `vgeo` | 23 | 15 | 13 | 6 |
+| `vgeo_check` | 5 | 4 | 4 | 1 |
+
+The card family originally failed three fragment modules because implicit
+texture derivatives sat in a varying shape branch. Its WGSL path computes
+clamped-coordinate derivatives first and passes them to `SampleGrad`. The three
+paint fragment entries likewise take UV derivatives before outline, dissolve,
+wave and mask branches, forwarding that footprint through their helpers. Two
+liquid shadow vertex modules failed because Slang put duplicate locations on
+an internal helper struct; WGSL now separates that data from entry-point IO.
+All 96 native DXIL/SPIR-V payload strings across render and liquid are
+byte-identical. Restoring original card, paint-mask or liquid-shadow WGSL makes
+the actual Edge test fail; all changed source is restored after each control.
+The two changed package suites pass 178 tests.
+
+### Explicitly native-only shader paths
+
+These entries are not browser support claims. Every remaining Edge refusal is
+listed here; all compiler refusals also have their exact key in the data above.
+The audit exits unsuccessfully for a new unclassified refusal.
+
+| Entries | Browser gap and porting cost |
+|---|---|
+| `vfx.quad_fs`, `vfx.quad_weighted_fs` | Derivatives remain inside varying drawing control flow. Full GPU VFX is already native-only because its simulation also has untranslated arithmetic/atomic paths. A complete port needs a uniform sampling footprint and a proven simulation replacement. |
+| `vgeo.pyramid_first_cs`, `vgeo.pyramid_next_cs` | Workgroup barriers sit in lane-dependent loops. Virtual geometry stays native-only until the reduction work is structured uniformly and compared on real scenes. |
+| `vgeo.colors_cs`, `vgeo_check.light_cs` | RGBA8 read-write storage textures are unavailable at this browser interface. A port needs separate input/output storage or a supported representation, with binding and image proof. |
+
+39 entries are refused by Slang before browser validation. Precise arithmetic
+that the WGSL target cannot preserve, unavailable arithmetic/atomic operations,
+and read-write storage formats remain named gaps. No relaxed arithmetic flag
+or disabled uniformity validation is used. The complete native-only key list is:
+
+- `first_light.sparks_cs`.
+- `gpu_check.probe_atomics`.
+- `light_check.spark_cs`.
+- `paths.over_cs`, `paths.paths_cs`.
+- `rays_check.look_cs`, `rays_check.mirrors_cs`, `rays_check.probe_cs`.
+- `vfx.want_cs`, `vfx.share_cs`, `vfx.thin_cs`, `vfx.move_cs`, `vfx.drop_cs`, `vfx.count_cs`, `vfx.bear_cs`, `vfx.keep_cs`, `vfx.join_cs`, `vfx.arrive_cs`, `vfx.size_up_cs`, `vfx.dress_cs`, `vfx.editor_reset_cs`, `vfx.merge_lamps_cs`, `vfx.collect_puffs_cs`, `vfx.count_box_cs`, `vfx.list_puffs_cs`, `vfx.quad_vs`, `vfx.solids_cs`.
+- `vfx_check.detail_mean_cs`, `vfx_check.outline_error_cs`, `vfx_check.weigh_cs`.
+- `vgeo.pick_cs`, `vgeo.pick_bent_cs`, `vgeo.resolve_cs`, `vgeo.resolve_bent_cs`, `vgeo.shown_cs`, `vgeo.sort_cs`, `vgeo.views_cs`, `vgeo.walk_cs`.
+- `vgeo_check.small_cs`.
+
+The recommendation remains **adopt for some platforms and effects**: browser
+2D and the validated core 3D/light/film paths, with native WebGPU as an explicit
+backend choice. Keep Direct3D 12/Vulkan for full GPU VFX, virtual geometry,
+hardware rays and the other recorded feature gaps. The fixed-time comparison
+of the progressively prepared full-light game is still pending; the prior
+unchanged-starter image/state proof predates progressive startup.

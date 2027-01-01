@@ -413,3 +413,13 @@ canvas-copy submit. Its game and full-light timestamps end at canvas-submit GPU
 completion; the earlier offscreen submissions remain in the trace and are
 excluded from those headline times. It asserts this boundary for the first game
 picture in each visit.
+
+`node tools/web/shaders-prove.mjs REPORT.json [KEY_PREFIX] [REQUESTS.json]` checks
+all matching generated WGSL entries in actual Edge at the game host's enabled
+limits. Compute entries also get a real implicit-layout pipeline. The complete
+run adds 17 exact card, paint and liquid factory states; an optional captured
+request file adds its full states too. The report retains compiler/module/
+pipeline refusals and explicitly marks the known native-only VFX and virtual-
+geometry paths. Any new unclassified refusal fails the run. This submits no
+GPU commands and makes no timing or image claim. The committed summary is
+[the complete Edge audit](../../docs/design/webgpu-edge-audit.json).

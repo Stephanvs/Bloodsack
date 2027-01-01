@@ -32,6 +32,17 @@ FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 6);
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
 
 struct Seen { float4 pos : SV_Position; float3 at : TEXCOORD0; float3 normal : TEXCOORD1; float distance : TEXCOORD2; float tube : TEXCOORD3; float progress : TEXCOORD4; };
+#ifdef SACK_WGSL
+// Keep helper values free of IO semantics. Slang otherwise gives their unused fields duplicate locations in shadow entries.
+struct LiquidPoint { float4 pos; float3 at; float3 normal; float distance; float tube; float progress; };
+Seen liquid_seen(LiquidPoint p) { Seen o; o.pos = p.pos; o.at = p.at; o.normal = p.normal; o.distance = p.distance; o.tube = p.tube; o.progress = p.progress; return o; }
+#define LIQUID_POINT LiquidPoint
+#define LIQUID_SEEN(p) liquid_seen(p)
+#else
+#define LIQUID_POINT Seen
+#define LIQUID_SEEN(p) p
+#endif
+
 float height(uint x, uint z)
 {
     float h = water[z * uint(look.size_cells.z) + x].x + look.floor_level.y;
@@ -44,9 +55,9 @@ float height(uint x, uint z)
     }
     return h;
 }
-Seen from_point(float3 p, float3 n, float tube, float progress)
+LIQUID_POINT from_point(float3 p, float3 n, float tube, float progress)
 {
-    Seen o;
+    LIQUID_POINT o;
     o.pos = mul(vframe.to_clip, float4(p, 1));
     o.at = p;
     o.normal = n;
@@ -55,7 +66,7 @@ Seen from_point(float3 p, float3 n, float tube, float progress)
     o.progress = progress;
     return o;
 }
-Seen grid_point(uint vertex)
+LIQUID_POINT grid_point(uint vertex)
 {
     uint nx = uint(look.size_cells.z), nz = uint(look.size_cells.w);
     uint square = vertex / 6, corner = vertex % 6;
@@ -69,7 +80,7 @@ Seen grid_point(uint vertex)
     float2 xz = look.floor_level.xz + (float2(p) / (look.size_cells.zw - 1) - 0.5) * look.size_cells.xy;
     return from_point(float3(xz.x, height(p.x, p.y), xz.y), normalize(float3(-dx, 1, -dz)), 0, 0);
 }
-Seen stream_point(uint vertex)
+LIQUID_POINT stream_point(uint vertex)
 {
     uint face = vertex / 6, corner = vertex % 6;
     uint ring = face / 12, side = face % 12;
@@ -160,9 +171,9 @@ float2 surface_detail(float3 at, out float foam, out float heat)
     return slope;
 }
 [shader("vertex")]
-Seen liquid_vs(uint id : SV_VertexID) { return grid_point(id); }
+Seen liquid_vs(uint id : SV_VertexID) { return LIQUID_SEEN(grid_point(id)); }
 [shader("vertex")]
-Seen liquid_stream_vs(uint id : SV_VertexID) { return stream_point(id); }
+Seen liquid_stream_vs(uint id : SV_VertexID) { return LIQUID_SEEN(stream_point(id)); }
 [shader("vertex")]
 float4 liquid_shadow_vs(uint id : SV_VertexID) : SV_Position { return mul(shadow_clip, float4(grid_point(id).at, 1)); }
 [shader("vertex")]
