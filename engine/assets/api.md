@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 80 types and 146
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 80 types and 147
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -1413,6 +1413,7 @@ pub struct GroundValue { pub height: f32 = 0.0, pub open: u16 = 0, pub paint: u8
 
 /// A complete, validated page. Its packed bytes are owned; drawing and physics may borrow samples.
 pub struct GroundPage {
+    // Derived from the validated payload, so saves and immutable files keep their existing format.
     pub key: GroundKey
     pub spacing: f32
     pub low: f32
@@ -1430,6 +1431,9 @@ pub fn GroundPage.read(move bytes: Vec<u8>, p: GroundBuild, key: GroundKey) -> G
 
 /// The complete wire bytes, without copying them.
 pub fn GroundPage.bytes(p: GroundPage) -> [u8]
+
+/// Whether any coarse cell mixes solid and open finest cells, including the halo. Cached at validation.
+pub fn GroundPage.has_mixed_cells(p: GroundPage) -> bool
 
 /// The checksum of the complete file, including its header.
 pub fn GroundPage.checksum(p: GroundPage) -> u64
