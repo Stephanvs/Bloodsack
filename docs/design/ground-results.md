@@ -148,3 +148,35 @@ verification remains for CI. No browser material image or Linux graphics result 
 The straight shadow boundaries in the far-evening hill are also present with every engine file
 restored to `d4e2167e109836858ca126990355b8160017ed2aff4aa6786a7b7d6bf568c1ed`, using the same
 scene and camera. They predate this material refinement and are being investigated separately.
+
+## Deterministic cell choices
+
+The material refinement initially chose offsets, quarter turns and slow placement variation with
+frac(sin(...)*43758.5453). Sine approximations differ between graphics devices; multiplying their
+small errors changed the selected cells. The Windows software-card row run caught this: moss at
+20 metres and scale 4 had correlation 0.6535, above the unchanged 0.6 guard.
+
+The shader and CPU weight query now share two wrapping 32-bit integer rounds, with the same
+constants, cross-component updates and XOR shifts. Only the high 24 bits become a float, exactly
+representable before multiplication by a power-of-two reciprocal. Seven known pairs include
+negative cells and both signed endpoints; float conversion has known bit patterns too. A native
+readback compares automatic placement at four cells with the public CPU weight query, accounting
+for the documented brightness seam. Deliberate hash-round and CPU-placement faults fail these
+regressions. No offset-choice or correlation-limit change was needed.
+
+The same 45 row profiles pass on NVIDIA GeForce RTX 3090/native Vulkan and private lavapipe,
+identified as llvmpipe (LLVM 23.1.8, 256 bits)/native Vulkan. Moss at 20 metres and scale 4 has
+correlation 0.416542 on RTX and 0.401924 on lavapipe; high-pass RMS is 2.05746 and 2.10387.
+The largest resolved-profile correlations are 0.480975 and 0.417834. Filtering and quantisation
+still differ a little; integer turns and offsets do not depend on transcendental approximations.
+The CPU known values and CPU/drawn-weight comparisons pass with either device selected.
+
+The software renderer comes from the checksum-pinned Mesa archive used by the runtime proof.
+It is unpacked privately and selected only by VK_DRIVER_FILES, with SDL fallback disabled for
+that explicit ICD. Its manifest uses an absolute library path because the installed loader
+rejects Mesa's relative DLL path. Nothing is installed or registered. Local WARP selection is
+not available through SDL, so the exact GitHub software-card result remains pending CI.
+
+Near-noon and far-noon were visually inspected after the hash change. Material transitions and
+the rock face remain readable in both views. The earlier GPU
+timing table describes the preceding hash implementation; this repair adds no new timing claim.

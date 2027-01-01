@@ -47,7 +47,16 @@ float3 data_value(float3 value, float kind)
     if (kind != 1) return value;
     return lerp(value * 12.92, 1.055 * pow(max(value, 0), 1 / 2.4) - 0.055, step(0.0031308, value));
 }
-float hash_cell(float2 cell) { return frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453); }
+// The CPU in weights.blood uses these same wrapping integer rounds, including negative cells.
+uint2 cell_hash(int2 cell)
+{
+    uint2 v = uint2(cell) * 1664525u + 1013904223u;
+    v.x += v.y * 1664525u; v.y += v.x * 1664525u;
+    v ^= v >> 16u;
+    v.x += v.y * 1664525u; v.y += v.x * 1664525u;
+    return v ^ (v >> 16u);
+}
+float hash_cell(float2 cell) { return float(cell_hash(int2(cell)).x >> 8u) * (1.0 / 16777216.0); }
 float broad_noise(float2 at)
 {
     float2 cell = floor(at), f = frac(at); f = f * f * (3 - 2 * f);
@@ -56,7 +65,7 @@ float broad_noise(float2 at)
 }
 float2 tile_offset(float2 cell)
 {
-    return frac(sin(float2(dot(cell, float2(127.1, 311.7)), dot(cell, float2(269.5, 183.3)))) * 43758.5453) * 17;
+    return float2(cell_hash(int2(cell)) >> 8u) * (17.0 / 16777216.0);
 }
 float2 spin(float2 value, uint turn)
 {
