@@ -1259,6 +1259,11 @@ For ground materials, give that same call a `ground.Style { layers: [...] }`. Ea
 
 Picture height, or brightness without a height map, keeps detail along material seams. Small, slow variation breaks straight height and slope boundaries. Offset samples turn too. Two neighbouring powers of each material size blend by the pixel footprint, so its repeat grows with distance rather than shrinking into rows. Colour always samples the picture. Normal and height relief weaken in proportion to the growing sample size. Material images use mip chains and up to 16x anisotropy; normal and height mips filter numeric data. Empty `layers` keeps the plain shader and does not allocate a paint buffer. The browser build carries the same `ground.Show` and the original `platform.play_with` loan. Hosts with separate frame calls use `ground.keep_ground()` and `ground.drop_ground(handle)` through `render.Retained`; ordinary desktop scopes need no handle. [The browser example](../examples/web_ground_check/README.md) includes dig, paint and graphics-device recovery.
 
+For a browser build, the drawing callback uses its world argument and values created inside the
+callback. Keep shared drawing state in the world. Name public helpers with their namespace, such as
+`island.show_all(w)`. A callback that captures a value from `main` or calls a helper without its
+namespace is refused at that place in the game's source, with the replacement to write.
+
 ### A body that floats
 
 `sack add liquid` brings the water. A `Pool` transform is the middle of its floor; its calm surface is `depth` above that. Give a body `liquid.Float` too. Call `liquid.step_with` before `phys3.step`: it reads each body's actual mass and motion and applies buoyancy. `Float` holds only size and drag. Own physics implements the small `sack.Bodies` contract; the liquid never depends on `phys3`. For pools and pours without floating bodies, use `liquid.step`.

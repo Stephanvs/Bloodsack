@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **Browser drawing callback errors point to the game.** Bare helper calls and captured values from `main` are refused with the original file, line and what to write. Public qualified helpers, world fields and callback-local values keep their usual drawing loan.
+
 - **Browser games draw and keep terrain materials.** `ground.Show` is retained across browser frame exports, and the game's original `platform.play_with` loan also runs after graphics recovery. Four materials, a dig, a paint stroke and a recovered picture match native in [the terrain proof](design/ground-results.md#browser-terrain-and-device-recovery).
 
 - **Menus and captions join pipeline preparation.** A lent `screen.Screen` menu puts its shared painter in First; enabled browser captions do the same. Unused painters stay in Last, and identical menu/caption specifications share one request. The browser layer table has a regression guard for missing preparation declarations.
