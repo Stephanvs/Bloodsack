@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 14 types and 48
+The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 14 types and 50
 functions of the package, in the namespace `lens`.
 
 | File | What it holds |
@@ -12,6 +12,7 @@ functions of the package, in the namespace `lens`.
 | `hold` | Drawing fewer pixels when the picture gets heavy, so that a game holds its pace |
 | `look` | How a game wants its picture, and what its player wants to change about that |
 | `passes` | The passes, in the order they run |
+| `scene_rays` | The optional adapter from Film to the scene shared by ray queries |
 | `shaders` | `shaders` |
 | `table` | A colour table made in a paint or film program, for a look that numbers cannot describe |
 
@@ -307,7 +308,8 @@ pub enum Reflections {
 pub enum ReflectionQuality {
     /// A small spatial filter, no kept history and no scene rays: four bytes a drawn pixel before allocation reuse.
     Low
-    /// Moments, surface guides and local hit checks: 23 bytes a drawn pixel before allocation reuse, shared by screen and scene rays.
+    /// Moments, surface guides and local hit checks: 23 bytes a drawn pixel before allocation reuse.
+    /// Scene rays add one raw byte per drawn pixel before reuse, and borrow the shared ray scene and lighting field.
     High
 }
 
@@ -364,6 +366,14 @@ pub bundle Film = { Held, Lens }
 pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera }
 ```
 
+## `scene_rays.blood`: The optional adapter from Film to the scene shared by ray queries
+
+```blood
+/// Fills what screen reflections cannot see with the shared ray scene. Provide after `rays.Tracing` and `lens.Film`.
+/// Off, Screen, Low and devices with four storage textures join no ray scene. Without this adapter Film stays screen-only.
+pub layer SceneReflections: render.Passes needs { render.Passes, rays.Rays, Camera, gpu.Driver }
+```
+
 ## `shaders.blood`: `shaders`
 
 ```blood
@@ -399,6 +409,12 @@ pub fn mirror_cs() -> gpu.Shader
 
 /// `mirror_low_cs` of `shaders/mirror_low.slang`.
 pub fn mirror_low_cs() -> gpu.Shader
+
+/// `mirror_scene_cs` of `shaders/mirror_scene.slang`.
+pub fn mirror_scene_cs() -> gpu.Shader
+
+/// `mirror_scene_history_cs` of `shaders/mirror_scene_history.slang`.
+pub fn mirror_scene_history_cs() -> gpu.Shader
 
 /// `mirror_smooth_cs` of `shaders/mirror_smooth.slang`.
 pub fn mirror_smooth_cs() -> gpu.Shader

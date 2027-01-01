@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 68 types and 232
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 232
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -652,6 +652,14 @@ pub struct LampMaps {
     /// Two rows for each lamp with a map.
     pub cubes: gpu.Buffer
     pub atlas: gpu.Texture
+}
+
+/// A light field lent for this frame. It owns no texture; the lighting layer keeps and releases them.
+/// Shaders include `engine/light/shaders/field.slangh`; `numbers` has that Field's layout.
+pub struct BouncedLight {
+    pub light: gpu.Sampled
+    pub reach: gpu.Sampled
+    pub numbers: Vec<f32>
 }
 
 /// How a layer lights see-through models in the place of the renderer. It names this in `World.glass_light` in every
@@ -1997,6 +2005,8 @@ pub struct World {
     /// The light that smooth surfaces mirror in `ambient`, before the surface takes its share, when a layer has put something else
     /// there than the whole sky. Whoever shows real mirror images takes this out, and no more.
     pub in_mirrors: Option<gpu.Texture> = .None
+    /// Borrowed irradiance for secondary hits, valid only during this frame. No second field is built.
+    pub bounced_light: Option<BouncedLight> = .None
     /// Shadow maps of lamps, when a layer has some.
     pub lamp_maps: Option<LampMaps> = .None
     /// Haze and fog before the camera, for see-through things. A layer fills it at `.Air`, and `veil.slangh` reads it.

@@ -1,0 +1,116 @@
+/// The optional adapter from Film to the scene shared by ray queries.
+namespace lens
+
+fn scene_reflections(shot: Shot, storage: u32) -> bool {
+    shot.player.reflections == .ScreenAndRays && shot.player.reflection_quality == .High && shot.look.reflections > 0.0 && !(shot.player.antialiasing is .Multisampled(_)) && storage >= 6
+}
+
+/// Fills what screen reflections cannot see with the shared ray scene. Provide after `rays.Tracing` and `lens.Film`.
+/// Off, Screen, Low and devices with four storage textures join no ray scene. Without this adapter Film stays screen-only.
+pub layer SceneReflections: render.Passes needs { render.Passes, rays.Rays, Camera, gpu.Driver } {
+    fn prepare(mut p: render.Preparation) {
+        let wanted = p.space && scene_reflections(Camera.loading(p.wishes), p.storage_textures)
+        p.rays = p.rays || wanted
+        render.Passes.prepare(mut p)
+        if p.space {
+            p.compute("lens scene rays", mirror_scene_cs(), if wanted { .First } else { .Last })
+            p.compute("lens scene history", mirror_scene_history_cs(), if wanted { .First } else { .Last })
+        }
+    }
+    fn list(mut plan: render.Plan) {
+        let wanted = plan.space && !plan.lit && scene_reflections(Camera.loading(plan.outside.wishes), plan.limits.storage_textures)
+        if wanted { rays.Rays.join(mut plan) }
+        render.Passes.list(mut plan)
+        if wanted { for pass in mut plan.passes { if pass.name == "lens_rays" {
+            // Bounced light is lent when ambient light is drawn. Both its publisher and the sun maps must run first.
+            pass.reads.push("ambient")
+            pass.reads.push("shadow")
+            pass.reads.push("environment")
+            pass.reads.push("lens_witness.last")
+            // One raw scalar per half pixel, not another history. Off and Low never make it.
+            pass.makes.push(render.Make { name: "lens_freshness", size: .Half, format: .R32Float })
+            pass.by = .Both
+        } else if pass.name == "lens_history" { pass.reads.push("lens_freshness") } } }
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if !scene_reflections(Camera.shot(f.view.number), g.caps().storage_textures) { return render.Passes.run(mut g, mut c, mut f)? }
+        if f.name == "lens_history" { return scene_history(mut g, mut c, mut f)? }
+        if f.name != "lens_rays" { return render.Passes.run(mut g, mut c, mut f)? }
+        if rays.Rays.works() {
+            if (try rays.Rays.room()) is .Ok(scene) { return draw_scene_reflections(mut g, mut c, mut f, scene)? }
+        }
+        // The extra make must not be passed to the two-output screen shader. Invalidate old scene witnesses.
+        c.render([gpu.ColorTarget { texture: f.texture("lens_freshness"), clear: .Some([16777215.0, 0.0, 0.0, 0.0]) }]).end()
+        let pipeline = f.compute_pipeline(mut g, "lens_rays") { => rays_cs() }?
+        let p = c.compute([gpu.TextureWrite { texture: f.texture(n) } for n in ["lens_rays", "lens_hit"]], [])
+        p.bind(pipeline)
+        p.textures([f.sampled(n) for n in ["depth", "surface", "motion", "steady.last", "albedo", "energy"]])
+        p.dispatch((f.texture("lens_rays").width + 7) / 8, (f.texture("lens_rays").height + 7) / 8)
+        p.end()
+    }
+    ..
+}
+
+fn draw_scene_reflections(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, room: rays.Room) needs { gpu.Driver, Camera } fails { gpu.Error } {
+    let pipeline = f.compute_pipeline(mut g, "lens scene rays") { => mirror_scene_cs() }?
+    let read = [f.sampled(n) for n in ["depth", "surface", "motion", "steady.last", "albedo", "energy", "environment"]]
+    read.push(gpu.Sampled { texture: f.texture("shadow"), sampler: f.compare })
+    read.push(f.far_shadow())
+    read.push(if f.world.lamp_maps is .Some(maps) { gpu.Sampled { texture: maps.atlas, sampler: f.sharp } } else { read[0] })
+    if f.world.bounced_light is .Some(field) {
+        read.push(field.light)
+        read.push(field.reach)
+        c.compute_floats(2, field.numbers)
+    } else {
+        read.push(read[6])
+        read.push(read[6])
+        c.compute_floats(2, Vec.filled(52, 0.0f32))
+    }
+    read.push(room.colors)
+    read.push(room.numbers)
+    read.push(f.whole("lens_witness.last"))
+    let tables = [
+        if f.world.lists is .Some(lists) { lists.lamps } else { f.world.lights }
+        if f.world.lamp_maps is .Some(maps) { maps.cubes } else { room.facts }
+        if f.world.lists is .Some(lists) { lists.steps } else { room.facts }
+        room.scene, room.corners, room.facts
+    ]
+    c.compute_floats(1, f.shadow_numbers())
+    let control: Vec<u32> = [
+        (if f.world.bounced_light.is_some() { 1.0f32 } else { 0.0 }).to_bits()
+        (if f.world.lamp_maps.is_some() { 1.0f32 } else { 0.0 }).to_bits()
+        (if f.world.lists.is_some() { 1.0f32 } else { 0.0 }).to_bits()
+        0
+    ]
+    let shot = Camera.shot(f.view.number)
+    for value in [f.view.seen.to_f32(), shot.previous_jitter.x / f.view.width.to_f32(), shot.previous_jitter.y / f.view.height.to_f32(), 0.0] { control.push(value.to_bits()) }
+    let target = f.texture("lens_rays")
+    let p = c.compute([gpu.TextureWrite { texture: f.texture(n) } for n in ["lens_rays", "lens_hit", "lens_freshness"]], [room.lost])
+    p.bind(pipeline)
+    p.textures(read)
+    p.buffers(tables)
+    // Primary plus two lamp choices, then four remembered sources and their stable lamp choices.
+    // The sun reuses its shared maps. Tile for the worst case, including all validation rays.
+    for tile in rays.tiles(target.width, target.height, 11) {
+        let words = control.clone()
+        for word in tile.words() { words.push(word) }
+        c.compute_uniform(3, words)
+        let (x, y) = tile.groups(8)
+        p.dispatch(x, y)
+    }
+    p.end()
+}
+
+fn scene_history(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver, Camera } fails { gpu.Error } {
+    let pipeline = f.compute_pipeline(mut g, "lens scene history") { => mirror_scene_history_cs() }?
+    let shot = Camera.shot(f.view.number)
+    c.compute_floats(1, [f.view.seen.to_f32(), shot.previous_jitter.x / f.view.width.to_f32(), shot.previous_jitter.y / f.view.height.to_f32(), 0.0])
+    let p = c.compute([gpu.TextureWrite { texture: f.texture(n) } for n in ["lens_temporal", "lens_moments", "lens_geometry", "lens_witness"]], [])
+    p.bind(pipeline)
+    let read = [f.whole(n) for n in ["lens_rays", "depth", "surface", "motion", "lens_temporal.last", "lens_geometry.last", "lens_moments.last", "ambient", "lens_hit", "lens_witness.last"]]
+    read.push(f.sampled("steady.last"))
+    read.push(f.whole("lens_freshness"))
+    p.textures(read)
+    p.dispatch((f.texture("lens_temporal").width + 7) / 8, (f.texture("lens_temporal").height + 7) / 8)
+    p.end()
+}

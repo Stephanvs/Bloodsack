@@ -35,7 +35,7 @@ functions of the package, in the namespace `platform`.
 /// game in 2D and a run without pictures pay nothing for it. `light2.Lamps` lights flat games that have lamps, and the others pay
 /// nothing for that. It also holds `rays.Tracing`, so that a package which casts
 /// rays needs no second line in the game. Until one asks for rays, that layer makes nothing and does nothing.
-pub bundle Native = { Plain, light2.Lamps, lens.Film, rays.Tracing }
+pub bundle Native = { Plain, light2.Lamps, lens.Film, rays.Tracing, lens.SceneReflections }
 
 /// The same without the camera, for tools and tests that look at the renderer's own picture.
 pub bundle Plain = { VoiceCalls, Loader, Sdl, SdlGpu, SdlDriver, InTurn, Careful, gpu.ImmediatePlans, gpu.ImmediateCompiler, render.Engine, vgeo.Clustered, std.tasks.PoolTasks }

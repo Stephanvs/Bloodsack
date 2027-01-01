@@ -1203,6 +1203,10 @@ The package `platform` opens the window. What `main` may use stands in `package.
 
 A camera that glides, stays out of walls and rides on rails is in `engine/cine`: `cine.Cam3.follow()`. A model from a glTF file takes the place of the ball when you name it: `sack.Model { path: "models/hero.glb" }`. The host loads it when the game first draws it. To stand on it, load it with `assets` too: `let (points, corners) = model.triangles()` has the parts where the file puts them, and `space.add_triangles(points, corners)` answers the shape for a `phys3.Collider`. Ground from your own triangles takes the same call, and `platform.play_with` draws it with `models: [platform.NamedModel { path: "hill", model }]`. `sack.Light` has torches, street lamps and a noon by name.
 
+On desktop, offer `lens.Camera.set_player(lens.Player { reflections: .ScreenAndRays })` from the game's settings callback; `platform.Native` supplies the adapter and the default stays `.Screen`.
+It adds roughly 0.15 ms at 720p or 0.30 to 0.44 ms at 1440p in two small desktop scenes, plus the shared ray scene's memory; Low quality and small devices use the screen alone.
+It pays on smooth floors, metal and water that should reflect something behind the camera. [Pictures, measurements and limits](design/research/mirrors-rays.md).
+
 ### Picking up a crate
 
 Keep a `phys3.Hold` in the world and call `hand.update(mut w.phys, target, cx.time)` before `phys3.step`. `target` is a world point for the hand. `pick_nearest` searches the bodies already seen by physics; hand it the game's component store and a test for which things may be carried. `drop` leaves the body's gravity and momentum intact; `throw` adds an impulse. A blocked hand lets go after half a second, and `released()` returns its reason once. Reach, force, allowed gap and wait are settings on the hand. `phys2.Hold` has the same calls with `Vec2`.

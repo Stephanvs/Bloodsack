@@ -1,12 +1,15 @@
 /// Controlled textures for the real reflection shaders, independent of stochastic screen searches.
 namespace lens_check.sheen
 
-fn packed_hit(u: f32, v: f32, light: f32, strength: f32) -> [f32; 4] {
-    let x = std.f32.round(u * 524287.0).to_u64()
-    let y = std.f32.round(v * 524287.0).to_u64()
-    let codes: Vec<u64> = []
-    for value in [light, strength] { codes.push(if value <= 0.0 { 0 } else { 1 + std.f32.round(std.num.clamp((std.f32.log2(value) + 24.0) / 40.0, 0.0, 1.0) * 4094.0).to_u64() }) }
-    let word = x | (y << 19) | (codes[0] << 38) | (codes[1] << 50)
+fn packed_source(kind: u64 = 1, light: f32 = 1.0, strength: u64 = 8) -> [f32; 4] {
+    // Half coordinates 1, 2, 3, or the reserved sky code and a folded direction.
+    let x = if kind == 2 { 0x7e00u64 } else { 0x3c00 }
+    let code = if light <= 0.0 { 0u64 } else { 1 + std.f32.round(std.num.clamp((std.f32.log2(light) + 24.0) / 40.0, 0.0, 1.0) * 1022.0).to_u64() }
+    packed_word(x | (0x4000u64 << 16) | (0x4200u64 << 32) | (code << 48) | (strength << 58) | (1u64 << 62))
+}
+
+fn packed_word(value: u64) -> [f32; 4] {
+    let word = value
     let result: [f32; 4] = [0.0; 4]
     for i in 0..4u64 {
         let n = (word % 60001).to_u32()
@@ -18,9 +21,18 @@ fn packed_hit(u: f32, v: f32, light: f32, strength: f32) -> [f32; 4] {
     result
 }
 
+fn packed_hit(u: f32, v: f32, light: f32, strength: f32) -> [f32; 4] {
+    let x = std.f32.round(u * 524287.0).to_u64()
+    let y = std.f32.round(v * 524287.0).to_u64()
+    let codes: Vec<u64> = []
+    for value in [light, strength] { codes.push(if value <= 0.0 { 0 } else { 1 + std.f32.round(std.num.clamp((std.f32.log2(value) + 24.0) / 40.0, 0.0, 1.0) * 4094.0).to_u64() }) }
+    let word = x | (y << 19) | (codes[0] << 38) | (codes[1] << 50)
+    packed_word(word)
+}
+
 fn check_temporal(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { gpu.Error } {
     let input: Vec<gpu.Texture> = []
-    for i in 0..11u32 {
+    for i in 0..12u32 {
         let full = i == 1 || i == 2 || i == 3 || i == 7 || i == 10
         input.push(s.g.texture(gpu.TextureSpec { width: if full { 16 } else { 8 }, height: if full { 16 } else { 8 }, format: .Rgba32Float, uses: gpu.TextureUse { sampled: true, target: true } })?)
     }
@@ -28,9 +40,10 @@ fn check_temporal(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { 
     for i in 0..4u32 { output.push(s.g.texture(gpu.TextureSpec { width: 8, height: 8, format: .Rgba16Float, uses: gpu.TextureUse { sampled: true, target: true, compute_write: true } })?) }
     let sharp = s.g.sampler(gpu.SamplerSpec { smooth: false })?
     let pipeline = s.g.compute(lens.mirror_cs())?
+    let scene_pipeline = s.g.compute(lens.mirror_scene_history_cs())?
     let report = ""
     let failures = 0u32
-    for name in ["compatible", "identity", "depth", "normal", "lamp off", "quiet dark sample", "motion", "previous jitter", "current jitter", "mixed tap", "half rounding", "exposure"] {
+    for name in ["compatible", "identity", "depth", "normal", "lamp off", "quiet dark sample", "motion", "previous jitter", "current jitter", "mixed tap", "half rounding", "exposure", "scene stable", "scene source changed", "sky stable", "sky occluded", "mixed scene source", "scene rejected tap"] {
         let raw = if name == "lamp off" || name == "quiet dark sample" { 0.0f32 } else if name == "half rounding" { 1.0007 } else { 1.0 }
         let old = if name == "half rounding" { 1.0007f32 } else { 4.0 }
         let staging = s.g.staging(2048)?
@@ -47,7 +60,14 @@ fn check_temporal(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { 
             packed_hit(0.5, 0.5, 1.0, 0.0)
             packed_hit(0.5, 0.5, 1.0, 4.0)
             [if name == "lamp off" { 0.0f32 } else { 1.0 }, 0.0, 0.0, 0.0]
+            [if name == "scene source changed" || name == "sky occluded" || name == "scene rejected tap" { 16777215.0f32 } else if name == "mixed scene source" { 8521760.0 } else { 0.0 }, 0.0, 0.0, 0.0]
         ]
+        let is_scene = name.starts_with("scene") || name.starts_with("sky") || name == "mixed scene source"
+        if is_scene {
+            fills[9] = packed_source(if name.starts_with("sky") { 2 } else { 1 })
+            // No new bright witness is needed for an unchanged old source to retain history.
+            if name == "scene rejected tap" { fills[6][3] = 2.0 }
+        }
         // The incident witness stores luminance, so this source has exactly that luminance.
         fills[10] = if name == "lamp off" { [0.0; 4] } else { [1.0, 1.0, 1.0, 0.0] }
         for i in 0..input.len() { c.render([gpu.ColorTarget { texture: input[i], clear: .Some(fills[i]) }]).end() }
@@ -67,8 +87,9 @@ fn check_temporal(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { 
         c.compute_floats(0, render.View { width: 16, height: 16, frame: 2, steady: true, exposure: if name == "exposure" { 2.0 } else { 1.0 }, jitter: if name == "current jitter" { math.Vec2.new(0.125, 0.0) } else { math.Vec2.ZERO } }.numbers())
         c.compute_floats(1, [2.0, if name == "previous jitter" { -0.125 } else { 0.0 }, 0.0, 0.0])
         let p = c.compute([gpu.TextureWrite { texture: output[0] }, gpu.TextureWrite { texture: output[1] }, gpu.TextureWrite { texture: output[2] }, gpu.TextureWrite { texture: output[3] }], [])
-        p.bind(pipeline)
-        p.textures([gpu.Sampled { texture: t, sampler: sharp } for t in input])
+        p.bind(if is_scene { scene_pipeline } else { pipeline })
+        let maps = [gpu.Sampled { texture: input[i], sampler: sharp } for i in 0..(if is_scene { 12u64 } else { 11 })]
+        p.textures(maps)
         p.dispatch(1, 1)
         p.end()
         c.submit_and_wait(s.g)?
@@ -77,8 +98,10 @@ fn check_temporal(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { 
         let at: u64 = 4 * 8 + if name == "mixed tap" { 3 } else { 4 }
         let count = rgba(stats, at, 2)
         let value = rgba(light, at, 0)
-        let rejected = name == "identity" || name == "depth" || name == "normal" || name == "lamp off"
-        let good = (count - if rejected { 1.0 } else { 17.0 }).abs() < 0.01
+        let rejected = name == "identity" || name == "depth" || name == "normal" || name == "lamp off" || name == "scene source changed" || name == "sky occluded" || name == "scene rejected tap"
+        let good = (count - if rejected { 1.0 } else if name == "mixed scene source" { 63.0 / 32.0 } else { 17.0 }).abs() < 0.01
+        if name == "scene source changed" { good = good && value == 1.0 }
+        if name == "mixed scene source" { good = good && (value - (4.0 * 31.0 / 63.0 + 32.0 / 63.0)).abs() < 0.003 }
         if name == "lamp off" { good = good && value == 0.0 }
         if name == "quiet dark sample" { good = good && value > 3.7 }
         if name == "compatible" || name == "mixed tap" { good = good && (value - (4.0 * 16.0 + 1.0) / 17.0).abs() < 0.003 }
@@ -164,5 +187,5 @@ fn check_spatial(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { g
 pub fn controls() -> str needs { platform.Plain } fails { platform.Error, gpu.Error } {
     let s = lens_check.open(.NativeVulkan)?
     defer s.close()
-    "${check_codec(mut s)?}${check_temporal(mut s)?}${check_spatial(mut s)?}${check_composite(mut s)?}${check_low(mut s)?}"
+    "${check_codec(mut s)?}${check_scene_codec(mut s)?}${check_temporal(mut s)?}${check_spatial(mut s)?}${check_composite(mut s)?}${check_low(mut s)?}"
 }

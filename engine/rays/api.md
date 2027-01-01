@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-One scene for all rays. The comment in [`package.blood`](package.blood) says how to begin. These are the 25 types and 44
+One scene for all rays. The comment in [`package.blood`](package.blood) says how to begin. These are the 25 types and 46
 functions of the package, in the namespace `rays`.
 
 | File | What it holds |
@@ -355,9 +355,16 @@ pub struct Options {
     pub picture_bytes: u64 = 268435456
 }
 
+/// Keeps the shared ray scene for a host whose provide scope ends between pictures.
+/// Close the renderer before releasing it, so its GPU resources and the scene's references end together.
+pub fn keep_tracing() -> u64 fails { gpu.Error }
+
+/// Releases kept ray state after its renderer and provide scopes have closed.
+pub fn drop_tracing(kept: u64)
+
 /// Answers rays. `platform.Native` holds it. Until a layer asks, its pass does nothing: it makes no buffer, no pipeline and no
 /// tree.
-pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver }
+pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver, render.LayerState }
 ```
 
 ## `tree.blood`: Trees of boxes, so that a ray meets a few triangles instead of all

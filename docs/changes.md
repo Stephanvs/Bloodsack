@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Players can choose reflections of unseen things on the desktop.** `lens.Player { reflections: .ScreenAndRays }` uses the scene already shared by `rays.Tracing` and borrows Dynamic's light field. `platform.Native` supplies the adapter. Screen stays the default; Low quality and small devices join no ray scene. One local source witness checks scene hits and sky without global resets. [Pictures, costs and known bias](design/research/mirrors-rays.md).
+
 - **Players can save reflection memory.** `lens.Player { reflection_quality: .Low }` keeps no reflection histories and uses 4 bytes per drawn pixel before reuse, versus 23 for default High. In the measured scenes it saves 15.7 MB at 720p and about 0.18 to 0.22 ms per frame. Small bright bulbs sparkle more. `Player.reflections: .Off` disables the effect for the player. [Costs and limits](design/research/mirrors-low.md).
 
 - **Rough floors with `light.Dynamic` keep their light.** Full Native floors can be about a third brighter than with the old screen filter, as they should be against the path tracer. Scenes tuned by eye may need another look. Screen reflection ownership fades to Dynamic over roughness 0.3 to 0.5; its implementation is unchanged. The `light_check` room/floor, `lens_check` lamp and `whole_check` day-room captures are affected; gallery goldens use Plain without these layers. [Measurements](design/research/mirrors-sheen.md#dynamic-ownership-and-brightness).

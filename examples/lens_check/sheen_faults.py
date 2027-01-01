@@ -12,8 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'examples' / 'paths_check'))
 from motion_faults import changed, run
 
-MIRROR = 'engine/lens/shaders/mirror.slang'
+MIRROR = 'engine/lens/shaders/mirror_history.slangh'
 FAULTS = {
+    'scene-codec': ('engine/lens/shaders/reflection.slangh', ' | 0x40000000u));', '));', 'scene witness codec'),
+    'scene-geometry': ('engine/lens/shaders/mirror_scene.slang', 'saturate(scene_validate(h, primary, pixel)) * 63', 'saturate(scene_validate(h, primary, pixel)) * 63 * mine.control.w', 'actual scene witness'),
+    'scene-local': (MIRROR, 'reactive = max(reactive, scene_reactive);', '', 'scene source changed'),
     'low-conservation': ('engine/lens/shaders/mirror_low.slang', ' * 20) / 9;', ' * 20) / 2;', 'low total light'),
     'low-identity': ('engine/lens/shaders/mirror_low.slang', ' || TEXEL(ambient, fq, frame.size.zw).a != identity', '', 'low identity'),
     'ownership': ('engine/lens/shaders/reflect.slang', 'float share = mine.strength.y > 0 ? 1 - smoothstep(0.3, 0.5, g.z) : 1;', 'float share = 1;', 'reflection ownership'),
@@ -29,6 +32,9 @@ FAULTS = {
                      'max(degree, mirror_at(degrees, q, size).r)', 'degree', 'total light'),
 }
 TESTS = {
+    'hidden-fixture': ('examples/lens_check/sheen_scenes.blood', 's.eye.target.sub(s.eye.pos)', 's.eye.pos.sub(s.eye.target)', 'hidden reflection sources'),
+    'borrowed-field': ('engine/render/world.blood', '    w.bounced_light = .None', '', "a view never receives"),
+    'kept-rays': ('engine/rays/tracing.blood', 'let kept = render.layer_handle("rays.Tracing")', 'let kept = 0u64', 'a kept ray scene'),
     'camera': ('engine/lens/camera.blood', 'previous_jitter: v.shot.jitter', 'previous_jitter: math.Vec2.ZERO', 'reflection reprojection'),
     'inventory': ('engine/lens/preparation.blood', '    p.compute("lens_history", mirror_cs(), reflection)', '', 'reflection programs'),
 }
@@ -45,7 +51,7 @@ def main():
         name, before, after, expected = (FAULTS | TESTS)[fault]
         with changed({name: [(before, after)]}, saved=['engine/lens/shaders.blood', 'engine/wgpu/web_lens.blood', 'examples/lens_check/shaders.blood', 'engine/wgpu/web_lens_check.blood']):
             if fault in TESTS:
-                code, output = run(['blood', 'test', 'engine/lens', '-k', expected])
+                code, output = run(['blood', 'test', 'engine/rays' if fault == 'kept-rays' else 'engine/render' if fault == 'borrowed-field' else 'examples/lens_check' if fault == 'hidden-fixture' else 'engine/lens', '-k', expected])
                 caught = code != 0 and ('assert failed' in output or 'assertion_failed' in output) and 'refused=0' in output
             else:
                 code, output = run(['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/lens', 'examples/lens_check'])

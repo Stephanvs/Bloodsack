@@ -1,0 +1,78 @@
+/// Rechecks real remembered hits while an unseen object moves. No screen source changes or camera motion can trigger it.
+namespace lens_check.sheen
+
+// These diagnostic reads extend the lifetime past the spatial passes, whose R32 allocation may otherwise
+// reuse the raw freshness image. This layer exists only in this test executable.
+priv layer WitnessVisible: render.Passes needs { render.Passes } {
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        plan.pass("scene witness inspection", at: .Overlay, by: .Compute, reads: ["lens_hit", "lens_freshness"])
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "scene witness inspection" { render.Passes.run(mut g, mut c, mut f)? }
+    }
+    ..
+}
+
+fn witness_word(bytes: [u8], at: u64) -> u64 {
+    let word = 0u64
+    for k in 0..4u64 {
+        let i = 3 - k
+        let bits = bytes[at + i * 2].to_u32() | (bytes[at + i * 2 + 1].to_u32() << 8)
+        let magnitude = bits & 0x7fff
+        let digit = if magnitude >= 1024 && magnitude <= 31024 { magnitude - 1024 + (if bits & 0x8000 != 0 { 30001 } else { 0 }) } else { 0 }
+        word = word * 60001 + digit.to_u64()
+    }
+    word
+}
+
+fn real_source_controls() -> str needs { platform.Plain, lens.Camera, render.Passes, rays.Rays } fails { platform.Error, gpu.Error } {
+    let s = lens_check.open(.NativeVulkan)?
+    defer s.close()
+    hidden_models(mut s)?
+    s.r.exact = true
+    lens.Camera.set_player(lens.Player { antialiasing: .Off, reflections: .ScreenAndRays })
+    lens.Camera.set_look(lens.Look { adapt: 0.0, glow: 0.0, sharpness: 0.0 })
+    let target = s.canvas(320, 180)?
+    defer s.g.release_texture(target)
+    let ready = 0u32
+    for _ in 0..512u32 {
+        s.frame(hidden_scene("walker", 36), target)?
+        s.g.wait()
+        ready = if rays.Rays.behind() == 0 && !s.r.frame.world.filling { ready + 1 } else { 0 }
+        if ready >= 48 { break }
+    }
+    if ready < 48 { fail gpu.Error { what: "scene source validation", why: "shared ray scene did not become ready" } }
+    let stable = 0u64
+    let moving = 0u64
+    let scene_hits = 0u64
+    let highest = 0u64
+    let most_reactive = 0u32
+    for step in 0..12u32 {
+        s.frame(hidden_scene("walker", if step < 3 { 36 } else { 36 + (step - 2) * 4 }), target)?
+        let .Some(freshness) = s.r.texture("lens_freshness") else { fail gpu.Error { what: "scene source validation", why: "no validation image" } }
+        let .Some(raw) = s.r.texture("lens_hit") else { fail gpu.Error { what: "scene source validation", why: "no source witness" } }
+        let fresh = s.g.read_texture(freshness)?
+        let witness = s.g.read_texture(raw)?
+        let changed = 0u64
+        for i in 0..160 * 90u64 {
+            let hit = witness_word(witness, i * 8)
+            if hit & (1u64 << 62) != 0 { scene_hits += 1; highest = std.num.max(highest, (hit >> 48) & 1023) }
+            let bits = float_at(fresh, i * 4).to_u32()
+            let reacts = false
+            for tap in 0..4u32 { let value = (bits >> (tap * 6)) & 63; most_reactive = std.num.max(most_reactive, value); reacts = reacts || value >= 48 }
+            // Focus on bright secondary sources, and substantial rejection rather than quantization of tiny changes.
+            if hit & (1u64 << 62) != 0 && ((hit >> 48) & 1023) > 600 && reacts { changed += 1 }
+        }
+        if step < 3 { stable += changed } else { moving += changed }
+    }
+    let good = moving > stable * 3 + 10
+    let report = "${if good { "PASS" } else { "FAIL" }} actual scene witness: stable=$stable moving=$moving hits=$scene_hits highest=$highest reactive=$most_reactive\n"
+    if !good { fail gpu.Error { what: "scene source validation", why: report } }
+    report
+}
+
+/// Runs the production scene-hit recheck against a hidden moving source.
+pub fn scene_controls() -> str needs { platform.Plain } fails { platform.Error, gpu.Error } {
+    provide { lens.Film, rays.Tracing, lens.SceneReflections, WitnessVisible } { real_source_controls()? }
+}
