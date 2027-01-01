@@ -86,6 +86,12 @@ everything it has seen. Navigation across unloaded land is a later, separate pie
 
 ## Read-only drawing
 
+Proof code: `46f32e2a843cbd5c0973fa2a1342e0d3d9ac77602d61d74a834257de4e4a43ac`, on
+`98b6d2004bfbb9227afa4aa8a2437e50a59853273288b86214dbc70f72c1793a`. The focused CPU run has
+46 passing cases; the post-rebase preparation/editor run has 11, partly overlapping, and the
+native proof has four. The required quick `sack check` passes all five terrain targets.
+[Machine-readable results and picture hashes](research/ground-pages/results.json) record the method.
+
 `ground.show(w.land, w.transform)` accepts `Store<worlds.GroundStream>` under the same `ground.Show`.
 The store follows world-space players with `w.land.follow(mut cx, w.transform, [player_place])`.
 Missing or invalid transforms are named before I/O. Single-component/custom-host calls use local
@@ -149,7 +155,8 @@ Near and far, with complete data and with one permanently absent fine page:
 
 The deliberately severe test uses fine ripples at four- and eight-metre wavelengths. The
 [normal comparison](research/ground-pages/normals.png) shows complete fine data on the left,
-then the drawing field with one fine page absent on the right, one pixel per metre. Across its
+then the drawing field with one fine page absent and its level-one parent on the right, one pixel
+per metre. Across its
 16,384 pixel centres, **16,366** change by more than one degree; mean change is **28.381666 degrees**,
 maximum **111.8103 degrees**. The geometry loses the same fine ripples there. The shared field
 keeps borders consistent; it cannot retain detail that the missing page would have supplied.
@@ -162,11 +169,13 @@ a general accurate distant-shadow guarantee**. The renderer names a root's nonze
 error in ordinary frame problems and says that accurate distant shadows still need ordinary terrain.
 
 The ripple fixture's measured fine-to-root height error is **16.485615 metres** over all 513 by
-513 vertices. At sun direction (-4,-1,0), projection onto a horizontal receiver gives a conservative
+513 vertices. The fixture stores a deliberately loose 128-metre error bound; the number here
+is the observed height difference. At sun direction (-4,-1,0), projection onto a horizontal receiver gives a conservative
 horizontal displacement bound of **65.94246 metres**, or **270.1003 / 84.40635 texels** in the
 500/1,600-metre, 2,048-texel far maps. This is a measured height error converted to a projection
 bound, not an observed per-pixel shadow-displacement measurement. It is far above the existing
-0.2-texel geometry allowance. Error-selected distant page requests and pins remain unfinished.
+0.2-texel geometry allowance. Root hole summaries also use a majority rule, so fine holes can be lost even when height error
+is zero. Error-selected distant page requests and pins remain unfinished.
 
 Physics in the next piece must use **fine pages only**. During a visual fallback a body could
 stand on a fine ridge while the drawn parent lies below it, or be held above missing fine ground
