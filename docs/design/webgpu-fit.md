@@ -77,6 +77,14 @@ arithmetic: WGSL cannot promise the current precise floating-point contract.
 The existing gallery tolerance is at most 1 pixel in 1000 differing by more than
 6/255 in any channel. The measured 2D results are recorded below.
 
+The browser keeps one wasm session across device loss. It drops the old display
+and retained graphics, attaches a fresh driver using the same layer table,
+reloads image data and redraws its last scene and original UI without advancing
+the world. New resources, pipelines and sizes draw offscreen until validation
+accepts them; ordinary frames draw straight into the canvas in the same submit.
+Repeated real-device and invalid-pipeline picture checks, plus presentation
+and RGBA-copy measurements, are in [the web proof notes](../../tools/web/README.md#graphics-recovery-and-presentation).
+
 ## Native dependency
 
 Read, do not run Bones tools/fetch-native.sh. Its release is wgpu-native

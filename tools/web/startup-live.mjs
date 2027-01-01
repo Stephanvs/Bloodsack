@@ -5,8 +5,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve, extname, sep } from 'node:path';
 import { withEdge } from './edge.mjs';
 
-const [delivery, destination, pairs = '3'] = process.argv.slice(2), count = Number(pairs);
-assert(delivery && destination && count > 0 && count <= 3, 'usage: node tools/web/startup-live.mjs DELIVERY REPORT.json [PAIRS]');
+const [delivery, destination, pairs = '3', closing = '1000'] = process.argv.slice(2), count = Number(pairs);
+assert(closing === 'mixed' || Number(closing) >= 0, 'close delay is milliseconds or mixed');
+assert(delivery && destination && count > 0 && count <= 6, 'usage: node tools/web/startup-live.mjs DELIVERY REPORT.json [PAIRS<=6] [CLOSE_DELAY_MS|mixed]');
 const root = resolve(delivery), mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 const server = createServer((req, res) => {
   try {
@@ -104,6 +105,7 @@ try {
     cdp.timeoutMs = 65000;
     await cdp.call('Emulation.setDeviceMetricsOverride', { width: 480, height: 270, deviceScaleFactor: 1, mobile: false });
     await cdp.call('Page.addScriptToEvaluateOnNewDocument', { source: `(${instrument.toString()})()` });
+    const closeDelayMs = closing === 'mixed' ? pair % 2 === 1 ? 0 : 1000 : Number(closing);
     for (const cache of ['cold','warm']) {
       const screenshots = [];
       cdp.onEvent = (method, params) => {
@@ -115,21 +117,25 @@ try {
       await cdp.call('Page.startScreencast', { format: 'png', maxWidth: 480, maxHeight: 270, everyNthFrame: 1 });
       await cdp.call('Page.navigate', { url });
       const deadline = Date.now() + 65000;
-      while (!await cdp.evaluate('Boolean(window.liveTrace?.fullMs && performance.now()>liveTrace.fullMs+1000)')) {
+      while (!await cdp.evaluate(`Boolean(window.liveTrace?.fullMs && performance.now()>liveTrace.fullMs+${closeDelayMs})`)) {
         assert.deepEqual(cdp.errors, [], 'browser exception during startup');
         const problem = await cdp.evaluate('({host:window.sack?.problems||[],gpu:window.sack?.renderer?.errors||[],failed:window.sack?.failed})');
         assert(!problem.failed && problem.host.length === 0 && problem.gpu.length === 0, JSON.stringify(problem));
         assert(Date.now() < deadline, 'full Dynamic picture timeout'); await new Promise(r => setTimeout(r, 100));
       }
       await cdp.call('Page.stopScreencast'); cdp.onEvent = null;
-      const report = await cdp.evaluate(`({pair:${pair},cache:${JSON.stringify(cache)},...liveTrace,timeOrigin:performance.timeOrigin,wasmBytes:sack.wasmBytes,resources:performance.getEntriesByType('resource').map(e=>({name:new URL(e.name).pathname,start:e.startTime,duration:e.duration,responseEnd:e.responseEnd,transfer:e.transferSize,body:e.encodedBodySize}))})`);
+      const report = await cdp.evaluate(`({pair:${pair},closeDelayMs:${closeDelayMs},cache:${JSON.stringify(cache)},...liveTrace,timeOrigin:performance.timeOrigin,wasmBytes:sack.wasmBytes,resources:performance.getEntriesByType('resource').map(e=>({name:new URL(e.name).pathname,start:e.startTime,duration:e.duration,responseEnd:e.responseEnd,transfer:e.transferSize,body:e.encodedBodySize}))})`);
       report.compositor = screenshots.map(t => t-report.timeOrigin).filter(t => t>=0);
       const gaps = times => times.slice(1).map((t,i) => ({ at: t, gap: t-times[i] })).filter(x=>x.at>=report.fullMs-1000 && x.at<=report.fullMs+1000);
       report.compositorGaps = gaps(report.compositor);
       report.gpuGaps = gaps(report.submissions.filter(s=>s.game && s.finished).map(s=>s.finished));
-      report.maxTransitionCompositorGapMs = report.basicMs === undefined ? null : Math.max(0,...report.compositorGaps.map(x=>x.gap));
+      // Loading may sit inside the wide +/-one-second full-light window on a fast warm visit.
+      // A transition gap starts at an observed basic game picture; retain all wider raw gaps separately.
+      report.firstBasicCompositorMs = report.basicMs === undefined ? undefined : report.compositor.find(t => t >= report.basicMs && t < report.fullMs);
+      report.transitionCompositorGaps = report.firstBasicCompositorMs === undefined ? [] : report.compositorGaps.filter(x => x.at-x.gap >= report.firstBasicCompositorMs-0.01);
+      report.maxTransitionCompositorGapMs = report.firstBasicCompositorMs === undefined ? null : Math.max(0,...report.transitionCompositorGaps.map(x=>x.gap));
       samples.push(report);
-      writeFileSync(destination, JSON.stringify({ method: 'Fresh muted Edge profiles, each cold then same-profile warm. Ordinary requestAnimationFrame player loop at 480x270. HTTP identity with max-age=3600 on localhost. No system or driver cache clearing. Loading and game timings are GPU completion; message7 excludes partial/loading pictures, actual direct-light draw identifies full Dynamic. Compositor cadence comes separately from CDP screencast frames. All timing through card.py.', samples }, null, 2));
+      writeFileSync(destination, JSON.stringify({ method: 'Fresh muted Edge profiles, each cold then same-profile warm. Ordinary requestAnimationFrame player loop at 480x270. HTTP identity with max-age=3600 on localhost. No system or driver cache clearing. Loading and game timings are GPU completion; message7 excludes partial/loading pictures, actual direct-light draw identifies full Dynamic. Compositor cadence comes separately from CDP screencast frames. Transition gaps start at the first observed basic game compositor frame; wide raw gaps retain loading intervals too. Closing delay is recorded per visit; mixed alternates immediate close after detected full light and one second of full light. All timing through card.py.', samples }, null, 2));
       console.log(JSON.stringify({ pair, cache, loadingMs: report.loadingMs, firstGameMs: report.firstGameMs, basicMs: report.basicMs, fullMs: report.fullMs, maxTransitionCompositorGapMs: report.maxTransitionCompositorGapMs, maxAroundFullCompositorGapMs: Math.max(0,...report.compositorGaps.map(x=>x.gap)), maxGpuGapMs: Math.max(0,...report.gpuGaps.map(x=>x.gap)), modules: report.modules.length, unique: new Set(report.modules.map(m=>m.identity)).size, submits: report.submissions.length }));
       await cdp.evaluate('sack.close()');
     }

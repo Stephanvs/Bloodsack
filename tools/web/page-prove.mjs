@@ -21,7 +21,7 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const url=`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1`,results=[];
 async function ready(cdp){await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#message-text')?.textContent)):setTimeout(check,20);check()})`);}
 async function key(cdp,button,down){const code=button.length===1?`Key${button}`:button,key=button.length===1?button.toLowerCase():button;await cdp.call('Input.dispatchKeyEvent',{type:down?'keyDown':'keyUp',code,key,...(down && button==='Enter'?{text:'\r'}:{}),windowsVirtualKeyCode:{Enter:13,Escape:27,Tab:9}[button]||key.toUpperCase().charCodeAt(0)});}
-async function picture(cdp,name){await cdp.evaluate('sack.stopped?Promise.resolve():sack.renderer.device.queue.onSubmittedWorkDone()');await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');const bytes=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');writeFileSync(join(root,`${name}-edge.png`),bytes);return decodePNG(bytes);}
+async function picture(cdp,name){await cdp.evaluate('sack.stopped?Promise.resolve():sack.settled().then(()=>sack.renderer.device.queue.onSubmittedWorkDone())');await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');const bytes=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');writeFileSync(join(root,`${name}-edge.png`),bytes);return decodePNG(bytes);}
 try{
  for(const run of runs)await withEdge(async cdp=>{
   // Headless Edge denies even a plain button's fullscreen request by default. This fresh test profile alone grants it.
@@ -35,7 +35,7 @@ try{
     else if(e.button==='MouseLeft'){const p=run.frames[i].events.find(x=>x.kind==='pointer');await cdp.call('Input.dispatchMouseEvent',{type:e.kind==='down'?'mousePressed':'mouseReleased',button:'left',clickCount:1,x:p.x/run.density,y:p.y/run.density});}
     else await key(cdp,e.button,e.kind==='down');
    }
-   await cdp.evaluate('sack.step();Promise.all(arriving.splice(0))');
+   await cdp.evaluate('(async()=>{sack.step();await Promise.all(arriving.splice(0));await sack.settled()})()');
    const check=run.checks.find(c=>c.frame===i+1);if(!check)continue;
    assert.deepEqual(await cdp.evaluate('sack.inspect()'),JSON.parse(check.state),`${check.name}: full native state differs`);
    if(check.ended){

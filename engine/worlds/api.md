@@ -1051,8 +1051,8 @@ pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> math.Vec3
 /// The slope at a place in degrees: 0 is flat.
 pub fn Terrain.slope(t: Terrain, x: f32, z: f32) -> f32
 
-/// How much of each material lies at a place. The weights add up to 1. With painted ground, the paint covers the
-/// rules. Without materials the list is empty.
+/// How much of each material lies at a place. The weights add up to 1. Painted coverage blends with
+/// automatic placement. Without materials the list is empty.
 pub fn Terrain.weights(t: Terrain, x: f32, z: f32) -> Vec<f32>
 
 /// The weights of `materials` for ground at a height, with a slope in degrees.
@@ -1087,15 +1087,17 @@ pub fn Terrain.edit(mut t: Terrain, x: f32, z: f32, radius: f32, brush: Brush, s
 /// Opens or closes the ground in every cell whose middle is within `radius` of a place.
 pub fn Terrain.dig_hole(mut t: Terrain, x: f32, z: f32, radius: f32, open: bool = true)
 
-/// Paints a material over the rules, by its place in `materials`. `.None` gives the ground back to the rules.
-pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>)
+/// Paints a material with a soft circular brush. Weight falls to zero at the rim; repeated strokes
+/// build up by `strength`, from zero to one. `.None` softly returns the cells to their automatic rules.
+pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>, strength: f32 = 1.0)
 
-/// Paints a mix of the first four materials per cell. Negative or non-finite weights count as zero;
-/// the rest are normalised and stored to eight-bit precision. All zero returns cells to automatic rules.
-pub fn Terrain.paint_weights(mut t: Terrain, x: f32, z: f32, radius: f32, weights: math.Vec4)
+/// Paints a mix of the first four materials with a soft brush. Positive finite weights are
+/// normalised; coverage falls to the rim and builds up over repeated `strength` strokes.
+/// Stored to eight-bit precision. All-zero weights softly restore automatic placement.
+pub fn Terrain.paint_weights(mut t: Terrain, x: f32, z: f32, radius: f32, weights: math.Vec4, strength: f32 = 1.0)
 
 /// Painted weights of the first four materials in a cell. Zero means automatic placement.
-/// Existing single-material paint is returned as a weight of one in that material.
+/// The sum is painted coverage; the rest belongs to automatic placement.
 pub fn Terrain.painted(t: Terrain, i: i32, j: i32) -> math.Vec4
 
 /// How often a tile of ground changed, so whatever was built from it knows when to build again. A tile has

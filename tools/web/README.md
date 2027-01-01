@@ -24,6 +24,21 @@ A browser without WebGPU gets a readable support page with browser names and
 the HTTPS requirement. The delivery uses plain HTML, CSS and modules, with no
 framework or outside fonts.
 
+Sound captions use `screen.CaptionBand`, shared with the desktop, and the same
+`sack.CaptionPointer` maps live input into the fitted complete game picture.
+Presses in the caption band stay outside the game; releases still reach it.
+The caption UI and atlas allocate only while captions are enabled. The build
+selects its adapter automatically from the same layer table for menus, or from
+wishes and speech in the game's packages. Plain games link no GUI or font data.
+
+The shared `sack.Reader` sends menu and game speech to a language-tagged
+`aria-live="polite"` region. With screen reader mode keeps that region ready;
+browsers expose no dependable screen-reader detection API. Never stops the
+Reader. This path does not need `speechSynthesis` or an external voice service.
+The browser and assistive technology control actual speech, interruption and
+voice speed; no claim about a particular screen reader speaking is made by the
+automated accessibility-tree check.
+
 The build asks Blood which generated shader factories reach the browser's
 renderer, and writes only those registry entries into its private copy. Swarm
 uses 11 entries with the shared renderer; the last uncompressed startup was
@@ -38,8 +53,8 @@ PNGs use Blood's decoder: a canvas round trip changes the RGB of transparent
 texels and therefore the filtered edge of a sprite.
 Built-in cues, file cues decoded by Web Audio, and game-mixed samples reach the
 audio context after a press. Shared `light2.Lamps` now draws 2D direct lamps,
-shadows and one diffuse bounce. Other effects remain experimental, and recovery
-after a lost GPU is not implemented. Physical gamepad
+shadows and one diffuse bounce. Other effects remain experimental. A lost device
+or late pipeline error rebuilds graphics while keeping the world. Physical gamepad
 hardware is unproven; its mapping is tested with simulated browser devices.
 
 `screen.show` menus use the same `screen.Screen` pass, font atlas and shaders.
@@ -129,6 +144,79 @@ disposable test profiles alone grant fullscreen permission. Its root document
 accepts pointer lock only in fullscreen; the cursor proof uses that sequence
 and a test-profile pointer-lock permission. Normal windowed-browser pointer
 lock remains unproven here. No permission is changed in an existing profile.
+
+## Graphics recovery and presentation
+
+`node tools/web/recovery-prove.mjs DELIVERY` destroys the real device, waits for
+the replacement, then injects an invalid graphics pipeline. It checks that the
+last complete picture stays until recovery starts, and that both replacements
+preserve the complete world and clock. The retained layers follow the same build
+table on every device. `--menu` also requires the real Screen painter in the
+unchanged starter. `--omit-validation` changes only the served test module and
+must fail the held-picture comparison.
+
+Window, Lamps and the unchanged starter passed nine exact picture comparisons:
+3,542,400 pixels, maximum channel difference zero. The negative control changed
+all 129,600 lamp pixels, maximum 255. Node host and driver tests passed 14/14;
+the web and window fixture Blood tests passed 6/6. Full CI remains pending.
+
+`node tools/web/presentation-times.mjs DELIVERY` measures 200 frames per mode,
+in three fresh headless profiles at 1920x1080. The order is always-validate,
+same-submit copy, then ordinary direct rendering. Each sample starts immediately
+before `step` and ends when the next requested canvas-capture VideoFrame arrives.
+It is a browser presentation proxy, not a physical display measurement. Card
+access was reserved throughout each run.
+
+| Mean step to captured picture, ms | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Validate every frame | 20.30 | 20.51 | 21.03 |
+| Ordinary same-submit copy | 3.86 | 4.88 | 4.67 |
+| Ordinary direct canvas | 4.31 | 5.54 | 3.66 |
+
+Each ordinary mode recorded zero guarded frames out of 200 in every run.
+Timestamp queries on a separate device bracketed 64 alternating RGBA8 copies,
+minus an empty-pass baseline, in five batches per profile. Per-copy batch means
+ranged from 0.0225 to 0.6070 ms. Because some exceed 0.1 ms, ordinary frames use
+the direct canvas path by default. Only a new resource, pipeline, size, recovery
+or uncaptured error requires offscreen validation. The canvas copy in the
+optional ordinary-copy path shares the draw's encoder and submit.
+
+`firstPictureMs` includes a valid loading picture. `firstGamePictureMs` requires
+the shared renderer to report a successful game draw and GPU completion; it is
+kept separate so a loading clear cannot count as a completed game picture.
+
+## Captions and accessible reading proof
+
+```
+blood build web_access_check.reference.main --dev -o .scratch/access-native.exe
+.scratch/access-native.exe
+blood run sack_tool.main -- build examples/web_access_check --web
+node tools/web/access-prove.mjs build/web/web_access_check .scratch/access-native
+```
+
+The normal game's source has no browser code. Forty frames include captions
+off and on, Dutch and Greek, a muffled sound and a short cue, larger letters,
+a press in the caption band and a press in the fitted menu. Eight checkpoints
+compare complete native state and pictures; Reader decisions must equal the
+live region's text, which must be exposed as a polite log in Edge's accessibility
+tree. The proof also destroys the device while Greek captions are visible and
+compares the recovered picture without another game update. Screen asks for
+caption translations a picture ahead; recovery reuses the unchanged scene's
+last translated words until its replacement state has them.
+
+The final replay passed eight complete states and nine pictures including
+recovery: 2,073,600 pixels, none over 6/255, maximum channel difference 1.
+The caption-enabled fixture is 2,022,870 bytes of wasm and 2,081,757 startup
+bytes raw, 816,347 with per-response gzip6, or 706,517 with Brotli6. Plain Swarm
+is 1,532,086 bytes of wasm and 1,592,083 startup bytes raw. Its eleven shader
+entries contain no Screen shader, and none of the three GUI font payloads is
+linked; the caption fixture contains both Screen entries and all three fonts.
+
+`--omit-captions` removes screen draws only after the off checkpoint and fails
+the Dutch comparison: 106,706 pixels over 6/255, maximum 255.
+`--omit-reading` disconnects the page callback and fails the game speech check
+(`One bell`). Both alter only served test code. Physical screen-reader audio
+remains unproven.
 
 ```
 node --test tools/web/host.test.mjs
@@ -239,3 +327,17 @@ successful submitted game picture, actual Dynamic draws and separate compositor
 cadence through one second after full light. A warm visit immediately follows
 closing that page, so unfinished optional compilation is included in that reload
 case. Basic-to-full gaps are reported only when a separate basic picture existed.
+
+The startup observer also accepts up to six pairs and an optional close delay:
+`node tools/web/startup-live.mjs DELIVERY REPORT.json 6 mixed` alternates closure
+immediately after detected full light and one second later. Each report retains
+the actual close delay, raw compositor timestamps and the wide-window gaps.
+Basic-to-full gaps start at the first observed basic game compositor frame;
+loading gaps remain in the wider trace. Before a shared-workstation measurement,
+stop competing CPU jobs and record a five-second total CPU baseline as well as
+reserving the card.
+
+`node tools/web/async-recovery-prove.mjs 3D_DELIVERY REPORT.json` is the combined
+async/recovery regression: lose a real device with pipeline tickets pending,
+redraw the unchanged cached scene to full light, guard its first async use, then
+exercise Dynamic's still-world path after its 120-frame boundary, then require zero guarded of 200 ordinary redraws. Raw state text must stay identical.

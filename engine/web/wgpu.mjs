@@ -23,6 +23,11 @@ export function shaderBindings(code) {
 }
 
 export class WebGPUHost {
+  constructor() {
+    this.pending=new Set();this.pendingSet=this.pending;this.errors=[];this.validationNeeded=true;this.validatedSize='';
+    this.background=new Set();this.backgroundSet=this.background;this.closedSignal=new Promise(resolve=>{this.finishClosing=resolve;});
+    this.forceValidation=false;this.steadyDirect=true;this.guardedFrames=0;this.ordinaryFrames=0;
+  }
   static async open(canvas, memory) {
     if (!navigator.gpu) throw Error('This game needs WebGPU');
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -32,12 +37,89 @@ export class WebGPUHost {
     const host = new WebGPUHost();
     Object.assign(host, { canvas, adapter, device, memory, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
     host.context = canvas.getContext('webgpu'); const format = 'rgba8unorm'; host.format = `${format}-srgb`;
-    host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
+    host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
     device.addEventListener('uncapturederror', e => host.fail(e.error.message));
     device.lost.then(info => { if (!host.closed) { host.lost = true; host.fail(`device lost: ${info.message}`); } });
     return host;
   }
-  fail(message) { this.errors.push(String(message)); }
+  fail(message) {
+    if(this.closed)return;
+    const text=String(message);if(!this.errors.includes(text))this.errors.push(text);
+    this.validationNeeded=true;this.onFailure?.(text);
+  }
+  track(promise,{background=false}={}) {
+    const tasks=background?this.background:this.pending;
+    const task=Promise.resolve(promise).catch(e=>{if(!background)this.fail(e.message);});
+    tasks.add(task);void task.finally(()=>tasks.delete(task));return task;
+  }
+  checked(label,make) {
+    if(!this.device.pushErrorScope)return make();
+    this.device.pushErrorScope('validation');
+    try{return make();}
+    finally{this.track(this.device.popErrorScope().then(error=>{if(error)this.fail(`${label}: ${error.message}`);}));}
+  }
+  frameInfo(stream) {
+    const pipelines=new Set();let newCopy=false;
+    for(let at=0;at<stream.length;){
+      if(at+2>stream.length)throw Error('truncated command header');
+      const op=stream[at++],n=stream[at++];if(at+n>stream.length)throw Error('truncated command');
+      if(op===7 || op===19)pipelines.add(this.object(stream[at],op===7?5:6));
+      if(op===23 || op===24){const target=this.object(stream[at+(op===24?1:0)],2);if(!this.stretchPipelines?.has(formats[target.words[2]]))newCopy=true;}
+      at+=n;
+    }
+    const size=`${this.canvas?.width||0}x${this.canvas?.height||0}`;
+    const guarded=this.forceValidation || this.validationNeeded || this.pending.size>0 || newCopy || size!==this.validatedSize || [...pipelines].some(p=>!p.validated);
+    return {pipelines,size,guarded,direct:!guarded && this.steadyDirect,surface:null};
+  }
+  resolveBorrowed(t,frame=this.activeFrame) {
+    if(!t.borrowed || t.texture)return;
+    if(frame?.direct)t.texture=this.context.getCurrentTexture();
+    else {
+      const surface=t.surface,[width,height]=t.words;
+      if(!surface.texture || surface.width!==width || surface.height!==height){
+        surface.texture?.destroy();
+        surface.texture=this.checked('prepare the browser picture',()=>this.device.createTexture({size:[width,height],format:this.format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING}));
+        surface.width=width;surface.height=height;
+      }
+      t.texture=surface.texture;
+    }
+    t.view=this.view(t);
+  }
+  copyToCanvas(encoder,target) {
+    encoder.copyTextureToTexture({texture:target.texture},{texture:this.context.getCurrentTexture()},[target.words[0],target.words[1],1]);
+  }
+  markGamePicture(drawn) {if(this.lastSubmittedFrame?.surface)this.lastSubmittedFrame.basic=drawn;}
+  notePresentation(finished,frame) {
+    this.presented=finished.then(()=>{
+      if(this.closed || this.lost)return;
+      const now=performance.now();if(!this.firstPictureMs)this.firstPictureMs=now;
+      if(frame.basic && !this.firstGamePictureMs)this.firstGamePictureMs=now;
+    });
+    this.firstPicture ||= this.presented;
+  }
+  async waitValidation() {while(this.pending.size && !this.closed)await Promise.race([Promise.all([...this.pending]),this.closedSignal]);}
+  settled() {return this.flush();}
+  flush() {
+    if(this.flushing)return this.flushing;
+    this.flushing=(async()=>{
+      await this.waitValidation();
+      if(this.closed)return;
+      if(this.lost || this.errors.length)throw Error(this.errors.at(-1)||'the graphics device was lost');
+      const frame=this.toPresent;this.toPresent=null;
+      if(!frame)return;
+      this.checked('present the validated browser picture',()=>{
+        const encoder=this.device.createCommandEncoder();this.copyToCanvas(encoder,frame.surface);
+        this.device.queue.submit([encoder.finish()]);
+      });
+      await this.waitValidation();
+      if(this.closed)return;
+      if(this.lost || this.errors.length)throw Error(this.errors.at(-1)||'the graphics device was lost');
+      for(const pipeline of frame.pipelines)pipeline.validated=true;
+      this.validatedSize=frame.size;this.validationNeeded=false;
+      this.notePresentation(this.device.queue.onSubmittedWorkDone().then(()=>{},e=>this.fail(e.message)),frame);
+    })().finally(()=>{this.flushing=null;});
+    return this.flushing;
+  }
   bytes(p, n) { return new Uint8Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   words(p, n) { return new Uint32Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   keep(kind, value) { const id = ++this.next; this.objects.set(id, { kind, ...value }); return id; }
@@ -71,6 +153,7 @@ export class WebGPUHost {
     };
   }
   view(t, mip = 0, layer = 0, single = false) {
+    this.resolveBorrowed(t);
     return t.texture.createView({ format: formats[t.words[2]], dimension: t.words[3] === 2 ? '3d' : single || t.words[3] === 0 ? '2d' : t.words[3] === 3 ? 'cube' : '2d-array', baseMipLevel: mip, mipLevelCount: single ? 1 : t.words[5] - mip, ...(t.words[3] === 2 ? {} : { baseArrayLayer: layer, arrayLayerCount: single ? 1 : t.words[4] }) });
   }
   create(kind, words, data) {
@@ -78,21 +161,23 @@ export class WebGPUHost {
     if (this.closed || this.lost) throw Error('the WebGPU device was closed or lost');
     if (this.preparing && kind >= 4 && kind <= 6 && globalThis.document?.hidden) throw new PipelinePending();
     if (kind === 1) {
+      this.validationNeeded=true;
       let usage = GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
       if (w[1] & 1) usage |= GPUBufferUsage.VERTEX; if (w[1] & 2) usage |= GPUBufferUsage.INDEX;
       if (w[1] & 4) usage |= GPUBufferUsage.INDIRECT; if (w[1] & 56) usage |= GPUBufferUsage.STORAGE;
-      return this.keep(kind, { buffer: d.createBuffer({ size: aligned(w[0]), usage }), size: w[0] });
+      return this.keep(kind, { buffer: this.checked('make the browser buffer',()=>d.createBuffer({ size: aligned(w[0]), usage })), size: w[0] });
     }
     if (kind === 2) {
+      this.validationNeeded=true;
       let usage = GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
       if (w[7] & 1 || w[7] & 8) usage |= GPUTextureUsage.TEXTURE_BINDING;
       if (w[7] & 2) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
       if (w[7] & 52) usage |= GPUTextureUsage.STORAGE_BINDING;
       if (w[6] > 1) usage = GPUTextureUsage.RENDER_ATTACHMENT;
-      const texture = d.createTexture({ size: [w[0], w[1], w[4]], format: formats[w[2]], dimension: w[3] === 2 ? '3d' : '2d', mipLevelCount: w[5], sampleCount: w[6], usage });
+      const texture = this.checked('make the browser texture',()=>d.createTexture({ size: [w[0], w[1], w[4]], format: formats[w[2]], dimension: w[3] === 2 ? '3d' : '2d', mipLevelCount: w[5], sampleCount: w[6], usage }));
       const t = { texture, words: w }; t.view = this.view(t); return this.keep(kind, t);
     }
-    if (kind === 3) return this.keep(kind, { sampler: d.createSampler({ addressModeU: w[1] ? 'repeat' : 'clamp-to-edge', addressModeV: w[1] ? 'repeat' : 'clamp-to-edge', addressModeW: w[1] ? 'repeat' : 'clamp-to-edge', magFilter: w[0] ? 'linear' : 'nearest', minFilter: w[0] ? 'linear' : 'nearest', mipmapFilter: w[0] ? 'linear' : 'nearest', maxAnisotropy: w[2], ...(w[3] ? { compare: compare[w[3]] } : {}) }) });
+    if (kind === 3) {this.validationNeeded=true;return this.keep(kind, { sampler: this.checked('make the browser sampler',()=>d.createSampler({ addressModeU: w[1] ? 'repeat' : 'clamp-to-edge', addressModeV: w[1] ? 'repeat' : 'clamp-to-edge', addressModeW: w[1] ? 'repeat' : 'clamp-to-edge', magFilter: w[0] ? 'linear' : 'nearest', minFilter: w[0] ? 'linear' : 'nearest', mipmapFilter: w[0] ? 'linear' : 'nearest', maxAnisotropy: w[2], ...(w[3] ? { compare: compare[w[3]] } : {}) })) });}
     if (kind === 4) {
       if (w.length !== 8 || w[7] >= data.length || data[w[7]] !== 0) throw Error('invalid shader descriptor');
       const entry = decoder.decode(data.subarray(0, w[7])), code = decoder.decode(data.subarray(w[7] + 1));
@@ -103,7 +188,7 @@ export class WebGPUHost {
         const prepared = this.preparationSeen;
         if (prepared) d.pushErrorScope('validation');
         let module, validation;
-        try { module = d.createShaderModule({ code, label: entry }); }
+        try { module = prepared ? d.createShaderModule({ code, label: entry }) : this.checked(entry, () => d.createShaderModule({ code, label: entry })); }
         finally { if (prepared) validation = d.popErrorScope(); }
         shared = { module, moduleKey: this.moduleCache.size + 1, bindings: shaderBindings(code) };
         this.moduleCache.set(code, shared);
@@ -126,18 +211,18 @@ export class WebGPUHost {
       for (let i = 0; i < w[3]; i++) { const format = formats[w[at++]], blend = w[at++]; targets.push({ format, ...(blend ? { blend: this.blend(blend) } : {}) }); }
       if (w[11]) throw Error('WebGPU does not support wireframe');
       const descriptor = { layout: 'auto', vertex: { module: vs.module, entryPoint: vs.entry, buffers }, ...(targets.length ? { fragment: { module: fs.module, entryPoint: fs.entry, targets } } : {}), primitive: { topology: ['triangle-list','triangle-strip','line-list','line-strip','point-list'][w[7]], cullMode: ['none','front','back'][w[8]], frontFace: w[9] ? 'cw' : 'ccw' }, multisample: { count: w[10] }, ...(w[4] ? { depthStencil: { format: formats[w[4] - 1], depthCompare: compare[w[5]], depthWriteEnabled: !!w[6], depthBias: Math.trunc(f32(w[12])), depthBiasSlopeScale: f32(w[13]) } } : {}) };
-      return this.preparedPipeline(kind, w.slice(2), [vs, fs], descriptor);
+      return this.preparedPipeline(kind, w.slice(2), [vs, fs], descriptor, w);
     }
-    if (kind === 6) { const vs = this.object(w[0], 4); return this.preparedPipeline(kind, [], [vs], { layout: 'auto', compute: { module: vs.module, entryPoint: vs.entry } }); }
+    if (kind === 6) { const vs = this.object(w[0], 4); return this.preparedPipeline(kind, [], [vs], { layout: 'auto', compute: { module: vs.module, entryPoint: vs.entry } }, w); }
     if (kind === 7) return this.keep(kind, { current: 0 });
     throw Error(`unknown create kind ${kind}`);
   }
   setPreparation(on) { this.preparing = on; if (on) this.preparationSeen = true; }
-  preparedPipeline(kind, state, shaders, descriptor) {
+  preparedPipeline(kind, state, shaders, descriptor, words) {
     // The opening painter is needed before the wasm session exists. Its one pipeline keeps the opening path.
     if (!this.preparationSeen) {
-      const pipeline = kind === 5 ? this.device.createRenderPipeline(descriptor) : this.device.createComputePipeline(descriptor);
-      return this.keep(kind, { pipeline, vs: shaders[0], ...(kind === 5 ? { fs: shaders[1] } : {}) });
+      const pipeline = this.checked(shaders.map(s => s.entry).join('/'), () => kind === 5 ? this.device.createRenderPipeline(descriptor) : this.device.createComputePipeline(descriptor));
+      return this.keep(kind, { pipeline, vs: shaders[0], ...(kind === 5 ? { fs: shaders[1] } : {}), words: words.slice(), validated: false });
     }
     this.pipelineCache ||= new Map();
     const key = JSON.stringify([kind, state, shaders.map(s => [s.moduleKey, s.entry, s.words.slice(0, 7)])]);
@@ -161,7 +246,7 @@ export class WebGPUHost {
     if (!this.preparing) ticket.demanded = true;
     if (ticket.state === 'failed') throw Error(ticket.error);
     if (ticket.state !== 'ready') throw new PipelinePending();
-    return this.keep(kind, { pipeline: ticket.pipeline, vs: shaders[0], ...(kind === 5 ? { fs: shaders[1] } : {}) });
+    return this.keep(kind, { pipeline: ticket.pipeline, vs: shaders[0], ...(kind === 5 ? { fs: shaders[1] } : {}), words: words.slice(), validated: false });
   }
   blend(mode) {
     const color = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
@@ -179,8 +264,9 @@ export class WebGPUHost {
   acquire(id) {
     const surface = this.object(id, 7), { width, height } = this.canvas;
     if (!width || !height) return null;
-    const texture = this.context.getCurrentTexture(), format = formats.indexOf(this.format);
-    surface.current = this.keep(2, { texture, view: texture.createView({ format: this.format }), words: [width,height,format,0,1,1,1,2], borrowed: true });
+    const format = formats.indexOf(this.format);
+    // Choose the real target only when the complete list tells us whether a new pipeline is used.
+    surface.current = this.keep(2, { surface, words: [width,height,format,0,1,1,1,2], borrowed: true });
     return [surface.current, width, height, format];
   }
   upload(bytes, usage) {
@@ -191,7 +277,12 @@ export class WebGPUHost {
     // Blood still returns its linear command list after a refused draw. Never present its partial work.
     if (this.discardNext) { this.discardNext = false; return this.keep(8, { state: 1, bytes: new Uint8Array() }); }
     // Both are copied now. No pending promise retains a wasm view after this function returns.
-    const stream = Uint32Array.from(words), data = Uint8Array.from(bytes), resources = [];
+    const stream = Uint32Array.from(words), data = Uint8Array.from(bytes), frame=this.frameInfo(stream);this.lastSubmittedFrame=frame;
+    return frame.guarded?this.checked('draw the browser picture',()=>this.encode(stream,data,frame)):this.encode(stream,data,frame);
+  }
+  encode(stream,data,frame) {
+    const resources=[];this.activeFrame=frame;
+    try {
     const encoder = this.device.createCommandEncoder();
     const upload = this.upload(data, GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM); resources.push(upload);
     const state = { encoder, upload, stages: Array.from({ length: 3 }, () => ({ uniforms: new Map(), sampled: [], textures: [], buffers: [] })), writes: [], writeBuffers: [], pass: null, compute: false, pipeline: null, width: 0, height: 0 };
@@ -210,7 +301,7 @@ export class WebGPUHost {
       else if (op === 4) { if (w[0] > 2 || w[2] % 256 || w[2] + w[3] > data.length) throw Error('invalid uniform snapshot'); state.stages[w[0]].uniforms.set(w[1], { offset: w[2], size: w[3] }); }
       else if (op === 5) {
         if (state.pass) throw Error('nested pass'); const colors = [];
-        for (let i = 0; i < w[0]; i++) { const a = w.subarray(6 + i * 9, 15 + i * 9), t = this.object(a[0], 2); state.surface = state.surface || t.borrowed; state.width = Math.max(1, t.words[0] >> a[1]); state.height = Math.max(1, t.words[1] >> a[1]); colors.push({ view: this.view(t, a[1], a[2], true), loadOp: a[3] ? 'clear' : 'load', storeOp: 'store', clearValue: { r: f32(a[4]), g: f32(a[5]), b: f32(a[6]), a: f32(a[7]) }, ...(a[8] ? { resolveTarget: this.view(this.object(a[8], 2), 0, 0, true) } : {}) }); }
+        for (let i = 0; i < w[0]; i++) { const a = w.subarray(6 + i * 9, 15 + i * 9), t = this.object(a[0], 2); if(t.borrowed)frame.surface=t; state.surface = state.surface || t.borrowed; state.width = Math.max(1, t.words[0] >> a[1]); state.height = Math.max(1, t.words[1] >> a[1]); colors.push({ view: this.view(t, a[1], a[2], true), loadOp: a[3] ? 'clear' : 'load', storeOp: 'store', clearValue: { r: f32(a[4]), g: f32(a[5]), b: f32(a[6]), a: f32(a[7]) }, ...(a[8] ? { resolveTarget: this.view(this.object(a[8], 2), 0, 0, true) } : {}) }); }
         const depth = w[1] ? this.object(w[1], 2) : null;
         state.pass = encoder.beginRenderPass({ colorAttachments: colors, ...(depth ? { depthStencilAttachment: { view: this.view(depth, 0, w[5], true), depthLoadOp: w[2] ? 'clear' : 'load', depthStoreOp: w[4] ? 'store' : 'discard', depthClearValue: f32(w[3]) } } : {}) }); state.compute = false; state.pipeline = null;
       } else if (op === 6 || op === 22) { if (!state.pass) throw Error('no open pass'); state.pass.end(); state.pass = null; }
@@ -232,11 +323,16 @@ export class WebGPUHost {
       else if (op !== 25 && op !== 26) throw Error(`unknown WebGPU command ${op}`);
     }
     if (state.pass) throw Error('pass was not ended');
+    if(frame.surface && !frame.guarded && !frame.direct)this.copyToCanvas(encoder,frame.surface);
     this.device.queue.submit([encoder.finish()]);
     const ticket = this.keep(8, { state: 0, bytes: new Uint8Array() }), held = this.object(ticket, 8);
-    const finished = this.device.queue.onSubmittedWorkDone().then(() => { held.state = 1; if (state.surface && !this.firstPictureMs) this.firstPictureMs = performance.now(); }, e => { held.state = -1; this.fail(e.message); }).finally(() => resources.forEach(b => b.destroy()));
-    if (state.surface && !this.firstPicture) this.firstPicture = finished;
+    const finished = this.device.queue.onSubmittedWorkDone().then(() => { held.state = 1; }, e => { held.state = -1; this.fail(e.message); }).finally(() => resources.forEach(b => b.destroy()));
+    if(frame.surface){
+      if(frame.guarded){this.guardedFrames++;this.toPresent=frame;}
+      else {this.ordinaryFrames++;this.notePresentation(finished,frame);}
+    }
     return ticket;
+    } finally {this.activeFrame=null;}
   }
   groups(s) {
     const p = s.pipeline; if (!p) throw Error('draw has no pipeline');
@@ -282,15 +378,16 @@ export class WebGPUHost {
   }
   take(id, out) { const t = this.object(id, 8); if (t.state !== 1) throw Error('readback is not ready'); if (out.length < t.bytes.length) throw Error('readback output is too small'); out.set(t.bytes); this.objects.delete(id); return t.bytes.length; }
   stretch(encoder, source, target, fromMip, toMip) {
+    if(target.borrowed && this.activeFrame)this.activeFrame.surface=target;
     if (source.words[3] !== 0 || target.words[3] !== 0) throw Error('browser mipmaps and blit currently require 2D textures');
     const format = formats[target.words[2]]; let pipeline = this.stretchPipelines.get(format);
     if (!pipeline) {
       const code = `@group(0) @binding(0) var t:texture_2d<f32>; @group(0) @binding(1) var s:sampler; struct O{@builtin(position) p:vec4f,@location(0) uv:vec2f} @vertex fn v(@builtin(vertex_index) i:u32)->O{let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));var o:O;o.p=vec4f(p[i],0.,1.);o.uv=vec2f((p[i].x+1.)*.5,(1.-p[i].y)*.5);return o;} @fragment fn f(i:O)->@location(0) vec4f{return textureSample(t,s,i.uv);}`;
-      const module = this.device.createShaderModule({ code }); pipeline = this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'v' }, fragment: { module, entryPoint: 'f', targets: [{ format }] } }); this.stretchPipelines.set(format, pipeline);
+      const module = this.checked('prepare the browser copy shader',()=>this.device.createShaderModule({ code })); pipeline = this.checked('prepare the browser copy pipeline',()=>this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'v' }, fragment: { module, entryPoint: 'f', targets: [{ format }] } })); this.stretchPipelines.set(format, pipeline);
     }
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.view(target, toMip, 0, true), loadOp: 'clear', storeOp: 'store' }] });
     const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: this.view(source, fromMip, 0, true) }, { binding: 1, resource: this.device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }] });
     pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
   }
-  close() { if (this.closed) return; this.closed = true; for (const o of this.objects.values()) if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.clear(); this.context.unconfigure(); this.device.destroy(); }
+  close() { if (this.closed) return; this.closed = true; this.finishClosing();this.pending.clear();this.background.clear();this.moduleCache?.clear();this.pipelineCache?.clear();for (const o of this.objects.values()) if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.clear(); this.context.unconfigure(); this.device.destroy(); }
 }

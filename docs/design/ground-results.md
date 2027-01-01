@@ -57,20 +57,25 @@ rules. The shader interpolates cell weights and uses picture height, or colour b
 detail along a material seam. Painting changes appearance stamps, with neighbouring cells included,
 so geometry and physics stamps stay unchanged while affected pixels reject old history.
 
-Two scales, a rotated second sample and smoothly blended offsets in neighbouring regions break
-repeated landmarks. The normal of the rotated sample is turned back before blending. Images keep
-mip chains. Host-loaded normal and height pictures recover their numeric values before generating
+Two adjacent power-of-two sizes blend by the logarithm of the pixel footprint. Colour always
+samples the picture. Normal slopes and height variation are divided by their physical scale.
+Smoothly blended offsets and quarter turns break repeated landmarks; normal variations turn
+in their tangent frame. Images keep mip chains and up to 16x anisotropy. Host-loaded normal and height pictures recover their numeric values before generating
 those mips, so sRGB image loading cannot bend a flat normal. A pending image keeps the plain default
 until real pixels arrive. Empty layers keep the plain fragment shader, bindings and terrain buffer;
 they do not allocate material images or a painted-weight buffer.
 
 `ground_check.materials.main pictures PREFIX` writes near and far comparisons in daylight and under
 a warm point lamp, at 1920 by 1080. The terrain is a deterministic 256-cell hill with automatic high
-and steep regions and a painted moss patch. The textures come from periodic fBm, not external art.
-`ground_check.materials.main time` draws those same eight modes with native Vulkan. In each mode,
+and steep regions and a painted moss patch. The 512-square textures are procedural: angled grass blades, earth pebbles and cracks, layered
+rock and moss cushions. They cover 2.3 to 2.8 metres and use no external art.
+`ground_check.materials.main time` draws eighteen modes with native Vulkan: near, far and
+1.7-metre eye cameras, each at noon, evening and under a lamp, plain and layered. In each mode,
 five rounds warm three frames and take the upper median of twelve measured frames. The table gives
 the median of those five round medians, during one exclusive graphics-card turn. Texture creation,
 map conversion and mip generation are warmed before the measured frames.
+
+The following table records the first material implementation, before the refinement below.
 
 | View and light | Plain frame ms | Layered frame ms | Plain terrain ms | Layered terrain ms |
 |---|---:|---:|---:|---:|
@@ -92,3 +97,54 @@ read back known albedo, normal and roughness values, including opposite height m
 painted seam. A native Vulkan image check shifts the pattern by fifty metres (25 complete repeats
 of its first scale) and rejects repeated pixels. Deliberate faults remove paint history, saved
 mixes, steep rock, height blending, numeric-map conversion and non-repeating sampling.
+
+## Soft paint and distant material detail
+
+Paint has a radial `(1 - distance_squared / radius_squared)^2` rim and an optional final strength.
+Each stroke blends old coverage towards its target; uncovered coverage keeps automatic placement,
+and erasing restores it gradually. Stored coverage has eight-bit precision. Painting advances only
+appearance history, not collision or geometric bounds. Slow variation softens height and slope
+boundaries. Empty layers still use the existing plain path and allocate no material resources.
+
+The final refinement replaces detail fading with adjacent-size growth. There is no colour fade or
+distance cutoff. A shared endpoint at each power boundary keeps the transition continuous. The
+normal and height maps use the same sizes as colour, with relief divided by size. This avoids
+full-strength, repeating normal marks on a distant meadow without turning it into one flat colour.
+
+The next comparison alternates the frozen first-material executable and the final one twice in
+one exclusive graphics-card turn: before, after, before, after. Every mode has five rounds, each
+with three warm frames and twelve measured frames; each cell below is the median of those five
+upper round medians, in milliseconds, at 1920 by 1080 with native Vulkan. The before executable
+was built from `5cc1f03e2d79c3d9e5e18af993814cbe2a1ebadf0991159a7652f231765ed7ac`.
+The after executable includes this refinement. Image creation and pipeline preparation are warmed.
+
+| View | Before terrain 1 | After terrain 1 | Before terrain 2 | After terrain 2 |
+|---|---:|---:|---:|---:|
+| Near noon | 0.654944 | 0.430656 | 0.586304 | 0.433920 |
+| Far noon | 0.425504 | 0.302336 | 0.428384 | 0.291904 |
+| Near lamp | 0.649504 | 0.432864 | 0.587936 | 0.434368 |
+| Far lamp | 0.425216 | 0.287360 | 0.428576 | 0.301088 |
+
+These are steady pass times for this scene, not a bound for every terrain. Complete frame timings
+also include the sun's far-map rounds. An earlier unpaired run of the discarded fade prototype had
+transient slow plain and layered passes; the alternating measurements above replace that run.
+The accepted views are near noon, far noon, far evening, and the lighthouse shore with the same
+camera as its original plain comparison. Distant marks remain visible without the previous fade edge.
+
+Low-sun row checks use four real normal maps and a deliberately striped stress map. At true
+camera distances of 20, 50 and 100 metres, they measure five adjacent rows at the base repeat and
+both grown repeat lengths, including a two-pixel search on each side. High-pass differences remove
+slow lighting changes. A resolved pattern must have absolute repeat correlation below 0.6;
+high-pass RMS below 1.5 counts as unresolved. Distant relief also has an RMS ceiling of 6 at
+50 metres and 3.5 at 100. All 45 profiles pass. For the real maps, correlation stays below 0.478;
+100-metre RMS is at most 2.96. A separate albedo check rejects flattening colour to its mean.
+
+Deliberate faults remove the soft rim, stroke accumulation, uncovered automatic placement, scale
+growth, normal relief attenuation, and colour retention; each relevant regression fails. Final
+worlds59, ground14 and native6 tests cover saved coverage, painting without geometry rebuilds,
+numeric normal/height filtering, roughness, seam detail and per-tile history. Full repository
+verification remains for CI. No browser material image or Linux graphics result is claimed here.
+
+The straight shadow boundaries in the far-evening hill are also present with every engine file
+restored to `d4e2167e109836858ca126990355b8160017ed2aff4aa6786a7b7d6bf568c1ed`, using the same
+scene and camera. They predate this material refinement and are being investigated separately.

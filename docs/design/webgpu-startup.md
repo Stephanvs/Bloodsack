@@ -219,4 +219,92 @@ The five scheduling controls reject an early Last start, a missing quiet gap,
 parallel optional requests, a missing resume pause and hidden-page compilation.
 The four solid controls reject eager invisible kinds, a propagated wait that
 loses the frame, a missing safe two-sided substitute and wrong loaded-mesh hints.
-The resulting ordinary-loop timings are still pending.
+The resulting ordinary-loop timings follow below.
+
+
+### Quiet workstation, visible solids and modest Last
+
+Measured source: `163c7420b9fd6c87322e1b082e9a883969cec8ffa5a500198f15b70d56a3a0af`.
+The already-built starter was held unchanged while the coordinator and three
+other workers stopped their builds and tests. Total CPU usage was sampled once
+per second for five seconds before the card turn: mean 3.32%, maximum 5.71%.
+Afterwards the same sample was 6.75% mean and 11.56% maximum. The GPU scheduler
+held each measured run. No system or driver cache was cleared.
+
+Three exploratory cold/warm pairs preceded six final fresh-profile pairs. Each
+final profile had one cold visit and one same-profile warm visit. Odd profiles
+closed immediately after the observer detected full light; even profiles closed
+one second later. The table contains the six final pairs, without selecting or
+removing samples. Every visit constructed 63 distinct shader bodies before
+closing. Earlier broad preparation constructed 86.
+
+| Profile | Cache | Close after full, ms | Loading, ms | First game, ms | Full light, ms | Basic to full compositor gap, ms |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | cold | 0 | 1065.9 | 2429.7 | 4577.4 | 16.7 |
+| 1 | warm | 0 | 275.2 | 361.5 | 449.6 | 16.7 |
+| 2 | cold | 1000 | 942.9 | 2406.0 | 4952.0 | 17.9 |
+| 2 | warm | 1000 | 297.7 | 400.4 | 477.5 | 16.7 |
+| 3 | cold | 0 | 1175.4 | 2636.6 | 4933.0 | 17.0 |
+| 3 | warm | 0 | 238.0 | 308.6 | 395.3 | 16.7 |
+| 4 | cold | 1000 | 933.0 | 2260.8 | 4324.7 | 16.7 |
+| 4 | warm | 1000 | 198.8 | 283.3 | 369.9 | 16.7 |
+| 5 | cold | 0 | 888.8 | 2276.9 | 4454.2 | 16.7 |
+| 5 | warm | 0 | 236.3 | 319.9 | 408.1 | 16.7 |
+| 6 | cold | 1000 | 917.1 | 2310.4 | 4643.5 | 16.9 |
+| 6 | warm | 1000 | 315.2 | 423.1 | 501.7 | 16.8 |
+
+Cold medians are 2358.20 ms for the first game and 4610.45 ms for full light.
+Warm medians are 340.70 ms and 428.85 ms. Immediate-close warm visits have a
+319.90 ms first-game median, ranging from 308.6 to 361.5 ms. The full-plus-one-
+second visits have a 400.40 ms median, ranging from 283.3 to 423.1 ms. The largest
+observed basic-to-full compositor gap across the twelve visits is 17.883 ms.
+These meet the 3 s cold, about 5.5 s full, 0.9 s warm and 100 ms transition targets
+for this starter, adapter and browser, before recovery/caption integration.
+
+A fast warm visit puts its loading period inside the broad one-second window
+around full light. That window contains 133 to 167 ms gaps which end before
+the first basic picture. They remain in the raw compositor timestamps and the
+reported wide-window maximum. The transition metric starts at the first
+observed basic game compositor frame and measures consecutive frames from
+there, so it does not label a loading pause as a basic-to-full pause. A visit
+with no separately observed basic compositor frame reports no transition gap.
+CDP screencast cadence remains a compositor proxy, not a physical display
+measurement. Recovery/caption integration, its repeated timing and fixed-time
+full-light picture comparison are still pending on this measured source.
+
+
+### Recovery and caption integration checks
+
+The joined recovery/caption integration keeps preparation module parsing and
+pipeline promises outside foreground validation waits. A published async
+pipeline owns its complete descriptor and starts unvalidated, so its first
+actual use follows the guarded presentation path. Ordinary frames keep the
+direct canvas path. The message table keeps preparation at 11 and reading at
+12; window requests remain 10.
+
+The combined actual Edge regression destroys the device with 27 pipeline
+tickets pending. Every old ticket stays unpublished, old objects are cleared,
+full light returns, and the raw serialized world and clock are unchanged. Its
+first full-light use is guarded. Dynamic first enters its still-world path at
+120 unchanged frames, so the proof exercises that path for 128 redraws,
+recording the expected first-use guard for `field_back_cs`, before requiring
+zero guarded of 200 subsequent ordinary redraws. GPU and developer errors are
+both zero. The initial diagnostic with only three warmup redraws saw that
+proper first-use guard at measured frame 117; it was not an ordinary steady
+frame or a recurring validation wait.
+
+The recovery picture proof reports zero changed pixels for device destruction,
+a late incompatible target pipeline while holding the previous picture, and
+the rebuilt picture, each at 480 by 270. The accessibility proof reports nine
+native/Edge checkpoints at 640 by 360, zero pixels over six channel levels,
+and maximum channel difference one. Greek caption recovery preserves the
+live world and clock. Removing captions changes 106706 pixels; removing
+reading fails the expected accessible text. Browser probes wait for an actual
+complete picture by redrawing the same cached scene while preparation waits;
+they do not add simulation steps to the native input recording.
+
+The merged JS suites pass 21 tests. Three explicit controls reject skipping
+async first-use validation, putting compilation into foreground pending work,
+and publishing an old-device result. The web and tool package run passes 133
+tests with one Linux-only case skipped. Native full CI remains pending.
+Merged first-picture timings and the complete Edge shader audit are next.
