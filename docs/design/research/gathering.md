@@ -110,7 +110,8 @@ runs of the unchanged baseline executable: its original hash begins `bd4503af`
 and the repeat `2892c870`. The initial before/after street comparison changed
 9,394 of 705,600 pixels, mean absolute RGB error 0.00473 of 255, maximum 14,
 in the top half. This pre-existing nondeterminism needs its own pass-level
-investigation; strict street byte equality is not claimed.
+investigation; strict street byte equality is not claimed. The follow-up
+[isolated GPU invocation order in the ray-shadow hint cache](street-determinism.md).
 
 Raw profiles, comparison source and pictures are local handoff artifacts under
 `.scratch/gather`. No ground, Frame pipeline function, website or art changed.
