@@ -7,6 +7,9 @@ measurements include SDL shader creation, input construction, root signatures
 and PSO creation. It records frame work after pacing and through presentation;
 the raw submitted-frame intervals include pacing too. The wrapper writes only
 after the run, keeping console and file IO outside creation timing.
+Engine cache comparison and shader-specification copying above the driver,
+game updates, resource allocation, uploads and drawing waits remain in full
+frame work but outside the creation-call timer.
 
 Create an owned 3D starter in this checkout's scratch directory, then build:
 
