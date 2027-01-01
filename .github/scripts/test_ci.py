@@ -164,10 +164,10 @@ fn barriers() { let area = Area { layer: range.layer, layers: 1 }; let images: u
     def test_corrupted_cached_archive_is_never_executed(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / "workspace.blood").write_text('toolchain: "0.0.27"\n')
+            (root / "workspace.blood").write_text('toolchain: "0.0.30"\n')
             downloads = root / ".ci-cache/downloads"
             downloads.mkdir(parents=True)
-            (downloads / "blood-0.0.27-linux-x86_64.tar.gz").write_bytes(b"not the official archive")
+            (downloads / "blood-0.0.30-linux-x86_64.tar.gz").write_bytes(b"not the official archive")
             with patch.object(installer.platform, "system", return_value="Linux"), patch.object(installer.platform, "machine", return_value="x86_64"), patch.object(installer.subprocess, "check_output") as execute:
                 with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
                     installer.install(root)
@@ -176,19 +176,19 @@ fn barriers() { let area = Area { layer: range.layer, layers: 1 }; let images: u
     def test_macos_arm64_selects_its_verified_archive_before_execution(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / "workspace.blood").write_text('toolchain: "0.0.27"\n')
+            (root / "workspace.blood").write_text('toolchain: "0.0.30"\n')
             downloads = root / ".ci-cache/downloads"
             downloads.mkdir(parents=True)
-            (downloads / "blood-0.0.27-macos-arm64.tar.gz").write_bytes(b"not the official archive")
+            (downloads / "blood-0.0.30-macos-arm64.tar.gz").write_bytes(b"not the official archive")
             with patch.object(installer.platform, "system", return_value="Darwin"), patch.object(installer.platform, "machine", return_value="arm64"), patch.object(installer.subprocess, "check_output") as execute:
-                with self.assertRaisesRegex(SystemExit, "blood-0.0.27-macos-arm64.tar.gz: SHA-256 mismatch"):
+                with self.assertRaisesRegex(SystemExit, "blood-0.0.30-macos-arm64.tar.gz: SHA-256 mismatch"):
                     installer.install(root)
                 execute.assert_not_called()
 
     def test_macos_intel_does_not_download_an_arm64_compiler(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / "workspace.blood").write_text('toolchain: "0.0.27"\n')
+            (root / "workspace.blood").write_text('toolchain: "0.0.30"\n')
             with patch.object(installer.platform, "system", return_value="Darwin"), patch.object(installer.platform, "machine", return_value="x86_64"), patch.object(installer.urllib.request, "urlopen") as download:
                 with self.assertRaisesRegex(SystemExit, "no verified Blood release for Darwin/x86_64"):
                     installer.install(root)

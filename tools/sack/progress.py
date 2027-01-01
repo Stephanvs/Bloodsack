@@ -83,7 +83,7 @@ def make_compiler(root):
     driver = root / "driver"
     driver.mkdir()
     (driver / "package.blood").write_text('Package { name: "progress_child", caps: [.Fs, .Stdio, .Env, .Clock, .Process] }', encoding="utf-8")
-    (driver / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["."] }', encoding="utf-8")
+    (driver / "workspace.blood").write_text('Workspace { toolchain: "0.0.30", members: ["."] }', encoding="utf-8")
     (driver / "child.blood").write_text(CHILD, encoding="utf-8")
     compiler = root / ("child.exe" if os.name == "nt" else "child")
     subprocess.run(["blood", "build", "progress_child.main", "--dev", "-o", str(compiler)], cwd=driver, check=True, timeout=60)

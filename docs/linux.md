@@ -1,6 +1,6 @@
 # Linux
 
-Use Blood 0.0.27, Clang 16 or newer, CMake, make, pkg-config, and the development headers for X11 or Wayland and ALSA or PulseAudio. A Vulkan driver is needed; Mesa's lavapipe works without a graphics card. Build SDL once from the project root:
+Use Blood 0.0.30, Clang 16 or newer on x86-64 (18 or newer on arm64), CMake, make, pkg-config, and the development headers for X11 or Wayland and ALSA or PulseAudio. A Vulkan driver is needed; Mesa's lavapipe works without a graphics card. Build SDL once from the project root:
 
 ```sh
 sh tools/platform/build-sdl.sh /absolute/private-build-folder

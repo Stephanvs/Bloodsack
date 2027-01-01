@@ -1,6 +1,6 @@
 # Gathering a large scene
 
-Blood stays pinned to 0.0.27. Gathering keeps its packing scratch, view-step
+These measurements used Blood 0.0.27. Gathering keeps its packing scratch, view-step
 buffers, far-shadow tracking and upload bookkeeping between pictures. The
 author API and the visibility algorithm are unchanged. No per-instance or
 visibility cache was retained.

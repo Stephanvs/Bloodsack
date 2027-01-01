@@ -1,6 +1,6 @@
 # Why frame layers made the first build slow
 
-Blood 0.0.27 remains pinned. Its provider evidence becomes expensive when each wrapping layer provides and needs several of the same services. The engine compounded that cost by using separate services for drawing, pipeline inventories and loading pictures.
+This trial used Blood 0.0.27. Its provider evidence becomes expensive when each wrapping layer provides and needs several of the same services. The engine compounded that cost by using separate services for drawing, pipeline inventories and loading pictures.
 
 The repair puts `list`, `run`, `prepare` and `draw_loading` in `render.Passes`. Other operations and game state are unchanged. Drawing-only layers use `..`; layers that also lend a Shelf or Easel explicitly forward missing operations. `docs/design/layer_edges.py` rejects new engine layers with multiple downward service edges, including edges hidden by a bundle. Four fixed backend exceptions are recorded by name and must disappear from the list when their pair disappears from the code.
 

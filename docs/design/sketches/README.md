@@ -24,7 +24,7 @@ Three changes were made when the designs were copied here:
 
 - In `rebuilt-scene`, the hooks `fixed` and `late` became `fixed_update` and `late_update`.
 - In `retained-scene`, the namespace `bs` became `sack`.
-- Both workspaces gained a compiler pin. It was `toolchain: "0.0.22"` then and is `toolchain: "0.0.27"` now.
+- Both workspaces gained a compiler pin. It was `toolchain: "0.0.22"` then and is `toolchain: "0.0.30"` now. The result table records the earlier 0.0.27 verification.
 
 Both sketches passed their tests again after those changes.
 

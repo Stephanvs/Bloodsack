@@ -2125,7 +2125,7 @@ A name over a thing in 3D takes the eye of that player too: `v.over(gui.over3(ey
 
 ## A frame layer of your own
 
-An extra drawing pass is a layer of `render.Passes`, named after `platform.Native` in `main`. One service owns the plan, drawing, pipeline preparation and the loading picture. A layer that only draws forwards the other operations with `..`. Blood 0.0.27 permits `..` only when the layer provides one service. A layer that also lends a Shelf or Easel explicitly forwards whichever frame operations it does not change. Both forms are here:
+An extra drawing pass is a layer of `render.Passes`, named after `platform.Native` in `main`. One service owns the plan, drawing, pipeline preparation and the loading picture. A layer that only draws forwards the other operations with `..`. Blood permits `..` only when the layer provides one service. A layer that also lends a Shelf or Easel explicitly forwards whichever frame operations it does not change. Both forms are here:
 
 <!-- program: frame_layers -->
 ```blood

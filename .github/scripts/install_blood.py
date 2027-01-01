@@ -12,12 +12,12 @@ import urllib.request
 import zipfile
 
 
-# From anomalyco/blood v0.0.27's SHA256SUMS.txt and release asset digests.
+# From anomalyco/blood v0.0.30's SHA256SUMS.txt and release asset digests.
 RELEASES = {
-    "0.0.27": {
-        "Linux": ("linux-x86_64.tar.gz", "cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"),
-        "Windows": ("windows-x86_64.zip", "38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051"),
-        "Darwin": ("macos-arm64.tar.gz", "cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a"),
+    "0.0.30": {
+        "Linux": ("linux-x86_64.tar.gz", "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"),
+        "Windows": ("windows-x86_64.zip", "cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec"),
+        "Darwin": ("macos-arm64.tar.gz", "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"),
     }
 }
 

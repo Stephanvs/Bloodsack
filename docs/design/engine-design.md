@@ -49,7 +49,7 @@ These are not goals for the first milestones: an editor, visual scripting, and c
 
 ## What Blood gives the engine and what it does not
 
-Every workspace pins Blood 0.0.27. The research was done with 0.0.25. The source that it read is the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95`. That commit also reports version 0.0.25, but it is a later development commit and not the release, which was built from commit `427981f4`. File paths below are relative to that repository.
+Every workspace pins Blood 0.0.30. The research was done with 0.0.25. The source that it read is the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95`. That commit also reports version 0.0.25, but it is a later development commit and not the release, which was built from commit `427981f4`. File paths below are relative to that repository.
 
 ### Language limits that shape the API
 
@@ -1424,7 +1424,7 @@ docs/               design documents and research
 | A. Role-named folders, as above | Readable without knowing Blood's conventions | Differs from Blood's own repository |
 | B. Blood's own layout (`pkg/`, `apps/`, `examples/`, `site/`) | Familiar to Blood contributors | `pkg` and `apps` say less than `engine` and `tools` |
 
-**Recommendation.** Option A. The workspace root pins `toolchain: "0.0.27"`. Its members are `engine/*`, `examples/*`, and `tools/*`. The first packages are `engine/sack`, `examples/swarm`, `examples/viewer`, and `tools/design`.
+**Recommendation.** Option A. The workspace root pins `toolchain: "0.0.30"`. Its members are `engine/*`, `examples/*`, and `tools/*`. The first packages are `engine/sack`, `examples/swarm`, `examples/viewer`, and `tools/design`.
 
 Three rules keep the workspace healthy:
 

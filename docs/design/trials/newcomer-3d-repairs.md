@@ -5,7 +5,7 @@ ISSUES
 This follows the [original authoring trial](newcomer-3d.md). The original game
 remains the witness. All work below uses a copy, with the complete rendering
 stack: `light.Dynamic`, `air.Outdoors`, terrain, liquid, effects and pages. Both
-lighting and atmosphere use the game's Low tier. Blood remains pinned to 0.0.27.
+lighting and atmosphere use the game's Low tier. This trial used Blood 0.0.27.
 The runtime implementation is
 `a4ad3c58350addc7b6c8e40ff0eb0749ef2f08067faf8fa8393e2f0abb016e78`,
 on joined base `091c30eecf374ed256488d5bbb810184b4ea3380e0ab280234b13166eb35e7a2`.

@@ -48,7 +48,7 @@ def main():
         game = root / "playing with spaces"
         (game / "game").mkdir(parents=True)
         (game / "game/package.blood").write_text('Package { name: "progress_game", caps: [.Fs, .Stdio, .Env, .Clock, .Process] }', encoding="utf-8")
-        (game / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["game"] }', encoding="utf-8")
+        (game / "workspace.blood").write_text('Workspace { toolchain: "0.0.30", members: ["game"] }', encoding="utf-8")
         source = game / "game/game.blood"
         native_source = CHILD.replace("namespace progress_child", "namespace progress_game").replace("GAME_STARTED", "GAME_STARTED version one")
         source.write_text(native_source if real else "version one", encoding="utf-8")

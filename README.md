@@ -153,7 +153,7 @@ This repository is one Blood workspace that also holds the documentation and the
 
 ## Check the repository
 
-You need the `blood` compiler, version 0.0.27. The full gate also needs `python3`.
+You need the `blood` compiler, version 0.0.30. The full gate also needs `python3`.
 
 ```sh
 blood check
@@ -161,14 +161,7 @@ blood test
 sh docs/design/verify.sh
 ```
 
-On Linux and macOS, `blood` fetches the version that a repository pins. On Windows, put it beside the version that you have, once:
-
-```powershell
-irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
-pwsh -File install.ps1 -Version 0.0.27 -InstallRoot "$env:LOCALAPPDATA\Blood\toolchains\v0.0.27" -NoPathUpdate
-```
-
-`blood` then uses 0.0.27 here, and your other projects keep their version. If you have no Blood yet, leave out `-InstallRoot` with its folder, and `-NoPathUpdate`.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). The workspace and games made by `sack new` pin that version. On Windows, use the official PowerShell installer with `-Version 0.0.30`; on Linux and macOS, use the official shell installer. The [upgrade notes](docs/design/blood-0.0.30.md) cover existing games and the Clang requirement on arm64.
 
 ## Ask the engine about a game
 

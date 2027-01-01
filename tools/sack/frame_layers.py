@@ -15,7 +15,7 @@ def main():
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sack-frame-migration-", dir=scratch) as temp:
         folder = Path(temp)
-        (folder / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["."] }', encoding="utf-8")
+        (folder / "workspace.blood").write_text('Workspace { toolchain: "0.0.30", members: ["."] }', encoding="utf-8")
         (folder / "package.blood").write_text('Package { name: "old_frame", entry: "old_frame.main" }', encoding="utf-8")
         (folder / "old.blood").write_text('namespace old_frame\npub layer Old: render.Prepares needs { render.Prepares } {}\n', encoding="utf-8")
         env = {**os.environ, "BLOOD": str(folder / "compiler-must-not-run.exe")}

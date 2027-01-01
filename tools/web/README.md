@@ -404,7 +404,7 @@ and `flat-direct3d12.png`, allowing at most one pixel in a thousand over six
 levels per channel. The initial result was exact agreement on both 480x270
 pictures. Reusing the first uniform offset deliberately makes the GPU proof fail.
 
-Blood stays pinned to 0.0.27. The first fixture uses the unchanged `swarm.Swarm`,
+These measurements used Blood 0.0.27. The first fixture uses the unchanged `swarm.Swarm`,
 records 180 frames with movement, aiming, firing and pause, serializes and parses
 the recording, and prints its complete final state. It also steps one `phys2`
 body 60 times. `headless.read_arguments` is reached in the same executable.

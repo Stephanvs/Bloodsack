@@ -1,6 +1,6 @@
 # macOS
 
-The macOS 15 arm64 CI runner has built and run the GPU and platform package tests through SDL Metal, and Swarm, Harbour and the 3D cube have each drawn three fixed steps. [The first successful rendering run](https://github.com/Stephanvs/Bloodsack/actions/runs/53035291459) used an **Apple Paravirtual device**, with Mac GPU family 2 and no Metal 3 support. It proves this virtual device, without a window seen by a person or sound heard. A local build needs macOS 15 or newer, Xcode tools and CMake:
+The macOS 15 arm64 CI runner has built and run the GPU and platform package tests through SDL Metal, and Swarm, Harbour and the 3D cube have each drawn three fixed steps. [The first successful rendering run](https://github.com/Stephanvs/Bloodsack/actions/runs/53035291459) used an **Apple Paravirtual device**, with Mac GPU family 2 and no Metal 3 support. It proves this virtual device, without a window seen by a person or sound heard. A local build needs macOS 15 or newer, Xcode tools with Apple Clang 17 or newer (or upstream Clang 18 or newer), Blood 0.0.30 and CMake:
 
 ```sh
 sh tools/platform/build-sdl-macos.sh /absolute/private-build-folder
