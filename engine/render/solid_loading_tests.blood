@@ -1,0 +1,97 @@
+namespace render
+
+priv struct SolidWaitState { ready: bool = false, requests: u64 = 0, draws: u64 = 0 }
+priv service SolidWait {
+    fn ready();
+    fn clear_draws();
+    fn counts() -> (u64, u64);
+    fn needs_cut() -> bool;
+    fn note_draw();
+}
+priv fn drop_solid_wait(move h: std.sync.Shared<std.sync.Mutex<SolidWaitState>>) { std.sync.Shared.release_mutex(move h) }
+priv layer SolidControl: SolidWait {
+    let held: std.sync.Shared<std.sync.Mutex<SolidWaitState>> = std.sync.Shared.new_mutex(SolidWaitState {});
+    defer drop_solid_wait(move held);
+    fn ready() { held.with_mutex { mut s => s.ready = true } }
+    fn clear_draws() { held.with_mutex { mut s => s.draws = 0 } }
+    fn counts() -> (u64, u64) { held.with_mutex { mut s => (s.requests, s.draws) } }
+    fn needs_cut() -> bool { held.with_mutex { mut s => s.requests += 1; !s.ready } }
+    fn note_draw() { held.with_mutex { mut s => s.draws += 1 } }
+}
+priv layer WaitingSolid: gpu.Driver needs { gpu.Driver, SolidWait } {
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        if (spec.fragment.name == "cut_fs" || spec.fragment.name == "whole_cut_fs") && spec.cull != .None {
+            let waiting = SolidWait.needs_cut()
+            if waiting { fail gpu.Error { what: "prepare a cut-out", why: gpu.PIPELINE_WAIT } }
+        }
+        gpu.Driver.make_pipeline(device, spec)?
+    }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) {
+        SolidWait.note_draw()
+        gpu.Driver.draw_indexed(p, indices, how)
+    }
+    ..
+}
+priv layer SolidSamples(n: u32): Passes needs { Passes, gpu.Driver } {
+    fn list(mut p: Plan) { p.samples = n; Passes.list(mut p) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } { Passes.run(mut g, mut c, mut f)? }
+}
+
+test "only visible solid kinds compile and a pending later kind leaves existing pieces drawing" {
+    for (samples, fallback) in [(1u32, false), (4u32, false), (1u32, true), (4u32, true)] {
+        provide { gpu.Sim, SolidControl, WaitingSolid, Engine, SolidSamples(samples) } {
+            let g = gpu.simulated()
+            defer g.close()
+            let r = Renderer.open(mut g)?
+            defer r.close(g)
+            let cut = sack.Model { path: "test/cut" }
+            r.add_model(mut g, cut.path, Model.box(math.Vec3.ONE, Material { cover: .Cut { from_: 0.5 } }))?
+            let target = g.texture(gpu.TextureSpec { width: 96, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+            let factor: u64 = if samples > 1 { 2 } else { 1 }
+            for frame in 0..3u64 {
+                SolidWait.clear_draws()
+                if frame == 1 && fallback {
+                    let _ = g.pipeline(solid_for(6, false, 1))?
+                    if samples > 1 { let _ = g.pipeline(solid_for(6, true, samples))? }
+                }
+                if frame == 2 { SolidWait.ready() }
+                let s = sack.Scene.new()
+                s.look(math.Vec3.new(0.0, 2.0, 5.0), math.Vec3.ZERO)
+                s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(-0.7, 0.0, 0.0) })
+                if frame > 0 { s.model(cut, sack.Transform3 { pos: math.Vec3.new(0.7, 0.0, 0.0) }) }
+                let c = g.commands()?
+                let drawn = try r.draw(mut g, mut c, s, target)
+                c.submit()?
+                drawn?
+                assert r.problems().is_empty()
+                let (requests, draws) = SolidWait.counts()
+                if frame == 0 { assert requests == 0 && draws == factor }
+                if frame == 1 { assert requests == factor && draws == factor * if fallback { 2 } else { 1 } }
+                if frame == 2 { assert requests == factor * 2 && draws == factor * 2 }
+            }
+        }
+    }
+}
+
+test "the first starter scene asks only for its solid kinds and unknown meshes remain conservative" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        defer r.close(g)
+        let s = sack.Scene.new()
+        s.model(sack.BOX, sack.Transform3 {})
+        s.model(sack.GROUND, sack.Transform3 {})
+        let p = r.preparation_for(s)
+        assert p.solid_first == [0u64]
+        for want in p.wants { if want is .Drawing { name, order, .. } && name.starts_with("opaque ") { assert (order == .First) == (name == "opaque 0") } }
+        s.model(sack.BOX, sack.Transform3 {}, stretch: math.Vec3.new(-1.0, 1.0, 1.0))
+        assert r.preparation_for(s).solid_first == [0u64,8]
+        s.model(sack.Model { path: "unknown/mesh" }, sack.Transform3 {})
+        assert r.preparation_for(s).solid_first.len() == 9
+        r.add_model(mut g, sack.BOX.path, Model.box(math.Vec3.ONE, Material { cover: .Cut { from_: 0.5 }, two_sided: true }))?
+        let replaced = sack.Scene.new()
+        replaced.model(sack.BOX, sack.Transform3 {})
+        assert r.preparation_for(replaced).solid_first == [6u64]
+    }
+}

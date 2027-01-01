@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **Solid models request only the visible shader kinds.** Ordinary opaque and multisample edge passes compile the kinds their visible pieces use on every backend. Browser frames keep existing pieces drawing while a later kind prepares, using a ready two-sided equivalent when available and otherwise leaving those pieces out quietly until ready. First-scene preparation reads loaded mesh metadata, including custom replacements.
+
 - **A prepared game draws basic light while Dynamic loads.** `light.Dynamic` declares its active families as Later in `render.Prepares`; disabled effects and glass variants stay Last until needed. A host that requests preparation can show the core 3D picture while those shaders compile. Once the active lighting is ready it changes over once, resetting temporal history. Hosts that do not request preparation keep the existing drawing path.
 
 - **Prepared browser pipelines compile asynchronously.** The shared loading inventory starts WebGPU pipeline requests in parallel and retries the same complete specification until its real handle is ready. Waiting is kept out of developer problems, unused prepared failures wait for their drawing site, and duplicate shader bodies share one module. The opening flat painter keeps its existing opening path.

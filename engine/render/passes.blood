@@ -230,34 +230,71 @@ priv fn light_textures(mut f: Frame) -> [gpu.Sampled; 4] {
 
 priv fn opaque(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
     let light = light_textures(mut f)
-    let kinds: Vec<gpu.Pipeline> = []
-    for i in 0..f.solid_kinds() {
-        let (bends, cut, two, mirrored) = (i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0)
-        kinds.push(f.pipeline(mut g, "opaque $i") { => solid_spec(bends, cut, two, mirrored) }?)
-    }
+    let kinds = f.solid_pipelines(mut g, false, 1)?
     c.fragment_uniform(1, f.shadow_numbers())
     let p = f.render(mut c, ["hdr", "ambient", "surface", "albedo", "motion"], "depth")
     f.draw_solid(mut c, mut p, kinds, light)
     p.end()
 }
 
-/// How many kinds of solid models this frame has: each mix of bent, cut out and two-sided, and the same again when
-/// something is mirrored. Few games mirror anything, and the others do not make pipelines for it.
-priv fn Frame.solid_kinds(f: Frame) -> u64 { if f.world.mirrored > 0 { 16 } else { 8 } }
+fn solid_kind(x: Piece, changes: bool) -> u64 { (if x.bends { 1u64 } else { 0 }) + (if x.mode == 1 || changes { 2 } else { 0 }) + (if x.two_sided { 4 } else { 0 }) }
 
-/// Draws every solid model that the camera sees. `kinds` has a pipeline for each of `solid_kinds`.
-priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, kinds: Vec<gpu.Pipeline>, light: [gpu.Sampled; 4]) needs { gpu.Driver } {
+fn Frame.solid_used(f: Frame) -> [bool; 16] {
+    let used: [bool; 16] = [false; 16]
+    for d in f.world.drawn_by(f.view.look.to_u64()) {
+        for k in d.first_piece..d.first_piece + d.pieces {
+            let x = f.world.pieces[k]
+            if x.see_through() { continue }
+            let kind = solid_kind(x, d.changes)
+            if d.run.count > d.run.mirrored { used[kind] = true }
+            if d.run.mirrored > 0 { used[kind + 8] = true }
+        }
+    }
+    used
+}
+
+fn solid_name(kind: u64, edges: bool, samples: u32) -> str { if edges { "edges $kind, $samples" } else { "opaque $kind" } }
+fn solid_for(kind: u64, edges: bool, samples: u32) -> gpu.GraphicsSpec {
+    if edges { edges_spec(kind & 1 != 0, kind & 2 != 0, kind & 4 != 0, kind & 8 != 0, samples) }
+    else { solid_spec(kind & 1 != 0, kind & 2 != 0, kind & 4 != 0, kind & 8 != 0) }
+}
+
+fn Frame.solid_pipelines(mut f: Frame, mut g: gpu.Gpu, edges: bool, samples: u32) -> [Option<gpu.Pipeline>; 16] needs { gpu.Driver } fails { gpu.Error } {
+    let used = f.solid_used()
+    let out: [Option<gpu.Pipeline>; 16] = [.None; 16]
+    for i in 0..16u64 {
+        if !used[i] { continue }
+        let name = solid_name(i, edges, samples)
+        let made = try f.pipeline(mut g, name) { => solid_for(i, edges, samples) }
+        match made {
+            .Ok(p) => out[i] = .Some(p)
+            .Err(e) => if e.why != gpu.PIPELINE_WAIT { fail e.clone() }
+        }
+        // Two-sided drawing is a safe temporary substitute for the same one-sided shader and geometry.
+        // Other missing kinds stay absent for these frames; they never replace the whole picture with loading.
+        if out[i].is_none() && i & 4 == 0 {
+            let other = i | 4
+            let spec = solid_for(other, edges, samples)
+            if g.has_pipeline(.Drawing(spec.clone())) { out[i] = .Some(f.pipeline(mut g, solid_name(other, edges, samples)) { => spec.clone() }?) }
+        }
+    }
+    out
+}
+
+/// Draws visible solid pieces whose pipeline or a safe substitute is ready.
+priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, kinds: [Option<gpu.Pipeline>; 16], light: [gpu.Sampled; 4]) needs { gpu.Driver } {
     let bound: Option<u64> = .None
     for d in f.world.drawn_by(f.view.look.to_u64()) {
         let r = d.run
         for k in d.first_piece..d.first_piece + d.pieces {
             let x = f.world.pieces[k]
             if x.see_through() { continue }
-            let plain: u64 = (if x.bends { 1 } else { 0 }) + (if x.mode == 1 || d.changes { 2 } else { 0 }) + (if x.two_sided { 4 } else { 0 })
+            let plain = solid_kind(x, d.changes)
             for (kind, first_one, many) in [(plain, r.first, r.count - r.mirrored), (plain + 8, r.first + r.count - r.mirrored, r.mirrored)] {
                 if many == 0 { continue }
+                let .Some(pipeline) = kinds[kind] else { continue }
                 if bound != .Some(kind) {
-                    p.bind(kinds[kind])
+                    p.bind(pipeline)
                     bind_geometry(mut p, f.world, x.bends)
                     p.buffers([f.world.materials, f.world.lights])
                     bound = .Some(kind)
@@ -275,13 +312,7 @@ priv fn edges(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dri
     let light = light_textures(mut f)
     let (many, deep) = (f.texture("edges"), f.texture("edges_depth"))
     let samples = f.own.samples
-    let kinds: Vec<gpu.Pipeline> = []
-    for i in 0..f.solid_kinds() {
-        let (bends, cut, two, mirrored) = (i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0)
-        kinds.push(f.pipeline(mut g, "edges $i, $samples") { =>
-            edges_spec(bends, cut, two, mirrored, samples)
-        }?)
-    }
+    let kinds = f.solid_pipelines(mut g, true, samples)?
     let sky = f.pipeline(mut g, "edges, sky, $samples") { => edge_sky_spec(samples) }?
     c.fragment_uniform(1, f.shadow_numbers())
     let p = c.render([gpu.ColorTarget { texture: many, clear: .Some([0.0, 0.0, 0.0, 0.0]), resolve: .Some(f.texture("hdr")) }], .Some(gpu.DepthTarget { texture: deep, clear: .Some(0.0) }))
