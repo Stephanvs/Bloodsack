@@ -51,7 +51,7 @@ try {
           await cdp.call('Input.dispatchKeyEvent', { type:e.kind==='down'?'keyDown':'keyUp', code, key, windowsVirtualKeyCode:virtual });
         }
       }
-      await cdp.evaluate('sack.step(); Promise.all(arriving.splice(0))');
+      await cdp.evaluate('(async()=>{sack.step();await Promise.all(arriving.splice(0));await sack.settled()})()');
       const check=run.checks.find(c=>c.frame===frame+1);
       if (!check) continue;
       const state=await cdp.evaluate('sack.inspect()'); assert.deepEqual(state,JSON.parse(check.state),`${check.name}: browser state differs from native`);

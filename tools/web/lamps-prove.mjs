@@ -48,7 +48,7 @@ try {
         const key=i===8?'d':'b';
         for(const type of ['keyDown','keyUp'])await cdp.call('Input.dispatchKeyEvent',{type,code:`Key${key.toUpperCase()}`,key,windowsVirtualKeyCode:key.toUpperCase().charCodeAt(0)});
       }
-      await cdp.evaluate('sack.step()');
+      await cdp.evaluate('sack.step();sack.settled()');
       const check=checks.find(c=>c.frame===i+1);if(!check)continue;
       assert.deepEqual(await cdp.evaluate('sack.inspect()'),JSON.parse(check.state),`${check.name}: full native state differs`);
       await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');

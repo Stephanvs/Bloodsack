@@ -38,8 +38,8 @@ PNGs use Blood's decoder: a canvas round trip changes the RGB of transparent
 texels and therefore the filtered edge of a sprite.
 Built-in cues, file cues decoded by Web Audio, and game-mixed samples reach the
 audio context after a press. Shared `light2.Lamps` now draws 2D direct lamps,
-shadows and one diffuse bounce. Other effects remain experimental, and recovery
-after a lost GPU is not implemented. Physical gamepad
+shadows and one diffuse bounce. Other effects remain experimental. A lost device
+or late pipeline error rebuilds graphics while keeping the world. Physical gamepad
 hardware is unproven; its mapping is tested with simulated browser devices.
 
 `screen.show` menus use the same `screen.Screen` pass, font atlas and shaders.
@@ -129,6 +129,46 @@ disposable test profiles alone grant fullscreen permission. Its root document
 accepts pointer lock only in fullscreen; the cursor proof uses that sequence
 and a test-profile pointer-lock permission. Normal windowed-browser pointer
 lock remains unproven here. No permission is changed in an existing profile.
+
+## Graphics recovery and presentation
+
+`node tools/web/recovery-prove.mjs DELIVERY` destroys the real device, waits for
+the replacement, then injects an invalid graphics pipeline. It checks that the
+last complete picture stays until recovery starts, and that both replacements
+preserve the complete world and clock. The retained layers follow the same build
+table on every device. `--menu` also requires the real Screen painter in the
+unchanged starter. `--omit-validation` changes only the served test module and
+must fail the held-picture comparison.
+
+Window, Lamps and the unchanged starter passed nine exact picture comparisons:
+3,542,400 pixels, maximum channel difference zero. The negative control changed
+all 129,600 lamp pixels, maximum 255. Node host and driver tests passed 14/14;
+the web and window fixture Blood tests passed 6/6. Full CI remains pending.
+
+`node tools/web/presentation-times.mjs DELIVERY` measures 200 frames per mode,
+in three fresh headless profiles at 1920x1080. The order is always-validate,
+same-submit copy, then ordinary direct rendering. Each sample starts immediately
+before `step` and ends when the next requested canvas-capture VideoFrame arrives.
+It is a browser presentation proxy, not a physical display measurement. Card
+access was reserved throughout each run.
+
+| Mean step to captured picture, ms | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Validate every frame | 20.30 | 20.51 | 21.03 |
+| Ordinary same-submit copy | 3.86 | 4.88 | 4.67 |
+| Ordinary direct canvas | 4.31 | 5.54 | 3.66 |
+
+Each ordinary mode recorded zero guarded frames out of 200 in every run.
+Timestamp queries on a separate device bracketed 64 alternating RGBA8 copies,
+minus an empty-pass baseline, in five batches per profile. Per-copy batch means
+ranged from 0.0225 to 0.6070 ms. Because some exceed 0.1 ms, ordinary frames use
+the direct canvas path by default. Only a new resource, pipeline, size, recovery
+or uncaptured error requires offscreen validation. The canvas copy in the
+optional ordinary-copy path shares the draw's encoder and submit.
+
+`firstPictureMs` includes a valid loading picture. `firstGamePictureMs` requires
+the shared renderer to report a successful game draw and GPU completion; it is
+kept separate so a loading clear cannot count as a completed game picture.
 
 ```
 node --test tools/web/host.test.mjs
