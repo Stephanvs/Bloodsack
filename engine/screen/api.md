@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 17
+Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 18
 functions of the package, in the namespace `screen`.
 
 | File | What it holds |
@@ -24,7 +24,7 @@ pub service Easel { fn lend(ui: gui.Ui) }
 
 /// Name it in `main` after `platform.Native`, and after the layers whose work the menus cover.
 /// A host may supply keep_screen through render.Retained to keep its atlas across provide scopes.
-pub layer Screen: render.Passes, Easel needs { render.Passes, gpu.Driver, render.LayerState }
+pub layer Screen: render.Passes, render.Prepares, Easel needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState }
 
 /// Keeps screen.Screen state for a host whose provide scope ends between pictures.
 pub fn keep_screen() -> u64 fails { gpu.Error }
@@ -82,6 +82,9 @@ pub fn caption_picture(mut ui: gui.Ui, fit: sack.CaptionFit, lines: [str], densi
 ## `painter.blood`: The UI's painter outside a render plan
 
 ```blood
+/// Adds the shared menu and caption painter to a host's pipeline inventory, using its output format.
+pub fn prepare_painter(mut p: render.Preparation, order: render.LoadOrder)
+
 /// One texture in the order of `Painter.images`. An absent texture leaves its place empty.
 pub struct PaintedImage {
     pub texture: Option<gpu.Texture> = .None

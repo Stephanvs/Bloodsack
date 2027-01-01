@@ -84,6 +84,10 @@ hardware is unproven; its mapping is tested with simulated browser devices.
 
 `screen.show` menus use the same `screen.Screen` pass, font atlas and shaders.
 The generated entry retains its layer state across exported frame calls.
+Menus and enabled captions put their shared painter in First preparation;
+unused painters remain in Last. The inventory reads a lent menu without
+consuming it. `python tools/web/layer_inventory_test.py` checks every family in
+the browser layer table, including the generated glaze and caption bundles.
 The build reads the UI field lent by the game's main, just as `sack shot` does.
 To prove the unchanged `sack new` template, generate a project and build it for
 the web, then prepare the separate native test driver:

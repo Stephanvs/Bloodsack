@@ -134,6 +134,7 @@ status=0
 if selected docs; then
 python3 .github/scripts/test_ci.py || status=1
 python3 docs/design/layer_state.py || status=1
+python3 tools/web/layer_inventory_test.py || status=1
 tmp=$(mktemp)
 
 pin=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
