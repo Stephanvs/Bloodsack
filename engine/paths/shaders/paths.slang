@@ -12,6 +12,7 @@
 #endif
 #include "../../rays/shaders/rays.slangh"
 #include "lamps.slangh"
+#include "../../render/shaders/lamp_body.slangh"
 #include "chance.slangh"
 
 COMPUTE_FRAME;
@@ -55,6 +56,23 @@ bool open_to(Ray r) { r = fair(r); return r.steps > 0 && !trace_any(r); }
 // The ray to a point on a lamp, or toward a sun, for which `lamp_from` gives a direction.
 Ray ray_at(Light l, float3 from_, float3 end) { return l.kind == SUN ? ray(from_, end) : ray_to(from_, end); }
 
+bool open_lamp(Light l, Ray r)
+{
+    if (l.kind != 1 || l.flags == 0) return open_to(r);
+    [loop] for (uint i = 0; i < 32; i++) {
+        r = fair(r);
+        if (r.steps == 0) return false;
+        Hit h = trace_closest(r);
+        if (!met(h)) return true;
+        if (!lamp_body(l, lamps, rays_source(h.thing))) return false;
+        float step = h.far + 0.00001 / max(length(r.way), 1e-10);
+        r.from_ += r.way * step;
+        r.far -= step;
+        if (r.far <= 0) return true;
+    }
+    return false;
+}
+
 // What a path that hits nothing finds. The first tile is the sharpest, and the game's own light reads the same ones.
 float3 sky_from(float3 dir) { return environment.SampleLevel(tile_place(dir, 0), 0).rgb; }
 
@@ -77,7 +95,7 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
         [loop] for (uint j = 0; j < mine.lamps; j++) {
             float3 end;
             float3 f = lamp_from(lamps[j], s, at, flat_n, spread(PATH_INDEX, pixel, MOST_BOUNCES * 4 + j), end);
-            if (any(f > 0) && open_to(ray_at(lamps[j], from_, end))) sum += f;
+            if (any(f > 0) && open_lamp(lamps[j], ray_at(lamps[j], from_, end))) sum += f;
         }
         return sum;
     }
@@ -97,7 +115,7 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
     if (best <= 0) return sum;
     float3 point;
     float3 f = lamp_from(lamps[chosen], s, at, flat_n, spread(PATH_INDEX, pixel, use + 1), point) * (whole / best) * (float(mine.lamps) / looks);
-    if (any(f > 0) && open_to(ray_at(lamps[chosen], from_, point))) sum += f;
+    if (any(f > 0) && open_lamp(lamps[chosen], ray_at(lamps[chosen], from_, point))) sum += f;
     return sum;
 #endif
 }

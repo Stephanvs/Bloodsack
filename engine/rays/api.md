@@ -71,6 +71,8 @@ pub struct Placed {
     pub tint: [f32; 4] = [1.0; 4]
     /// The same number each frame for the same thing, or 0.
     pub key: u64 = 0
+    /// One-based renderer instance for selective lamp-body shadows. Other scenes leave it 0.
+    pub source: u32 = 0
 }
 
 /// How much work a frame may do.

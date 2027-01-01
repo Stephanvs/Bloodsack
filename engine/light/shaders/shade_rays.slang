@@ -159,7 +159,7 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
     Ray q = ray_to(from_, place_on(l, from_, s.normal, r));
     // It ends as near to the lamp as the near side of a shadow map.
     q.far = min(q.far, 1 - 0.02 / max(length(q.way), 0.021));
-    float3 share = share_on(q);
+    float3 share = share_on(q, l);
     // A slot stays with its lamp until that is hidden, or what is known would waver from frame to frame.
     if (any(share > 0)) { if (!was_known && (reached[slot] == 0 || chance(seed) < 0.02)) reached[slot] = name; }
     else if (was_known && chance(seed) < 0.05) reached[slot] = 0;

@@ -454,6 +454,8 @@ pub struct Placed {
     pub tint: [f32; 4] = [1.0; 4]
     /// Turned inside out, by a scale below 0 along one axis or three. The rows of a thing that is also flat do not say it.
     pub mirrored: bool = false
+    /// One-based instance number of the renderer, for shadows from a lamp's own body. 0 for other scenes.
+    pub source: u32 = 0
 }
 
 /// Puts models into the scene, in the place of those that were there. At most `MOST_THINGS` of them count.

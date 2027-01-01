@@ -1,0 +1,175 @@
+/// A point lamp's small closed body does not stop that lamp. Other shadows keep it.
+namespace render
+
+const LAMP_BODY_SIZE: f32 = 0.5
+// A 32-band ball has 3968 triangles. A small lamp body needs no more detail;
+// the same 4096 limit on every backend bounds one retained mesh to 144 KiB.
+const LAMP_BODY_TRIANGLES: u64 = 4096
+
+@derive(Copy)
+priv struct ShellTri { at: math.Vec3, a: math.Vec3, b: math.Vec3 }
+@derive(Copy)
+priv struct ShellAnswer { at: math.Vec3, closed: bool, round: u64 }
+priv struct LampShell { model: u64, tris: Vec<ShellTri> = [], answers: Vec<ShellAnswer> = [], round: u64 = 0 }
+priv struct LampShells {
+    meshes: Vec<LampShell> = []
+    places: Vec<u32> = []
+    lamps: Vec<u32> = []
+    bodies: Vec<Vec<u32>> = []
+}
+
+/// The nearest intersection, and whether it leaves the solid side of the triangle.
+fn shell_meet(t: ShellTri, at: math.Vec3, way: math.Vec3) -> Option<(f32, bool)> {
+    let p = way.cross(t.b)
+    let det = t.a.dot(p)
+    if det.abs() < 1e-20 { return .None }
+    let s = at.sub(t.at)
+    let u = s.dot(p) / det
+    if u < 0.0 || u > 1.0 { return .None }
+    let q = s.cross(t.a)
+    let v = way.dot(q) / det
+    if v < 0.0 || u + v > 1.0 { return .None }
+    let d = t.b.dot(q) / det
+    if d > 0.00001 { .Some((d, det < 0.0)) } else { .None }
+}
+
+fn shell_closed(mut s: LampShell, at: math.Vec3) -> bool {
+    for i in 0..s.answers.len() { if s.answers[i].at == at { s.answers[i].round = s.round; return s.answers[i].closed } }
+    let closed = !s.tris.is_empty()
+    // Axes, edges and corners of a cube: 26 fixed directions. A nearest front face
+    // enters a wall from empty space, as in a room, rather than leaving a solid.
+    for y in -1..=1i32 { for z in -1..=1i32 { for x in -1..=1i32 {
+        if x == 0 && y == 0 && z == 0 { continue }
+        let way = math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32())
+        let near: f32 = 1e30
+        let leaves = false
+        for t in s.tris { if shell_meet(t, at, way) is .Some((d, back)) && d < near { near = d; leaves = back } }
+        if !leaves { closed = false }
+    } } }
+    s.answers.push(ShellAnswer { at, closed, round: s.round })
+    closed
+}
+
+fn shell_of(model: u64, p: Packed, solid: bool) -> LampShell {
+    let s = LampShell { model }
+    if !solid { return s }
+    let triangles: u64 = 0
+    for part in 0..p.parts() { triangles += p.triangles(part) }
+    s.tris = Vec.with_capacity(triangles)
+    for part in 0..p.parts() { for i in 0..p.triangles(part) {
+        let at = p.corner(part, i * 3)
+        s.tris.push(ShellTri { at, a: p.corner(part, i * 3 + 1).sub(at), b: p.corner(part, i * 3 + 2).sub(at) })
+    } }
+    s
+}
+
+fn World.shell_solid(w: World, model: u64) -> bool {
+    let m = w.models[model]
+    if m.bends || m.count == 0 { return false }
+    for j in m.first..m.first + m.count { if w.pieces[j].mode != 0 || w.pieces[j].bends { return false } }
+    true
+}
+
+fn World.shell_triangles(w: World, model: u64) -> u64 {
+    let m = w.models[model]
+    let n: u64 = 0
+    for j in m.first..m.first + m.count { n += w.pieces[j].indices.to_u64() / 3 }
+    n
+}
+
+fn World.keep_lamp_shells(mut w: World) {
+    for ready in w.arrived {
+        if w.lamp_shells.meshes.any({ s => s.model == ready.model }) || !w.shell_solid(ready.model) || w.shell_triangles(ready.model) > LAMP_BODY_TRIANGLES { continue }
+        w.lamp_shells.meshes.push(shell_of(ready.model, ready.packed, true))
+    }
+}
+
+/// Which current renderer instance is omitted only from this point lamp's shadows.
+/// Extra zero-strength light records behind `light_count` hold its instance numbers.
+pub fn World.lamp_body(w: World, lamp: u64, instance: u32) -> bool {
+    let at = lamp * 16
+    if at + 16 > w.light_count * 16 || w.light_words[at + 12] != 1 { return false }
+    let first = w.light_words[at + 15]
+    if first == 0 { return false }
+    for i in 0..w.light_words[at + 14].to_u64() {
+        if w.light_words[(first.to_u64() - 1 + i) * 16 + 13] == instance + 1 { return true }
+    }
+    false
+}
+
+fn World.enclosed_lamps(mut w: World, g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    w.lamp_shells.meshes.retain { mesh => mesh.model < w.models.len() && w.models[mesh.model].count > 0 }
+    // A browser cannot read back synchronously. Keep bounded rigid solid meshes
+    // while they are still in arrived, including before the first lamp appears.
+    if !g.caps().waits { w.keep_lamp_shells() }
+    if w.light_count == 0 || w.count == 0 { return }
+    let points = false
+    for i in 0..w.light_count { if w.light_words[i * 16 + 12] == 1 { points = true; break } }
+    if !points { return }
+    let changed = w.lamp_shells.places != w.words || w.lamp_shells.lamps != w.light_words
+    if changed {
+        for mesh in mut w.lamp_shells.meshes { mesh.round += 1 }
+        w.lamp_shells.places = w.words.clone()
+        w.lamp_shells.lamps = w.light_words.clone()
+        w.lamp_shells.bodies = [[] for _ in 0..w.light_count]
+        for l in 0..w.light_count {
+            let lamp = l * 16
+            if w.light_words[lamp + 12] != 1 { continue }
+            let at = math.Vec3.new(std.f32.from_bits(w.light_words[lamp]), std.f32.from_bits(w.light_words[lamp + 1]), std.f32.from_bits(w.light_words[lamp + 2]))
+            for i in 0..w.count {
+                let words = i * INSTANCE_WORDS
+                let model = w.words[words + 28].to_u64()
+                let m = w.models[model]
+                if m.bends || m.box.is_empty() || w.pieces_of(model).1 == 0 { continue }
+                let rows: [f32; 12] = [0.0; 12]
+                for k in 0..12u64 { rows[k] = std.f32.from_bits(w.words[words + k]) }
+                let delta = at.sub(math.Vec3.new(rows[3], rows[7], rows[11]))
+                let axes = [math.Vec3.new(rows[0], rows[4], rows[8]), math.Vec3.new(rows[1], rows[5], rows[9]), math.Vec3.new(rows[2], rows[6], rows[10])]
+                if axes.any({ a => a.length_sq() < 1e-16 }) { continue }
+                let local = math.Vec3.new(delta.dot(axes[0]) / axes[0].length_sq(), delta.dot(axes[1]) / axes[1].length_sq(), delta.dot(axes[2]) / axes[2].length_sq())
+                if local.x <= m.box.min.x || local.y <= m.box.min.y || local.z <= m.box.min.z || local.x >= m.box.max.x || local.y >= m.box.max.y || local.z >= m.box.max.z { continue }
+                if !w.shell_solid(model) { continue }
+                if w.shell_triangles(model) > LAMP_BODY_TRIANGLES {
+                    w.note_line("the lamp at (${at.x}, ${at.y}, ${at.z}) stands within the bounds of ${w.called(w.words.view_of()[words..words + INSTANCE_WORDS])}, which has more than $LAMP_BODY_TRIANGLES triangles and keeps its shadows; move the lamp outside that model, or use a simpler closed lamp body")
+                    continue
+                }
+                let found: Option<u64> = .None
+                for j in 0..w.lamp_shells.meshes.len() { if w.lamp_shells.meshes[j].model == model { found = .Some(j); break } }
+                if found is .None {
+                    let solid = w.shell_solid(model)
+                    let shell: Option<LampShell> = .None
+                    if solid { for ready in w.arrived { if ready.model == model { shell = .Some(shell_of(model, ready.packed, true)); break } } }
+                    if shell.is_none() {
+                        if solid && !g.caps().waits {
+                            w.note_line("the lamp at (${at.x}, ${at.y}, ${at.z}) stands within the bounds of ${w.called(w.words.view_of()[words..words + INSTANCE_WORDS])}, whose lamp-body geometry was not kept; enable dynamic lighting before loading that model, or load it again")
+                            continue
+                        }
+                        shell = .Some(if solid { shell_of(model, w.read_back(g, model)?, true) } else { LampShell { model } })
+                    }
+                    if std.mem.take(mut shell) is .Some(mesh) { w.lamp_shells.meshes.push(move mesh) }
+                    found = .Some(w.lamp_shells.meshes.len() - 1)
+                }
+                let .Some(index) = found else { continue }
+                if !shell_closed(mut w.lamp_shells.meshes[index], local) { continue }
+                let side = m.box.max.sub(m.box.min)
+                let wide = math.Vec3.new(axes[0].x.abs() * side.x + axes[1].x.abs() * side.y + axes[2].x.abs() * side.z, axes[0].y.abs() * side.x + axes[1].y.abs() * side.y + axes[2].y.abs() * side.z, axes[0].z.abs() * side.x + axes[1].z.abs() * side.y + axes[2].z.abs() * side.z)
+                if wide.x <= LAMP_BODY_SIZE && wide.y <= LAMP_BODY_SIZE && wide.z <= LAMP_BODY_SIZE {
+                    w.lamp_shells.bodies[l].push(i.to_u32() + 1)
+                } else {
+                    w.note_line("the lamp at (${at.x}, ${at.y}, ${at.z}) stands inside ${w.called(w.words.view_of()[words..words + INSTANCE_WORDS])}, which shuts in its light; move the lamp outside that model, or open its mesh where the light should leave")
+                }
+            }
+        }
+        // Keep every still source, but discard old places left behind by moving ones.
+        for mesh in mut w.lamp_shells.meshes { let round = mesh.round; mesh.answers.retain { a => a.round == round } }
+    }
+    for l in 0..w.light_count {
+        let bodies = w.lamp_shells.bodies[l]
+        if bodies.is_empty() { continue }
+        w.light_words[l * 16 + 14] = bodies.len().to_u32()
+        w.light_words[l * 16 + 15] = (w.light_words.len() / 16).to_u32() + 1
+        for instance in bodies {
+            for k in 0..16u64 { w.light_words.push(if k == 13 { instance } else { 0 }) }
+        }
+    }
+}

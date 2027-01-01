@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 233
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 234
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -19,6 +19,7 @@ functions of the package, in the namespace `render`.
 | `glaze` | The optional sprite path |
 | `glaze_reload` | A whole developer shader delivery |
 | `kept` | State that a host keeps across separate provide scopes |
+| `lamp_bodies` | A point lamp's small closed body does not stop that lamp |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
 | `levels` | Simpler versions of a model |
 | `loan` | What a game lends to a pass for one picture |
@@ -631,6 +632,14 @@ pub fn kept<T: std.Portable + std.Storable>(id: u64) -> bool
 pub fn drop<T: std.Portable + std.Storable>(id: u64)
 ```
 
+## `lamp_bodies.blood`: A point lamp's small closed body does not stop that lamp
+
+```blood
+/// Which current renderer instance is omitted only from this point lamp's shadows.
+/// Extra zero-strength light records behind `light_count` hold its instance numbers.
+pub fn World.lamp_body(w: World, lamp: u64, instance: u32) -> bool
+```
+
 ## `lamps.blood`: Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles
 
 ```blood
@@ -1144,6 +1153,8 @@ pub struct Plan {
     /// Another layer works out all light of this picture by itself. Passes that only light the scene stay away then:
     /// `engine/light`, and the mirror images of `engine/lens`. Such a layer sets it before it hands `list` on.
     pub lit: bool = false
+    /// A lighting layer needs the small closed bodies around point lamps. Basic light keeps no closure geometry.
+    pub lamp_bodies: bool = false
     /// Draws the edges of the engine's own models with this many samples: 1, 2, 4 or 8.
     pub samples: u32 = 1
     /// The scene shows a model with a finer form than the renderer draws: `Model.dense`. A layer gets ready for those only then.
@@ -2056,7 +2067,8 @@ pub struct World {
     pub words: Vec<u32> = []
     /// See `Renderer.whole`.
     whole: bool = false
-    /// What `lights` holds, 16 words each.
+    /// What `lights` holds, 16 words each. The first `light_count` are physical lamps;
+    /// point lamps may address zero-strength source-body records behind them.
     pub light_words: Vec<u32> = []
     /// `Id.key` of the entity that has each of them, or 0. Their places change whenever a lamp comes or goes.
     pub light_owners: Vec<u64> = []
@@ -2128,7 +2140,7 @@ pub fn World.shown_in(w: World, look: u64) -> u64
 
 /// Works out this frame's instances, lights, shadow maps and what each look draws, and sends them to the GPU. Each view gets the place
 /// of its looks and its shadow maps.
-pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut views: Vec<View>, listed: bool = false) needs { gpu.Driver } fails { gpu.Error }
+pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut views: Vec<View>, listed: bool = false, lamp_bodies: bool = false) needs { gpu.Driver } fails { gpu.Error }
 
 /// Whether the instance at this place is mirrored. An entry of `visible` does as well.
 pub fn World.is_mirrored(w: World, i: u32) -> bool
