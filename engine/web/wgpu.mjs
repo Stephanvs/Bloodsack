@@ -139,7 +139,7 @@ export class WebGPUHost {
       sack_wgpu_open: () => { if (this.closed || this.opened) return 0; this.opened = true; return 1; },
       sack_wgpu_info: (_, p, n) => { const l = this.device.limits; this.words(p, Math.min(n, 10)).set([0, this.lost ? 1 : 0, l.maxSamplersPerShaderStage, l.maxStorageTexturesPerShaderStage, l.maxStorageBuffersPerShaderStage, l.maxUniformBuffersPerShaderStage, l.maxColorAttachments, l.maxColorAttachmentBytesPerSample || 32, l.minUniformBufferOffsetAlignment, this.errors.length].slice(0, n)); return this.closed || this.lost ? -1 : 1; },
       sack_wgpu_error: (_, p, n) => { const b = encoder.encode(this.returnError ?? this.errors.at(-1) ?? ''); this.bytes(p, Math.min(n, b.length)).set(b.subarray(0, n)); return BigInt(b.length); },
-      sack_wgpu_create: (_, kind, p, n, data, count) => this.guard(() => this.create(kind, this.words(p, n), this.bytes(data, count)), 0, this.preparing && kind >= 4 && kind <= 6),
+      sack_wgpu_create: (_, kind, p, n, data, count) => this.guard(() => this.create(kind, this.words(p, n), this.bytes(data, count)), 0, this.preparationSeen && kind >= 4 && kind <= 6),
       sack_wgpu_drop: (_, kind, id) => this.guard(() => this.drop(kind, id)),
       sack_wgpu_submit: (_, p, n, data, count) => this.guard(() => this.submit(this.words(p, n), this.bytes(data, count))),
       sack_wgpu_read: (_, kind, id, p, n) => this.guard(() => this.read(kind, id, this.words(p, n))),
@@ -191,6 +191,9 @@ export class WebGPUHost {
         try { module = prepared ? d.createShaderModule({ code, label: entry }) : this.checked(entry, () => d.createShaderModule({ code, label: entry })); }
         finally { if (prepared) validation = d.popErrorScope(); }
         shared = { module, moduleKey: this.moduleCache.size + 1, bindings: shaderBindings(code) };
+        // Keep the compiler's diagnostic with this exact module, including unused prepared choices.
+        // It is returned only to a failed pipeline request; optional effects can then draw plainly.
+        shared.compilation = module.getCompilationInfo ? module.getCompilationInfo().then(info => info.messages.filter(m => m.type === 'error').map(m => `${m.lineNum}:${m.linePos}: ${m.message}`).join('\n'), error => error.message) : Promise.resolve('');
         this.moduleCache.set(code, shared);
         if (validation) shared.validation = validation.then(error => { if (!this.closed && !this.lost && error) shared.error = `${entry}: ${error.message}`; }, error => { if (!this.closed && !this.lost) shared.error = `${entry}: ${error.message}`; });
         // Async pipeline creation returns validation failures to the exact request. Unused prepared choices stay quiet.
@@ -234,11 +237,15 @@ export class WebGPUHost {
       // An ordinary draw starts its exact missing request immediately, with no second catalogue or queue.
       let promise;
       try { promise = kind === 5 ? this.device.createRenderPipelineAsync(descriptor) : this.device.createComputePipelineAsync(descriptor); }
-      catch (error) { ticket.state = 'failed'; ticket.error = `${shaders.at(-1).entry}: ${error.message}`; throw Error(ticket.error); }
+      catch (error) { promise = Promise.reject(error); }
       const finished = promise.then(pipeline => {
         if (!this.closed && !this.lost) { ticket.state = 'ready'; ticket.pipeline = pipeline; }
-      }, error => {
-        if (!this.closed && !this.lost) { ticket.state = 'failed'; ticket.error = `${shaders.at(-1).entry}: ${error.message}`; }
+      }, async error => {
+        const diagnostics = await Promise.all(shaders.map(async shader => {
+          const words = await shader.compilation;
+          return words ? `${shader.entry}:${words}` : '';
+        }));
+        if (!this.closed && !this.lost) { ticket.error = diagnostics.filter(Boolean).join('\n') || `${shaders.at(-1).entry}: ${error.message}`; ticket.state = 'failed'; }
       });
       // These background tickets must not hold validation or presentation of an already-ready basic frame.
       ticket.finished = finished;

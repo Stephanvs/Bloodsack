@@ -93,6 +93,18 @@ function compilerHost() {
   return { host, modules, compiles, shader, graphics };
 }
 
+test('a refused pipeline retains the entry and the shader compiler own words', async () => {
+  const { host, compiles, shader, graphics } = compilerHost();
+  host.device.createShaderModule = () => ({ getCompilationInfo: async () => ({ messages: [{type:'error',lineNum:235,linePos:6,message:"'@location(0)' appears multiple times"}] }) });
+  const v=shader('glaze_vs','vertex'),f=shader('glaze_fs','fragment');
+  host.guard(()=>host.create(5,graphics(v,f),[]),0,true);
+  compiles[0].reject(Error('Invalid ShaderModule is invalid due to a previous error'));
+  await [...host.pipelineCache.values()][0].finished;
+  host.guard(()=>host.create(5,graphics(v,f),[]),0,true);
+  assert.match(host.returnError,/glaze_fs:235:6: '@location\(0\)' appears multiple times/);
+  assert.deepEqual(host.errors,[]);
+});
+
 test('prepared pipelines share exact modules and full requests across released shader IDs', async () => {
   const { host, modules, compiles, shader, graphics } = compilerHost();
   const code = '@vertex fn v() {} @fragment fn f() {}';
@@ -131,6 +143,7 @@ test('async compute requests run together and retain failures for their demanded
   for (const id of [a,b,a]) assert.equal(host.guard(() => host.create(6, [id], [])), 0);
   assert.equal(compiles.length, 2, 'both distinct requests start before either completes');
   compiles[0].reject(Error('bad binding layout')); compiles[1].resolve({ second: true }); await Promise.resolve();
+  await Promise.all([...host.pipelineCache.values()].map(ticket=>ticket.finished));
   assert.deepEqual(host.errors, [], 'background refusal waits for the drawing site');
   assert.equal(host.guard(() => host.create(6, [a], []), 0, true), 0);
   assert.match(host.returnError, /a: bad binding layout/);

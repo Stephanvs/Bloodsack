@@ -82,7 +82,14 @@ export class Host {
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
     catch (e) { this.problem(`could not read saves: ${e.message}`); }
   }
-  problem(text) { this.problems.push(text); console.warn(text); }
+  problem(text) { if (!this.problems.includes(text)) { this.problems.push(text); console.warn(text); } }
+  checkPictureWait(now = performance.now()) {
+    if (this.pictureWaitSince === undefined || now-this.pictureWaitSince < 10000 || this.stopped || this.pagePaused || this.recovery) return;
+    if ([...(this.renderer.pipelineCache?.values() || [])].some(ticket => ticket.state === 'pending')) return;
+    const words = `The game picture is waiting for ${this.waitingFor || 'the next drawable game frame'}. No shader is still compiling. Check the developer console for the named problem.`;
+    if(this.pictureWaitMessage===words)return;
+    this.pictureWaitMessage=words;this.problem(words);this.onStatus?.(words);
+  }
   bytes(p, n) { return new Uint8Array(this.exports.memory.buffer, p >>> 0, n >>> 0); }
   text(p, n) { return decoder.decode(this.bytes(p, n)); }
   imports() {
@@ -97,7 +104,11 @@ export class Host {
         else if (kind === 4) this.problem(text);
         else if (kind === 5) void this.playFile(JSON.parse(text));
         else if (kind === 6) {this.snapshotText=text;this.snapshot = JSON.parse(text);}
-        else if (kind === 7) this.renderer.markGamePicture(!!this.bytes(p,n)[0]);
+        else if (kind === 7) {
+          const drawn=!!this.bytes(p,n)[0];this.renderer.markGamePicture(drawn);
+          if(drawn){this.pictureWaitSince=undefined;this.waitingFor='';if(this.pictureWaitMessage){this.pictureWaitMessage='';this.onStatus?.(null);}}
+          else this.pictureWaitSince ??= performance.now();
+        }
         else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
         else if (kind === 9) this.renderer.discardNext = true;
         else if (kind === 10) this.followWindow(JSON.parse(text));
@@ -109,6 +120,7 @@ export class Host {
         else if (kind === 12) this.onRead?.(JSON.parse(text));
         else if (kind === 13) this.textInput?.place(JSON.parse(text));
         else if (kind === 14) this.rumble(JSON.parse(text));
+        else if (kind === 15) this.waitingFor=text;
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...gpu,
@@ -449,7 +461,7 @@ export class Host {
     this.exports.sack_web_live_picture?.(this.id,1);
     let before;
     const frame = async now => {
-      try {if(this.resetTime){before=undefined;this.resetTime=false;}const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now;const alive=this.step(ns);await this.settled();if(alive && !this.stopped)this.animation=requestAnimationFrame(frame);}
+      try {if(this.resetTime){before=undefined;this.resetTime=false;}const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now;const alive=this.step(ns);await this.settled();this.checkPictureWait();if(alive && !this.stopped)this.animation=requestAnimationFrame(frame);}
       catch (e) { this.problem(e.message); this.onError?.(e); }
     };
     this.animation = requestAnimationFrame(frame);

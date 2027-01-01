@@ -2,6 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { keyButton, assetURL, Host, TextInput } from '../../engine/web/host.mjs';
 
+test('a repeated developer problem is kept and printed only once',()=>{
+  const host={problems:[]},warnings=[],warn=console.warn;console.warn=text=>warnings.push(text);
+  try { for(let i=0;i<5;i++)Host.prototype.problem.call(host,'sprite ember (glaze_fs): compiler words'); }
+  finally { console.warn=warn; }
+  assert.deepEqual(host.problems,['sprite ember (glaze_fs): compiler words']);
+  assert.deepEqual(warnings,host.problems);
+});
+
+test('an incomplete idle picture names its wait after ten seconds and leaves compilation alone',()=>{
+  const problems=[],statuses=[],host={pictureWaitSince:100,waitingFor:'pass glazes town: glaze_fs',renderer:{pipelineCache:new Map()},problem:text=>problems.push(text),onStatus:text=>statuses.push(text)};
+  Host.prototype.checkPictureWait.call(host,10099);assert.equal(problems.length,0);
+  host.renderer.pipelineCache.set('busy',{state:'pending'});
+  Host.prototype.checkPictureWait.call(host,11000);assert.equal(problems.length,0);
+  host.renderer.pipelineCache.clear();
+  Host.prototype.checkPictureWait.call(host,11001);
+  assert.match(problems[0],/pass glazes town: glaze_fs/);assert.match(statuses[0],/glaze_fs/);
+});
+
 test('physical keyboard codes have engine button names', () => {
   assert.equal(keyButton('KeyD'), 'D'); assert.equal(keyButton('ShiftRight'), 'Shift');
   assert.equal(keyButton('Digit9'), 'Digit9'); assert.equal(keyButton('F12'), 'F12');

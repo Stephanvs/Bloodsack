@@ -66,6 +66,7 @@ export async function pictureReady(cdp) {
     await sack.settled();sack.inspect();const before=sack.snapshotText,frames=sack.frames,deadline=Date.now()+30000;let redraws=0;
     for(;;){
       const renderer=sack.renderer;
+      if(renderer.errors.length||sack.problems.length)throw Error(JSON.stringify({gpu:renderer.errors,problems:sack.problems}));
       const started=[...(renderer.pipelineCache?.values()||[])].filter(ticket=>ticket.state==='pending').map(ticket=>ticket.finished);
       if(!started.length&&renderer.lastSubmittedFrame?.basic)break;
       if(started.length)await Promise.race([Promise.all(started),new Promise((_,reject)=>setTimeout(()=>reject(Error('started picture compilation timed out')),Math.max(1,deadline-Date.now())))]);

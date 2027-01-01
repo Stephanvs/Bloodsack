@@ -30,6 +30,9 @@ functions of the package, in the namespace `web`.
 /// | 10 | Window request |
 /// | 11 | Pipeline mode: one byte, 1 for preparation, 0 for drawing demand |
 /// | 12 | Accessible reading: stop, text and language as JSON |
+/// | 13 | Text input position and language |
+/// | 14 | Controller rumble request |
+/// | 15 | The named reason a complete game picture could not be submitted |
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";

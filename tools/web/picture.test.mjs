@@ -51,3 +51,9 @@ test('a redraw cannot advance the host frame count even if the raw state stays t
 test('a loading-only completion cannot stand in for the actual game marker',async()=>{
   const f=fixture({basic:true,missingMarker:true});try{await assert.rejects(pictureReady(f.cdp),/a loading picture is not a game picture/);}finally{f.close();}
 });
+
+test('a proof prints a refused optional program even when its plain picture is ready',async()=>{
+  const f=fixture({basic:true});f.sack.problems.push('sprite ember (glaze_fs):235:6: compiler words');
+  try { await assert.rejects(pictureReady(f.cdp),/sprite ember \(glaze_fs\):235:6: compiler words/); }
+  finally { f.close(); }
+});
