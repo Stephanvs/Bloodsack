@@ -44,7 +44,7 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-01:
 
-1. **A shorter first start on the desktop.** Nothing stops a game any more when it shows for the first time, and the game's own loading page is there while the drawing programs are made. They are made one after another, and next on several cores, if SDL allows it. [`design/research/sdl-loading.md`](design/research/sdl-loading.md) and [`design/research/loading-ui.md`](design/research/loading-ui.md) have the measurements.
+1. **A shorter first start on the desktop.** Nothing stops a game any more when it shows for the first time, and the game's own loading page is there while the drawing programs are made. They are made one after another, because SDL does not promise that they may be made on several cores: [`design/research/sdl-threading.md`](design/research/sdl-threading.md). [`design/research/sdl-loading.md`](design/research/sdl-loading.md) and [`design/research/loading-ui.md`](design/research/loading-ui.md) have the measurements.
 2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. Loading and drawing work. Better shadows far away come next, and then the walk. [`design/world-pages.md`](design/world-pages.md) has the record.
 3. **A newcomer who writes a 3D game with the guide alone,** after the one who wrote a browser game.
 4. **A browser game on a phone,** as far as a computer can prove it: the smaller limits of its graphics card, the touch controls, the turning of the screen and the return from another app. What stopped the newcomer who wrote a browser game is repaired: [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) has the list.
