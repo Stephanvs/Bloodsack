@@ -8,6 +8,8 @@ The saved seed fixes irregular wavelengths, directions, slow groups along and ac
 
 Default coastal absorption hides a bed about 8 metres below the mean waterline. `Sea.clearness: 4.0` scales its absorption distance for tropical water and needs about 32 metres with the default matter. Custom matter changes that depth rule. Clearness is finite and in 0.1..100; it changes no gameplay wave or pool default. Sea buoyancy is subsequent work; there are no breaking waves, underwater views, wakes or rivers.
 
+[Accepted shore pictures, optical witnesses and 0.0.30 costs](../../docs/design/research/sea-optics.md) record the current native checkpoint and its browser limits.
+
 `blood run liquid_check.main -- sea-quality` compares actual GPU heights, slopes and filtered energy against the CPU. `sea-quality-broken` changes the actual uploaded level by 1 cm and must fail its height tolerance. `vulkan` selects the engine's Vulkan backend for either probe. WGSL is generated as well; the surface's browser execution is not yet validated.
 
 ```blood

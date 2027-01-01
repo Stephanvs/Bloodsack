@@ -45,6 +45,8 @@ That follow-up passes all 43 liquid and 12 WebGPU tests on Blood 0.0.30. Its act
 
 ## Limits and next stage
 
+The subsequent [optics and shore checkpoint](sea-optics.md) records the accepted coast, wet models, foam and its complete 0.0.30 timing set. The costs above remain the earlier surface-only measurements.
+
 The next work is shared pool/sea optics, screen reflections, wet shoreline and foam, then sea buoyancy and the browser proof. A slow camera turn, night/noon shore pictures and the unchanged plate-only Last light comparison remain to be completed. This stage has no breaking waves, underwater view, wakes or rivers.
 
 Gravity-wave superposition is based on Finch, GPU Gems chapter 1 (2004). Gradient-noise interpolation follows Perlin, "Improving Noise" (2002). Directions, coefficients, envelopes, phase bends, filtering and implementation are ours. No third-party engine source was used.
