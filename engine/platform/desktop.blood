@@ -69,8 +69,8 @@ pub struct DesktopOptions {
     /// With `hidden`: runs by the real clock at 60 frames a second, with the sound device at volume 0.
     /// For measuring. Add `silent` on a computer without a device.
     pub real_time: bool = false
-    /// Experimental desktop pipeline preparation. Off until its startup and frame costs improve; SDL stays on demand.
-    pub prepare_pipelines: bool = false
+    /// Prepares chosen programs behind loading. A flat game without a loading page keeps its on-demand opening path.
+    pub prepare_pipelines: bool = true
     /// Plays without a sound device that anyone hears.
     pub silent: bool = false
     /// How many players the keyboard and the mouse play, one after the other: F7 hands them to the next, and the picture
@@ -138,7 +138,7 @@ const MOST_AT_ONCE: u64 = 1 << 30
 /// A cue that waits for its sound to load.
 priv struct Waiting { cue: sack.Cue, frame: u64 }
 
-priv struct Startup { began_ns: u64 = 0, first_ns: u64 = 0, worst_ns: u64 = 0, frames: u64 = 0, last_picture_ns: u64 = 0, gap_ns: u64 = 0 }
+priv struct Startup { began_ns: u64 = 0, loading_ns: u64 = 0, loading_last_ns: u64 = 0, loading_gap_ns: u64 = 0, first_ns: u64 = 0, worst_ns: u64 = 0, frames: u64 = 0, last_picture_ns: u64 = 0, gap_ns: u64 = 0 }
 
 /// Everything open while the game runs.
 priv linear struct Session {
@@ -163,6 +163,10 @@ priv linear struct Session {
     renderer: render.Renderer
     pipelines: PipelineLoading = PipelineLoading {}
     picture_ready: bool = false
+    /// A minimal picture has been submitted before constructing a spatial inventory.
+    loading_shown: bool = false
+    /// A spatial example without pages keeps its clock still while the host prepares its first picture.
+    loading_without_page: bool = false
     changing_space: bool = false
     /// The one SDL setup attempt failed. Its error ends the run even when the replacement device was lost.
     setup_failed: bool = false
@@ -448,7 +452,7 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
     // A run that must repeat exactly has everything at once.
     if !is_exact(s.how) {
         let arriving = s.awaited.answer { path => s.renderer.is_coming(path) }
-        if arriving.named > 0 {
+        if arriving.named > 0 || owner_prepares(s.gpu.caps()) && s.pipelines.space >= 0 {
             arriving.named += s.pipelines.ready_total
             arriving.there += s.pipelines.ready_total - s.pipelines.ready.len()
         } else {
@@ -555,6 +559,7 @@ priv fn wait_for_frame(mut s: Session) -> u64 needs { Sdl } {
     let raw = now - s.last_ns
     s.last_ns = now
     if s.how.report { s.times.push(raw) }
+    if s.loading_without_page { return 0 }
     s.pacer.even(raw)
 }
 
@@ -744,7 +749,28 @@ priv fn draw_picture(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.F
 }
 
 priv fn draw_picture_once(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs, std.sys.Threads } fails { gpu.Error } {
+    let portions = s.how.prepare_pipelines && !is_exact(s.how) && owner_prepares(s.gpu.caps())
+    let begins = portions && s.pipelines.space < 0 && (s.awaits != .Nobody || scene.has_space())
+    if begins && !s.loading_shown {
+        s.loading_without_page = s.awaits == .Nobody
+        draw_loading_picture(mut s)?
+        s.loading_shown = true
+        return
+    }
+    // The game's own files may declare its models or effects. Do not freeze an inventory before they arrive.
+    if portions && s.awaits == .Files {
+        draw_loading_picture(mut s)?
+        return
+    }
+    if portions && s.pipelines.space < 0 && (s.awaits != .Nobody || scene.has_space()) && !loading_assets(mut s, scene)? {
+        draw_loading_picture(mut s)?
+        return
+    }
     prepare_pictures(mut s, scene)?
+    if portions && s.pipelines.space >= 0 && !s.pipelines.ready.is_empty() {
+        draw_loading_picture(mut s)?
+        return
+    }
     let (width, height) = s.window.pixels()
     if width > 0 && height > 0 && (width != s.canvas.width || height != s.canvas.height) {
         s.gpu.release_texture(s.canvas)
@@ -774,16 +800,28 @@ priv fn draw_picture_once(mut s: Session, scene: sack.Scene) needs { Plain, std.
         if drawn.is_ok() { s.startup.last_picture_ns = now }
     }
     if drawn.is_ok() { s.picture_ready = true }
+    if drawn.is_ok() && s.loading_without_page {
+        s.loading_without_page = false
+        s.last_ns = s.platform.now_ns()
+    }
     // The first picture is on its way, so whoever draws has a device of its own.
     s.early.let_go()
-    if drawn is .Err(e) { fail e.clone() }
+    if drawn is .Err(e) {
+        if portions && e.why == gpu.PIPELINE_WAIT && s.pipelines.ready.is_empty() {
+            for line in s.renderer.problems() {
+                if line.contains("include it in the active preparation inventory") { fail gpu.Error { what: "complete the loading inventory", why: line.clone() } }
+            }
+            fail gpu.Error { what: e.what.clone(), why: "this program is missing from the loading inventory" }
+        }
+        fail e.clone()
+    }
 }
 
 priv fn prepare_pictures(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Threads } fails { gpu.Error } {
     // Screenshots, CI and exact replays gain nothing from moving hitches out of visible play.
     if is_exact(s.how) { return }
-    // SDL creation is indivisible and has no explicit worker guarantee. Keep its demand-only desktop policy.
-    if !s.how.prepare_pipelines || !desktop_prepares(s.gpu.caps()) { s.gpu.count_pipeline_misses(s.picture_ready); return }
+    let owner = owner_prepares(s.gpu.caps())
+    if !s.how.prepare_pipelines || (s.pipelines.space < 0 && s.awaits == .Nobody && !scene.has_space()) { s.gpu.count_pipeline_misses(s.picture_ready); return }
     let space = scene.has_space()
     if s.pipelines.space < 0 || (space && s.pipelines.space == 0) {
         if s.pipelines.space >= 0 {
@@ -791,17 +829,69 @@ priv fn prepare_pictures(mut s: Session, scene: sack.Scene) needs { Plain, std.s
             s.changing_space = true
         }
         let inventory = s.renderer.preparation_for(scene)
-        s.pipelines.start(mut s.gpu, inventory, is_exact(s.how))?
+        s.pipelines.start(mut s.gpu, inventory, is_exact(s.how), owner)?
         s.renderer.scheduled(space, s.pipelines.first)
     }
     s.pipelines.poll(mut s.gpu)?
     if s.pipelines.first.is_empty() { s.changing_space = false }
-    s.gpu.defer_pipelines((!s.picture_ready || s.changing_space) && !s.pipelines.first.is_empty())
+    s.gpu.defer_pipelines(if owner { s.awaits != .Nobody || s.loading_without_page } else { (!s.picture_ready || s.changing_space) && !s.pipelines.first.is_empty() })
     s.gpu.count_pipeline_misses(s.picture_ready && !s.changing_space)
 }
 
-fn desktop_prepares(caps: gpu.Caps) -> bool {
-    !(caps.driver is "direct3d12" | "vulkan" | "metal")
+fn owner_prepares(caps: gpu.Caps) -> bool { caps.driver is "direct3d12" | "vulkan" | "metal" }
+
+priv fn loading_assets(mut s: Session, scene: sack.Scene) -> bool needs { Plain, std.sys.Fs } fails { gpu.Error } {
+    find_all(mut s, scene)?
+    if s.renderer.arriving() > 0 {
+        s.renderer.copy_per_frame = COPY_BEHIND_PAGE
+        let c = s.gpu.commands()?
+        let copied = try s.renderer.upload(mut s.gpu, mut c)
+        c.submit()?
+        copied?
+    }
+    if s.awaited.wants(s.awaits) { s.awaited.note(s.renderer.named(scene)) }
+    !is_waiting(s, scene) && s.renderer.arriving() == 0
+}
+
+/// A first picture that needs only the already-open flat painter, with real completed-job progress.
+priv fn draw_loading_picture(mut s: Session) needs { Plain } fails { gpu.Error } {
+    let t = s.canvas
+    // `Frame.flat` is public for hosts too. Borrow it in place, keeping all picture history untouched.
+    let c = s.gpu.commands()?
+    s.renderer.frame.flat.begin(t.width.to_f32(), t.height.to_f32())
+    s.renderer.frame.flat.text("Loading", math.Vec2.new(24.0, 24.0), 20.0, sack.Color.WHITE)
+    if s.pipelines.total > 0 {
+        let part = s.pipelines.complete.to_f32() / s.pipelines.total.to_f32()
+        s.renderer.frame.flat.block(math.Vec2.new(184.0, 64.0), math.Vec2.new(160.0, 4.0), 0.0, 0.0, sack.Color.rgb(0.12, 0.12, 0.12))
+        s.renderer.frame.flat.block(math.Vec2.new(24.0 + 160.0 * part, 64.0), math.Vec2.new(160.0 * part, 4.0), 0.0, 0.0, sack.Color.rgb(0.65, 0.7, 0.85))
+    } else {
+        // An indeterminate marker while files arrive, rather than a made-up percentage.
+        let at = (s.frame % 60).to_f32() / 59.0
+        s.renderer.frame.flat.block(math.Vec2.new(32.0 + 304.0 * at, 64.0), math.Vec2.new(8.0, 4.0), 0.0, 0.0, sack.Color.rgb(0.65, 0.7, 0.85))
+    }
+    let uploaded = try s.renderer.frame.flat.upload(mut s.gpu, mut c)
+    if uploaded.is_ok() {
+        let pass = c.render([gpu.ColorTarget { texture: t, clear: .Some([0.025, 0.025, 0.025, 1.0]) }])
+        s.renderer.frame.flat.draw(mut c, mut pass)
+        pass.end()
+        if s.surface is .Some(surface) {
+            let screen = c.next_picture(surface)
+            s.shown = screen is .Some(_)
+            if screen is .Some(to) { c.blit(t, to) }
+        }
+    }
+    if s.how.report { s.works.push(s.platform.now_ns() - s.given_ns) }
+    c.submit()?
+    uploaded?
+    let now = s.platform.now_ns()
+    if s.startup.loading_ns == 0 { s.startup.loading_ns = now - s.startup.began_ns }
+    if s.startup.loading_last_ns != 0 { s.startup.loading_gap_ns = std.num.max(s.startup.loading_gap_ns, now - s.startup.loading_last_ns) }
+    s.startup.loading_last_ns = now
+    if s.how.report && s.given_ns - s.startup.began_ns <= 10_000_000_000 {
+        s.startup.worst_ns = std.num.max(s.startup.worst_ns, now - s.given_ns)
+        s.startup.frames += 1
+    }
+    s.early.let_go()
 }
 
 priv fn say_all(mut s: Session) needs { std.sys.Stdio } { for line in move std.mem.take(mut s.said) { std.sys.Stdio.eprintln("sack: $line") } }
@@ -817,7 +907,7 @@ priv fn finish(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, st
     if s.how.profile != "" { write_file(s.how.profile, std.bytes.of_str(s.costs.text()))? }
     if s.how.report {
         let line = report_line(pace_of(s.times, s.works, s.picture_ns), s.feeder.report(), if s.speaker is .Some(open) { open.driver() } else if s.pretend is .Some(_) { "pretend" } else { "none" })
-        line.push("startup_first_ms=${short(s.startup.first_ns.to_f64() / 1e6)} startup_worst_ms=${short(s.startup.worst_ns.to_f64() / 1e6)} startup_gap_ms=${short(s.startup.gap_ns.to_f64() / 1e6)} startup_frames=${s.startup.frames} pipelines_left=${s.pipelines.total - s.pipelines.complete} pipeline_misses=${s.gpu.pipeline_misses()}\n")
+        line.push("startup_loading_ms=${short(s.startup.loading_ns.to_f64() / 1e6)} startup_loading_gap_ms=${short(s.startup.loading_gap_ns.to_f64() / 1e6)} startup_first_ms=${short(s.startup.first_ns.to_f64() / 1e6)} startup_worst_ms=${short(s.startup.worst_ns.to_f64() / 1e6)} startup_gap_ms=${short(s.startup.gap_ns.to_f64() / 1e6)} startup_frames=${s.startup.frames} pipelines_left=${s.pipelines.total - s.pipelines.complete} pipeline_misses=${s.gpu.pipeline_misses()}\n")
         std.sys.Stdio.write_out(line) catch { _ => {} }
     }
     if s.how.png != "" {

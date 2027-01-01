@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 22 types and 88
+Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 22 types and 89
 functions of the package, in the namespace `vfx`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `vfx`.
 | `vfx` | Effects on the graphics card |
 | `check` | Measures the card against the processor |
 | `fog` | Smoke in a fog grid: the volume particles of `engine/fx` as scattering, extinction and light for each cell of a grid in front of the camera |
+| `preparation` | The same pipeline specifications for loading and drawing effects |
 | `seen` | What the cameras saw of the scene in the last picture, for particles that bounce off it: the force `fx.scene` |
 | `shaders` | `shaders` |
 | `simulate` | Plays the orders of an `fx.Stage` in compute shaders |
@@ -252,6 +253,14 @@ pub struct Smoke {
 /// Counts of smoke-list entries that found no room, read a few frames late without waiting for the GPU.
 /// Call before recording this frame, so the copy reads submitted work. A scene without smoke starts no copy.
 pub fn Vfx.smoke_problems(mut v: Vfx, g: gpu.Gpu) -> Vec<str> needs { gpu.Driver } fails { gpu.Error }
+```
+
+## `preparation.blood`: The same pipeline specifications for loading and drawing effects
+
+```blood
+/// Programs the learned bank can need, including effects that have not played. This makes no card resources or steps.
+/// Hosts put these codes into their loading inventory. A bank kept on the processor needs none.
+pub fn programs<S: fx.Playable>(stage: S, format: gpu.Format = .Rgba16Float, models: bool = false, depth: gpu.Format = .Depth32) -> Vec<gpu.PipelineCode>
 ```
 
 ## `seen.blood`: What the cameras saw of the scene in the last picture, for particles that bounce off it: the force `fx.scene`

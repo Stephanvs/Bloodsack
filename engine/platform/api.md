@@ -302,8 +302,8 @@ pub struct DesktopOptions {
     /// With `hidden`: runs by the real clock at 60 frames a second, with the sound device at volume 0.
     /// For measuring. Add `silent` on a computer without a device.
     pub real_time: bool = false
-    /// Experimental desktop pipeline preparation. Off until its startup and frame costs improve; SDL stays on demand.
-    pub prepare_pipelines: bool = false
+    /// Prepares chosen programs behind loading. A flat game without a loading page keeps its on-demand opening path.
+    pub prepare_pipelines: bool = true
     /// Plays without a sound device that anyone hears.
     pub silent: bool = false
     /// How many players the keyboard and the mouse play, one after the other: F7 hands them to the next, and the picture

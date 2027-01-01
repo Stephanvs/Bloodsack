@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 220
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 222
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -140,6 +140,10 @@ pub fn Renderer.take_spent(mut r: Renderer) -> Vec<Packed>
 
 /// How many models and images are still being copied.
 pub fn Renderer.arriving(r: Renderer) -> u64
+
+/// Copies this portion of arrived models and images without drawing or advancing picture history.
+/// A host uses it behind loading, so the inventory can inspect the loaded pieces before choosing programs.
+pub fn Renderer.upload(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `cards.blood`: Flat pictures, bands and balls of fog in 3D space, ready for the GPU
@@ -1243,6 +1247,12 @@ pub struct Preparation {
     pub space: bool = false
     /// The first picture gets deferred surfaces from a layer, so their shared lighting is First too.
     pub surfaces: bool = false
+    /// Loaded models have glass, so their lighting programs belong to the chosen inventory too.
+    pub panes: bool = false
+    /// Loaded models have faded or glass pieces, which need a lighting layer's see-through family.
+    pub transparent: bool = false
+    /// A scene instance is mirrored. See-through drawing then needs its mirrored family too.
+    pub mirrored: bool = false
     pub samples: Vec<u32> = []
     pub output: gpu.Format = .Rgba8Srgb
     /// Settings of the first picture, used only to order work. Other choices still prepare afterwards.
@@ -1279,6 +1289,9 @@ pub fn prepare_turn(mut jobs: Vec<gpu.PipelineJob>, mut g: gpu.Gpu) -> u64 needs
 
 /// The common full-picture specification used by `Frame.cover` and preparation alike.
 pub fn cover_spec(fragment: gpu.Shader, formats: [gpu.Format], blend: gpu.Blend = .Opaque, behind: bool = false) -> gpu.GraphicsSpec
+
+/// Adds the same family that `Frame.glass_pipelines` draws, with unused mirrored choices left out of readiness.
+pub fn Preparation.glass(mut p: Preparation, name: str, shader: gpu.Shader, order: LoadOrder)
 ```
 
 ## `renderer.blood`: The renderer: it turns a `sack.Scene` into a picture

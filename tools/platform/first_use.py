@@ -34,6 +34,7 @@ def main():
     probe = DEST / 'probe'
     probe.mkdir(exist_ok=True)
     text = (ROOT / 'tools/platform/first-use.blood.in').read_text(encoding='utf-8').replace('STARTER', name)
+    text = text.replace('hidden: true, real_time:', 'prepare_pipelines: false, hidden: true, real_time:')
     (probe / 'probe.blood').write_text(text, encoding='utf-8', newline='\n')
     dependencies = [name, 'harbour', 'sack', 'gpu', 'render', 'light', 'lens', 'fx', 'scenery', 'screen', 'swarm', 'first_light']
     deps = ', '.join('Dep { name: "' + package + '"' + (', allow_ffi: true, caps: [.Fs,.Stdio,.Env,.Scheduler]' if package in {name, 'harbour', 'first_light'} else '') + ' }' for package in dependencies)

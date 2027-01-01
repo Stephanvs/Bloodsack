@@ -30,10 +30,10 @@ fn one_pipeline() -> render.Preparation {
     p
 }
 
-test "SDL desktop keeps on-demand creation and native and web can prepare" {
-    assert !DesktopOptions {}.prepare_pipelines
-    for driver in ["direct3d12", "vulkan", "metal"] { assert !desktop_prepares(gpu.Caps { driver: driver.clone(), card: "test" }) }
-    for driver in [NATIVE_VULKAN, "webgpu", "sim"] { assert desktop_prepares(gpu.Caps { driver: driver.clone(), card: "test" }) }
+test "desktop prepares by default and SDL uses owner-thread portions" {
+    assert DesktopOptions {}.prepare_pipelines
+    for driver in ["direct3d12", "vulkan", "metal"] { assert owner_prepares(gpu.Caps { driver: driver.clone(), card: "test" }) }
+    for driver in [NATIVE_VULKAN, "webgpu", "sim"] { assert !owner_prepares(gpu.Caps { driver: driver.clone(), card: "test" }) }
 }
 
 test "the owner plans only First before it can draw, not the later inventory" {
@@ -133,6 +133,92 @@ test "disabled modes continue after First and Later have made a loading page rea
         assert l.pending() && gpu.SimCounts.pipelines() == [1, 0]
         l.poll(mut g)?
         assert !l.pending() && gpu.SimCounts.pipelines() == [1, 1]
+    }
+}
+
+test "SDL chosen portions leave other settings entirely uncompiled" {
+    provide { gpu.Sim, OnePipelineTurn } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading {}
+        defer l.close()
+        let p = one_pipeline()
+        p.compute("chosen", render.energy_cs(), .Later)
+        p.compute("another setting", render.environment_cs(), .Last)
+        l.start(mut g, p, true, true)?
+        while l.pending() { l.poll(mut g)? }
+        assert l.total == 2 && l.ready_total == 2
+        assert gpu.SimCounts.pipelines() == [1, 1]
+        assert !g.has_pipeline(.Computing(render.environment_cs()))
+    }
+}
+
+struct OpeningCalls { made: Vec<str> = [], first: Option<Vec<str>> = .None }
+service OpeningAudit { fn made(name: str); fn seeing(); fn first_programs() -> Vec<str>; }
+fn release_opening_calls(move calls: std.sync.Shared<std.sync.Mutex<OpeningCalls>>) { std.sync.Shared.release_mutex(move calls) }
+layer OpeningRecords: OpeningAudit {
+    let calls: std.sync.Shared<std.sync.Mutex<OpeningCalls>> = std.sync.Shared.new_mutex(OpeningCalls {});
+    defer release_opening_calls(move calls);
+    fn made(name: str) { calls.with_mutex { mut s => s.made.push(name.clone()) } }
+    fn seeing() { calls.with_mutex { mut s => if s.first.is_none() { s.first = .Some(s.made.clone()) } } }
+    fn first_programs() -> Vec<str> { calls.with_mutex { mut s => s.first.clone() ?? [] } }
+}
+layer LoadingSdlDriver: gpu.Driver needs { gpu.Driver, OpeningAudit } {
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        let made = gpu.Driver.make_pipeline(device, spec)?
+        OpeningAudit.made("${spec.vertex.name}/${spec.fragment.name}")
+        made
+    }
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
+        let made = gpu.Driver.make_compute(device, shader)?
+        OpeningAudit.made(shader.name)
+        made
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
+        OpeningAudit.seeing()
+        gpu.Driver.lend_picture(c, surface)?
+    }
+    fn caps(device: u64) -> gpu.Caps { let c = gpu.Driver.caps(device); c.driver = "direct3d12"; c.background_pipelines = false; c }
+    fn now_ns() -> u64 { gpu.Driver.now_ns() * 10_000 }
+    ..
+}
+bundle SdlPreparation = { OpeningRecords, LoadingSdlDriver }
+
+@derive(sack.World)
+struct OpeningClock { pub ids: sack.Entities = sack.Entities.new(), pub readings: Vec<f64> = [] }
+@derive(std.Json)
+struct ClockReadings { readings: Vec<f64> }
+@derive(std.Json)
+struct ClockWorld { resources: ClockReadings }
+@derive(std.Json)
+struct ClockSnapshot { world: ClockWorld }
+
+impl sack.Game for OpeningClock {
+    fn start(mut cx: sack.Ctx) -> OpeningClock { cx.window.size = math.Vec2.new(320.0, 180.0); OpeningClock {} }
+    fn update(mut w: OpeningClock, mut cx: sack.Ctx) {
+        w.readings.push(cx.time.now)
+        if w.readings.len() > 5 && cx.time.now > w.readings[0] + 0.06 { cx.window.close() }
+    }
+    fn draw(w: OpeningClock, mut cx: sack.Ctx) { cx.scene.model(sack.BOX, sack.Transform3 {}) }
+}
+
+test "a spatial example without pages shows loading while its game clock stays still" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, VoiceCalls, Loader, Sdl, SdlGpu } {
+        let dir = std.r#test.TempDir.with_prefix("opening")?
+        defer dir.close()?
+        let folder = dir.join("game")?
+        std.sys.Fs.make_dir_all(folder)?
+        provide { std.sys.Stdio.Capture, gpu.Memory, DryCard([]), gpu.Losing([]), Careful, gpu.ImmediatePlans, gpu.ImmediateCompiler, render.Engine, SdlPreparation } {
+            let how = DesktopOptions { hidden: true, real_time: true, frames: 240, silent: true, after_loss: AfterLoss { go_on: true }, dump: "$folder/end.json" }
+            provide { Desktop(how) } { sack.run<OpeningClock>()? }
+            let saved = std.json.decode<ClockSnapshot>(std.sys.Fs.read_text("$folder/end.json")?)?.world.resources
+            assert saved.readings.len() > 10
+            let first = saved.readings[0]
+            assert saved.readings.slice(1, 10).all { now => now == first }
+            assert saved.readings[saved.readings.len() - 1] > first
+            assert OpeningAudit.first_programs() == ["flat_vs/flat_fs"]
+            assert Seen.faults().is_empty()
+        }
     }
 }
 

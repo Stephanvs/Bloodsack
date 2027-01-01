@@ -44,13 +44,24 @@ def main():
     assert 0 < nonce < 1000
     slang = os.environ.get('SLANGC')
     assert slang and Path(slang).is_file(), 'set SLANGC to the pinned compiler'
-    data = json.loads((ROOT / 'docs/design/research/sdl-first-use.json').read_text(encoding='utf-8'))
     wanted = set()
-    for row in data['programs']:
-        if row['scenario'] == scenario:
-            wanted.update(row['name'].split('/'))
+    if '--inventory' in sys.argv:
+        path = Path(sys.argv[sys.argv.index('--inventory') + 1])
+        data = json.loads(path.read_text(encoding='utf-8'))
+        for row in data['inventory']:
+            wanted.update(row['shaders'])
+    else:
+        data = json.loads((ROOT / 'docs/design/research/sdl-first-use.json').read_text(encoding='utf-8'))
+        for row in data['programs']:
+            if row['scenario'] == scenario:
+                wanted.update(row['name'].split('/'))
     assert wanted, scenario
     folder = DEST / f'{scenario}-{nonce}'
+    prior = None
+    if '--extend' in sys.argv:
+        assert not (folder / 'submitted-to-driver.txt').exists(), 'never change a submitted set'
+        prior = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))
+        wanted = set(sys.argv[sys.argv.index('--extend') + 1].split(','))
     folder.mkdir(parents=True, exist_ok=True)
     source = folder / 'source'
     for base in [ROOT / 'engine', ROOT / 'tools/shaders/include']:
@@ -103,6 +114,9 @@ def main():
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         rows = list(executor.map(compile_job, jobs))
+    if prior:
+        keys = {row['key'] for row in rows}
+        rows = [row for row in prior['rows'] if row['key'] not in keys] + rows
     manifest = {'scenario': scenario, 'nonce': nonce, 'shaderCompiler': 'Slang2026.24.2', 'rows': rows}
     (folder / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     print(f'PASS fresh {scenario} nonce={nonce}: {len(rows)} novel DXIL bodies')

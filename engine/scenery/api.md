@@ -17,6 +17,9 @@ functions of the package, in the namespace `scenery`.
 pub struct Shown {
     /// `w.fx.stage`: every effect. Its particles must be on the card.
     pub effects: Option<view fx.Stage> = .None
+    /// A learned bank that will be shown later. Loading prepares its programs without playing or consuming its steps.
+    /// An ordinary `effects` loan already declares its bank, even when it has no particles yet.
+    pub known: Option<view fx.Stage> = .None
 }
 
 /// Lends it for the next picture. Call it once for each, as the package's example does. A test that steps a game by
@@ -26,12 +29,12 @@ pub fn show(s: Shown) needs { Shelf }
 
 /// Takes what a game lends. Call `show`, which fills in what you leave out. The layer `scenery.Scenery` provides it,
 /// so a compiler that asks for `scenery.Shelf` wants that layer in `main`.
-pub service Shelf { fn lend(effects: Option<view fx.Stage>) }
+pub service Shelf { fn lend(effects: Option<view fx.Stage>, known: Option<view fx.Stage>); }
 ```
 
 ## `passes.blood`: The passes
 
 ```blood
 /// Name it in `main` after `platform.Native`.
-pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver }
+pub layer Scenery: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver }
 ```
