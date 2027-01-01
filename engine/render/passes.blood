@@ -35,6 +35,21 @@ pub layer Standard: Passes, Prepares needs { Passes, Prepares, gpu.Driver } {
                     Make { name: "albedo", format: .Rgba8 }, Make { name: "motion", format: .Rg16Float }, Make { name: "depth", format: .Depth32 }
                 ])
             }
+            if plan.limits.color_bytes_per_sample < 36 {
+                plan.note("solid geometry uses separate surface and light passes to fit this device's colour-attachment budget")
+                let surface: Vec<str> = ["surface", "albedo", "motion", "depth"]
+                let original = plan.passes.find_index({ p => p.name == "opaque" }) ?? 0
+                let made = plan.passes[original].makes.clone()
+                plan.passes[original].makes.retain { m => !surface.contains(m.name) }
+                plan.passes[original].writes.retain { name => !surface.contains(name) }
+                plan.passes[original].writes.push("depth")
+                plan.pass("opaque surfaces", at: .Opaque, reads: ["shadow", "environment", "energy"], makes: made.filter { m => surface.contains(m.name) }, writes: surface.filter { name => !made.any({ m => m.name == name }) })
+                // This pass must update depth before lighting the same geometry.
+                let pass = plan.passes.pop() ?? plan.passes[original].clone()
+                let light = plan.passes[original].clone()
+                plan.passes[original] = pass
+                plan.passes.push(light)
+            }
             plan.pass("combine", at: .Combine, reads: ["ambient"], writes: ["hdr"])
             plan.pass("sky", at: .Combine, writes: ["hdr", "depth"])
             plan.pass("through", at: .Through, reads: ["shadow", "environment", "energy", "depth"], writes: ["hdr"])
@@ -51,7 +66,7 @@ pub layer Standard: Passes, Prepares needs { Passes, Prepares, gpu.Driver } {
             "far shadows" => far_shadows(mut g, mut c, mut f)?
             "above" => above(mut g, mut c, mut f)?
             "given" => given(mut g, mut c, mut f)?
-            "opaque" => opaque(mut g, mut c, mut f)?
+            "opaque" | "opaque surfaces" => opaque(mut g, mut c, mut f)?
             "combine" => f.cover(mut g, mut c, blend: .Add) { combine_fs() }?
             "edges" => edges(mut g, mut c, mut f)?
             "sky" => f.cover(mut g, mut c, behind: true) { sky_fs() }?
@@ -186,6 +201,14 @@ fn solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool) -> gpu.Gr
     }
 }
 
+fn split_solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool, surface: bool) -> gpu.GraphicsSpec {
+    let spec = solid_spec(bends, cut, two_sided, mirrored)
+    spec.fragment = if surface { if cut { surface_cut_fs() } else { surface_solid_fs() } } else { if cut { lit_cut_fs() } else { lit_solid_fs() } }
+    let formats: Vec<gpu.Format> = if surface { [.Rgba16Float, .Rgba8, .Rg16Float] } else { [.Rgba16Float, .Rgba16Float] }
+    spec.outputs = [gpu.Output { format } for format in formats]
+    spec
+}
+
 /// The kinds of pipelines for see-through models. The odd ones bend. Kinds 0 and 1 fade, 2 and 3 are the near side of glass,
 /// and 4 and 5 the far side. The same six follow for mirrored models.
 const SEE_THROUGH: u64 = 6
@@ -237,7 +260,9 @@ priv fn opaque(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dr
     let light = light_textures(mut f)
     let kinds = f.solid_pipelines(mut g, false, 1)?
     c.fragment_uniform(1, f.shadow_numbers())
-    let p = f.render(mut c, ["hdr", "ambient", "surface", "albedo", "motion"], "depth")
+    let split = f.own.order.passes.any({ p => p.name == "opaque surfaces" })
+    let targets: Vec<str> = if f.name == "opaque surfaces" { ["surface", "albedo", "motion"] } else if split { ["hdr", "ambient"] } else { ["hdr", "ambient", "surface", "albedo", "motion"] }
+    let p = f.render(mut c, targets, "depth")
     f.draw_solid(mut c, mut p, kinds, light)
     p.end()
 }
@@ -267,17 +292,19 @@ fn solid_for(kind: u64, edges: bool, samples: u32) -> gpu.GraphicsSpec {
 fn Frame.solid_pipelines(mut f: Frame, mut g: gpu.Gpu, edges: bool, samples: u32) -> [Option<gpu.Pipeline>; 16] needs { gpu.Driver } fails { gpu.Error } {
     let used = f.solid_used()
     let out: [Option<gpu.Pipeline>; 16] = [.None; 16]
+    let split = !edges && f.own.order.passes.any({ p => p.name == "opaque surfaces" })
+    let surface = f.name == "opaque surfaces"
     for i in 0..16u64 {
         if !used[i] { continue }
-        let name = solid_name(i, edges, samples)
-        let made = try f.pipeline(mut g, name) { => solid_for(i, edges, samples) }
+        let name = if split { "${f.name} $i split" } else { solid_name(i, edges, samples) }
+        let made = try f.pipeline(mut g, name) { => if split { split_solid_spec(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, surface) } else { solid_for(i, edges, samples) } }
         match made {
             .Ok(p) => out[i] = .Some(p)
             .Err(e) => if e.why != gpu.PIPELINE_WAIT { fail e.clone() }
         }
         // Two-sided drawing is a safe temporary substitute for the same one-sided shader and geometry.
         // Other missing kinds stay absent for these frames; they never replace the whole picture with loading.
-        if out[i].is_none() && i & 4 == 0 {
+        if out[i].is_none() && i & 4 == 0 && !split {
             let other = i | 4
             let spec = solid_for(other, edges, samples)
             if g.has_pipeline(.Drawing(spec.clone())) { out[i] = .Some(f.pipeline(mut g, solid_name(other, edges, samples)) { => spec.clone() }?) }

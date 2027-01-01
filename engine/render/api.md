@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 228
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 232
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -1035,6 +1035,10 @@ pub struct PassSpec {
 
 /// What can be drawn here. A layer that would like more takes what fits, and says so with `Plan.note`.
 pub struct Limits {
+    /// Colour-attachment bytes available to one render pass.
+    pub color_bytes_per_sample: u32 = 128
+    /// Whether RG11B10Float may be rendered into on this device.
+    pub packed_float_targets: bool = true
     /// The largest `Plan.scale` for this picture, and why it is not larger.
     pub scale: f32 = 4.0
     pub why: str = ""
@@ -1263,6 +1267,12 @@ pub enum PipelineWant {
 /// A layer adds its inventory in `Prepares.prepare`. Specifications are shared with its ordinary drawing factories.
 /// A flat game leaves `space` false, so no layer prepares 3D for it. No textures, loans or simulated frames are needed.
 pub struct Preparation {
+    /// Colour-attachment bytes allowed in one render pass on the opened device.
+    pub color_bytes_per_sample: u32 = 128
+    /// Writable storage textures available to one shader stage.
+    pub storage_textures: u32 = 8
+    /// Whether RG11B10Float may be a colour target.
+    pub packed_float_targets: bool = true
     pub space: bool = false
     /// Loaded model metadata is available. Model-only states not found there can stay Last.
     pub models_known: bool = false
@@ -1599,6 +1609,18 @@ pub fn veil_fs() -> gpu.Shader
 
 /// `whole_fs` of `shaders/solid_light.slang`.
 pub fn whole_fs() -> gpu.Shader
+
+/// `lit_solid_fs` of `shaders/solid_small.slang`.
+pub fn lit_solid_fs() -> gpu.Shader
+
+/// `lit_cut_fs` of `shaders/solid_small.slang`.
+pub fn lit_cut_fs() -> gpu.Shader
+
+/// `surface_solid_fs` of `shaders/solid_small.slang`.
+pub fn surface_solid_fs() -> gpu.Shader
+
+/// `surface_cut_fs` of `shaders/solid_small.slang`.
+pub fn surface_cut_fs() -> gpu.Shader
 
 /// `tone_fs` of `shaders/tone.slang`.
 pub fn tone_fs() -> gpu.Shader
