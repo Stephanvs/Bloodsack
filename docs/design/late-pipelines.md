@@ -8,6 +8,8 @@ Ask for every related program before deciding whether to draw a family. In parti
 
 The host takes `Renderer.take_pipeline_requests()` after submitting the picture. The desktop places new exact jobs ahead of optional waiting work in its existing worker or owner queue. The browser gives late jobs an immediate preparation turn, separate from quiet-time optional work. Neither adds these jobs to the First loading gate. Existing inventories and pending native plans are deduplicated by complete code, layout, fixed state and device.
 
+A program already listed as Last is promoted when a picture asks for it. The browser removes its optional copy; the desktop moves its waiting job without increasing the total. After First, the native worker holds only one plan in flight, so an already sent plan cannot sit behind unused work. A planned drawing-site request still sends its one notification; the host decides whether it owns waiting work that can move.
+
 Exact renderers, snapshots, and callers without a scheduled host prepare requested programs at once. Browser manual pictures select synchronous WebGPU creation for these drawing requests, while inventory preparation remains asynchronous. A synchronous result supersedes an unfinished asynchronous result for the same request. A backend that still returns pending on the exact path is refused by name rather than producing a picture whose contents depend on timing.
 
 Ordinary `Frame.pipeline` and `Frame.compute_pipeline` retain their existing missing-inventory diagnostics. The new route is an explicit drawing-site request, with no new operation on `render.Passes` and no preparation revision for a layer to maintain.
