@@ -88,7 +88,7 @@ fn page_batch_room(build: assets.GroundBuild) -> u64 {
     (20 * near + 4 * far) * 48 * 5 + 4 * near * 80 + 20 * near + 64 * 1024 + in_flight
 }
 
-struct PatchUpload { staging: gpu.Staging, fence: gpu.Readback, state: u32 = 0, ticket: u64 = 0, receipt: Option<gpu.Submission> = .None }
+struct PatchUpload { staging: gpu.Staging, state: u32 = 0, ticket: u64 = 0, receipt: Option<gpu.Submission> = .None }
 struct PatchBatch {
     view: u64
     map: u32
@@ -105,7 +105,7 @@ struct PatchBatch {
 }
 @derive(Copy)
 struct PatchDraw { buffer: gpu.Buffer, counts: [u32; 8], firsts: [u32; 8], entry: u64 = 0, inline: bool = false }
-struct PatchBatches { entries: Vec<PatchBatch> = [], fallbacks: u64 = 0 }
+struct PatchBatches { entries: Vec<PatchBatch> = [], fallbacks: u64 = 0, fence: gpu.Readback = gpu.Readback.new(), fencing: bool = false }
 fn patch_group(cells: u32) -> u64 { (31 - cells.leading_zeros()).to_u64() }
 fn PatchBatch.draw(b: PatchBatch, entry: u64, inline: bool = false) -> Option<PatchDraw> { if b.buffer is .Some(buffer) { .Some(PatchDraw { buffer, counts: b.counts, firsts: b.firsts, entry, inline }) } else { .None } }
 fn inline_records(mut nums: [f32], records: [f32], first: u32, count: u32) {
@@ -130,7 +130,7 @@ fn PatchDraw.send(d: PatchDraw, mut c: gpu.Commands, mut pass: gpu.RenderPass, h
     } }
 }
 fn PatchBatch.close(mut b: PatchBatch, mut g: gpu.Gpu) needs { gpu.Driver } {
-    while b.uploads.try_pop() is .Some(upload) { if upload.receipt is .Some(receipt) { receipt.close() }; upload.fence.close(g); g.release_staging(move upload.staging) }
+    while b.uploads.try_pop() is .Some(upload) { if upload.receipt is .Some(receipt) { receipt.close() }; g.release_staging(move upload.staging) }
     if b.buffer is .Some(buffer) { g.release_buffer(buffer) }
     b.buffer = .None; b.words.clear(); b.valid = false
 }
@@ -138,6 +138,7 @@ fn PatchBatches.forget_receipts(mut batches: PatchBatches) {
     for batch in mut batches.entries { for upload in mut batch.uploads { if std.mem.take(mut upload.receipt) is .Some(receipt) { receipt.close() } } }
 }
 fn PatchBatches.close(mut batches: PatchBatches, mut g: gpu.Gpu) needs { gpu.Driver } {
+    batches.fence.close(g); batches.fence = gpu.Readback.new(); batches.fencing = false
     for batch in mut batches.entries { batch.close(mut g) }; batches.entries.clear()
 }
 fn PatchBatches.room(batches: PatchBatches) -> u64 {
@@ -175,18 +176,33 @@ fn PatchBatch.free(mut b: PatchBatch, mut g: gpu.Gpu, capacity: u64) -> Option<u
         b.buffer = .Some(g.buffer(bytes.to_u32(), gpu.BufferUse { storage: true })?)
         b.words = Vec.filled(capacity * 12, 0.0)
         b.included = Vec.filled(capacity, 0)
-        for _ in 0..3 { b.uploads.push(PatchUpload { staging: g.staging(bytes.to_u32())?, fence: gpu.Readback.new() }) }
+        for _ in 0..3 { b.uploads.push(PatchUpload { staging: g.staging(bytes.to_u32())? }) }
     }
     for n in 0..b.uploads.len() {
-        // A receipt proves submission even when SDL recycles a command handle. A local
-        // ticket names this handout; only its own fence can give its staging room back.
-        if b.uploads[n].state == 1 && b.uploads[n].receipt is .Some(receipt) && receipt.sent() && b.buffer is .Some(buffer) {
-            b.uploads[n].fence.ask(g, buffer, 0, 1)?; receipt.close(); b.uploads[n].receipt = .None; b.uploads[n].state = 2
-        }
-        if b.uploads[n].state == 2 && b.uploads[n].fence.take(g)?.is_some() { b.uploads[n].state = 0 }
         if b.uploads[n].state == 0 { return .Some(n) }
     }
     .None
+}
+fn PatchBatches.complete(mut batches: PatchBatches, g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    if batches.fencing {
+        if batches.fence.take(g)?.is_none() { return }
+        for batch in mut batches.entries { for upload in mut batch.uploads { if upload.state == 2 { upload.state = 0 } } }
+        batches.fencing = false
+    }
+    let buffer: Option<gpu.Buffer> = .None
+    for batch in mut batches.entries { for upload in mut batch.uploads {
+        // Only receipts already sent before the marker join this group. An unsubmitted
+        // list can never borrow the completion of a different list with a reused handle.
+        if upload.state == 1 && upload.receipt is .Some(receipt) && receipt.sent() {
+            receipt.close(); upload.receipt = .None; upload.state = 2
+        }
+        if upload.state == 2 { buffer = batch.buffer }
+    } }
+    if buffer is .Some(buffer) {
+        // Queue order makes one marker cover all of these submitted uploads, across every
+        // view and map. No separate command list or readback allocation is needed per cache.
+        batches.fence.ask(g, buffer, 0, 1)?; batches.fencing = true
+    }
 }
 fn patch_record(mut words: [f32], at: u64, p: worlds.Patch, size: u32, slot: u32 = 0, edges: [u32; 4] = [1; 4]) {
     let holes = (size + 1) * (size + 1); let side = size; let step: u32 = 1
@@ -209,15 +225,23 @@ fn PatchBatch.upload(mut b: PatchBatch, g: gpu.Gpu, mut c: gpu.Commands, free: u
     }
     b.serial = serial; b.clip = clip; b.valid = true
 }
+fn PatchBatch.covers(batch: PatchBatch, plan: PatchPlan, clip: math.Mat4) -> bool {
+    if !batch.valid || batch.serial != plan.serial { return false }
+    if batch.clip != clip {
+        let planes = render.Planes.of(clip)
+        for n in 0..plan.patches.len() { if batch.included[n] == 0 && planes.touch(plan.spheres[n].centre, plan.spheres[n].radius) { return false } }
+    }
+    true
+}
 fn PatchBatches.prepare(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Commands, plan: PatchPlan, clip: math.Mat4, map: u32, size: u32, capacity: u64) -> Option<PatchDraw> needs { gpu.Driver } fails { gpu.Error } {
     let slot = batches.slot(plan.view, map)
+    let same = batches.entries[slot].covers(plan, clip)
+    if !same { batches.complete(g)? }
     let batch = std.mem.replace(mut batches.entries[slot], PatchBatch { view: plan.view, map })
     let result = try {
-        let planes = render.Planes.of(clip)
-        let same = batch.valid && batch.serial == plan.serial
-        if same && batch.clip != clip { for n in 0..plan.patches.len() { if batch.included[n] == 0 && planes.touch(plan.spheres[n].centre, plan.spheres[n].radius) { same = false; break } } }
         if same { batch.clip = clip; batch.draw(slot) }
         else {
+            let planes = render.Planes.of(clip)
             let free = batch.free(mut g, capacity)?
             if !batch.valid || batch.serial != plan.serial { for value in mut batch.included { value = 0 } }
             batch.counts = [0; 8]
@@ -240,6 +264,7 @@ fn PatchBatches.prepare(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Co
     batches.entries[slot] = move batch; result?
 }
 fn PatchBatches.prepare_far(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Commands, land: PagedLand, clip: math.Mat4, layer: u32) -> Option<PatchDraw> needs { gpu.Driver } fails { gpu.Error } {
+    batches.complete(g)?
     let slot = batches.slot(0, 5 + layer)
     let batch = std.mem.replace(mut batches.entries[slot], PatchBatch { view: 0, map: 5 + layer })
     let result = try {

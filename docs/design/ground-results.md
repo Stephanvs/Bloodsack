@@ -236,7 +236,8 @@ A changed selection or placement resets it.
 
 Each cache owns three upload slots. A CPU submission receipt says when a list was actually
 submitted, independently of its backend handle; only then may a completion marker release that
-slot. SDL reuses handles, so comparing command numbers cannot prove completion. When all slots
+slot. One marker covers all submitted uploads across every view and map; a later unsent upload
+never joins that marker. Unchanged selections do not poll or create completion markers. SDL reuses handles, so comparing command numbers cannot prove completion. When all slots
 are busy, current CPU records still draw in uniform groups of 64 patches. The 3,408-byte block
 fits native Vulkan's 4 KiB slot limit. There is no per-patch fallback loop, wait or extra staging
 allocation. Both families share their vertex rules and belong to the loading inventory. Paged

@@ -138,3 +138,44 @@ test "selection invalidates when late heights arrive or the ordinary grid change
     terrain.add(e, worlds.Terrain.new(64, 2.0)); picture.keep(terrain, transform, Style {})
     assert picture.lands[0].plans.is_empty() && !picture.lands[0].batches.entries[0].valid
 }
+
+
+service BatchMarkerCount { fn add(); fn get() -> u64; }
+fn end_batch_markers(move held: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move held) }
+layer BatchMarkers: BatchMarkerCount {
+    let held: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64);
+    defer end_batch_markers(move held);
+    fn add() { held.with_mutex { mut x => x += 1 } }
+    fn get() -> u64 { held.with_mutex { mut x => x } }
+}
+layer CountBatchReads: gpu.Driver needs { gpu.Driver, BatchMarkerCount } {
+    fn start_read(device: u64, buffer: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        BatchMarkerCount.add(); gpu.Driver.start_read(device, buffer, offset, bytes)?
+    }
+    ..
+}
+
+test "one completion marker covers five submitted maps and never a later unsent upload" {
+    provide { gpu.Memory, BatchMarkers, CountBatchReads } {
+        let g = gpu.simulated(); defer g.close()
+        let batches = PatchBatches {}; defer batches.close(mut g)
+        let plan = PatchPlan { view: 23, serial: 1, patches: [worlds.Patch { x: 0, z: 0, step: 1, cells: 8, level: 0, morph_from: 80.0, morph_to: 100.0 }], spheres: [PatchSphere { centre: math.Vec3.new(0.0, 0.0, 0.5) }] }
+        let c = g.commands()?
+        let made = try { for map in 0..5u32 { let _ = batches.prepare(mut g, mut c, plan, math.Mat4.IDENTITY, map, 64, 1)? } }
+        let sent = try c.submit(); made?; sent?
+        batches.complete(g)?
+        assert BatchMarkerCount.get() == 1 && batches.fencing
+        for batch in batches.entries { assert batch.uploads[0].state == 2 }
+        let pending = g.commands()?; plan.serial = 2
+        let made = try {
+            let _ = batches.prepare(mut g, mut pending, plan, math.Mat4.IDENTITY, 0, 64, 1)?
+            let other = g.commands()?; other.submit()?
+            batches.complete(g)?
+            assert BatchMarkerCount.get() == 1 && batches.entries[0].uploads[0].state == 0
+            assert batches.entries[0].uploads[1].state == 1 && batches.entries[0].uploads[1].receipt is .Some(receipt) && !receipt.sent()
+        }
+        let sent = try pending.submit(); made?; sent?
+        batches.complete(g)?
+        assert BatchMarkerCount.get() == 2 && batches.entries[0].uploads[1].state == 2
+    }
+}
