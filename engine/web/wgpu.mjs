@@ -125,6 +125,21 @@ export class WebGPUHost {
   bytes(p, n) { return new Uint8Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   words(p, n) { return new Uint32Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   keep(kind, value) { const id = ++this.next; this.objects.set(id, { kind, ...value }); return id; }
+  // Requested retained resource bytes, excluding borrowed canvas images, uploads and driver overhead.
+  memoryReport(){
+    let buffers=0,textures=0;const largest=[];
+    for(const [id,o] of this.objects){
+      let bytes=0;
+      if(o.kind===1){bytes=aligned(o.size);buffers+=bytes;}
+      if(o.kind===2&&!o.borrowed){
+        const w=o.words,b=block(w[2]);
+        for(let mip=0;mip<w[5];mip++)bytes+=Math.ceil(Math.max(1,w[0]>>mip)/b)*Math.ceil(Math.max(1,w[1]>>mip)/b)*(w[3]===2?Math.max(1,w[4]>>mip):w[4])*texelBytes[w[2]]*w[6];
+        textures+=bytes;
+      }
+      if(bytes)largest.push({id,kind:o.kind===1?'buffer':'texture',bytes,...(o.words?{size:o.words.slice(0,2),format:formats[o.words[2]],layers:o.words[4]}:{})});
+    }
+    largest.sort((a,b)=>b.bytes-a.bytes);return {buffers,textures,total:buffers+textures,largest:largest.slice(0,6)};
+  }
   object(id, kind) { const o = this.objects.get(id); if (!o || o.kind !== kind) throw Error(`invalid WebGPU object ${id}, kind ${kind}`); return o; }
   guard(fn, fallback = 0, deferFailure = false) {
     this.pipelineWaiting = false;

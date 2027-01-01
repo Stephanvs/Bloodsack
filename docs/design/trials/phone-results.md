@@ -101,3 +101,54 @@ belongs to the fixture's repeating texture.
 Lossless split and Film choices are reported by the host device report, without
 adding renderer problems. The genuine Dynamic lighting omission is named once;
 a scene deliberately authored with basic light has no such problem.
+
+## Window, thumbs and tab life
+
+Fresh `sack new` and `sack new --3d` games passed the same real Edge touch flow:
+Title, Play, movement, a third finger, cancellation, portrait-to-landscape
+rotation, Pause, Go on, End and Again. No game state was edited to reach a page
+or an ending. A mouse event hides thumb prompts; another touch restores them.
+The 3D basket moved from x=0 to 1.2833334; the 2D basket to 2.8416672. Both stop
+exactly after cancellation. Independent left/right ownership also has a
+behavioral failure control and regression tests.
+
+This run used 390 by 844 and 844 by 390 CSS points, DPR 3, and Edge's native
+`setSafeAreaInsetsOverride`. Insets were top 32/bottom 24 upright and
+left 32/right 24/bottom 16 sideways. The page menu has its own touch header,
+so it cannot cover the engine's Pause button. In landscape the 3D scene drew
+1182 by 477 pixels and the sharp UI/canvas 2364 by 954. Automatic selects a
+smaller temporal scene and adapts toward 60 frames/second; the page menu also
+offers full, balanced and power-saving scene detail. This is a choice policy,
+not a claim that a phone reaches 60 frames/second.
+
+A native frozen/active lifecycle transition keeps game time still and asks for
+continuation. Headless Edge needs focus/active emulation after unfreezing to
+make its target visible again; this step is part of the proof. Actual device
+destruction restores a complete picture with the exact live-world dump
+unchanged. A reload destroys the old wasm instance and restores the same
+entities, score and tick (26 in these runs) before its first resumed step.
+Audio resumes after touch with gain 0 in the muted proof. Edge grants and
+releases the optional screen wake lock; refusal and late-grant races have quiet
+unit cases. The engine's existing snapshot format is used, bounded to 2 MiB and
+tagged with the delivered wasm's SHA-256. A changed build is refused before
+restoration; ordinary game saves are kept.
+
+A separate real engine field received touch focus and `Ada` through the browser
+text bridge. After contraction to a 390 by 480 viewport, its painted caret
+remained visible above the viewport bottom. This does not open or validate a
+physical phone's keyboard, candidate list or browser bars. Those remain manual
+checks on Android and iOS. The hidden input uses at least a 16 CSS-pixel font to
+avoid focus zoom on browsers that zoom small text inputs.
+
+The 100-degree camera ceiling was chosen by inspecting board, follow and
+first-person native pictures. The starter's shallower portrait pose fits its
+actual floor edges and star appearance points with a five-percent margin; the
+board occupies about 82 percent of the width. Full widening is about 131 degrees
+upright and makes the subject small. Native controls are byte-identical at
+16:9, wider, and for an explicit fixed square. The actual primary-renderer
+regression fails if its whole-window aspect is deliberately dropped. Explicit
+secondary cameras keep their authored projection.
+
+Reports and full-size PNGs are kept under the trial's private scratch folder.
+No physical phone, Safari, memory-pressure eviction, screen lock duration or
+mobile GPU performance was measured. Full verification remains pending CI.

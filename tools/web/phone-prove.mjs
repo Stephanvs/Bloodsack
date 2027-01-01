@@ -5,11 +5,13 @@ import {createServer} from 'node:http';
 import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {resolve,extname,sep,join} from 'node:path';
 import {withEdge,decodePNG} from './edge.mjs';
+import {provePhone} from './phone-flows.mjs';
 
 const [caseFile,output]=process.argv.slice(2);assert(caseFile&&output,'need CASES.json OUTPUT');
 const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1],breakMotion=process.argv.includes('--break-motion'),omitModels=process.argv.includes('--omit-model-files'),brokenModel=process.argv.includes('--broken-model');
 const cases=JSON.parse(readFileSync(caseFile,'utf8')).filter(c=>!only||c.name===only),rows=[];
 const modelsOnly=process.argv.includes('--models-only');
+const fault=process.argv.find(a=>['--break-thumbs','--break-checkpoint','--break-page-pause','--break-density'].includes(a)),servedFaults=new Set();
 assert(cases.length,'no cases');mkdirSync(output,{recursive:true});
 let root,mutateMotion=false,coreFilm=false;
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.png':'image/png'};
@@ -20,6 +22,14 @@ const server=createServer((request,response)=>{
     if(!file.startsWith(root+sep)){response.writeHead(403).end();return;}
     if(omitModels&&name==='/assets/skin.glb'){response.writeHead(404).end();return;}
     let bytes=readFileSync(file);
+    if(fault&&name==='/host.mjs'){
+      const faults={
+        '--break-thumbs':["if([...this.owners.values()].some(t=>t.side===side))return false;","if(false)return false;"],
+        '--break-checkpoint':['if(resume)this.restoreRun();','if(false)this.restoreRun();'],
+        '--break-page-pause':['if(this.pagePaused||globalThis.document?.hidden)return true;','if(false)return true;'],
+        '--break-density':['scale=globalThis.devicePixelRatio || 1','scale=1']
+      },[from,to]=faults[fault],source=bytes.toString();assert(source.includes(from),'phone failure control lost its seam');bytes=Buffer.from(source.replace(from,to));servedFaults.add(fault);
+    }
     if(name==='/wgpu.mjs'){
       const source=bytes.toString(),seam='if (op === 1) { const b =';
       assert(source.includes(seam),'the uniform comparison lost its command seam');
@@ -141,6 +151,7 @@ try{
     try{row=await withEdge(async c=>{
       await c.call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
       await c.call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
+      if(entry.phone)return provePhone(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
       if(entry.compare)return compareSolids(c,entry);
       await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?mute&test-device=baseline`});
       const deadline=Date.now()+15000;let state;
@@ -161,7 +172,7 @@ try{
       const got=await screenshot(c,entry.name+'-portrait');
       await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',picture:got.picture,colours:got.colours,...state,resources:undefined};
     });}catch(error){row={name:entry.name,status:'FAIL',why:error.message};}
-    rows.push(row);writeFileSync(join(output,'phone.json'),JSON.stringify({method:'Fresh muted Edge, 390x844 points, DPR 2, touch emulation, real default-limit device with no optional features. Actual presentation and nonempty pixels required. This is not a physical phone.',rows},null,2));
+    rows.push(row);writeFileSync(join(output,'phone.json'),JSON.stringify({method:modelsOnly?'Fresh muted Edge, ordinary device, 390x844 points, DPR 2, native animated-model and recovery comparison. Not a physical phone.':'Fresh muted Edge; phone flows use 390x844 and 844x390 points, DPR 3, touch, native safe-area emulation and frozen/active lifecycle with focus emulation. The test device requests default limits and no optional features. Not a physical phone.',servedFaults:[...servedFaults],rows},null,2));
     console.log(JSON.stringify({name:row.name,status:row.status,picture:row.picture,differences:row.differences,why:row.why}));
   }
 }finally{await new Promise(r=>server.close(r));}

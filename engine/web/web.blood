@@ -22,6 +22,9 @@ namespace web
 /// | 15 | The named reason a complete game picture could not be submitted |
 /// | 16 | Fetch a model file or relative dependency through the shared asset decoder |
 /// | 17 | A model actually reached the renderer: path and loaded material/skin counts |
+/// | 18 | A binary checkpoint made by the engine's ordinary snapshot writer |
+/// | 19 | A checkpoint or continuation could not be made, with its named reason |
+/// | 20 | Inspector-only painted widget centres for real pointer/touch proofs |
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
@@ -46,6 +49,8 @@ priv struct Session<G> {
     reader: sack.Reader = sack.Reader.new()
     caption_words: Vec<(str, str)> = []
     caption_language: str = ""
+    observing: bool = false
+    observed: Vec<WidgetPlace> = []
 }
 
 /// An event from the page. Coordinates are canvas pixels, and pad numbers count from one.
@@ -210,6 +215,7 @@ pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, wi
     let reads = CaptionPainter.reads() && out.scene.wishes.aloud != .Never
     let describes = reads || CaptionPainter.reads() && s.game.cx.window.typing
     let drawn = display_draw(s.display, out.scene, s.captions, s.density, describes, [], "", out.awaits) catch { e => { Browser.message(4, std.bytes.of_str(e.text())); Drawn {} } }
+    if s.observing { s.observed = [WidgetPlace { kind: w.kind.clone(), label: w.label.clone(), x: w.at.x, y: w.at.y, enabled: w.reach is .Here } for w in drawn.reading.widgets] }
     if s.game.cx.window.typing {
         for field in drawn.reading.widgets {
             if field.kind == "Field" && field.focused {
@@ -258,13 +264,42 @@ pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G,
 priv struct Reading { stop: bool, text: str, language: str }
 @derive(std.Json)
 priv struct TypingPlace { name: str, language: str, x: f32, y: f32, width: f32, height: f32 }
+@derive(std.Json)
+priv struct WidgetPlace { kind: str, label: str, x: f32, y: f32, enabled: bool }
 
 /// Sends the complete state to the page's inspector, outside the game's hooks.
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser } {
     let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
     Browser.message(6, std.bytes.of_str(sack.dump(s.game.world, s.game.cx)))
+    s.observing = true
+    Browser.message(20, std.bytes.of_str(std.json.encode(s.observed)))
     let _ = std.hot.try_box_put(id, move s)
     1
+}
+
+/// Saves the current run outside its hooks, using the same snapshot writer as desktop save/continue.
+/// The page stores at most 2 MiB. A game that cannot snapshot stays playable and gets a named save status.
+pub fn checkpoint<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser } {
+    let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
+    let bytes = try sack.snapshot(s.game.world, s.game.cx)
+    let _ = std.hot.try_box_put(id, move s)
+    match bytes {
+        .Ok(bytes) => {
+            if bytes.len() > 2_097_152 { Browser.message(19, std.bytes.of_str("The current run is larger than the browser's 2 MiB checkpoint limit")); return 0 }
+            Browser.message(18, bytes)
+            1
+        }
+        .Err(e) => { Browser.message(19, std.bytes.of_str(e.text())); 0 }
+    }
+}
+
+/// Restores a checkpoint before play resumes. An incompatible or damaged run leaves the new game unchanged.
+pub fn continue_run<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u8]) -> u32 needs { Browser } {
+    if bytes.len() > 2_097_152 { return 0 }
+    let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
+    let restored = try sack.restore(mut s.game.world, mut s.game.cx, bytes)
+    let _ = std.hot.try_box_put(id, move s)
+    match restored { .Ok(_) => 1, .Err(e) => { Browser.message(19, std.bytes.of_str(e.text())); 0 } }
 }
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.

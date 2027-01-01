@@ -47,6 +47,7 @@ test('the browser candidate anchor follows caret pixels through CSS scale and pa
   input.place({name:'Name',language:'ja',x:200,y:120,width:2,height:30});
   assert.equal(input.element.style.left,'120px');assert.equal(input.element.style.top,'90px');
   assert.equal(input.element.style.width,'1px');assert.equal(input.element.style.height,'15px');assert.equal(input.element.lang,'ja');
+  assert.equal(input.element.style.fontSize,'16px','the phone keyboard anchor must not invite automatic focus zoom');
 });
 
 test('composition previews never type and the final native input commits only once',async()=>{

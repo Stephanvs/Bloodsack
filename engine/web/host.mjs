@@ -100,8 +100,22 @@ export class ThumbInput {
   clear(){for(const id of this.owners.keys())this.end(id);}
 }
 
+// Checkpoints are opaque engine snapshots, scoped to the exact delivered program.
+export function runFile(build,bytes){
+  if(bytes.length>2*1024*1024)throw Error('The current run exceeds the 2 MiB checkpoint limit.');
+  let binary='';for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
+  return JSON.stringify({version:1,build,bytes:btoa(binary)});
+}
+export function readRun(text,build){
+  if(text.length>3*1024*1024)throw Error('The saved run is too large.');
+  const file=JSON.parse(text);
+  if(file?.version!==1||file.build!==build||typeof file.bytes!=='string')throw Error('This game was updated; its old run cannot continue. Saved scores are still kept.');
+  const binary=atob(file.bytes);if(binary.length>2*1024*1024)throw Error('The saved run is too large.');
+  return Uint8Array.from(binary,c=>c.charCodeAt(0));
+}
+
 export class Host {
-  constructor(canvas, { name = 'game', renderer = null, muted = false, baseline = false, storage, onEnd, onError, onWindow, onStatus, onRead } = {}) {
+  constructor(canvas, { name = 'game', renderer = null, muted = false, baseline = false, storage, onEnd, onError, onWindow, onStatus, onRead, onPause, onSave } = {}) {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.baseline = baseline; this.storage = storage;
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
@@ -109,7 +123,8 @@ export class Host {
     this.modelFiles=[];this.modelFetches=new Set();this.modelReports=new Map();
     this.sounds = new Map();
     this.thumbs=new ThumbInput(this);this.lastInput='keys';this.quality='auto';
-    Object.assign(this,{onEnd,onError,onWindow,onStatus,onRead});
+    this.keepAwake=!!globalThis.matchMedia?.('(pointer:coarse)').matches;this.audioSources=new Set();
+    Object.assign(this,{onEnd,onError,onWindow,onStatus,onRead,onPause,onSave});
     this.generation=0;this.recoveries=[];this.losses=[];
     this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
@@ -157,6 +172,9 @@ export class Host {
         else if (kind === 15) this.waitingFor=text;
         else if (kind === 16) void this.fetchFile(JSON.parse(text),true);
         else if (kind === 17) {const report=JSON.parse(text);this.modelReports.set(report.path,report);}
+        else if (kind === 18) this.storeRun(this.bytes(p,n));
+        else if (kind === 19) this.saveStatus(`The current run could not be saved or continued: ${text}`);
+        else if (kind === 20) this.widgets=JSON.parse(text);
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...gpu,
@@ -177,12 +195,13 @@ export class Host {
     } catch (e) { this.failed = true; throw e; }
     finally { if (!this.failed) for (const [p, n] of allocated) this.exports.blood_free(p, n); }
   }
-  async load(url = './game.wasm', seed = 1n) {
+  async load(url = './game.wasm', seed = 1n, {resume=true} = {}) {
     this.renderer ||= await WebGPUHost.open(this.canvas, () => this.exports.memory, {baseline:this.baseline});
     this.watchRenderer(this.renderer);
     const response = await fetch(url, { signal: this.abort.signal });
     if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
     const bytes = await response.arrayBuffer(); this.wasmBytes = bytes.byteLength;
+    this.build=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
     const { instance } = await WebAssembly.instantiate(bytes, this.imports());
     this.exports = instance.exports; this.exports.__wasm_call_ctors?.();
     this.id = this.withBytes([JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))], (p, n) => this.exports.sack_web_open(seed, p, n, this.renderer.format === 'bgra8unorm-srgb' ? 5 : 3));
@@ -191,6 +210,7 @@ export class Host {
     if (list.ok) await Promise.all((await list.json()).map(path => this.loadImage(path)));
     this.work=this.renderer.flush().catch(e=>this.beginRecovery(e.message));
     await this.settled();
+    if(resume)this.restoreRun();
     this.listen(); this.ready = true; return this;
   }
   watchRenderer(renderer) {
@@ -221,6 +241,7 @@ export class Host {
         if(this.stopped){next.close();return false;}
         this.renderer=next;this.watchRenderer(next);
         if(!this.exports.sack_web_resume(this.id,3))throw Error(next.errors.at(-1)||'the browser could not rebuild its renderer');
+        this.qualityKey=null;this.resize();
         this.images.clear();await Promise.all(paths.map(path=>this.loadImage(path)));
         let drawn=this.exports.sack_web_redraw(this.id);
         const until=performance.now()+15000;
@@ -272,6 +293,28 @@ export class Host {
     try { this.storage?.setItem(this.storageKey, JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))); }
     catch (e) { this.problem(`could not write saves: ${e.message}`); }
   }
+  saveStatus(words){this.lastSaveStatus=words;this.onSave?.(words);}
+  storeRun(bytes){
+    try{
+      if(!this.storage)throw Error('Browser storage is unavailable.');
+      this.storage.setItem(this.storageKey+':run',runFile(this.build,bytes));this.runSaved=true;
+      this.saveStatus('Run saved on this browser.');
+    }catch(error){this.saveStatus(`The current run could not be saved: ${error.message}`);}
+  }
+  checkpoint(){
+    if(this.stopped||this.failed||!this.id||!this.exports.sack_web_checkpoint)return false;
+    this.runSaved=false;this.exports.sack_web_checkpoint(this.id);this.lastCheckpoint=performance.now();return this.runSaved;
+  }
+  restoreRun(){
+    if(!this.exports.sack_web_continue)return;
+    try{
+      const text=this.storage?.getItem(this.storageKey+':run');if(!text)return;
+      const bytes=readRun(text,this.build);
+      if(this.withBytes([bytes],(p,n)=>this.exports.sack_web_continue(this.id,p,n))){
+        this.restored=true;this.pagePaused=true;this.send({kind:'blur'});this.saveStatus('Your saved run is ready. Continue when you are ready.');
+      }
+    }catch(error){this.saveStatus(`The saved run could not continue: ${error.message}`);}
+  }
   exportSaves() {return saveFile(this.name,[...this.saved].map(([key,text])=>({key,text})));}
   importSaves(text) {
     const entries=readSaveFile(text,this.name);
@@ -279,6 +322,7 @@ export class Host {
     try{this.storage.setItem(this.storageKey,JSON.stringify(entries));}
     catch{throw Error('The browser could not store this save file. The current save is unchanged.');}
     this.saved=new Map(entries.map(({key,text})=>[key,text]));
+    this.storage.removeItem?.(this.storageKey+':run');
   }
   async fetchFile(want, model=false) {
     const generation=this.generation;
@@ -354,6 +398,7 @@ export class Host {
     this.canvas.style.cursor=want.cursor==='shown'?'default':'none';
     this.textInput?.typing(want.typing);
     this.paintThumbs();
+    void this.syncWakeLock();
     this.applyWindow();
   }
   applyWindow() {
@@ -378,6 +423,34 @@ export class Host {
     this.textInput?.cancel();
     this.keys.clear();this.touches.clear();this.send({kind:'blur'});this.pagePaused=true;
     this.thumbs?.clear();this.paintThumbs?.();
+    this.silence?.();void this.syncWakeLock?.();
+  }
+  suspendPage(){
+    if(this.stopped||this.suspended)return;
+    this.suspended=true;
+    this.checkpoint();this.pauseForPage();this.resetTime=true;
+  }
+  continuePage(){
+    this.suspended=false;this.pagePaused=false;this.resetTime=true;this.send({kind:'focus'});this.paintThumbs();void this.wake();
+  }
+  silence(){
+    for(const source of this.audioSources||[])try{source.stop();}catch{}
+    this.nextAudio=0;void this.audio?.suspend?.().catch(()=>{});
+  }
+  async syncWakeLock(){
+    const wanted=!!this.keepAwake&&!this.stopped&&!this.pagePaused&&!globalThis.document?.hidden&&this.windowRequest?.playing===true;
+    this.wakeWanted=wanted;
+    if(!wanted){const lock=this.wakeLock;this.wakeLock=null;if(lock){this.wakeLockState='released';await lock.release().catch(()=>{});}return;}
+    if(this.wakeLock||this.wakePending||this.wakeRefused)return;
+    if(!navigator.wakeLock?.request){this.wakeLockState='unavailable';return;}
+    this.wakePending=true;
+    try{
+      const lock=await navigator.wakeLock.request('screen');
+      if(!this.wakeWanted||this.stopped){await lock.release();return;}
+      this.wakeLock=lock;this.wakeLockState='held';
+      lock.addEventListener('release',()=>{if(this.wakeLock===lock){this.wakeLock=null;this.wakeLockState='released';}},{once:true});
+    }catch{this.wakeRefused=true;this.wakeLockState='unavailable';}
+    finally{this.wakePending=false;}
   }
   listen() {
     const options = { signal: this.abort.signal };
@@ -409,13 +482,16 @@ export class Host {
       const button = keyButton(e.code); this.keys.delete(e.code);
       if (button && ![...this.keys].some(code => keyButton(code) === button)) this.send({ kind: 'up', button });
     });
-    on(window, 'blur', () => { this.stopRumbles();this.textInput.cancel();this.keys.clear(); this.touches.clear();this.thumbs.clear(); this.send({ kind: 'blur' }); });
+    on(window, 'blur', () => {this.suspendPage();this.onPause?.();});
     on(window, 'focus', () => this.send({ kind: 'focus' }));
-    on(this.canvas,'focus',()=>{if(this.pagePaused){this.pagePaused=false;this.send({kind:'focus'});}if(this.windowRequest?.typing)queueMicrotask(()=>this.textInput.typing(true));});
+    on(this.canvas,'focus',()=>{if(this.pagePaused)this.continuePage();if(this.windowRequest?.typing)queueMicrotask(()=>this.textInput.typing(true));});
     on(document, 'visibilitychange', () => {
-      if(document.hidden){this.stopRumbles();this.textInput.cancel();this.keys.clear();this.touches.clear();this.thumbs.clear();}
-      this.send({ kind: document.hidden ? 'blur' : 'focus' });
+      if(document.hidden)this.suspendPage();else {this.resetTime=true;this.onPause?.();}
     });
+    on(document,'freeze',()=>this.suspendPage());
+    on(document,'resume',()=>{this.resetTime=true;this.onPause?.();});
+    on(window,'pagehide',()=>this.suspendPage());
+    on(window,'pageshow',e=>{if(e.persisted){this.resetTime=true;this.onPause?.();}});
     on(this.canvas, 'pointerdown', e => {
       this.applyWindow();
       void this.wake(); if(this.windowRequest?.typing)this.textInput.typing(true);else this.canvas.focus(); this.canvas.setPointerCapture(e.pointerId);
@@ -505,10 +581,13 @@ export class Host {
     }
   }
   async wake() {
+    this.wakeRefused=false;void this.syncWakeLock();
     if (!globalThis.AudioContext) return;
-    this.audio ||= new AudioContext({ sampleRate: 48000 });
-    if (!this.gain) { this.gain = this.audio.createGain(); this.gain.gain.value = this.muted ? 0 : 1; this.gain.connect(this.audio.destination); }
-    if (this.audio.state === 'suspended') await this.audio.resume();
+    try{
+      this.audio ||= new AudioContext({ sampleRate: 48000 });
+      if (!this.gain) { this.gain = this.audio.createGain(); this.gain.gain.value = this.muted ? 0 : 1; this.gain.connect(this.audio.destination); }
+      if (this.audio.state === 'suspended') await this.audio.resume();
+    }catch{this.audioState='unavailable';}
   }
   async playFile(cue) {
     if (this.audio?.state !== 'running') return;
@@ -535,12 +614,13 @@ export class Host {
     source.connect(gain); gain.connect(balance); balance.connect(this.gain);
     const when = stream ? Math.max(this.audio.currentTime, this.nextAudio || 0) : this.audio.currentTime;
     source.start(when); if (stream) this.nextAudio = when + buffer.duration / pitch;
-    source.onended = () => { source.disconnect(); gain.disconnect(); balance.disconnect(); };
+    this.audioSources.add(source);
+    source.onended = () => {this.audioSources.delete(source); source.disconnect(); gain.disconnect(); balance.disconnect(); };
   }
   step(ns = 16666667n) {
     if (this.stopped) return false;
     if(this.recovery)return true;
-    if(this.pagePaused)return true;
+    if(this.pagePaused||globalThis.document?.hidden)return true;
     try {
       this.resize();
       this.pollPads();
@@ -552,6 +632,7 @@ export class Host {
       if (!code) throw Error('game handle is invalid');
       const renderer=this.renderer;this.work=renderer.flush().catch(e=>this.beginRecovery(e.message));
       if (code === 2) {this.inspect();this.close();this.onEnd?.();}
+      else if(this.lastInput==='touch'&&this.windowRequest?.playing&&performance.now()-(this.lastCheckpoint||0)>5000)this.checkpoint();
       return code === 1;
     } catch (e) { this.failed = true; this.close(); throw e; }
   }
@@ -569,6 +650,7 @@ export class Host {
     if (this.stopped) return;
     this.stopRumbles();
     this.stopped = true; cancelAnimationFrame(this.animation); this.abort.abort();
+    this.silence?.();void this.syncWakeLock?.();
     if(document.pointerLockElement===this.canvas)document.exitPointerLock();
     if(document.fullscreenElement===(this.canvas.parentElement || this.canvas))void document.exitFullscreen().catch(()=>{});
     if (!this.failed && this.id) this.exports.sack_web_close(this.id);
@@ -615,7 +697,7 @@ export class TextInput {
     this.element.style.top=`${r.top-p.top+where.y*r.height/this.host.canvas.height}px`;
     const height=Math.max(1,(where.height||1)*r.height/this.host.canvas.height);
     this.element.style.width=`${Math.max(1,(where.width||1)*r.width/this.host.canvas.width)}px`;
-    this.element.style.height=`${height}px`;this.element.style.fontSize=`${height}px`;this.element.style.lineHeight=`${height}px`;
+    this.element.style.height=`${height}px`;this.element.style.fontSize=`${Math.max(16,height)}px`;this.element.style.lineHeight=`${Math.max(16,height)}px`;
   }
   range() {
     if(!this.active||!this.composing||!this.preview||!this.element||this.host.pagePaused)return;

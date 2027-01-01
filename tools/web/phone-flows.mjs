@@ -1,0 +1,118 @@
+// Actual CDP input and lifecycle events. No game state is edited to win or to reach a menu.
+import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+
+export async function provePhone(c,{entry,base,output,inspect,screenshot}){
+  const proofs=[],pictures=[];
+  let phase='start';const stages=[];const note=name=>{phase=name;stages.push(name);writeFileSync(join(output,entry.name+'-stages.json'),JSON.stringify(stages));};
+  const protocol=await (await fetch(`http://${new URL(c.ws.url).host}/json/protocol`)).json();
+  const safeCommand=protocol.domains.find(d=>d.domain==='Emulation').commands.find(x=>/setSafeAreaInsets/.test(x.name));
+  proofs.push({safeAreaEmulation:safeCommand?'Edge '+safeCommand.name:'injected CSS environment values; native API unavailable'});
+  const read=()=>c.evaluate(`(()=>{sack.inspect();return {tick:sack.snapshot.tick,frames:sack.frames,world:sack.snapshot.world,widgets:sack.widgets||[],front:sack.snapshot.world.resources.front?.page,ready:sack.ready,stopped:sack.stopped,basic:sack.renderer.lastSubmittedFrame?.basic,problems:sack.problems,gpu:sack.renderer.errors,quality:sack.sceneQuality,canvas:[sack.canvas.width,sack.canvas.height],paused:sack.pagePaused,saved:sack.lastSaveStatus,restored:sack.restored};})()`);
+  const advance=async(n=1,ns='16666667')=>{
+    await c.evaluate(`(async()=>{for(let i=0;i<${n};i++){sack.step(${ns}n);await sack.settled();}})()`);
+    const state=await read();assert(!state.stopped,JSON.stringify(state));assert.deepEqual(state.problems,[]);assert.deepEqual(state.gpu,[]);assert.deepEqual(c.errors,[]);return state;
+  };
+  async function until(predicate,label,{zero=false,batch=1}={}){
+    let state;for(let i=0;i<180;i++){
+      state=await advance(batch,zero?'0':'16666667');if(predicate(state))return state;
+      await new Promise(r=>setTimeout(r,20));
+    }
+    throw Error(label+': '+JSON.stringify(state));
+  }
+  const touch=async(type,points)=>{try{return await c.call('Input.dispatchTouchEvent',{type,touchPoints:points});}catch(error){throw Error(`${phase}, ${type}: ${error.message}`);}};
+  async function tap(x,y){await touch('touchStart',[{x,y,id:1}]);await advance();await touch('touchEnd',[]);await advance();}
+  async function button(label){
+    note('button '+label);
+    const state=await until(s=>s.widgets.some(w=>w.label===label&&w.enabled),'button '+label,{zero:true});
+    const w=state.widgets.find(w=>w.label===label&&w.enabled);
+    const p=await c.evaluate(`(()=>{const r=sack.canvas.getBoundingClientRect();return {x:r.left+${w.x}*r.width/sack.canvas.width,y:r.top+${w.y}*r.height/sack.canvas.height}})()`);
+    await tap(p.x,p.y);
+  }
+  async function dom(id){note('page '+id);const p=await c.evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(id)});e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2,height:visualViewport.height,visibility:document.visibilityState,focus:document.hasFocus()}})()`);writeFileSync(join(output,entry.name+'-page-target.json'),JSON.stringify(p));assert(p.x>0&&p.y>0&&p.y<p.height,'page control outside viewport: '+JSON.stringify(p));await tap(p.x,p.y);}
+  const pos=s=>Object.values(s.world.entities[0]||{}).find(v=>v&&Array.isArray(v.pos))?.pos;
+  async function sized(width,height,insets){
+    await c.call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:3,mobile:true});
+    if(safeCommand)await c.call('Emulation.'+safeCommand.name,{insets});
+    else {
+      await c.evaluate(`(()=>{if(!window.proofSafe){for(const style of document.querySelectorAll('style'))style.textContent=style.textContent.replace(/env\(safe-area-inset-(top|right|bottom|left)\)/g,'var(--proof-safe-$1,0px)');window.proofSafe=true;}for(const [side,n] of Object.entries(${JSON.stringify(insets)}))document.documentElement.style.setProperty('--proof-safe-'+side,n+'px');})()`);
+    }
+    await new Promise(r=>setTimeout(r,40));await advance(1,'0');
+    const r=await c.evaluate(`(()=>{const r=sack.canvas.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height,scale:visualViewport.scale}})()`);
+    assert(r.x>=insets.left&&r.y>=insets.top,'canvas under safe area');
+    assert(r.x+r.width<=width-insets.right+.1&&r.y+r.height<=height-insets.bottom+.1,'canvas outside safe area');
+    assert.deepEqual((await read()).canvas,[Math.round(r.width*3),Math.round(r.height*3)]);assert.equal(r.scale,1);return r;
+  }
+  await c.call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:3,mobile:true});
+  await c.call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
+  await c.call('Page.navigate',{url:base+'?manual&mute&test-device=baseline'});
+  await c.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const f=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#message-text').textContent)):setTimeout(f,20);f()})`);
+  let state=await until(s=>s.basic&&(!entry.field?s.front==='Title':s.widgets.some(w=>w.kind==='Field')),'first complete UI');
+  const device=await c.evaluate('({request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,bytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage}})');
+  assert.deepEqual(device.request,{requiredFeatures:[],requiredLimits:{}});assert.deepEqual(device.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(device.limits,{textures:4,bytes:32,buffers:8});proofs.push({device});
+  writeFileSync(join(output,entry.name+'-initial.json'),JSON.stringify(state,null,2));
+  if(entry.field){
+    const field=state.widgets.find(w=>w.kind==='Field'),r=await c.evaluate('(()=>{const r=sack.canvas.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height}})()');
+    await tap(r.x+field.x*r.width/state.canvas[0],r.y+field.y*r.height/state.canvas[1]);
+    assert(await c.evaluate('document.activeElement===sack.textInput.element&&sack.textInput.active'),'touch did not focus the native keyboard bridge');
+    await c.call('Input.insertText',{text:'Ada'});await advance(2);assert.equal((await read()).world.resources.name,'Ada');
+    await sized(390,480,{top:24,left:0,right:0,bottom:0});await advance(2,'0');
+    const caret=await c.evaluate('(()=>{const r=sack.textInput.element.getBoundingClientRect();return {bottom:r.bottom,top:r.top,viewport:visualViewport.height,focused:document.activeElement===sack.textInput.element}})()');
+    assert(caret.focused&&caret.top>=0&&caret.bottom<=caret.viewport,'field is covered by the keyboard-sized viewport');
+    pictures.push((await screenshot(c,entry.name+'-keyboard')).picture);proofs.push({keyboardBridge:caret,text:'Ada',physicalKeyboard:'unproven; emulated viewport contraction'});
+    await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',proofs,pictures};
+  }
+  await button('Play');state=await until(s=>s.front==='Play'&&s.basic,'touch Play');
+  note('multitouch');
+  assert(pos(state),'starter basket transform missing');const before=pos(state);
+  let r=await sized(390,844,{top:32,left:0,right:0,bottom:24});
+  const left={x:r.x+80,y:r.y+r.height-80,id:11},right={x:r.x+r.width-80,y:left.y,id:22},extra={x:left.x+12,y:left.y,id:33};
+  await touch('touchStart',[left,right]);await advance();await touch('touchStart',[left,right,extra]);await advance();
+  assert.equal(await c.evaluate('sack.thumbs.owners.size'),2,'a third finger stole a thumb control');
+  await touch('touchMove',[{...left,x:left.x+55},{...right,x:right.x-20},extra]);state=await advance(12);
+  assert(pos(state)[0]>before[0]+.1,'actual left thumb did not move the basket');
+  await touch('touchCancel',[]);state=await advance(2);assert.equal(await c.evaluate('sack.thumbs.owners.size'),0,'cancel left a held thumb');
+  const stopped=pos(state);state=await advance(3);assert.deepEqual(pos(state),stopped,'cancelled thumb kept the basket moving');
+  assert.equal(await c.evaluate('visualViewport.scale'),1,'multitouch zoomed the page');
+  assert.equal(await c.evaluate("getComputedStyle(sack.canvas).touchAction"),'none');
+  assert.equal(await c.evaluate("getComputedStyle(document.body).overscrollBehavior"),'none');
+  assert.equal(await c.evaluate("getSelection().toString()"),'');
+  pictures.push((await screenshot(c,entry.name+'-portrait')).picture);proofs.push({touchMovedFrom:before,touchMovedTo:stopped,multitouchOwners:2,cancelReleased:true});
+  await c.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:200,y:200});assert(await c.evaluate('sack.lastInput!=="touch"&&sack.thumbElements.every(e=>e.hidden)'),'mouse left touch controls visible');
+  await tap(r.x+r.width/2,r.y+40);assert(await c.evaluate('sack.lastInput==="touch"'),'touch did not restore prompts');
+  r=await sized(844,390,{top:0,left:32,right:24,bottom:16});
+  note('landscape');
+  await until(s=>s.basic,'landscape complete picture',{zero:true});pictures.push((await screenshot(c,entry.name+'-landscape')).picture);
+  if(entry.spatial){
+    const view=await c.evaluate('sack.renderer.proofUniforms');assert(view[88]<view[122]&&view[89]<view[123],'automatic scene stayed at full high-density size');
+    proofs.push({canvas:(await read()).canvas,scene:view.slice(88,90),picture:view.slice(122,124),quality:(await read()).quality});
+  }
+  // Real engine pause/resume uses its painted button, independent of the page's own menu.
+  await button('Pause');await until(s=>s.front==='Pause','touch pause');await button('Go on');await until(s=>s.front==='Play','touch resume');
+  state=await read();assert(await c.evaluate('sack.checkpoint()'),'run checkpoint failed: '+state.saved);const saved={tick:state.tick,entities:state.world.entities,score:state.world.resources.score};
+  note('freeze');
+  await c.call('Page.setWebLifecycleState',{state:'frozen'});await new Promise(r=>setTimeout(r,100));await c.call('Page.setWebLifecycleState',{state:'active'});await c.call('Page.bringToFront');await c.call('Emulation.setFocusEmulationEnabled',{enabled:true});
+  state=await read();assert.equal(state.tick,saved.tick,'frozen tab advanced game time');assert(state.paused,'resumed tab did not stay paused');
+  const pausedFrames=state.frames;state=await advance(3);assert.equal(state.frames,pausedFrames,'page pause still ran game hooks');
+  await dom('#resume');await advance(1,'0');
+  // Destruction is a real WebGPU loss, followed by a redraw of the same live world.
+  const raw=await c.evaluate('sack.inspect();sack.snapshotText');await c.evaluate('sack.renderer.device.destroy();true');
+  note('device loss');
+  await c.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const f=()=>sack.recoveries.length===1&&!sack.recovery?resolve(true):Date.now()>end?reject(Error(JSON.stringify({problems:sack.problems,gpu:sack.renderer.errors,stopped:sack.stopped}))):setTimeout(f,20);f()})`);assert.equal(await c.evaluate('sack.inspect();sack.snapshotText'),raw,'device loss changed the world');
+  assert.equal(await c.evaluate('sack.recoveries.length'),1);assert(await c.evaluate('sack.renderer.lastSubmittedFrame?.basic'));
+  // A reload destroys the old wasm instance. The exact run must be restored before a single step.
+  state=await read();assert(await c.evaluate('sack.checkpoint()'));const continued={tick:state.tick,entities:state.world.entities,score:state.world.resources.score};
+  await c.call('Page.reload',{ignoreCache:true});
+  note('reload');
+  await c.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const f=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error('reload timed out')):setTimeout(f,20);f()})`);
+  state=await read();assert(state.restored&&state.paused,'discard/reload did not offer continuation: '+JSON.stringify(state));
+  assert.equal(state.tick,continued.tick);assert.deepEqual(state.world.entities,continued.entities);assert.deepEqual(state.world.resources.score,continued.score);
+  await dom('#resume');await until(s=>s.basic,'continued picture',{zero:true});
+  proofs.push({freezePaused:true,recoveryUnchanged:true,reloadRestored:continued.tick,audio:await c.evaluate('({state:sack.audio?.state,muted:sack.muted,gain:sack.gain?.gain.value})'),wakeLock:await c.evaluate('sack.wakeLockState||"not offered"')});
+  // Let the actual unmodified game finish by missing stars; touch opens the next run.
+  await until(s=>s.front==='End','touch-only end',{batch:6});
+  await advance(30);
+  await button('Again');await until(s=>s.front==='Play'&&s.basic,'touch Again');
+  await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',proofs,pictures};
+}

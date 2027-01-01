@@ -19,6 +19,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 - **A second game can start while the first stays open.** `sack run` keeps each running program and its SDL library apart, including after an edit or a library update. Tool status goes to stderr, leaving stdout for the game.
 
+- **A browser run can continue after the tab is reloaded.** Touch play checkpoints through the shared engine snapshot writer about every five seconds and when put away. Returning pauses for a continuation gesture, restores sound afterwards, and can request an optional screen wake lock. A changed build, damaged run or unavailable storage gets a save status. Game menu keeps its own space on touch displays so it does not cover the engine's Pause button.
+
 - **Live narrow windows keep more of a 3D scene visible.** Cameras widen vertically up to 100 degrees; `Eye3.frame_aspect: 0.0` opts out and `frame_limit` chooses the ceiling. The starter fits its yard and falling stars in a narrow window. Wide windows, wide split-screen layouts and exact/offscreen pictures keep their former projection. Browser scene detail choices preserve sharp UI; visible thumb areas have independent finger ownership and release on cancellation.
 
 - **Things on terrain cast their shadow again.** Drawing the terrain's own shadow emptied the shadow map first, so models, and terrain that was drawn before, lost theirs under the sun.

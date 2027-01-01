@@ -588,3 +588,22 @@ selection-only changes, cancel, commit, event paste and editable focus.
 `--omit-range` and `--omit-caret` are failure controls for clause forwarding
 and candidate placement. The proof uses local event paste, never the owner's
 clipboard. Phone emulation does not prove a physical keyboard or OS candidate list.
+
+
+`phone-prove.mjs CASES.json OUTPUT` is the shared phone trial runner. A case with
+`"phone": true` runs touch-only starter play, orientation and safe-area changes,
+suspension, device destruction, reload continuation and the ending. Add
+`"spatial": true` for its 3D scene-size assertion. A `"phone": true, "field": true`
+case for `web_phone_check` proves real field focus/text and keyboard-sized
+viewport contraction. Cases still support the restricted-device picture and
+animated-model comparisons described above. All use fresh muted headless Edge.
+
+The phone flow uses painted widget centres returned only when the inspector
+asks. It dispatches actual CDP touches rather than invoking game button
+callbacks. `--break-thumbs`, `--break-density`, `--break-page-pause` and
+`--break-checkpoint` corrupt only served JavaScript and must fail their matching
+flow checks. `--break-motion`, `--omit-model-files` and `--broken-model` remain
+the material/model controls. The report names every served fault. The safe-area
+command is discovered from Edge's protocol; an explicit CSS environment-value
+fallback is labelled when native emulation is unavailable. Frozen/active pages
+use focus/active emulation before touch resumes.

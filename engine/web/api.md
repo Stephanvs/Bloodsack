@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 20
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 22
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -36,6 +36,9 @@ functions of the package, in the namespace `web`.
 /// | 15 | The named reason a complete game picture could not be submitted |
 /// | 16 | Fetch a model file or relative dependency through the shared asset decoder |
 /// | 17 | A model actually reached the renderer: path and loaded material/skin counts |
+/// | 18 | A binary checkpoint made by the engine's ordinary snapshot writer |
+/// | 19 | A checkpoint or continuation could not be made, with its named reason |
+/// | 20 | Inspector-only painted widget centres for real pointer/touch proofs |
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
@@ -102,6 +105,13 @@ pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G,
 
 /// Sends the complete state to the page's inspector, outside the game's hooks.
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
+
+/// Saves the current run outside its hooks, using the same snapshot writer as desktop save/continue.
+/// The page stores at most 2 MiB. A game that cannot snapshot stays playable and gets a named save status.
+pub fn checkpoint<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
+
+/// Restores a checkpoint before play resumes. An incompatible or damaged run leaves the new game unchanged.
+pub fn continue_run<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u8]) -> u32 needs { Browser }
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.
 pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { CaptionPainter, gpu.Driver, Drawing }

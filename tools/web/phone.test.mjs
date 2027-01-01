@@ -57,3 +57,17 @@ test('scene quality never resizes the full-density canvas and calls the retained
     assert.deepEqual(calls.at(-1),[7,1,0]);
   }finally{if(old)globalThis.matchMedia=old;else delete globalThis.matchMedia;}
 });
+
+test('GPU inventory counts mips volume depth block compression arrays and samples while excluding borrowed surfaces',()=>{
+  const host={objects:new Map([
+    [1,{kind:1,size:9}],
+    [2,{kind:2,words:[4,4,9,2,4,3,1]}],
+    [3,{kind:2,words:[4,4,2,3,6,3,1]}],
+    [4,{kind:2,words:[7,5,16,0,1,3,1]}],
+    [5,{kind:2,words:[2,2,9,0,1,1,4]}],
+    [6,{kind:2,borrowed:true,words:[10000,10000,9,0,1,1,1]}]
+  ])};
+  const report=WebGPUHost.prototype.memoryReport.call(host);
+  assert.equal(report.buffers,12);assert.equal(report.textures,1264);assert.equal(report.total,1276);
+  assert.deepEqual(report.largest.map(r=>r.bytes),[584,504,128,48,12]);
+});
