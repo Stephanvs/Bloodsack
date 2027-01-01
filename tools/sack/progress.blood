@@ -1,0 +1,70 @@
+/// Long tool steps report on stderr, leaving compiler answers on stdout intact.
+namespace sack_tool
+
+const PROGRESS_NS: u64 = 10_000_000_000
+const PROGRESS_LOG: str = "build/sack-progress.log"
+
+struct Progress {
+    step: str
+    reported: u64 = 0
+}
+
+fn Progress.line(mut p: Progress, elapsed: u64, finished: bool, result: str = "") -> str {
+    if elapsed < PROGRESS_NS || (!finished && elapsed / PROGRESS_NS <= p.reported) { return "" }
+    p.reported = elapsed / PROGRESS_NS
+    let seconds = elapsed / 1_000_000_000
+    "sack: ${if finished { "finished" } else { "running" }} ${p.step}: ${seconds}s elapsed$result (log: $PROGRESS_LOG)"
+}
+
+fn progress_line(line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if line.is_empty() { return }
+    std.sys.Stdio.eprintln(line)
+    let saved = try {
+        std.sys.Fs.make_dir_all("build")?
+        let fd = std.sys.Fs.open(PROGRESS_LOG, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+    }
+    if saved is .Err(e) { std.sys.Stdio.eprintln("sack: cannot append $PROGRESS_LOG (${e.kind}); progress continues here") }
+}
+
+fn progress_step(c: std.sys.Command) -> str {
+    let parts = c.program.replace("\\", "/").split("/")
+    let words: Vec<str> = [parts[parts.len() - 1].clone()]
+    for word in c.args {
+        if word == "--" { break }
+        words.push(word.clone())
+    }
+    std.text.join(words, " ")
+}
+
+priv fn start(c: std.sys.Command) -> std.sys.Output needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop } {
+    // Test layers remain authoritative; native spawning is sealed by Blood.
+    if !std.sys.allows_native_spawn() {
+        return std.sys.Process.run_status(c) catch { e => fail cannot("start ${c.program}", e) }
+    }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
+        stdin: .Null, stdout: c.stdout.clone(), stderr: c.stderr.clone(),
+        ..std.sys.SpawnOptions.piped()
+    }) catch { e => fail Stop { code: MISSING, why: "`${c.program}` does not start (${e.kind}). Install Blood from https://blood-lang.org" } }
+    let progress = Progress { step: progress_step(c) }
+    let began = std.perf.now_ns()
+    loop {
+        // wait_within drains BOTH captured pipes, including while the child runs.
+        let elapsed = std.perf.now_ns() - began
+        let until = PROGRESS_NS - elapsed % PROGRESS_NS
+        match try child.wait_within(until) {
+            .Err(e) => {
+                child.abort()
+                progress_line(progress.line(std.perf.now_ns() - began, true, ", stopped: ${e.kind}"))
+                fail cannot("wait for ${c.program}", e)
+            }
+            .Ok(.Some(_)) => break
+            .Ok(.None) => progress_line(progress.line(std.perf.now_ns() - began, false))
+        }
+    }
+    let out = child.close() catch { e => fail cannot("read the result of ${c.program}", e) }
+    let result = match out.status { .Code { code } => ", exit $code", _ => ", interrupted" }
+    progress_line(progress.line(std.perf.now_ns() - began, true, result))
+    out
+}

@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Long tool commands show their progress.** Every ten seconds `sack` reports the command and elapsed time on stderr and in `build/sack-progress.log`, with a final status when it ends. Commands under ten seconds stay quiet. Captured compiler answers keep their original stdout.
+
 - **Things on terrain cast their shadow again.** Drawing the terrain's own shadow emptied the shadow map first, so models, and terrain that was drawn before, lost theirs under the sun.
 - **Paged sun shadows use selected resident pages.** Recorded follow requests spend at most one eighth of the same memory limit on distant casters, after player pages. The 384 slots trim distant player rings evenly when necessary, retaining the pages under their feet. Far-map geometry stays fixed until its next normal round. Both ordinary and paged terrain can be lent in one picture, each with its own style; their shadow passes preserve earlier depth. GroundStream snapshots from saved shape version 2 are refused by name after the slot change to version 3.
 
