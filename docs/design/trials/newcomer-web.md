@@ -8,7 +8,8 @@ and all explicitly named assets present. A silent desktop replay and a fresh,
 muted headless Microsoft Edge session both delivered a letter. The main stop
 was a tool bug that hid a valid proof test when it contained a multiline
 string. A static-server MIME problem also left the browser on an unhelpful
-loading page.
+loading page. Initial browser title presentation also remains unresolved:
+the canvas showed Loading before input even in successful delivery runs.
 
 The engine was not repaired. This branch contains only this report and its
 live chronology. The game and pictures are separate trial artifacts.
@@ -29,7 +30,7 @@ using only Python's standard library. The shader is
 
 The three principal pictures are:
 
-- `trial/browser-title.png`: the title over the village.
+- `trial/browser-pause.png`: the verified pause page over the village.
 - `trial/browser-delivery.png`: an actual keyboard delivery in Edge, with a
   green delivered house, sparks and a sound caption.
 - `trial/native-delivery.png`: the silent desktop replay, including lamp
@@ -53,7 +54,7 @@ The checks were deliberately limited to this game:
 | `sack check` | Exit 0; nine tests pass; input-only proof, wiring and assets pass |
 | Silent native replay | Exit 0; one delivery, PNG and state dump |
 | `sack build --web` | Success; 26 reachable shader entries; reported 3.2 MB |
-| Fresh muted headless Edge 159 | Enter starts; D delivers; Escape pauses; PNGs captured; no runtime exceptions |
+| Fresh muted headless Edge 159 | Two delivery/pause runs pass; one early Enter times out; initial title picture remains Loading; no runtime exceptions |
 
 The nine tests cover actual file validation/loading, wall/water/bridge
 collision, a keyboard delivery and caption, the dog dropping mail, touch and
@@ -76,6 +77,7 @@ quiet interval requested during the trial is excluded.
 |---|---|---|---|
 | About 16 minutes | Tool defect and misleading diagnostic | A valid pure test with inline multiline level text was not recognized. Adding the recommended test and moving it first did not help. | Read test bodies using compiler boundaries, or correctly skip multiline strings; name a discovery failure instead of blaming another test. |
 | About 5.5 minutes | Hosting configuration, missing guide detail and missing visible error | A static server sent `.mjs` as `text/plain`. Edge stayed on `Loading game…`. | State that modules need a JavaScript MIME type and wasm needs `application/wasm`; show a startup failure instead of leaving the loading message. |
+| About 4 minutes | Unresolved browser startup observation; premature evidence claim | Even after MIME correction, the initial canvas still showed Loading before Enter. An early Enter did not start play; a later one did. | Expose or document an observable readiness condition. Correct the trial automation so a window title alone cannot certify the title picture. Cause not established. |
 | About 1 minute combined | CLI help and guide detail | `new --help` was rejected; a hyphenated destination could not supply a Blood package name. | Support creation help and include the directory naming rule there and in the first guide example. |
 | About 1 minute | My caption-format assumption | Expected a centred cue without a direction suffix. Actual text includes `, centre`. | Include one complete centred-caption example beside the left-hand example. |
 | Less than 1 minute | My Blood syntax mistake; good diagnostic | A list of signed float literals in a loop had no type. | No repair needed; the guide already warns about literal types. A signed-list example would have prevented my oversight. |
@@ -125,6 +127,25 @@ The server configuration was wrong; it is not evidence that the game or
 WebGPU failed. The useful engine finding is that this common hosting mistake
 gave the player no visible way forward. The guide's instruction to use a
 static server did not explain module MIME types.
+
+### A separate startup observation found during picture review
+
+The first report incorrectly called its initial browser capture a title
+picture. Visual review showed a grey canvas with Loading. The delivery and
+pause pictures were valid. A retry waited for DOM loading text to disappear,
+but that was also too weak: the canvas still showed Loading, and Enter then
+did not start play within 30 seconds. Another fresh profile waited six more
+seconds before capture. Its canvas still showed Loading, yet Enter, D and
+Escape then completed another real delivery/pause run.
+
+All game requests in these corrected-MIME runs returned 200, apart from the
+favicon, and no runtime exception was recorded. This observation is separate
+from the earlier MIME failure. A document title or transient DOM announcement
+does not prove that the rendered title is ready. The report now uses the
+verified pause picture and records the browser title presentation as
+unresolved. No browser-host implementation was read and no engine fix was
+attempted. The corrected report keeps the original evidence mistake visible
+in the chronology.
 
 ## 3. Proven faults and shortest reproductions
 
@@ -182,6 +203,8 @@ constraint itself was not treated as an engine defect.
 
 No other engine faults were proved. The caption and literal-type stops were
 author assumptions, and the sandbox/cache setup was outside the author trial.
+The separate initial Loading/Enter timing observation above is reproducible
+in this game, but its cause was not attributed to an engine component.
 
 ## 4. Surprises and pleasant parts
 
@@ -213,6 +236,11 @@ No requested feature was abandoned after a half-hour block. The dog uses a
 simple collision-aware chase rather than navigation, and the village is
 deliberately one screen. Houses are delivery landmarks; only the map's walls,
 trees and water block movement. There is no music or downloaded art.
+
+The browser's initial title presentation was not established: its pre-input
+canvas remained on Loading in the reviewed pictures. The game has the
+standard title page, and the successful browser runs begin after Enter, but
+that does not prove a visibly presented title. This remains a trial issue.
 
 Physical gamepad and mobile hardware were not exercised. Their input events
 passed silent tests. The full nine-delivery campaign and best-time relaunch
@@ -311,3 +339,21 @@ machine information for this report. Times are UTC and approximate.
   all passed; `sack` ended with `ok: all is well`. About sixteen minutes for
   the proof stop, with the separate browser investigation overlapping it.
   Prepared the portable game README and this report. CI remains pending.
+- **07:38, artifact count correction.** The generator makes six original
+  PNGs, not the seven its summary initially claimed. The seventh asset PNG
+  was the unused starter star. Corrected the report and generator message;
+  no production code, pixels or level data changed.
+- **07:40, evidence correction.** Gallery review showed that the purported
+  browser-title picture was still Loading. The earlier label was wrong.
+  Delivery and pause pictures remained valid. Started a focused retry using
+  visible DOM loading text as the readiness condition.
+- **07:42, early input timeout.** That DOM condition passed before the
+  canvas was ready; the picture still showed Loading and Enter did not
+  begin play within 30 seconds. No game request failed and no runtime
+  exception was recorded.
+- **07:44, later input works but title remains unresolved.** A further fresh
+  profile waited six seconds longer. Its initial picture still showed
+  Loading, but Enter, D and Escape completed another delivery/pause run.
+  Replaced the principal title picture with the verified pause picture.
+  Kept the startup observation unresolved and corrected the earlier report
+  and automation success wording. No engine or game behavior changed.
