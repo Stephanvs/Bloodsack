@@ -46,6 +46,11 @@ by the same table. A game's own `System` and `Unbound` derives stay as they are.
 
 - **The sea's portable shaders contain usable WGSL.** Native wave arithmetic keeps `precise`; the WGSL target omits that unsupported qualifier. A WebGPU test checks every program in the renderer and sea preparation inventory for missing code or a stored translation refusal, and an offscreen draw exercises the generated sea programs.
 - **Ray shadows repeat exactly.** World-cell hints now read the previous picture and merge observations into a separate table with atomic maximum. Repeated street and room runs match on Direct3D 12 and Vulkan, with the existing convergence and moving-lamp limits. The hint tables use 4 MiB instead of 2 MiB. No game code changes. [Method, timings and limits](design/research/street-determinism.md).
+- **Moving players request imminent fine ground before optional distant ancestors.** `follow`
+  reads the direction from successive player places. Once a root cover exists, the next two fine
+  rows move ahead in the request order. The selected pages, memory allowance and four outstanding
+  reads stay the same; still or unused sources retain their idle path.
+
 - **A large recorded run can load one frame's files at a time.** Read `r.files_needed(.Some(n))`,
   supply only those bounded files to `r.frame_with(n, files)?`, then release them after advancing.
   Each frame checks the original sizes and checksums, including the recorded source/baked choice.
