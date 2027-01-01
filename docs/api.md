@@ -26,7 +26,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`lens`](../engine/lens/package.blood) | The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film | [list](../engine/lens/api.md) |
 | [`light`](../engine/light/package.blood) | Light that follows whatever moves | [list](../engine/light/api.md) |
 | [`light2`](../engine/light2/package.blood) | Light in flat games: lamps with soft shadows, one diffuse bounce, and the dark between them | [list](../engine/light2/api.md) |
-| [`liquid`](../engine/liquid/package.blood) | Pools and pours, with repeatable calm water for gameplay and waves on the graphics card | [list](../engine/liquid/api.md) |
+| [`liquid`](../engine/liquid/package.blood) | Pools, pours and open sea | [list](../engine/liquid/api.md) |
 | [`nav`](../engine/nav/package.blood) | Navigation and game AI for 2D and 3D games | [list](../engine/nav/api.md) |
 | [`net`](../engine/net/package.blood) | Multiplayer: what is shared between machines, a server with prediction and lag compensation, rollback for two to four players, and a simulated network to test on | [list](../engine/net/api.md) |
 | [`pages`](../engine/pages/package.blood) | The pages around a game: loading, title, pause, settings and the end | [list](../engine/pages/api.md) |

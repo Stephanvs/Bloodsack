@@ -2,6 +2,12 @@
 
 A part in a game, with components for a closed pool, a continuous pour and a floating body. CPU volumes and buoyancy are repeatable. GPU waves and streams are pictures only. Both DXIL and SPIR-V come from `tools/shaders`.
 
+For open water, save a plain `liquid.Sea { level: 0.0, wind: 6.0 }` in the world and lend `liquid.show_sea(w.sea)` under `liquid.Show`. It needs no pool or solver. The picture's game time comes from the gathered scene; it interpolates with the picture and stands still when paused. `w.sea.height(at, cx.time)` and `slope` answer on the CPU, using that same gravity-wave function at fixed steps. Its minimum wavelength is 2.5 m. Smaller ripples are filtered gradient-noise normals, with broad gust and calm patches, and do not enter gameplay heights. Unresolved slopes widen the highlight rather than making distant water a mirror.
+
+The saved seed fixes irregular wavelengths, directions, slow groups along and across each train, and gentle crest bends. Time and view-origin phases are reduced in f64 before upload, including ten-hour runs and 20 km origins. A snapped nested grid carries nearby height and an analytic infinite mean plane fills beyond it, so there is no distant plate edge. This surface stage has sun and sky, depth colour, refraction and air haze. Screen reflections, shoreline foam and sea buoyancy are subsequent work; there are no breaking waves, underwater views, wakes or rivers.
+
+`blood run liquid_check.main -- sea-quality` compares actual GPU heights, slopes and filtered energy against the CPU. `sea-quality-broken` changes the actual uploaded level by 1 cm and must fail its height tolerance. `vulkan` selects the engine's Vulkan backend for either probe. WGSL is generated as well; the surface's browser execution is not yet validated.
+
 ```blood
 // In a world with `ids`, `transform`, `phys: phys3.Part` and `liquid: liquid.Part`:
 let pool = w.ids.spawn()

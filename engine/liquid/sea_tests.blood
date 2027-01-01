@@ -49,6 +49,26 @@ test "a ten-hour sea at twenty kilometres agrees with the view's reduced local w
             assert direct == sea.sample(math.Vec3.new(origin.x + offset.x, 0.0, origin.y + offset.y), sea_time(seconds))
         }
     }
+    let before = sea_waves(sea, math.Vec2.new(20000.0, -20000.0), 36000.0).waves[0]
+    let after = sea_waves(sea, math.Vec2.new(20000.0, -20000.0), 36000.016666667).waves[0]
+    let expected = -std.f64.sqrt(9.81 * std.f32.sqrt(before.x * before.x + before.y * before.y).to_f64()) * 0.016666667
+    assert (sea_phase((after.w - before.w).to_f64()).to_f64() - expected).abs() < 0.00001
+}
+
+test "sea crest bending and wave groups have the same analytic derivative as height" {
+    let waves = SeaWaves { origin: math.Vec2.ZERO, level: 0.0 }
+    waves.waves[0] = math.Vec4.new(0.4, 0.2, 0.7, 0.3)
+    waves.bends[0] = math.Vec4.new(0.7, -0.3, 1.2, 0.9)
+    waves.envelopes[0] = math.Vec4.new(0.3, -0.1, 0.0, 0.4)
+    waves.envelopes[1] = math.Vec4.new(-0.2, 0.15, 0.0, 1.1)
+    let at = math.Vec2.new(0.2, -0.1)
+    let (a, _) = waves.sample(at)
+    let (left, _) = waves.sample(at.sub(math.Vec2.new(0.001, 0.0)))
+    let (right, _) = waves.sample(at.add(math.Vec2.new(0.001, 0.0)))
+    assert (a.slope.x - (right.height - left.height) / 0.002).abs() < 0.0001
+    for wind in [0.0f32, 6.0, 30.0] { for wave in sea_waves(Sea { wind }, math.Vec2.ZERO, 0.0).waves {
+        assert math.Vec2.new(wave.x, wave.y).length() <= 6.283186 / 2.5
+    } }
 }
 
 test "unresolved sea slopes become roughness energy and invalid descriptions stay finite" {
@@ -58,8 +78,105 @@ test "unresolved sea slopes become roughness energy and invalid descriptions sta
     let (distant, far) = waves.sample(math.Vec2.ZERO, 100000.0)
     assert near == 0.0 && far > 0.0
     assert distant.height == sea.level && distant.slope == math.Vec2.ZERO
-    for bad in [Sea { wind: -1.0 }, Sea { wind: std.f32.INFINITY }, Sea { direction: math.Vec2.ZERO }] {
+    for bad in [Sea { wind: -1.0 }, Sea { wind: std.f32.INFINITY }, Sea { direction: math.Vec2.ZERO }, Sea { direction: math.Vec2.splat(3.4e38) }] {
         assert !bad.problems().is_empty()
         assert bad.sample(math.Vec3.ZERO, sea_time(0.0)).height.is_finite()
+    }
+}
+
+test "the sea loan draws on baseline limits without a solver or a stale description" {
+    provide { gpu.Sim, SeaBaseline, render.Engine, Show } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let scene = sack.Scene.new()
+        scene.now = 36000.016666667
+        scene.look(math.Vec3.new(0.0, 1.8, 0.0), math.Vec3.new(0.0, 0.0, -30.0))
+        scene.model(sack.BOX, sack.Transform3 {})
+        let sea = Sea {}
+        for _ in 0..3 {
+            show_sea(sea)
+            let _ = r.snapshot(mut g, scene, 64, 64)?
+            assert r.plan().contains("liquid behind") && !r.plan().contains("liquid steps") && !r.plan().contains("liquid shadows")
+            assert r.frame.view.game_time == scene.now
+        }
+        // A pool-only empty loan must not resurrect the previous sea.
+        let empty = Part {}
+        let transform: sack.Store<sack.Transform3> = sack.Store.new()
+        show(empty, transform)
+        let _ = r.snapshot(mut g, scene, 64, 64)?
+        assert !r.plan().contains("liquid behind")
+        show_sea(Sea { wind: -1.0 })
+        let refused = try r.snapshot(mut g, scene, 64, 64)
+        assert refused.is_err()
+    }
+}
+
+priv layer SeaBaseline: gpu.Driver needs { gpu.Driver } {
+    fn caps(device: u64) -> gpu.Caps { gpu.Caps { storage_textures: 4, ..gpu.Driver.caps(device) } }
+    ..
+}
+
+priv service SeaDrawCount { fn count() -> u64; fn note(); }
+priv fn drop_sea_count(move h: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move h) }
+priv layer SeaDrawControl: SeaDrawCount {
+    let held: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64);
+    defer drop_sea_count(move held);
+    fn count() -> u64 { held.with_mutex { mut n => n } }
+    fn note() { held.with_mutex { mut n => n += 1 } }
+}
+priv layer SeaDraws: gpu.Driver needs { gpu.Driver, SeaDrawCount } {
+    fn group(c: u64, name: str) {
+        if name == "liquid sea" { SeaDrawCount.note() }
+        gpu.Driver.group(c, name)
+    }
+    ..
+}
+
+test "an arriving sea requests both programs together and unused pools prepare neither" {
+    provide { gpu.Sim, SeaDrawControl, SeaDraws, render.Engine, Show } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let scene = sack.Scene.new()
+        scene.model(sack.BOX, sack.Transform3 {})
+        let empty = Part {}
+        let transforms: sack.Store<sack.Transform3> = sack.Store.new()
+        show(empty, transforms)
+        let inventory = r.preparation_for(scene)
+        assert !inventory.wants.any { w => w is .Drawing { name, .. } && name.starts_with("liquid sea") }
+        for job in inventory.jobs_through(g, .Later) { assert g.prepare_job(job) }
+        r.scheduled(true)
+        g.defer_pipelines(true)
+        let target = g.texture(gpu.TextureSpec { width: 64, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let jobs: Vec<gpu.PipelineJob> = []
+        for ready in 0..3u64 {
+            if ready > 0 { assert g.prepare_job(jobs[ready - 1]) }
+            show_sea(Sea {})
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, scene, target)
+            let sent = try c.submit()
+            drawn?
+            sent?
+            assert SeaDrawCount.count() == (if ready == 2 { 1 } else { 0 })
+            if ready == 0 { jobs = r.take_pipeline_requests(); assert jobs.len() == 2 }
+            else { assert r.take_pipeline_requests().is_empty() }
+        }
+    }
+}
+
+test "sea preparation includes every surface program and no vertex storage" {
+    provide { gpu.Sim, render.Engine, Show } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let scene = sack.Scene.new()
+        scene.model(sack.BOX, sack.Transform3 {})
+        show_sea(Sea {})
+        let wanted = r.preparation_for(scene)
+        for job in wanted.jobs_through(g, .Later) { assert g.prepare_job(job) }
+        let before = gpu.SimCounts.pipelines()
+        g.defer_pipelines(true)
+        let _ = r.snapshot(mut g, scene, 64, 64)?
+        assert gpu.SimCounts.pipelines() == before
+        assert liquid_sea_vs().buffers == 0 && liquid_sea_fs().samplers == 7
+        assert liquid_sea_fs().uniforms == 4 && !liquid_sea_fs().wgsl_key.is_empty()
     }
 }

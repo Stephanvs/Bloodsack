@@ -1715,6 +1715,8 @@ pub struct View {
     /// `Plan.gathers`.
     pub gathers: bool = false
     pub time: f32 = 0.0
+    /// The scene's own picture time, in seconds. Kept in f64 so wave phases can be reduced before upload.
+    pub game_time: f64 = 0.0
     pub dt: f32 = 0.0
     pub sun: Option<Sun> = .None
     pub sky: sack.Sky = sack.Sky {}

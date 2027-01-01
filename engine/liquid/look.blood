@@ -19,13 +19,23 @@ struct Picture {
 
 /// A game lends its liquids once per picture. `liquid.Show` provides this service, so forgetting that
 /// layer in `main` is a compile-time error.
-pub service Shelf { fn lend(p: Part, transform: sack.Store<sack.Transform3>) }
+pub service Shelf {
+    /// Lends pool descriptions and fixed-step orders for one picture.
+    fn lend(p: Part, transform: sack.Store<sack.Transform3>);
+    /// Lends an open sea for one picture.
+    fn sea(s: Sea);
+}
 
 /// Lends the pool descriptions and fixed-step orders. Call with `platform.play_with`, under
 /// `provide { platform.Native, liquid.Show }`. The renderer simulates once and draws once per view.
 pub fn show(p: Part, transform: sack.Store<sack.Transform3>) needs { Shelf } { Shelf.lend(p, transform) }
 
+/// Lends one endless water surface for this picture, under `liquid.Show`. Its time comes from the gathered
+/// scene, which interpolates game time and stands still when paused. At a fixed step it agrees with `Sea.height`.
+pub fn show_sea(s: Sea) needs { Shelf } { Shelf.sea(s) }
+
 fn end_loan(move l: render.Loan<bool>) { l.close() }
+fn end_sea_loan(move l: render.Loan<Sea>) { l.close() }
 fn end_picture(move h: std.sync.Shared<std.sync.Mutex<Picture>>) { std.sync.Shared.release_mutex(move h) }
 
 fn Picture.keep(mut s: Picture, p: Part, transform: sack.Store<sack.Transform3>) {
@@ -61,9 +71,15 @@ fn Picture.keep(mut s: Picture, p: Part, transform: sack.Store<sack.Transform3>)
 /// Glass and pool surfaces share the engine's sorting by centre distance. Intersecting see-through
 /// surfaces have the same ordering limitation as intersecting glass models.
 pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
-    fn prepare(mut p: render.Preparation) { render.Passes.prepare(mut p); prepare_liquid(mut p) }
+    fn prepare(mut p: render.Preparation) {
+        render.Passes.prepare(mut p)
+        prepare_liquid(mut p)
+        if p.space && (sea_lent.with { s => s.problems().is_empty() } ?? false) { for far in [false, true] { p.draw("liquid sea $far", sea_spec(far), .Later) } }
+    }
     let lent: render.Loan<bool> = render.Loan.new();
     defer end_loan(move lent);
+    let sea_lent: render.Loan<Sea> = render.Loan.new();
+    defer end_sea_loan(move sea_lent);
     let held: std.sync.Shared<std.sync.Mutex<Picture>> = std.sync.Shared.new_mutex(Picture {});
     defer end_picture(move held);
 
@@ -71,30 +87,49 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
         let active = std.sync.Shared.with_mutex(held) { mut s => s.keep(p, transform); !s.pools.is_empty() }
         lent.lend(active)
     }
+    fn sea(s: Sea) { sea_lent.lend(s) }
 
     fn list(mut plan: render.Plan) {
         render.Passes.list(mut plan)
-        if plan.is_first() && !lent.open() { return plan.refuse(render.not_lent("liquid.Show", "liquid.show(w.liquid, w.transform)")) }
-        if !plan.space || !(lent.with { active => active } ?? false) { return }
-        plan.pass("liquid steps", at: .Prepare, by: .Compute, once: true)
-        plan.pass("liquid shadows", at: .Shadow, writes: ["shadow"])
+        if plan.is_first() {
+            let pools = lent.open()
+            let sea = sea_lent.open()
+            if !pools && !sea { return plan.refuse(render.not_lent("liquid.Show", "liquid.show(w.liquid, w.transform) or liquid.show_sea(w.sea)")) }
+        }
+        let pools = lent.with { active => active } ?? false
+        let sea = sea_lent.with { s => s.problems().is_empty() } ?? false
+        if (sea_lent.with { s => !s.problems().is_empty() } ?? false) { return plan.refuse("liquid.show_sea: ${sea_lent.with { s => std.text.join(s.problems(), "; ") } ?? "invalid sea"}") }
+        if !plan.space || (!pools && !sea) { return }
+        if pools {
+            plan.pass("liquid steps", at: .Prepare, by: .Compute, once: true)
+            plan.pass("liquid shadows", at: .Shadow, writes: ["shadow"])
+        }
         plan.pass("liquid behind", at: .Behind, by: .Both, reads: ["hdr", "depth"], makes: [render.Make { name: "liquid behind" }, render.Make { name: "liquid depth", format: .R32Float }])
         for pass in mut plan.passes { if pass.name == "through" { pass.reads.push("liquid behind"); pass.reads.push("liquid depth") } }
     }
 
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
-        if !f.name.starts_with("liquid ") && (f.name != "through" || !(lent.with { active => active } ?? false)) { return render.Passes.run(mut g, mut c, mut f)? }
+        let pools = lent.with { active => active } ?? false
+        let sea = sea_lent.with { s => s.problems().is_empty() } ?? false
+        if !f.name.starts_with("liquid ") && (f.name != "through" || (!pools && !sea)) { return render.Passes.run(mut g, mut c, mut f)? }
         if f.name == "liquid behind" {
             c.blit(f.texture("hdr"), f.texture("liquid behind"))
             let shader = f.compute_pipeline(mut g, "liquid depth") { => liquid_depth_cs() }?
             let depth = f.texture("liquid depth")
-            let source = f.sampled("depth")
+            let source = f.whole("depth")
             let copy = c.compute([gpu.TextureWrite { texture: depth }], [])
             copy.bind(shader)
             copy.textures([source])
             copy.dispatch((depth.width + 7) / 8, (depth.height + 7) / 8)
             copy.end()
             return
+        }
+        if f.name == "through" && sea {
+            let done = sea_lent.with { s => try draw_sea(s, mut g, mut c, mut f) }
+            if done is .Some(result) { result? }
+            // Transparent models drawn later refract the sea too.
+            c.blit(f.texture("hdr"), f.texture("liquid behind"))
+            if !pools { return render.Passes.run(mut g, mut c, mut f)? }
         }
         let s = std.sync.Shared.with_mutex(held) { mut s => std.mem.replace(mut s, Picture {}) }
         let done = try {

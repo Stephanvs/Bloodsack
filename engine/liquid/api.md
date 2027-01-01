@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Pools and pours, with repeatable calm water for gameplay and waves on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 15 types and 51
+Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 16 types and 59
 functions of the package, in the namespace `liquid`.
 
 | File | What it holds |
@@ -14,6 +14,7 @@ functions of the package, in the namespace `liquid`.
 | `matter` | What a liquid is made of |
 | `pool` | Calm volumes and buoyancy that gameplay may ask about |
 | `sea` | An open water surface |
+| `sea_check` | `sea_check` |
 | `shaders` | `shaders` |
 | `surface` | A conservative height field |
 
@@ -117,11 +118,20 @@ pub fn quality(mut g: gpu.Gpu) -> Proof needs { gpu.Driver } fails { gpu.Error }
 ```blood
 /// A game lends its liquids once per picture. `liquid.Show` provides this service, so forgetting that
 /// layer in `main` is a compile-time error.
-pub service Shelf { fn lend(p: Part, transform: sack.Store<sack.Transform3>) }
+pub service Shelf {
+    /// Lends pool descriptions and fixed-step orders for one picture.
+    fn lend(p: Part, transform: sack.Store<sack.Transform3>);
+    /// Lends an open sea for one picture.
+    fn sea(s: Sea);
+}
 
 /// Lends the pool descriptions and fixed-step orders. Call with `platform.play_with`, under
 /// `provide { platform.Native, liquid.Show }`. The renderer simulates once and draws once per view.
 pub fn show(p: Part, transform: sack.Store<sack.Transform3>) needs { Shelf }
+
+/// Lends one endless water surface for this picture, under `liquid.Show`. Its time comes from the gathered
+/// scene, which interpolates game time and stands still when paused. At a fixed step it agrees with `Sea.height`.
+pub fn show_sea(s: Sea) needs { Shelf }
 
 /// Adds liquids to the engine frame. No pools means the standard plan and no GPU resources.
 /// Glass and pool surfaces share the engine's sorting by centre distance. Intersecting see-through
@@ -249,6 +259,7 @@ pub fn Volume.lifts(v: Volume, f: Float, body: sack.BodyMotion, at: math.Vec3, r
 ```blood
 /// Endless upright water. Wind is metres per second; direction is its horizontal travel direction.
 /// The saved seed fixes the phases. Waves do not depend on the camera, frame rate or graphics card.
+/// Height and slope describe gravity waves of at least 2.5 m. Smaller drawn ripples change the normal only.
 @derive(Copy, Eq, sack.Dump)
 pub struct Sea {
     pub level: f32 = 0.0
@@ -274,6 +285,25 @@ pub fn Sea.sample(s: Sea, at: math.Vec3, time: sack.Time) -> SeaSample
 
 /// Unsupported descriptions, before a drawing resource or a physics force is made.
 pub fn Sea.problems(s: Sea) -> Vec<str>
+```
+
+## `sea_check.blood`: `sea_check`
+
+```blood
+/// Maximum CPU/card differences, for rendering tools. No card answer is used by a world or fixed step.
+pub struct SeaProof {
+    pub samples: u64 = 0
+    pub height_error: f32 = 0.0
+    pub slope_error: f32 = 0.0
+    pub variance_error: f32 = 0.0
+}
+
+/// Heights must agree within 0.2 mm, slopes within 0.002, and unresolved slope energy within 0.00001.
+pub fn SeaProof.problems(p: SeaProof) -> Vec<str>
+
+/// Compares the actual wave kernel with CPU heights, slopes and filtered energy, including ten hours and 20 km.
+/// Submits and reads back, so call in a rendering tool, outside a game world.
+pub fn sea_quality(mut g: gpu.Gpu) -> SeaProof needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `shaders.blood`: `shaders`
@@ -314,6 +344,21 @@ pub fn liquid_limit_cs() -> gpu.Shader
 
 /// `liquid_pour_cs` of `shaders/pour.slang`.
 pub fn liquid_pour_cs() -> gpu.Shader
+
+/// `liquid_sea_vs` of `shaders/sea_draw.slang`.
+pub fn liquid_sea_vs() -> gpu.Shader
+
+/// `liquid_sea_horizon_vs` of `shaders/sea_draw.slang`.
+pub fn liquid_sea_horizon_vs() -> gpu.Shader
+
+/// `liquid_sea_fs` of `shaders/sea_draw.slang`.
+pub fn liquid_sea_fs() -> gpu.Shader
+
+/// `liquid_sea_horizon_fs` of `shaders/sea_draw.slang`.
+pub fn liquid_sea_horizon_fs() -> gpu.Shader
+
+/// `liquid_sea_probe_cs` of `shaders/sea_probe.slang`.
+pub fn liquid_sea_probe_cs() -> gpu.Shader
 
 /// `liquid_wake_cs` of `shaders/wake.slang`.
 pub fn liquid_wake_cs() -> gpu.Shader
