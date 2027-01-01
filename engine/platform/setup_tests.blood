@@ -1,0 +1,118 @@
+/// Ordinary setup failures use the real host, renderer and resource bookkeeping, with both GPUs in memory.
+namespace platform
+
+struct SetupRun { told: Told, refused: Vec<(u64, SetupFailure)>, left: u64 }
+@derive(Copy)
+struct SetupCase {
+    phase: SetupFailure
+    before: bool = true
+    or_sdl: bool = true
+    devices: u64 = 1
+    after_submits: u64 = 0
+}
+
+/// Its first scene already loads an image and a model, so a failed shader also tests pending uploads.
+@derive(sack.World)
+struct SetupWorld { pub ids: sack.Entities = sack.Entities.new(), pub frames: u32 = 0 }
+impl sack.Game for SetupWorld {
+    fn start(mut cx: sack.Ctx) -> SetupWorld { cx.window.size = math.Vec2.new(320.0, 200.0); SetupWorld {} }
+    fn update(mut w: SetupWorld, mut cx: sack.Ctx) {
+        w.frames += 1
+        if w.frames == 6 { cx.window.size = math.Vec2.new(400.0, 240.0) }
+    }
+    fn draw(_w: SetupWorld, mut cx: sack.Ctx) {
+        cx.scene.look(math.Vec3.new(0.0, 2.0, 5.0), math.Vec3.ZERO)
+        cx.scene.sun(math.Vec3.new(-0.7, -1.0, -0.5))
+        cx.scene.model(sack.BOX, sack.Transform3 {})
+        cx.scene.draws2.push(sack.Draw2 { look: .Image(cx.scene.image(sack.Image { path: "models/wood.png" })), pos: math.Vec2.new(40.0, 40.0) })
+        cx.scene.model(sack.Model { path: "models/tile.glb" }, sack.Transform3 { pos: math.Vec3.new(1.0, 0.0, 0.0) })
+    }
+}
+
+@timeout(ms: 60000)
+test "initial renderer shader and resource failures hand over once and preserve the world and final picture" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, VoiceCalls, Loader, Sdl, SdlGpu } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer dir.close()?
+        let folder = dir.join("game")?
+        put_files(folder)?
+        let cases = [SetupCase { phase: .None }, SetupCase { phase: .Resource }, SetupCase { phase: .Renderer }, SetupCase { phase: .Resource, before: false }, SetupCase { phase: .Shader, before: false }]
+        let runs: Vec<SetupRun> = []
+        for how in cases {
+            provide { std.sys.Stdio.Capture, gpu.Memory, DryCard([]), gpu.Losing([]), Careful, Other(Manner {}), gpu.ImmediatePlans, gpu.ImmediateCompiler, render.Engine } {
+                let error = try {
+                    if how.before { Seen.refuse_setup(how.phase, how.devices, how.after_submits) }
+                    provide { Desktop(DesktopOptions { gpu: GpuOptions { backend: .NativeVulkan, or_sdl: how.or_sdl }, silent: true, ..asked(folder) }) } {
+                        if !how.before { Seen.refuse_setup(how.phase, how.devices, how.after_submits) }
+                        sack.run<SetupWorld>()?
+                    }
+                    ""
+                } catch { Error { what, why } => "could not $what: $why", sack.HostError { why } => why.clone() }
+                runs.push(SetupRun { told: told(folder, error), refused: Seen.refused_setup(), left: Seen.things() })
+            }
+        }
+        let whole = runs[0].told.clone()
+        assert whole.error == "" && runs[0].left == 0 && whole.opened == 1
+        for i in 1..runs.len() {
+            let run = runs[i]
+            assert same_end(run.told, whole) == ""
+            assert run.refused == [(1u64, cases[i].phase)] && run.left == 0 && run.told.opened == 2 && run.told.losses == 0
+            assert run.told.log.lines().len() == 1 && run.told.log.contains("setup refused for this test. SDL draws instead")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "setup fallback respects explicit requests stops on an SDL error and seals a complete startup" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, VoiceCalls, Loader, Sdl, SdlGpu } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer dir.close()?
+        let folder = dir.join("game")?
+        put_files(folder)?
+        let cases = [SetupCase { phase: .Resource, or_sdl: false }, SetupCase { phase: .Renderer, or_sdl: false }, SetupCase { phase: .Shader, before: false, or_sdl: false }, SetupCase { phase: .Shader, before: false, devices: 2 }, SetupCase { phase: .Resource, before: false, after_submits: OPENING + 4 }]
+        let runs: Vec<SetupRun> = []
+        for how in cases {
+            provide { std.sys.Stdio.Capture, gpu.Memory, DryCard([]), gpu.Losing([]), Careful, Other(Manner {}), gpu.ImmediatePlans, gpu.ImmediateCompiler, render.Engine } {
+                let error = try {
+                    if how.before { Seen.refuse_setup(how.phase, how.devices, how.after_submits) }
+                    provide { Desktop(DesktopOptions { gpu: GpuOptions { backend: .NativeVulkan, or_sdl: how.or_sdl }, silent: true, ..asked(folder) }) } {
+                        if !how.before { Seen.refuse_setup(how.phase, how.devices, how.after_submits) }
+                        sack.run<SetupWorld>()?
+                    }
+                    ""
+                } catch { Error { what, why } => "could not $what: $why", sack.HostError { why } => why.clone() }
+                runs.push(SetupRun { told: told(folder, error), refused: Seen.refused_setup(), left: Seen.things() })
+            }
+        }
+        for i in 0..runs.len() {
+            let run = runs[i]
+            if !run.told.error.contains("setup refused for this test") || run.told.opened != cases[i].devices { assert "case $i: ${run.told.error}; opened ${run.told.opened}, left ${run.left}, faults ${run.told.faults}" == "" }
+            assert run.left == 0 && run.told.faults == []
+            assert run.refused == (if cases[i].devices == 2 { [(1u64, SetupFailure.Shader), (2, .Shader)].to_vec() } else { [(1u64, cases[i].phase)].to_vec() })
+        }
+    }
+}
+
+test "device loss during SDL setup ends the handover instead of reopening native Vulkan" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, VoiceCalls, Loader, Sdl, SdlGpu } {
+        let dir = std.r#test.TempDir.with_prefix("setup")?
+        defer dir.close()?
+        let folder = dir.join("game")?
+        put_files(folder)?
+        // The SDL card goes during construction, then during the scene retried on it.
+        for loss in [gpu.Loss { submits: 0, calls: 1 }, gpu.Loss { submits: OPENING, calls: 1 }] {
+            provide { std.sys.Stdio.Capture, gpu.Memory, DryCard([]), gpu.Losing([gpu.Loss { submits: std.u64.MAX }, loss]), Careful, Other(Manner {}), gpu.ImmediatePlans, gpu.ImmediateCompiler, render.Engine } {
+                let error = try {
+                    provide { Desktop(DesktopOptions { gpu: GpuOptions { backend: .NativeVulkan }, silent: true, ..asked(folder) }) } {
+                        Seen.refuse_setup(.Shader, 1, 0)
+                        sack.run<SetupWorld>()?
+                    }
+                    ""
+                } catch { Error { what, why } => "could not $what: $why", sack.HostError { why } => why.clone() }
+                let run = told(folder, error)
+                assert run.error.contains(gpu.LOST) && run.opened == 2 && run.losses == 1
+                assert run.faults == [] && Seen.things() == 0 && Seen.refused_setup() == [(1u64, SetupFailure.Shader)]
+            }
+        }
+    }
+}

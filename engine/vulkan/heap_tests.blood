@@ -53,3 +53,60 @@ test "memory is picked by what it must have, then by what it should not have" {
     assert pick_memory(m, 0x2, ON_CARD) == .Some(1)
     assert pick_memory(m, 0x1, UPLOAD) == .None
 }
+
+test "a refused full block retries only its aligned resource size and returns that smaller block" {
+    for result in [-1i32, -2] {
+        provide { System, Pretend(Machine { kinds: [6], max_allocation: 512, allocation_error: result }) } {
+            let m = MemoryProperties { type_count: 1 }
+            m.types[0] = 6
+            let blocks: Vec<Block> = []
+            let p = claim(mut blocks, 9, m, Requirements { bytes: 313, align: 256, types: 1 }, UPLOAD, false, 0)?
+            assert Behind.allocations() == [BLOCK, 512] && Behind.mappings() == [512]
+            assert p.at == 0 && p.bytes == 313 && blocks[0].bytes == 512 && blocks[0].mapped != 0
+            assert blocks[0].gaps == [Gap { at: 313, bytes: 199 }]
+            release(mut blocks, 9, p)
+            assert blocks[0].memory == 0 && blocks[0].gaps.is_empty()
+            assert Behind.faults() == [] && Behind.left() == []
+        }
+    }
+}
+
+test "a failed exact allocation stops after two tries and a large or lost allocation is never retried" {
+    for (bytes, result, want) in [(313u64, -2i32, [BLOCK, 512].to_vec()), (BLOCK / 2 + 256, -2, [BLOCK / 2 + 256].to_vec()), (313, -4, [BLOCK].to_vec())] {
+        provide { System, Pretend(Machine { kinds: [6], max_allocation: 0, allocation_error: result }) } {
+            let m = MemoryProperties { type_count: 1 }
+            m.types[0] = 6
+            let blocks: Vec<Block> = []
+            let failed = try claim(mut blocks, 9, m, Requirements { bytes, align: 256, types: 1 }, UPLOAD, false, 0)
+            assert failed is .Err(e) && e.why.contains(if result == -4 { gpu.LOST } else { "out of memory" })
+            assert Behind.allocations() == want && Behind.mappings() == [] && blocks.is_empty()
+            assert Behind.faults() == [] && Behind.left() == []
+        }
+    }
+}
+
+test "a smaller retry gives its memory back when mapping fails" {
+    provide { System, Pretend(Machine { kinds: [6], max_allocation: 512, refused: 2 }) } {
+        let m = MemoryProperties { type_count: 1 }
+        m.types[0] = 6
+        let blocks: Vec<Block> = []
+        assert (try claim(mut blocks, 9, m, Requirements { bytes: 313, align: 256, types: 1 }, UPLOAD, false, 0)) is .Err(_)
+        assert Behind.allocations() == [BLOCK, 512] && Behind.mappings() == [512] && blocks.is_empty()
+        assert Behind.faults() == [] && Behind.left() == []
+    }
+}
+
+test "a refused image view destroys its image before returning the smaller memory block" {
+    // Image, exact allocation and binding succeed; its first view is the fourth fallible driver call.
+    provide { System, Pretend(Machine { kinds: [1], max_allocation: 1024, refused: 4 }) } {
+        let c = nobody()
+        c.key = 1
+        c.lost = false
+        c.o.memory.type_count = 1
+        c.o.memory.types[0] = 1
+        let made = try make_image(mut c, gpu.TextureSpec { width: 8, height: 8, format: .Rgba8, uses: gpu.TextureUse { sampled: true } })
+        assert made is .Err(e) && e.what == "look at a texture"
+        assert Behind.allocations() == [BLOCK, 1024] && Behind.asked() == 4
+        assert c.blocks[0].memory == 0 && Behind.faults() == [] && Behind.left() == []
+    }
+}

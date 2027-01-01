@@ -26,6 +26,7 @@ It works only in the workspace of the game, which is where `sack add` puts it. B
 
 - Every pass of the engine runs on it unchanged. `Gpu.caps().driver` is `native vulkan`.
 - SDL draws where it cannot run. `Platform.gpu_note` says why, and a game started with `play` prints that line. After a loss the native backend gets a third of the time to come back, and then SDL takes over.
+- Initial renderer, shader and resource failures also hand over once when `or_sdl` permits it. The scene is retried while the world, saves and sound keep their current state. An SDL failure ends the attempt. A full 64 MiB block refused for host or device memory is retried once at the resource's aligned size; failure of that smaller allocation is reported normally.
 - New buffers hold zeros, and a shader that reads past the end of a buffer gets zeros where the card can do that. Direct3D 12 behaves the same.
 - Mistakes that could hang the card make `submit` fail and never reach it: indirect arguments without the use `indirect` or written by the same pass, copies past an end, more than 65535 groups, and targets or a `resolve` that do not fit each other. A shader that needs something the card lacks fails where its pipeline is made.
 - When the system takes the surface of a window away, the next picture makes another one.

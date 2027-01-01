@@ -164,6 +164,8 @@ priv linear struct Session {
     pipelines: PipelineLoading = PipelineLoading {}
     picture_ready: bool = false
     changing_space: bool = false
+    /// The one SDL setup attempt failed. Its error ends the run even when the replacement device was lost.
+    setup_failed: bool = false
     startup: Startup = Startup {}
     devices: Devices
     /// The images and models that the game has named so far.
@@ -355,7 +357,7 @@ priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs
         close_reader(move model_reader)
         close_reader(move level_reader)
         pipelines.close()
-        renderer.close(gpu)
+        if gpu.id() != 0 { renderer.close(gpu) }
         match move speaker {
             .Some(open) => open.close()
             .None => {}
@@ -697,7 +699,8 @@ priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.
     ReadingVoice.hear(mut s.reading_voice, out.spoken, s.renderer.take_reading(), sack.Listening { on: reads && s.renderer.language == s.reading_voice.language, dt: s.frame_ns.to_f32() / 1e9, game_speaks: out.speech.any({ x => x.abs() > 0.001 }), away: !s.window_now.focused }, out.scene.wishes.pace)
     sound(mut s, out)
     if drawn is .Err(e) && e.why != gpu.PIPELINE_WAIT {
-        if !s.gpu.lost() { fail e.clone() }
+        // A failed setup handover ends here; a cancelled device recovery may still draw its goodbye frame with no GPU.
+        if s.setup_failed || !s.gpu.lost() { fail e.clone() }
         // After the last frame nobody needs another card.
         if !out.last || !s.how.goes_on() { recover(mut s, e)? }
         else if s.gpu.id() != 0 && s.how.png == "" { s.said.push("the graphics card stopped answering in the last frame, so nobody saw it") }
@@ -729,6 +732,17 @@ priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.
 
 /// Draws the scene and shows it in the window.
 priv fn draw_picture(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs, std.sys.Threads } fails { gpu.Error } {
+    let error = match try draw_picture_once(mut s, scene) { .Ok(_) => return, .Err(e) => e }
+    // Waiting for preparation and a lost card keep their existing routes. A complete initial picture seals startup.
+    if error.why == gpu.PIPELINE_WAIT || s.gpu.lost() || (s.picture_ready && s.pipelines.ready.is_empty()) { fail error }
+    let instead = Error { what: error.what.clone(), why: error.why.clone() }
+    let allowed = can_use_sdl(s.platform, s.how.gpu, instead) catch { Error { what, why } => fail gpu.Error { what, why } }
+    if !allowed { fail error }
+    fallback_before_picture(mut s, error) catch { Error { what, why } => { s.setup_failed = true; fail gpu.Error { what, why } } }
+    draw_picture_once(mut s, scene) catch { e => { s.setup_failed = true; fail e } }
+}
+
+priv fn draw_picture_once(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs, std.sys.Threads } fails { gpu.Error } {
     prepare_pictures(mut s, scene)?
     let (width, height) = s.window.pixels()
     if width > 0 && height > 0 && (width != s.canvas.width || height != s.canvas.height) {
