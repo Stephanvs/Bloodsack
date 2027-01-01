@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Pools and pours, with repeatable calm water for gameplay and waves on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 13 types and 47
+Pools and pours, with repeatable calm water for gameplay and waves on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 15 types and 51
 functions of the package, in the namespace `liquid`.
 
 | File | What it holds |
@@ -13,6 +13,7 @@ functions of the package, in the namespace `liquid`.
 | `look` | Lending the CPU story to a renderer, without putting GPU results into the world |
 | `matter` | What a liquid is made of |
 | `pool` | Calm volumes and buoyancy that gameplay may ask about |
+| `sea` | An open water surface |
 | `shaders` | `shaders` |
 | `surface` | A conservative height field |
 
@@ -241,6 +242,38 @@ pub struct Lift { pub impulse: math.Vec3, pub at: math.Vec3 }
 /// each sample keeps half of the box's vertical size. This is an approximation when tilted.
 /// Zero gravity gives no lift; gravity must point down the upright pool.
 pub fn Volume.lifts(v: Volume, f: Float, body: sack.BodyMotion, at: math.Vec3, rotation: math.Quat, seconds: f32, gravity: f32 = 9.81) -> Vec<Lift>
+```
+
+## `sea.blood`: An open water surface
+
+```blood
+/// Endless upright water. Wind is metres per second; direction is its horizontal travel direction.
+/// The saved seed fixes the phases. Waves do not depend on the camera, frame rate or graphics card.
+@derive(Copy, Eq, sack.Dump)
+pub struct Sea {
+    pub level: f32 = 0.0
+    pub wind: f32 = 6.0
+    pub direction: math.Vec2 = math.Vec2.new(1.0, 0.35)
+    pub seed: u32 = 1
+    pub matter: Matter = Matter.water()
+}
+
+/// Surface height and its X/Z derivatives, in world metres. The upward normal is `(-slope.x, 1, -slope.y)` normalised.
+@derive(Copy, Eq)
+pub struct SeaSample { pub height: f32, pub slope: math.Vec2 }
+
+/// Surface height at the game's own time. It stops while paused and agrees with the drawn waves at a fixed step.
+/// Invalid inputs return the finite mean level, or zero when that level is invalid. `problems` names bad descriptions.
+pub fn Sea.height(s: Sea, at: math.Vec3, time: sack.Time) -> f32
+
+/// X and Z derivatives of the same height function, for a boat's tilt or a floating object's waterline.
+pub fn Sea.slope(s: Sea, at: math.Vec3, time: sack.Time) -> math.Vec2
+
+/// Height and slope together, without repeating the wave evaluation. No frame or wall clock is consulted.
+pub fn Sea.sample(s: Sea, at: math.Vec3, time: sack.Time) -> SeaSample
+
+/// Unsupported descriptions, before a drawing resource or a physics force is made.
+pub fn Sea.problems(s: Sea) -> Vec<str>
 ```
 
 ## `shaders.blood`: `shaders`
