@@ -1,0 +1,231 @@
+/// Only an inspector copy retains the source text and instance identities of loaded levels.
+namespace worlds
+
+@derive(sack.Saved)
+priv struct LevelDocument { file: str, text: str, revision: u64 }
+
+@derive(sack.Saved)
+priv struct LevelHome {
+    entity: sack.Id, document: u64, node: u32, root: u32, key: str
+    basis: Local, original: Local, defaults: Local, initial: Local
+    dims: u32, transform: str, parent: str = "", why: str = ""
+}
+
+@derive(sack.Saved)
+priv struct LevelLive { documents: Vec<LevelDocument> = [], homes: Vec<LevelHome> = [] }
+
+@derive(std.Json)
+priv struct LevelSite {
+    entity: str, file: str, revision: u64, node: u32, root: u32, key: str
+    dims: u32, transform: str, parent: str, why: str
+}
+
+@derive(std.Json)
+priv struct LevelChange { entity: str, what: str, value: Vec<f32> }
+
+@derive(std.Json)
+priv struct LevelText { file: str, revision: u64, before: str, after: str }
+
+priv struct LevelPatch { node: u32, key: str, value: str }
+priv struct LevelBytes { from: u64, to: u64, value: str }
+
+/// Wrappers retain byte ranges in the tool copy; the ordinary reader stays unchanged.
+fn value(mut r: Reader, src: [u8], depth: u32) -> u32 {
+    blanks(mut r, src)
+    let from = r.at
+    let node = read_value(mut r, src, depth)
+    if node != 0 { r.tree.nodes[node.to_u64()].editor_from = from; r.tree.nodes[node.to_u64()].editor_to = r.at }
+    node
+}
+
+fn statement(mut r: Reader, src: [u8], parent: u32, depth: u32) {
+    let (from, line, col, first) = (r.at, r.line, column(r), r.tree.nodes.len())
+    read_statement(mut r, src, parent, depth)
+    for i in first..r.tree.nodes.len() {
+        let n = r.tree.nodes[i]
+        if is_statement(n.kind) && n.line == line && n.column == col {
+            r.tree.nodes[i].editor_from = from
+            r.tree.nodes[i].editor_to = r.at
+            break
+        }
+    }
+}
+
+fn level_loaded(mut stage: Stage, level: Level, items: Vec<Item>, ids: Vec<Option<sack.Id>>, defaults: Vec<Local>, dimensions: Vec<u32>, fields: Vec<str>) {
+    let document = stage.editor.documents.len()
+    let revision = sack.File { path: level.file.clone(), bytes: std.bytes.of_str(level.source) }.checksum()
+    stage.editor.documents.push(LevelDocument { file: level.file.clone(), text: level.source.clone(), revision })
+    let unfolded = unfold(level)
+    for i in 0..items.len() {
+        let .Some(entity) = ids[i] else { continue }
+        let item = items[i]
+        // The unfolded body includes instance overrides; those are the initial authored values.
+        let original = read_place_quietly(unfolded, unfolded.items[i].body)
+        let dims = dimensions[i]
+        let initial = if dims == 2 {
+            Local { at: item.local.at.add(defaults[i].at), turn: item.local.turn.mul(defaults[i].turn), scale: item.local.scale }
+        } else { item.local.then(defaults[i]) }
+        let why = if level.file.is_empty() { "This level is written in code. Copy the line into your code." }
+            else if dims == 0 { "This thing has no position that the level can edit." }
+            else if item.far != NO_SHIFT { "This placement uses a distant world origin. Copy the line into your code for now." }
+            else if item.editor_key.contains("?") || item.editor_key == "." { "Name this thing inside its prefab before saving a change to this instance." }
+            else { "" }
+        let parent = if item.parent > 0 && ids[item.parent.to_u64() - 1] is .Some(e) { e.label() } else { "" }
+        stage.editor.homes.retain { old => old.entity != entity }
+        stage.editor.homes.push(LevelHome { entity, document, node: item.editor_node, root: item.editor_root, key: item.editor_key.clone(), basis: item.editor_basis, original, defaults: defaults[i], initial, dims, transform: fields[i].clone(), parent, why })
+    }
+}
+
+fn level_editor(mut stage: Stage, mut q: sack.Inspection) {
+    q.handled = true
+    q.kind = "levels"
+    match q.what {
+        "show" => {
+            let sites: Vec<LevelSite> = []
+            for h in stage.editor.homes {
+                let doc = stage.editor.documents[h.document]
+                sites.push(LevelSite { entity: h.entity.label(), file: doc.file.clone(), revision: doc.revision, node: h.node, root: h.root, key: h.key.clone(), dims: h.dims, transform: h.transform.clone(), parent: h.parent.clone(), why: h.why.clone() })
+            }
+            q.data = std.json.encode(sites)
+        }
+        "draft" => {
+            let changes = std.json.decode<Vec<LevelChange>>(q.value) catch { _ => { q.why = "The changed position or turn could not be read."; return } }
+            match level_drafts(stage.editor, changes) { .Ok(files) => { q.data = std.json.encode(files) }, .Err(why) => { q.why = why.clone() } }
+        }
+        _ => { q.why = "This level command is not available." }
+    }
+}
+
+fn level_inverse(outer: Local, whole: Local) -> Local {
+    Local { at: outer.turn.conjugate().mul_vec3(whole.at.sub(outer.at)).scale(1.0 / outer.scale), turn: outer.turn.conjugate().mul(whole.turn).normalize_or_identity(), scale: whole.scale / outer.scale }
+}
+
+fn level_written(values: Vec<f32>, scalar: bool = false) -> str {
+    let tree = new_tree()
+    let node = if scalar { new_node(mut tree, Node { kind: .Number, number: values[0].to_f64() }) } else { new_node(mut tree, Node { kind: .List }) }
+    if !scalar { for value in values { let child = new_node(mut tree, Node { kind: .Number, number: value.to_f64() }); hang(mut tree, node, child) } }
+    let out = std.bytes.Bytes.new()
+    inline_text(mut out, tree, node)
+    std.text.from_utf8_lossy(out)
+}
+
+fn level_turn(turn: math.Quat, flat: bool) -> str {
+    if flat { return level_written([angle_z(turn) * 180.0 / std.f32.PI], true) }
+    let q = turn.normalize_or_identity()
+    let m10 = 2.0 * (q.x * q.y + q.z * q.w)
+    let m11 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
+    let cosine = std.f32.sqrt(m10 * m10 + m11 * m11)
+    let pitch = std.f32.atan2(2.0 * (q.x * q.w - q.y * q.z), cosine)
+    let yaw: f32 = 0.0
+    let roll: f32 = 0.0
+    if cosine > 0.0001 {
+        yaw = std.f32.atan2(2.0 * (q.x * q.z + q.y * q.w), 1.0 - 2.0 * (q.x * q.x + q.y * q.y))
+        roll = std.f32.atan2(m10, m11)
+    } else { yaw = std.f32.atan2(2.0 * (q.y * q.w - q.x * q.z), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)) }
+    level_written([pitch * 180.0 / std.f32.PI, yaw * 180.0 / std.f32.PI, roll * 180.0 / std.f32.PI])
+}
+
+fn level_drafts(live: LevelLive, changes: Vec<LevelChange>) -> Result<Vec<LevelText>, str> {
+    let out: Vec<LevelText> = []
+    for document in 0..live.documents.len() {
+        let doc = live.documents[document]
+        let patches: Vec<LevelPatch> = []
+        for home in live.homes {
+            if home.document != document { continue }
+            let mine = changes.filter { c => c.entity == home.entity.label() }
+            if mine.is_empty() { continue }
+            if !home.why.is_empty() { return .Err(home.why.clone()) }
+            if home.basis.scale == 0.0 || home.defaults.scale == 0.0 { return .Err("The parent's size is zero, so this position cannot be saved.") }
+            let target = home.initial
+            let position = false
+            let turning = false
+            let sizing = false
+            for change in mine {
+                for n in change.value { if !n.is_finite() { return .Err("Write a number for each changed value.") } }
+                match change.what {
+                    "pos" => {
+                        if change.value.len() != (if home.dims == 2 { 2u64 } else { 3u64 }) { return .Err("The position has the wrong number of coordinates.") }
+                        target.at = math.Vec3.new(change.value[0], change.value[1], if home.dims == 2 { 0.0 } else { change.value[2] })
+                        position = true
+                    }
+                    "rotation" => {
+                        if change.value.len() != (if home.dims == 2 { 1u64 } else { 4u64 }) { return .Err("The turn could not be read.") }
+                        target.turn = if home.dims == 2 { math.Quat.from_rotation_z(change.value[0]) } else { math.Quat { x: change.value[0], y: change.value[1], z: change.value[2], w: change.value[3] }.normalize_or_identity() }
+                        turning = true
+                    }
+                    "scale" => {
+                        if home.dims == 2 || change.value.len() != 1 || change.value[0] <= 0.0 { return .Err("The size needs a number above zero.") }
+                        target.scale = change.value[0]
+                        sizing = true
+                    }
+                    _ => return .Err("This field cannot be saved as a placement yet.")
+                }
+            }
+            let placed = home.basis.then(home.original)
+            if turning { placed.turn = target.turn.mul(home.defaults.turn.conjugate()).normalize_or_identity() }
+            if sizing { placed.scale = target.scale / home.defaults.scale }
+            if position || turning || sizing {
+                placed.at = if home.dims == 2 { target.at.sub(home.defaults.at) } else { target.at.sub(placed.turn.mul_vec3(home.defaults.at.scale(placed.scale))) }
+            }
+            let own = level_inverse(home.basis, placed)
+            if position || (turning || sizing) && own.at.distance(home.original.at) > 0.000001 {
+                patches.push(LevelPatch { node: home.root, key: "${home.key}at", value: level_written(if home.dims == 2 { [own.at.x, own.at.y] } else { [own.at.x, own.at.y, own.at.z] }) })
+            }
+            if turning { patches.push(LevelPatch { node: home.root, key: "${home.key}turn", value: level_turn(own.turn, home.dims == 2) }) }
+            if sizing { patches.push(LevelPatch { node: home.root, key: "${home.key}scale", value: level_written([own.scale], true) }) }
+        }
+        if patches.is_empty() { continue }
+        let level = parse(doc.text, doc.file) catch { e => return .Err(e.text()) }
+        let after = match level_patch(level, patches) { .Ok(text) => text.clone(), .Err(why) => return .Err(why.clone()) }
+        let check = parse(after, doc.file) catch { e => return .Err(e.text()) }
+        let unfolded = unfold(check)
+        if !unfolded.problems.is_empty() { return .Err(bad_of(doc.file, after, unfolded.problems).text()) }
+        if after != doc.text { out.push(LevelText { file: doc.file.clone(), revision: doc.revision, before: doc.text.clone(), after }) }
+    }
+    .Ok(out)
+}
+
+fn level_patch(level: Level, patches: Vec<LevelPatch>) -> Result<str, str> {
+    let changes: Vec<LevelBytes> = []
+    for patch in patches {
+        if patch.node == 0 || patch.node.to_u64() >= level.tree.nodes.len() { return .Err("This placement no longer matches the loaded file. Restart against that file.") }
+        let old = entry(level.tree, patch.node, patch.key)
+        if old != 0 {
+            let n = node_at(level.tree, old)
+            changes.push(LevelBytes { from: n.editor_from, to: n.editor_to, value: patch.value.clone() })
+        } else {
+            let n = node_at(level.tree, patch.node)
+            let end = n.editor_to
+            while end > n.editor_from && (level.source.byte(end - 1) == ' ' || level.source.byte(end - 1) == '\t' || level.source.byte(end - 1) == '\r') { end -= 1 }
+            if end > n.editor_from && level.source.byte(end - 1) == '}' {
+                let close = end - 1
+                let line = close
+                while line > n.editor_from && level.source.byte(line - 1) != '\n' { line -= 1 }
+                let only_space = true
+                for i in line..close { if level.source.byte(i) != ' ' && level.source.byte(i) != '\t' { only_space = false } }
+                if only_space {
+                    let eol = if level.source.contains("\r\n") { "\r\n" } else { "\n" }
+                    let indent = level.source[line..close].clone()
+                    changes.push(LevelBytes { from: line, to: line, value: "$indent    ${patch.key}: ${patch.value}$eol" })
+                } else {
+                    let before = close
+                    while before > n.editor_from && (level.source.byte(before - 1) == ' ' || level.source.byte(before - 1) == '\t') { before -= 1 }
+                    let separator = if before > n.editor_from && level.source.byte(before - 1) != '{' && level.source.byte(before - 1) != ',' { ", " } else { " " }
+                    changes.push(LevelBytes { from: before, to: before, value: "$separator${patch.key}: ${patch.value}" })
+                }
+            } else { changes.push(LevelBytes { from: end, to: end, value: " { ${patch.key}: ${patch.value} }" }) }
+        }
+    }
+    changes.sort_by { a, b => if a.from > b.from { .Less } else if a.from < b.from { .Greater } else { .Equal } }
+    let out = level.source.clone()
+    let boundary = out.len()
+    for change in changes {
+        if change.from > change.to || change.to > boundary { return .Err("Two changes reach the same part of the level. Save one placement at a time.") }
+        let next = out[0..change.from].clone()
+        next.push(change.value)
+        next.push(out[change.to..out.len()])
+        out = move next
+        boundary = change.from
+    }
+    .Ok(out)
+}
