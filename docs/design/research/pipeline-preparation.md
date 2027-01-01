@@ -45,4 +45,35 @@ An initial rapid-entry recording placed all Enter taps in one frame because it l
 
 The random Vulkan fixture created pipelines with `Gpu.pipeline` and `Gpu.compute`, but released them with raw `Driver.drop`. Equal complete specifications now share a native handle; a raw drop bypasses the device's share count and leaves its cache pointing at a released object. The fixture now uses `Gpu.release_pipeline` and `Gpu.release_compute`. Restoring the raw drops reproduces exactly `384 of 500: seed 0, step 166: could not bind a pipeline: it was released`. With the fix, all 65 Vulkan tests pass, with one additional Linux-only case skipped on Windows. The 46 GPU tests, including last-share and duplicate-publication lifetimes, pass. No production lifetime defect was established by these failures.
 
-Final default-policy sanity measurement and fresh-game checks are pending.
+## Default desktop follow-up
+
+![Three alternating SDL warm starts](pipeline-preparation.svg)
+
+Fresh 2D and 3D generated game sources both pass `blood check` against the refreshed engine. The final default-policy SDL comparison uses the corrected clock after SDL initialization. Three new process pairs alternate baseline and the cache fast path; each supplies one warmed-session sample. The game programs and assets are identical. These measurements exercise the default demand-only path, without an inventory or pipeline worker.
+
+| Pair | Before first ms | Repaired first ms | Difference ms |
+|---|---:|---:|---:|
+| 1 | 227.237 | 122.586 | -104.651 |
+| 2 | 336.243 | 286.376 | -49.867 |
+| 3 | 215.011 | 359.600 | 144.589 |
+
+The median paired difference is -49.867 ms, ranging from -104.651 to 144.589 ms. Before the empty-queue repair, the preceding three warm starts were 236.902, 234.216 and 293.631 ms before versus 249.233, 263.702 and 456.509 ms with the cache (medians 236.902 and 263.702 ms). Those consistently slower observations prompted the CPU isolation and this final repeat. Unpaired first-picture medians are 227.237 and 286.376 ms. Median worst startup work is 22.059 before and 21.392 ms repaired; the longest complete-picture interval is 30.089 before and 22.866 ms repaired. The baseline has fifteen late frames in these three warm sessions and the repaired path has zero. This does not establish a statistical speedup, but it does not repeat the preceding three pairs in which every repaired start was slower. The CSV keeps all three-run ranges and measured private/working memory.
+
+The repaired cache path skips complete specification copies before empty failure and worker queues. The measured GPU code is `a6210897acd9eea8f5514d833ec2faf88c52deedf65a4bb2db97782f1b9e3d78`; the benchmark retains the earlier controlled starter fixture and integration sources described above, with this device fast path copied in. The latest browser and generated-effect integrations are covered by package checks, not by these controlled timing binaries.
+
+A separate CPU-only probe uses the actual 3D starter World scene on `gpu.Sim`: three models, sixteen graphics pipelines and two computes. It times the whole `Gpu.pipeline` and `Gpu.compute` calls, including cache comparison, cloning, retained failures and in-flight lookup, with `std.perf.now_ns`. Six fresh simulated devices/renderers give median baseline 0.081 ms (range 0.062 to 0.109 ms) and repaired cache 0.464 ms. The repaired six-run range is 0.326 to 0.509 ms; a separate first pilot observed 1.430 ms. Five following snapshots add zero pipeline-call time in every sample because frame-local handles bypass this path. These sums meet the two-millisecond CPU allowance; they cannot explain a 300-millisecond host-start outlier. Default desktop drawing never searches the preparation inventory each frame.
+
+## What native preparation still needs
+
+Keep the worker off by default until the cold/warm first-picture and complete-picture-gap gate passes on the integrated renderer. The next experiment is persistent `VkPipelineCache` data, with driver/device pipeline-cache UUID validation, a bounded file, atomic replacement and harmless fallback when a driver rejects it. Load before worker creation and collect data only after outstanding compilation has joined; keep the existing owner-thread publication and cancellation rules. A Vulkan cache created without external-synchronization flags can use the driver's internal synchronization, while its lifetime still belongs to the owner.
+
+Measure input construction, driver compilation, owner publication and queue waiting separately. Warm starts alone do not prove that disk caching will remove the remaining cost. Reduce duplicate shader storage and allow owned specifications to move into cache storage without changing the existing borrowed-call API; add length/hash rejection only where profiles establish a benefit, retaining full equality to resolve collisions. Optional families must not delay the first basic picture, and driver work must not create visible hitches during play. Re-enable the default only after repeated integrated measurements and lifetime tests meet the gate.
+
+Terrain and generated sprite effects now use the same inventory. Active terrain is First; unused terrain is Last. Sprite programs in the first scene are First and the rest of the catalog is Last. Specifications shared by two catalog entries retain the earlier loading order. Per-layer simulator tests prepare first, then draw without creating another pipeline; deliberately omitted entries and a disabled priority promotion are detected.
+
+
+## Final validation and limits
+
+On the integrated `a4ef7655` base plus terrain/glaze registration and the cache fast path: renderer 145/145, GPU 46/46, terrain 14/14, generated sprite effects 4/4, native Vulkan 68/68 with one Linux-only case skipped, and far-shadow probes 5/5 pass. Deliberately disabling priority promotion or omitting the terrain/catalog inventory is caught by the new tests, after which sources were restored. Fresh 2D and 3D game checks pass. The final root check identified missing `render.Prepares` forwarding in the lens example and, after its temporary correction, its `lens_check.work` caller. The coordinator owns those integration fixes, with the matching first-use example correction already on the prepared branch; they are not duplicated here. No final whole-workspace pass is claimed from this checkout. CI full verification remains pending; no full verification script or intentional real-device-loss test was run.
+
+The native worker remains experimental and off. Browser startup measurements and basic-light-to-dynamic-light switching belong to the browser slice's integrated report. This report does not claim that the optional native preparation gate passed, that vendor disk caches were cleared, that process RAM measures pipeline VRAM, or that the original faint face bands were fixed.
