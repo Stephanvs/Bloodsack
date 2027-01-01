@@ -1380,7 +1380,7 @@ pub const PAGE_CELLS: u32 = 128
 pub const GROUND_PAGE_BYTES: u64 = 187008
 
 /// A page's coordinates at one level. Level zero has the finest heights; each parent doubles spacing.
-@derive(Copy, Eq, Show, sack.Saved)
+@derive(Copy, Eq, Hash, Show, sack.Saved)
 pub struct GroundKey { pub level: u32 = 0, pub x: i32 = 0, pub z: i32 = 0 }
 
 /// The dimensions of a page source. Fine pages per side are a power of two from 1 through 128.

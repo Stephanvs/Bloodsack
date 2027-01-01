@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 160
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 74 types and 162
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -21,6 +21,7 @@ functions of the package, in the namespace `worlds`.
 | `levels` | The derive that lets a world take levels |
 | `load` | Loading a level into a world, and writing a world as a level |
 | `lod` | Levels of detail for ground, without cracks |
+| `page_lod` | One quadtree across an immutable paged source |
 | `parse` | The reader of the text format |
 | `pass` | One walk over the fields of an entity type, which reads them from text, writes them as text, or does the same with bytes |
 | `problem` | What is wrong with a level, where it is, and what to write instead |
@@ -793,6 +794,27 @@ pub fn Terrain.mesh(t: Terrain, patches: [Patch], eye: math.Vec3) -> GroundMesh
 
 /// How many triangles the patches have, holes included.
 pub fn triangle_count(patches: [Patch]) -> u64
+```
+
+## `page_lod.blood`: One quadtree across an immutable paged source
+
+```blood
+/// A global fine-grid patch and the page that supplies its vertices. The page's halo belongs to its neighbours.
+@derive(Copy, Eq)
+pub struct PagePatch { pub page: assets.GroundKey, pub patch: Patch }
+
+/// A global view of a paged source. Missing areas borrow ancestors; healthy areas keep their own detail.
+pub struct PageView {
+    pub patches: Vec<PagePatch> = []
+    pub waiting: bool = true
+}
+
+/// Plans the same global patch mesh as ordinary terrain. `height` is ground under the viewer in local metres.
+/// Missing data changes only its area's supplying page. The drawing sampler blends ancestor contributions at shared global points.
+pub fn page_patches(build: assets.GroundBuild, eye: math.Vec3, height: f32, available: assets.GroundKey -> bool, d: Detail = Detail {}) -> PageView fails { assets.BadGround }
+
+/// A morphed vertex, in the source world's local metres. The same canonical diagonal is used by ordinary terrain.
+pub fn PagePatch.vertex(p: PagePatch, page: assets.GroundPage, i: u32, j: u32, eye: math.Vec3, height: f32) -> math.Vec3
 ```
 
 ## `parse.blood`: The reader of the text format
