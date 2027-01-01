@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 218
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 220
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -551,6 +551,12 @@ pub fn Frame.veil(f: Frame) -> gpu.Sampled
 ```blood
 /// Prepares all blend states of a sprite program at load. Values and textures never enter these keys.
 pub fn Flat.ready_glaze(mut f: Flat, mut g: gpu.Gpu, id: u64, vertex: gpu.Shader, fragment: gpu.Shader) needs { gpu.Driver } fails { gpu.Error }
+
+/// The complete generated-sprite specification, shared by drawing and catalog preparation.
+pub fn glaze_spec(vertex: gpu.Shader, fragment: gpu.Shader, output: gpu.Format, samples: u32, blend: gpu.Blend) -> gpu.GraphicsSpec
+
+/// Whether this picture has uploaded a sprite using this generated program.
+pub fn Flat.uses_glaze(f: Flat, id: u64) -> bool
 
 /// The first sprite program that was drawn without its generated preparation layer.
 pub fn Flat.missing_glaze(f: Flat) -> Option<u64>
@@ -1244,6 +1250,8 @@ pub struct Preparation {
     /// The first scene names darkness or flat lamps. Unused lighting families go behind loading.
     pub flat_lighting: bool = false
     pub flat_bounce: bool = false
+    /// Generated sprite programs used by the first scene. Other catalog programs prepare last.
+    pub glazes: Vec<u64> = []
     pub wants: Vec<PipelineWant> = []
 }
 

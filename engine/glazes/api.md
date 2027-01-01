@@ -47,5 +47,5 @@ pub service Catalog default NoCatalog {
 pub layer NoCatalog: Catalog
 
 /// The generated Ready bundle uses this load pass for its plain-data catalog.
-pub layer Prepared: render.Passes needs { render.Passes, gpu.Driver, Catalog }
+pub layer Prepared: render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver, Catalog }
 ```

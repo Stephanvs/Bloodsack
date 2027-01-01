@@ -53,8 +53,8 @@ pub service Shelf { fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack
 pub fn show(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf }
 
 /// Adds terrain to the normal deferred surfaces and the sun's maps, with separate culling for every view.
-/// A game without terrain gets the ordinary plan and allocates no GPU resources.
-pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver }
+/// A game without terrain keeps the ordinary drawing plan and no terrain buffers; its pipeline inventory goes last.
+pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver }
 ```
 
 ## `shaders.blood`: `shaders`
