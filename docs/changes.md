@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **A terrain family can first appear during play.** Ordinary and paged terrain ask for their colour and shadow programs together when first lent. The existing picture keeps drawing while the host prepares them; the new family appears only when all are ready, without restarting loading. An unused storage family is absent from the initial inventory. Exact pictures prepare immediately. Build `examples/web_ground_late` with the other baseline browser fixtures; the gate accepts that delivery as its fifth optional argument.
+
 - **A program needed during play moves ahead of unused choices.** Desktop and browser hosts now promote a drawing-site request even when its preparation inventory already lists it as Last. It is not queued or counted twice. Native worker plans after the first-picture gate stay limited to one in flight, so an unused backlog cannot hide a newly needed program.
 
 - **Unseen reflections are an optional browser choice.** A game's `.ScreenAndRays` source or explicit `rays.Tracing` selects the retained adapter. Full devices use software scene rays even without optional GPU features; four-storage devices keep Screen. The ordinary 3D starter carries no extra ray shaders. Cold browser shader preparation is much slower than Screen and keeps the loading picture visible. [Browser pictures, startup and size](design/research/mirrors-rays-web.md). A completed long compilation no longer produces a false idle-picture warning before its next player turn.

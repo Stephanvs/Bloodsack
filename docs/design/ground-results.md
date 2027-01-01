@@ -320,4 +320,23 @@ The joined instance renderer still reproduced the newcomer's plain-terrain failu
 
 The final changed-package run passed 46 tests: 45 in ground and one in the fixture, including six cached verdicts. The focused ABI test failed before the repair. `baseline-prove.mjs` includes the layout audit and this eight-case matrix, with `build/web/web_ground_modes` as its default terrain delivery. Full verification remains pending CI.
 
+## Terrain first lent during play
+
+The initial inventory now contains only storage families actually supplied. First lending the other family requests its two colour and four near/far shadow programs through `Frame.pipeline_when_ready`. Ground asks for all six before deciding whether that family can draw; its upload still runs, and the existing terrain continues. The shared numeric-image program participates in readiness too. Ordinary-only games do not compile paged programs at startup, and paged-only games do not compile ordinary programs.
+
+`examples/web_ground_late` contains two adjacent generated islands. Seed 2 starts ordinary and seed 1 starts paged; N adds the other without removing the first. Its controlled-driver test failed before this change and passes after. It requires exactly six new jobs, lets the two colour jobs finish while holding all four shadow jobs, and checks every picture for existing colour/shadow submissions, no new partial geometry, no problems and no unprepared misses. Releasing the shadows admits both new colour and shadow. The same audit passed twice on real offscreen Direct3D12 and saved both 480 by 270 final pictures without opening a window or sound device.
+
+`tools/web/ground-late.mjs` holds the corresponding real WebGPU asynchronous shadow requests and counts actual submitted ground draws. All four cases passed in isolated, muted Edge:
+
+| Device | Initial terrain | Existing colour/shadow draws while waiting | New colour/shadow draws while waiting | New colour/shadow draws after release | Changed pixels after release, over 6/255 |
+| --- | --- | --- | --- | --- | --- |
+| Full | Ordinary | 1 / 1 | 0 / 0 | 1 / 1 | 7,461 |
+| Full | Paged | 1 / 1 | 0 / 0 | 1 / 1 | 8,224 |
+| Baseline | Ordinary | 1 / 1 | 0 / 0 | 1 / 1 | 7,646 |
+| Baseline | Paged | 1 / 1 | 0 / 0 | 1 / 1 | 8,224 |
+
+Every waiting/release redraw preserves the raw world snapshot and game frame count. GPU errors, runtime exceptions and game problems are empty. The initial pipeline cache contains only the initial storage family. The baseline uses default 4/32/8 limits with no optional features and the split solid pass; the full device uses the combined pass. Initial versus waiting pictures differ by 222 to 544 edge pixels after the input step and shadow cadence, below the 1,000-pixel limit; the added island exceeds that limit in every case. The audit checks that colour and shadow are either both absent or both present throughout release. These are correctness checks, not timing measurements.
+
+The final ground plus late-fixture run passed 47 tests. The generated uniform audit still passes all 18 entries and 38 declarations; API generation changes no public list. The baseline gate includes both the earlier eight static mode cases and these four late cases. Build `examples/web_ground_late` with the other fixtures; its delivery is the fifth optional `baseline-prove.mjs` argument and defaults to `build/web/web_ground_late`. Full verification remains pending CI.
+
 A separate proven defect remains for the next change: after an ordinary-only first picture, the first paged terrain requests programs outside the frozen host inventory and produces an unprepared-pipeline diagnostic. This matrix keeps that transition separate from the uniform repair.

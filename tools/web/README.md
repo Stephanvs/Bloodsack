@@ -451,6 +451,16 @@ features, rejects runtime/GPU errors, saves nonempty PNGs and a JSON report.
 The [phone results](../../docs/design/trials/phone-results.md) describe scope
 and failure controls. Emulation does not prove a physical phone.
 
+The baseline gate also runs ordinary/paged terrain with and without material layers,
+and a family first lent during play in both arrival orders. Build
+`examples/web_ground_modes` and `examples/web_ground_late` alongside the starter
+and model fixtures. `baseline-prove.mjs STARTER OUTPUT [MODELS] [TERRAIN] [LATE_TERRAIN]`
+defaults those terrain deliveries to `build/web/web_ground_modes` and
+`build/web/web_ground_late`. The late proof holds real shadow pipeline promises,
+requires existing ground to keep drawing, and admits the new colour and shadow
+together. Both terrain proofs cover full and default-limit devices and write
+PNG and JSON evidence. They make no startup timing claim.
+
 For startup investigation, `startup-profile.mjs` observes three fresh Edge
 profiles, each followed by a warm navigation in the same profile. The server
 uses identity responses with a one-hour HTTP cache. It records wasm resources

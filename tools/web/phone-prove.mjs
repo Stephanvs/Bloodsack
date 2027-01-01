@@ -7,6 +7,7 @@ import {resolve,extname,sep,join} from 'node:path';
 import {withEdge,decodePNG} from './edge.mjs';
 import {provePhone} from './phone-flows.mjs';
 import {proveGroundModes} from './ground-modes.mjs';
+import {proveGroundLate} from './ground-late.mjs';
 
 const [caseFile,output]=process.argv.slice(2);assert(caseFile&&output,'need CASES.json OUTPUT');
 const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1],breakMotion=process.argv.includes('--break-motion'),omitModels=process.argv.includes('--omit-model-files'),brokenModel=process.argv.includes('--broken-model');
@@ -167,6 +168,7 @@ try{
       await c.call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
       if(entry.phone)return provePhone(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
       if(entry.terrain)return proveGroundModes(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
+      if(entry.lateTerrain)return proveGroundLate(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
       if(entry.compare)return compareSolids(c,entry);
       await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?mute&test-device=baseline`});
       const deadline=Date.now()+15000;let state;

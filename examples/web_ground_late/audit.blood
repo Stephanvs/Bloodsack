@@ -1,0 +1,107 @@
+/// The same controlled program release and draw audit serve the simulator and native GPU proof.
+namespace web_ground_late
+
+@derive(Copy, Show)
+struct Counts { ordinary: u64 = 0, ordinary_shadow: u64 = 0, paged: u64 = 0, paged_shadow: u64 = 0 }
+struct AuditState {
+    target_paged: bool
+    released: bool = false
+    pipelines: Map<u64, (bool, bool)> = Map.new()
+    passes: Map<u64, (bool, bool)> = Map.new()
+    counts: Counts = Counts {}
+}
+service Audit {
+    fn release();
+    fn reset();
+    fn counts() -> Counts;
+    fn blocks(paged: bool) -> bool;
+    fn pipeline(raw: u64, paged: bool, shadow: bool);
+    fn bind(pass: u64, raw: u64);
+    fn draw(pass: u64);
+}
+fn release_audit(move held: std.sync.Shared<std.sync.Mutex<AuditState>>) { std.sync.Shared.release_mutex(move held) }
+fn open_audit(first_paged: bool) -> std.sync.Shared<std.sync.Mutex<AuditState>> { std.sync.Shared.new_mutex(AuditState { target_paged: !first_paged }) }
+layer AuditData(first_paged: bool): Audit {
+    let held: std.sync.Shared<std.sync.Mutex<AuditState>> = open_audit(first_paged);
+    defer release_audit(move held);
+    fn release() { held.with_mutex { mut s => s.released = true } }
+    fn reset() { held.with_mutex { mut s => s.counts = Counts {} } }
+    fn counts() -> Counts { held.with_mutex { mut s => s.counts } }
+    fn blocks(paged: bool) -> bool { held.with_mutex { mut s => paged == s.target_paged && !s.released } }
+    fn pipeline(raw: u64, paged: bool, shadow: bool) { held.with_mutex { mut s => s.pipelines.insert(raw, (paged, shadow)) } }
+    fn bind(pass: u64, raw: u64) {
+        held.with_mutex { mut s =>
+            if s.pipelines.lookup(raw) is .Some(kind) { s.passes.insert(pass, kind) } else { let _ = s.passes.remove(pass) }
+        }
+    }
+    fn draw(pass: u64) {
+        held.with_mutex { mut s =>
+            if s.passes.lookup(pass) is .Some(kind) {
+                if kind.0 { if kind.1 { s.counts.paged_shadow += 1 } else { s.counts.paged += 1 } }
+                else { if kind.1 { s.counts.ordinary_shadow += 1 } else { s.counts.ordinary += 1 } }
+            }
+        }
+    }
+}
+layer HeldShadowPrograms: gpu.Driver needs { gpu.Driver, Audit } {
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        let terrain = spec.vertex.name.starts_with("ground_")
+        let paged = spec.vertex.name.contains("page")
+        let shadow = spec.vertex.name.contains("shadow")
+        if terrain && shadow && Audit.blocks(paged) { fail gpu.Error { what: "hold the new terrain shadows", why: gpu.PIPELINE_WAIT } }
+        let raw = gpu.Driver.make_pipeline(device, spec)?
+        if terrain { Audit.pipeline(raw, paged, shadow) }
+        raw
+    }
+    fn bind(pass: u64, pipeline: gpu.Pipeline) { Audit.bind(pass, pipeline.id()); gpu.Driver.bind(pass, pipeline) }
+    fn draw(pass: u64, vertices: u32, how: gpu.Draw) { Audit.draw(pass); gpu.Driver.draw(pass, vertices, how) }
+    ..
+}
+
+fn draws_old(c: Counts, first_paged: bool) -> bool { if first_paged { c.paged > 0 && c.paged_shadow > 0 } else { c.ordinary > 0 && c.ordinary_shadow > 0 } }
+fn draws_new(c: Counts, first_paged: bool) -> bool { draws_old(c, !first_paged) }
+fn no_new(c: Counts, first_paged: bool) -> bool { if first_paged { c.ordinary == 0 && c.ordinary_shadow == 0 } else { c.paged == 0 && c.paged_shadow == 0 } }
+
+fn draw(mut r: render.Renderer, mut g: gpu.Gpu, t: sack.Sim<Islands>, target: gpu.Texture) needs { gpu.Driver, render.Passes, ground.Shelf, Audit } fails { gpu.Error } {
+    show(t.world)
+    Audit.reset()
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, t.scene, target)
+    c.submit_and_wait(g)?
+    drawn?
+    assert r.problems().is_empty() && g.take_unprepared().is_empty()
+}
+
+fn verify(mut g: gpu.Gpu, first_paged: bool) -> Vec<u8> needs { gpu.Driver, render.Passes, ground.Shelf, Audit } fails { gpu.Error } {
+    let r = render.Renderer.open(mut g)?; defer r.close(g)
+    let t = sack.headless<Islands>()
+    t.world.paged_first = first_paged; t.step(1)
+    show(t.world)
+    let inventory = r.preparation_for(t.scene)
+    for want in inventory.wants { if want is .Drawing { name, .. } && name.starts_with("ground ") {
+        assert !first_paged || name == "ground numeric image" || name.starts_with("ground page ")
+        assert first_paged || !name.starts_with("ground page ")
+    } }
+    for job in inventory.jobs_through(g, .Later) { assert g.prepare_job(job) }
+    r.scheduled(true); g.defer_pipelines(true); g.count_pipeline_misses(true)
+    let target = g.texture(gpu.TextureSpec { width: 480, height: 270, uses: gpu.TextureUse { sampled: true, target: true } })?
+    draw(mut r, mut g, t, target)?
+    assert draws_old(Audit.counts(), first_paged) && no_new(Audit.counts(), first_paged)
+    t.tap(.N); t.step(1)
+    draw(mut r, mut g, t, target)?
+    assert draws_old(Audit.counts(), first_paged) && no_new(Audit.counts(), first_paged)
+    let jobs = r.take_pipeline_requests()
+    assert jobs.len() == 6
+    let ready: u64 = 0
+    for job in jobs { if g.prepare_job(job) { ready += 1 } }
+    assert ready == 2
+    t.step(1); draw(mut r, mut g, t, target)?
+    assert draws_old(Audit.counts(), first_paged) && no_new(Audit.counts(), first_paged)
+    assert r.take_pipeline_requests().is_empty()
+    Audit.release()
+    for job in jobs { assert g.prepare_job(job) }
+    t.step(1); draw(mut r, mut g, t, target)?
+    assert draws_old(Audit.counts(), first_paged) && draws_new(Audit.counts(), first_paged)
+    assert r.take_pipeline_requests().is_empty() && g.pipeline_misses() == 0
+    g.read_texture(target)?
+}

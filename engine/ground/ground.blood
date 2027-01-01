@@ -76,6 +76,7 @@ struct Land {
     cuts: Vec<u64> = []
     full: bool = true
     painted: bool = false
+    programs_ready: bool = true
     style: Style = Style {}
     plans: Vec<PatchPlan> = []
     batches: PatchBatches = PatchBatches {}
@@ -248,22 +249,25 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver, render.L
     defer end_picture(move held);
 
     fn prepare(mut p: render.Preparation) {
-        let (active, paged) = std.sync.Shared.with_mutex(held) { mut s =>
+        let (active, ordinary, paged) = std.sync.Shared.with_mutex(held) { mut s =>
+            let ordinary = s.wants_ordinary || s.lands.any({ land => land.active })
             let paged = s.wants_pages || s.pages.any({ land => land.active })
-            (paged || s.wants_ordinary || s.lands.any({ land => land.active }), paged)
+            (ordinary || paged, ordinary, paged)
         }
         if active { p.space = true; p.surfaces = true }
         render.Passes.prepare(mut p)
         let order: render.LoadOrder = if active { .First } else { .Last }
-        p.draw("ground inline instances surface", surface_spec(false, true, true), order)
-        p.draw("ground inline instances layers", surface_spec(true, true, true), order)
-        p.draw("ground inline instances shadow", shadow_spec(true, true), order)
-        p.draw("ground inline instances far", far_spec(true, true), order)
+        if ordinary || !paged {
+            p.draw("ground inline instances surface", surface_spec(false, true, true), order)
+            p.draw("ground inline instances layers", surface_spec(true, true, true), order)
+            p.draw("ground inline instances shadow", shadow_spec(true, true), order)
+            p.draw("ground inline instances far", far_spec(true, true), order)
+            p.draw("ground instances surface", surface_spec(false, true), order)
+            p.draw("ground instances layers", surface_spec(true, true), order)
+            p.draw("ground instances shadow", shadow_spec(true), order)
+            p.draw("ground instances far", far_spec(true), order)
+        }
         p.draw("ground numeric image", numeric_spec(), order)
-        p.draw("ground instances surface", surface_spec(false, true), order)
-        p.draw("ground instances layers", surface_spec(true, true), order)
-        p.draw("ground instances shadow", shadow_spec(true), order)
-        p.draw("ground instances far", far_spec(true), order)
         if paged {
             p.draw("ground page inline instances surface", page_surface_spec(false, true, true), .First)
             p.draw("ground page inline instances layers", page_surface_spec(true, true, true), .First)
@@ -322,7 +326,7 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver, render.L
         if !f.name.starts_with("ground ") { return render.Passes.run(mut g, mut c, mut f)? }
         let s = std.sync.Shared.with_mutex(held) { mut s => std.mem.replace(mut s, Picture {}) }
         let done = try {
-            if f.name == "ground prepare" { s.prepare(mut g, mut c)? }
+            if f.name == "ground prepare" { s.prepare(mut g, mut c)?; s.prepare_programs(mut g, mut f)? }
             else if f.name == "ground surface" { s.surface(mut g, mut c, mut f)? }
             else { let far = f.name == "ground far shadows"; s.shadows(mut g, mut c, mut f, far)? }
         }
@@ -491,6 +495,31 @@ fn numbers(land: Land, p: worlds.Patch, eye: math.Vec3, style: Style) -> Vec<f32
 
 fn numeric_numbers(srgb: bool) -> Vec<f32> { [if srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0] }
 
+fn family_programs(mut f: render.Frame, mut g: gpu.Gpu, paged: bool, layered: bool) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    let prefix = if paged { "ground page" } else { "ground" }
+    let appearance = if layered { "layers" } else { "surface" }
+    let colour = f.pipeline_when_ready(mut g, "$prefix instances $appearance") { => if paged { page_surface_spec(layered, true) } else { surface_spec(layered, true) } }?
+    let inline_colour = f.pipeline_when_ready(mut g, "$prefix inline instances $appearance") { => if paged { page_surface_spec(layered, true, true) } else { surface_spec(layered, true, true) } }?
+    let shadow = f.pipeline_when_ready(mut g, "$prefix instances shadow") { => if paged { page_shadow_spec(false, true) } else { shadow_spec(true) } }?
+    let inline_shadow = f.pipeline_when_ready(mut g, "$prefix inline instances shadow") { => if paged { page_shadow_spec(false, true, true) } else { shadow_spec(true, true) } }?
+    let far = f.pipeline_when_ready(mut g, "$prefix instances far") { => if paged { page_shadow_spec(true, true) } else { far_spec(true) } }?
+    let inline_far = f.pipeline_when_ready(mut g, "$prefix inline instances far") { => if paged { page_shadow_spec(true, true, true) } else { far_spec(true, true) } }?
+    let numeric = f.pipeline_when_ready(mut g, "ground numeric image") { => numeric_spec() }?
+    colour.is_some() && inline_colour.is_some() && shadow.is_some() && inline_shadow.is_some() && far.is_some() && inline_far.is_some() && numeric.is_some()
+}
+
+fn Picture.prepare_programs(mut s: Picture, mut g: gpu.Gpu, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let ordinary: [bool; 2] = [false; 2]
+    let paged: [bool; 2] = [false; 2]
+    for kind in 0..2u64 {
+        let layered = kind != 0
+        if s.lands.any({ land => land.active && !land.style.layers.is_empty() == layered }) { ordinary[kind] = family_programs(mut f, mut g, false, layered)? }
+        if s.pages.any({ land => land.active && !land.style.layers.is_empty() == layered }) { paged[kind] = family_programs(mut f, mut g, true, layered)? }
+    }
+    for land in mut s.lands { land.programs_ready = ordinary[if land.style.layers.is_empty() { 0 } else { 1 }] }
+    for land in mut s.pages { land.programs_ready = paged[if land.style.layers.is_empty() { 0 } else { 1 }] }
+}
+
 fn MaterialImages.image(mut s: MaterialImages, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, path: str, numbers: bool) -> Option<gpu.Texture> needs { gpu.Driver } fails { gpu.Error } {
     if path.is_empty() { return .None }
     let .Some(source) = f.loaded_image(path) else { return .None }
@@ -544,13 +573,13 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
     for image in mut s.materials.images { image.used = false }
     let ordinary: Vec<SurfaceMaterial> = []; let paged: Vec<SurfaceMaterial> = []
     for land in mut s.lands {
-        if !land.active { ordinary.push(SurfaceMaterial {}); continue }
+        if !land.active || !land.programs_ready { ordinary.push(SurfaceMaterial {}); continue }
         let batch = land.prepare_batch(mut g, mut c, f.view, f.view.to_clip_now, 0)?
         let .Some(draw) = batch else { ordinary.push(SurfaceMaterial {}); continue }
         let material = s.materials.for_style(mut g, mut c, mut f, land.style, false, true, draw.inline)?; material.batch = batch; ordinary.push(move material)
     }
     for land in mut s.pages {
-        if !land.active || !land.ready() { paged.push(SurfaceMaterial {}); continue }
+        if !land.active || !land.programs_ready || !land.ready() { paged.push(SurfaceMaterial {}); continue }
         let batch = land.prepare_batch(mut g, mut c, f.view, f.view.to_clip_now, 0)?
         let .Some(draw) = batch else { paged.push(SurfaceMaterial {}); continue }
         let material = s.materials.for_style(mut g, mut c, mut f, land.style, true, true, draw.inline)?; material.batch = batch; paged.push(move material)
@@ -580,6 +609,11 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
 }
 
 fn Picture.shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
+    if s.lands.any({ land => land.active && land.programs_ready }) { s.ordinary_shadows(mut g, mut c, mut f, far)? }
+    s.page_shadows(mut g, mut c, mut f, far)?
+}
+
+fn Picture.ordinary_shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
     let inline = f.pipeline(mut g, if far { "ground inline instances far" } else { "ground inline instances shadow" }) { => if far { far_spec(true, true) } else { shadow_spec(true, true) } }?
     let instanced = f.pipeline(mut g, if far { "ground instances far" } else { "ground instances shadow" }) { => if far { far_spec(true) } else { shadow_spec(true) } }?
     for look in f.world.looks {
@@ -589,13 +623,13 @@ fn Picture.shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
         // Every view has four near maps; this pass draws only those of its own view.
         if !far && look.to_clip != f.view.shadows.to_clip[look.layer.to_u64()] { continue }
         let batches: Vec<Option<PatchDraw>> = []
-        for land in mut s.lands { batches.push(if land.active { land.prepare_batch(mut g, mut c, f.view, look.to_clip, if far { 5 + look.layer } else { 1 + look.layer }, far)? } else { .None }) }
+        for land in mut s.lands { batches.push(if land.active && land.programs_ready { land.prepare_batch(mut g, mut c, f.view, look.to_clip, if far { 5 + look.layer } else { 1 + look.layer }, far)? } else { .None }) }
         let texture = if look.canvas is .Own(t) { t } else { f.texture("shadow") }
         let pass = c.render([], .Some(gpu.DepthTarget { texture, clear: .None, keep: true, layer: look.layer.to_u8() }))
         c.vertex_uniform(2, gpu.matrix(look.to_clip))
         for n in 0..s.lands.len() {
             let land = s.lands[n]
-            if !land.active { continue }
+            if !land.active || !land.programs_ready { continue }
             let .Some(buffer) = land.buffer else { continue }
             let eye = land.at.to_local(f.view.eye)
             if batches[n] is .Some(batch) {
@@ -607,7 +641,6 @@ fn Picture.shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
         }
         pass.end()
     }
-    s.page_shadows(mut g, mut c, mut f, far)?
 }
 
 fn surface_spec(layered: bool = false, instances: bool = false, inline: bool = false) -> gpu.GraphicsSpec {
