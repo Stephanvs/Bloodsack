@@ -41,12 +41,27 @@ and saved values, with the reason in an accessible status. The file limit is
 saved run; it does not capture an unsaved live world. This needs no server API
 or clipboard permission. Offline support remains separate.
 
-Sound captions use `screen.CaptionBand`, shared with the desktop, and the same
-`sack.CaptionPointer` maps live input into the fitted complete game picture.
-Presses in the caption band stay outside the game; releases still reach it.
+Sound captions use `screen.CaptionBand`, shared with the desktop. Their default
+temporary plate keeps the picture and pointer coordinates full-sized and paints
+no dark rectangle while words are absent. Visible thumbs report their physical
+clearance to the compositor; landscape action buttons use a row between the
+sticks. The canvas already excludes CSS safe-area insets. Pages leave their
+controls above the caption area. The saved reserved-band choice instead fits
+the complete picture above captions and thumbs; `sack.CaptionPointer` maps
+live input back into that picture. Presses outside it stay outside the game;
+releases still reach it.
 The caption UI and atlas allocate only while captions are enabled. The build
 selects its adapter automatically from the same layer table for menus, or from
 wishes and speech in the game's packages. Plain games link no GUI or font data.
+
+`examples/web_caption_check` supplies a silent four-colour picture, ordinary
+pages, doubled text and both sticks with four action buttons. Build its browser
+delivery normally. A `phone-prove.mjs` case with `"captions": true`, `width`,
+`height` and `density` checks actual Painter uploads and saves title, plate,
+quiet, reserved-band and pause screenshots. Use fresh cases at 1280x720/DPR 1,
+390x844/DPR 3 and 844x390/DPR 3. Safe-area emulation is recorded explicitly.
+`blood run web_caption_check.native.main` writes the corresponding shared
+compositor pictures through Direct3D12 without a window or sound device.
 
 The shared `sack.Reader` sends menu and game speech to a language-tagged
 `aria-live="polite"` region. With screen reader mode keeps that region ready;

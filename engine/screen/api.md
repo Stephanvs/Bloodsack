@@ -8,7 +8,7 @@ functions of the package, in the namespace `screen`.
 | File | What it holds |
 |---|---|
 | `screen` | What a game lends, and the pass that draws it |
-| `captions` | The same caption band for window and browser hosts, drawn by Painter below the complete game picture |
+| `captions` | The same temporary caption plate or reserved band for window and browser hosts |
 | `painter` | The UI's painter outside a render plan |
 | `shaders` | `shaders` |
 
@@ -51,7 +51,7 @@ pub service Glass {
 pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver }
 ```
 
-## `captions.blood`: The same caption band for window and browser hosts, drawn by Painter below the complete game picture
+## `captions.blood`: The same temporary caption plate or reserved band for window and browser hosts
 
 ```blood
 /// Allocates no UI or GPU resources until captions are enabled. Close before discarding a band that has drawn.
@@ -64,10 +64,10 @@ pub struct CaptionBand {
 pub fn CaptionBand.new() -> CaptionBand
 
 /// Returns the unchanged-size game target. Off returns the host target and releases any previous band.
-pub fn CaptionBand.prepare(mut b: CaptionBand, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error }
+pub fn CaptionBand.prepare(mut b: CaptionBand, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32, bottom: f32 = 0.0) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error }
 
-/// Fits the finished game above the translated sound descriptions. No game pixel is cropped or covered.
-pub fn CaptionBand.draw(mut b: CaptionBand, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, lines: [str], language: str, density: f32, pixel_art: bool = false) needs { gpu.Driver } fails { gpu.Error }
+/// Shows translated descriptions on a temporary plate or in the player's reserved band. `bottom` clears host controls in physical pixels.
+pub fn CaptionBand.draw(mut b: CaptionBand, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, lines: [str], language: str, density: f32, pixel_art: bool = false, bottom: f32 = 0.0) needs { gpu.Driver } fails { gpu.Error }
 
 /// Layout and missing-glyph diagnostics of the current caption picture. Off has none.
 pub fn CaptionBand.problems(b: CaptionBand) -> Vec<str>
@@ -75,8 +75,8 @@ pub fn CaptionBand.problems(b: CaptionBand) -> Vec<str>
 /// Returns this band's GPU resources. CPU caption lines belong to the host and survive graphics recovery.
 pub fn CaptionBand.close(move b: CaptionBand, mut g: gpu.Gpu) needs { gpu.Driver }
 
-/// Builds the shared caption UI from the host's fit and translated lines.
-pub fn caption_picture(mut ui: gui.Ui, fit: sack.CaptionFit, lines: [str], density: f32)
+/// Builds the shared plate or reserved band. Empty plate captions paint only the full game image; `bottom` clears host controls.
+pub fn caption_picture(mut ui: gui.Ui, fit: sack.CaptionFit, lines: [str], density: f32, bottom: f32 = 0.0)
 ```
 
 ## `painter.blood`: The UI's painter outside a render plan

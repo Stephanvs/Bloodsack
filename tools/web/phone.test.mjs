@@ -62,6 +62,21 @@ test('only declared sticks and up to four bound action buttons have drawn and hi
   }
 });
 
+test('visible thumb clearance reaches captions at physical density and landscape leaves a reading area',()=>{
+  for(const [width,height] of [[390,844],[844,390]]){
+    const touch={left:true,right:true,buttons:['PadSouth','PadEast','PadWest','PadNorth'].map(button=>({button,label:button}))};
+    const layout=touchLayout(width,height,touch),r={left:0,top:0,width,height};
+    const fake={lastInput:'touch',windowRequest:{playing:true,touch},thumbs:{clear(){}},thumbElements:[],thumbKey:JSON.stringify(layout),canvas:{height:height*3,getBoundingClientRect:()=>r}};
+    Host.prototype.paintThumbs.call(fake);
+    const want=Math.max(...layout.map(t=>height-t.y+t.radius))*3;
+    assert.equal(fake.captionBottom,want);
+    if(width>height)assert.equal(want,420,'landscape controls leave captions above their single row');
+    const imports=Host.prototype.imports.call({...fake,renderer:{imports:()=>({})}});
+    assert.equal(imports.env.sack_web_caption_bottom(),want);
+    fake.lastInput='keys';Host.prototype.paintThumbs.call(fake);assert.equal(fake.captionBottom,0);
+  }
+});
+
 test('round buttons send their actual rebound key and independent fingers release once',()=>{
   const {events,t}=thumb();t.begin(1,'button:PadSouth',0,0,'PadSouth');t.begin(2,'button:K',0,0,'K');
   t.move(1,100,100,60);assert.equal(events.length,2);t.end(1);t.clear();

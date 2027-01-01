@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Sound captions use a temporary plate by default.** Desktop and browser keep the full-sized game picture and show a dark plate only while words remain. It clears the safe area, visible phone controls and the pages' buttons, including at twice text size. Landscape touch actions use a row between the sticks. **Reserve a caption band** retains the permanent band below a fitted complete picture; `sack.Wishes.caption_band` makes the same choice without pages. Older saved settings default to plates.
+
 - **Arriving terrain refreshes its distant shadow.** A terrain family waiting for drawing programs no longer publishes a shadow caster or a paged accuracy note. Once drawable, its caster joins the list and invalidates the cached far maps even with a still sun and camera.
 
 - **A terrain family can first appear during play.** Ordinary and paged terrain ask for their colour and shadow programs together when first lent. The existing picture keeps drawing while the host prepares them; the new family appears only when all are ready, without restarting loading. An unused storage family is absent from the initial inventory. Exact pictures prepare immediately. Build `examples/web_ground_late` with the other baseline browser fixtures; the gate accepts that delivery as its fifth optional argument.

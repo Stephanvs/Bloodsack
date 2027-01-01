@@ -120,7 +120,7 @@ Every game has it. These are its 196 types and 518 functions, in the namespace `
 | `arriving` | How a loading page waits for the first picture of a game |
 | `bodies` | The small part of a physics package that another module needs to read and push a body |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
-| `captions` | Words for sounds, beside the picture instead of over it |
+| `captions` | Words for sounds on a temporary plate, or in an optional reserved band |
 | `eyes` | Colours for people who do not see all of them |
 | `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
@@ -3904,7 +3904,7 @@ pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool
 pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2)
 ```
 
-## `captions.blood`: Words for sounds, beside the picture instead of over it
+## `captions.blood`: Words for sounds on a temporary plate, or in an optional reserved band
 
 ```blood
 /// Where a sound is, relative to whoever hears it. A flat pan has left, centre and right.
@@ -3944,9 +3944,13 @@ pub fn Captions.keys(c: Captions) -> Vec<str>
 /// What is shown now, in the menus' language. `words` contains the keys that the UI translated, and a line with no key stays as written.
 pub fn Captions.text(c: Captions, language: str, words: [(str, str)] = [], wait_for_words: bool = false) -> Vec<str>
 
-/// The full game picture fitted above a caption band, in physical pixels. No pixel of the game is cropped or covered.
+/// The game picture and the available caption area in physical pixels. A plate keeps the game full-sized.
 @derive(Copy, Eq)
 pub struct CaptionFit {
+    /// Whether the player chose the permanent band below a fitted game picture.
+    pub reserved: bool = false
+    /// Host controls below the reserved caption text, in physical pixels.
+    pub controls: f32 = 0.0
     pub game: [f32; 4]
     pub band: [f32; 4]
     pub font: f32
@@ -3955,10 +3959,10 @@ pub struct CaptionFit {
     pub scale: f32
 }
 
-/// Reserves up to three readable lines below the picture. A small display has fewer lines. The game keeps its original size and cameras.
-pub fn caption_fit(size: math.Vec2, wishes: Wishes, density: f32 = 1.0) -> CaptionFit
+/// Keeps the full picture for a temporary plate, or fits it above the player's reserved band. Up to three rows keep the requested letter size.
+pub fn caption_fit(size: math.Vec2, wishes: Wishes, density: f32 = 1.0, bottom: f32 = 0.0) -> CaptionFit
 
-/// Whether a physical pointer is inside the game picture. A press that begins in the band or a margin belongs to neither game nor menus.
+/// Whether a physical pointer is inside the game picture. A reserved band or its margins take no presses; a temporary plate keeps the original coordinates.
 pub fn CaptionFit.holds(f: CaptionFit, at: math.Vec2) -> bool
 
 /// Maps into the game's coordinates, clamping outside positions to its nearest edge, as at the edge of a window. `holds` decides presses.
@@ -4740,8 +4744,10 @@ pub struct Wishes {
     pub speech: f32 = 1.0
     /// The same on both sides, for somebody who hears with one ear.
     pub mono: bool = false
-    /// Short descriptions and directions for sounds, in a band below the full game picture.
+    /// Short descriptions and directions for sounds, on a dark plate only while words are visible.
     pub captions: bool = false
+    /// Fits the whole picture above a permanent caption band instead of covering its lower edge.
+    pub caption_band: bool = false
     /// Whether the menus are read aloud, and how fast: 1 is as the voice speaks by itself. See `aloud.blood`.
     pub aloud: Aloud = Aloud.WithScreenReader
     pub pace: f32 = 1.0

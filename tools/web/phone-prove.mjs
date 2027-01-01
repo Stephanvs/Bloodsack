@@ -8,6 +8,7 @@ import {withEdge,decodePNG} from './edge.mjs';
 import {provePhone} from './phone-flows.mjs';
 import {proveGroundModes} from './ground-modes.mjs';
 import {proveGroundLate} from './ground-late.mjs';
+import {proveCaptions} from './captions.mjs';
 
 const [caseFile,output]=process.argv.slice(2);assert(caseFile&&output,'need CASES.json OUTPUT');
 const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1],breakMotion=process.argv.includes('--break-motion'),omitModels=process.argv.includes('--omit-model-files'),brokenModel=process.argv.includes('--broken-model');
@@ -63,12 +64,12 @@ const server=createServer((request,response)=>{
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const inspect=`(()=>{const h=window.sack,r=h?.renderer,d=r?.device;if(h?.id&&!h.stopped)h.inspect();return {ready:h?.ready,stopped:h?.stopped,basic:r?.lastSubmittedFrame?.basic,gamePicture:r?.firstGamePictureMs,problems:h?.problems?.slice(0,8),gpu:r?.errors,front:h?.snapshot?.world?.resources?.front?.page,resources:h?.snapshot?.world?.resources,models:[...(h?.modelReports?.values()||[])],frames:h?.frames,wasmBytes:h?.wasmBytes,wasmMemory:h?.exports?.memory?.buffer.byteLength,request:r?.deviceRequest,deviceReport:r?.deviceReport,features:d?[...d.features]:[],limits:d?{storageTextures:d.limits.maxStorageTexturesPerShaderStage,colourBytes:d.limits.maxColorAttachmentBytesPerSample,storageBuffers:d.limits.maxStorageBuffersPerShaderStage}:null,message:document.querySelector('#message-text')?.textContent};})()`;
 
-async function screenshot(c,name){
+async function screenshot(c,name,minimumColours=20){
   await c.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
   await c.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
   const png=Buffer.from((await c.call('Page.captureScreenshot',{format:'png'})).data,'base64'),decoded=decodePNG(png);
   const colours=new Set();for(let i=0;i<decoded.pixels.length;i+=4)colours.add(decoded.pixels.readUInt32LE(i));
-  assert(colours.size>20,'the complete-picture marker hid an empty surface');
+  assert(colours.size>minimumColours,'the complete-picture marker hid an empty surface');
   const picture=resolve(output,name+'.png');writeFileSync(picture,png);return {picture,colours:colours.size,decoded};
 }
 function healthy(state,c,allowed=[]){
@@ -169,6 +170,7 @@ try{
       if(entry.phone)return provePhone(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
       if(entry.terrain)return proveGroundModes(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
       if(entry.lateTerrain)return proveGroundLate(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
+      if(entry.captions)return proveCaptions(c,{entry,base:`http://127.0.0.1:${server.address().port}/`,output,inspect,screenshot});
       if(entry.compare)return compareSolids(c,entry);
       await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?mute&test-device=baseline`});
       const deadline=Date.now()+15000;let state;

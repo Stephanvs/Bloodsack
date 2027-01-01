@@ -859,7 +859,7 @@ Give a sound a short description beside its file: `const DOOR: sack.Sound = sack
 
 `pages.languages()` lists the built-in menu language codes, including regional versions such as `pt-PT`. Use it to check that each has your sound descriptions. `front.ui.texts.languages()` instead lists the languages your game has already added.
 
-Whoever chooses **Sound captions** in settings sees `[a door creaks, left]` in a black band below the whole picture. The band stays while the choice is on, so a sound never makes the picture jump. Letters follow the player's size up to twice the least; a small display shows fewer lines. `assert t.captions() == ["[a door creaks, left]"]` reads them in a silent test. Call `DOOR.problems()` or `mixer.problems(captions: true)` to find sounds that have no description. An older game with none keeps working.
+Whoever chooses **Sound captions** in settings sees `[a door creaks, left]` on a dark plate over the lower edge of the full-sized picture. The plate appears only while there are words, stays in the safe area and above visible phone controls, and the pages keep their buttons clear of it. Letters follow the player's size up to twice the least; a small display shows fewer recent descriptions and wraps their words. **Reserve a caption band** keeps the optional permanent band below a fitted complete picture. Games without pages choose that with `sack.Wishes { captions: true, caption_band: true }`. `assert t.captions() == ["[a door creaks, left]"]` reads them in a silent test. Call `DOOR.problems()` or `mixer.problems(captions: true)` to find sounds that have no description. An older game with none keeps working.
 
 ## 8. Hang one thing on another
 

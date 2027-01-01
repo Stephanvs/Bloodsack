@@ -42,6 +42,8 @@ functions of the package, in the namespace `web`.
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
+    /// Physical pixels occupied by the page's visible thumb controls, outside the game's state.
+    fn caption_bottom() -> f32 = "sack_web_caption_bottom";
 }
 
 /// An event from the page. Coordinates are canvas pixels, and pad numbers count from one.
@@ -130,9 +132,9 @@ pub service CaptionPainter default NoCaptionPainter {
     /// Drops that compositor while its GPU is still open.
     fn close(id: u64, mut g: gpu.Gpu);
     /// Chooses the unchanged-size game target before the renderer draws.
-    fn prepare(id: u64, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32) -> gpu.Texture fails { gpu.Error };
-    /// Fits the complete picture above its translated caption lines.
-    fn draw(id: u64, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, lines: [str], language: str, density: f32, pixel_art: bool) fails { gpu.Error };
+    fn prepare(id: u64, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32, bottom: f32 = 0.0) -> gpu.Texture fails { gpu.Error };
+    /// Shows a plate or reserved band, clearing the visible thumb controls by `bottom` physical pixels.
+    fn draw(id: u64, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, lines: [str], language: str, density: f32, pixel_art: bool, bottom: f32) fails { gpu.Error };
     /// Reports caption layout and missing letters.
     fn problems(id: u64) -> Vec<str>;
     /// Whether this build has menus or speech for the accessible live region.

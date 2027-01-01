@@ -108,7 +108,8 @@ export function touchLayout(width,height,touch={}){
   if(touch.right)out.push({side:'right',x:width-80,y:height-80,radius:60,label:'◎',button:null});
   const positions=touch.right?[[width-54,height-210],[width-119,height-272],[width-54,height-334],[width-184,height-210]]:[[width-54,height-70],[width-119,height-132],[width-54,height-194],[width-184,height-70]];
   for(const [i,b] of (touch.buttons||[]).slice(0,4).entries()){
-    const [x,y]=positions[i];out.push({side:'button:'+b.button,x,y,radius:30,label:b.label,button:b.button});
+    const [x,y]=width>=640&&height<500?[width/2+(i-(Math.min(touch.buttons.length,4)-1)/2)*66,height-70]:positions[i];
+    out.push({side:'button:'+b.button,x,y,radius:30,label:b.label,button:b.button});
   }
   return out;
 }
@@ -232,6 +233,7 @@ export class Host {
         else if (kind === 20) this.widgets=JSON.parse(text);
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
+      sack_web_caption_bottom: () => this.captionBottom || 0,
       ...gpu,
     } };
   }
@@ -454,10 +456,12 @@ export class Host {
   }
   paintThumbs(){
     const shown=this.lastInput==='touch'&&this.windowRequest?.playing===true&&!this.pagePaused&&!this.windowRequest?.typing;
+    this.captionBottom=0;
     if(!shown)this.thumbs?.clear();
     if(!shown&&!this.thumbElements?.length)return;
     const r=this.canvas.getBoundingClientRect(),p=this.canvas.parentElement?.getBoundingClientRect()||r;
     const layout=touchLayout(r.width,r.height,this.windowRequest?.touch);
+    if(shown)this.captionBottom=Math.max(0,...layout.map(t=>r.height-t.y+t.radius))*this.canvas.height/r.height;
     const key=JSON.stringify(layout);
     if(key!==this.thumbKey){
       this.thumbs.clear();for(const node of this.thumbElements||[])node.remove();
