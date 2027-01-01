@@ -1,0 +1,111 @@
+namespace progressive_reference
+
+@derive(std.Json)
+struct Arrival { noted: bool = false, named: u64 = 0, there: u64 = 0, waits: Vec<str> = [], resized: Vec<f32> = [], scale: f32 = 1.0 }
+@derive(std.Json)
+struct Event { kind: str, button: Option<sack.Button> = .None, x: f32 = 0.0, y: f32 = 0.0, number: u32 = 0 }
+@derive(std.Json)
+struct Row { events: Vec<Event>, arrival: Arrival, names: Vec<str>, ready: Vec<bool>, full: bool, drawn: bool }
+@derive(std.Json)
+struct Replay { rows: Vec<Row>, checks: Vec<u64> }
+@derive(std.Json)
+struct Check { frame: u64, state: str }
+
+fn pictures(basic: bool, progress: bool) needs { platform.Plain, gpu.Driver, render.Passes, render.Prepares, screen.Easel, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let replay = std.json.decode<Replay>(std.sys.Fs.read_text(".scratch/progressive-replay.json")?)?
+    let p = platform.start(video: true, silent: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: .Direct3d12)?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    defer r.close(g)
+    let target = g.texture(gpu.TextureSpec { width: 480, height: 270, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let t = sack.headless<GAME_PACKAGE.World>(seed: 1)
+    let jobs: Vec<gpu.PipelineJob> = []
+    let names: Vec<str> = []
+    let orders: Vec<render.LoadOrder> = []
+    let checks: Vec<Check> = []
+    let folder = if basic { ".scratch/progressive-native-basic" } else if !progress { ".scratch/progressive-native-no-progress" } else { ".scratch/progressive-native" }
+    std.sys.Fs.make_dir_all(folder)?
+    let shown = false
+    for frame in 0..replay.rows.len() {
+        let row = replay.rows[frame]
+        let events: Vec<sack.InputEvent> = []
+        for e in row.events {
+            events.push(.From(.Keys(1)))
+            match e.kind {
+                "down" => { let .Some(button) = e.button else { fail gpu.Error { what: "replay input", why: "missing button" } }; events.push(.Down(button)) }
+                "up" => { let .Some(button) = e.button else { fail gpu.Error { what: "replay input", why: "missing button" } }; events.push(.Up(button)) }
+                "focus" => events.push(.FocusGained)
+                "blur" => events.push(.FocusLost)
+                "typed" => events.push(.Typed(e.number))
+                "pointer" => events.push(.Pointer(math.Vec2.new(e.x, e.y)))
+                "travel" => events.push(.Travel(math.Vec2.new(e.x, e.y)))
+                _ => fail gpu.Error { what: "replay input", why: "unhandled event ${e.kind}" }
+            }
+        }
+        t.cx.recycle(mut t.scene)
+        let a = row.arrival
+        let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { elapsed_ns: 16666667, events, view: math.Vec2.new(480.0, 270.0), scale: a.scale, resized: if a.resized.len() == 2 { .Some(math.Vec2.new(a.resized[0], a.resized[1])) } else { .None }, picture: if progress { .Some(sack.Arriving { noted: a.noted, named: a.named, there: a.there, waits: a.waits.clone() }) } else { .None } })
+        screen.show(t.world.front.ui)
+        if jobs.is_empty() {
+            let inventory = r.preparation_for(out.scene)
+            for want in inventory.wants { match want {
+                .Drawing { name, spec, order } => { names.push(name.clone()); jobs.push(g.pipeline_job(.Drawing(spec.clone()))); orders.push(order) }
+                .Computing { name, shader, order } => { names.push(name.clone()); jobs.push(g.pipeline_job(.Computing(shader.clone()))); orders.push(order) }
+            } }
+            r.scheduled(out.scene.has_space())
+        }
+        if jobs.len() != row.ready.len() { fail gpu.Error { what: "replay inventory", why: "native ${jobs.len()} entries, browser ${row.ready.len()}" } }
+        assert names == row.names
+        for i in 0..jobs.len() { if row.ready[i] && (!basic || orders[i] == .First) { assert g.prepare_job(jobs[i]) } }
+        // This cache now contains exactly the inventory entries accepted in the recorded browser frame.
+        g.defer_pipelines(true)
+        r.time = out.scene.now.to_f32()
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, out.scene, target)
+        if drawn is .Err(e) {
+            assert e.why == gpu.PIPELINE_WAIT
+            if !shown { r.loading(mut g, mut c, target) catch { failed => c.refuse(failed) } } else { c.refuse(e) }
+        } else { shown = true }
+        let submitted = try c.submit_and_wait(g)
+        if submitted is .Err(e) { assert e.why == gpu.PIPELINE_WAIT }
+        assert r.problems().is_empty()
+        if !basic && progress && (drawn.is_ok() != row.drawn || r.plan().contains("light direct") != row.full) {
+            if drawn is .Err(e) { std.sys.Stdio.eprintln(e.text()) }
+            fail gpu.Error { what: "replay frame ${frame + 1}", why: "native drawn=${drawn.is_ok()}, full=${r.plan().contains("light direct")}; browser drawn=${row.drawn}, full=${row.full}" }
+        }
+        t.scene = out.scene
+        if replay.checks.contains(frame + 1) {
+            assert drawn.is_ok()
+            let pixels = g.read_texture(target)?
+            let bytes = image.png_encode(image.Image { w: 480, h: 270, pixels }) catch { _ => fail gpu.Error { what: "encode progressive reference", why: "PNG encoding failed" } }
+            std.sys.Fs.write("$folder/frame-${frame + 1}.png", bytes)?
+            checks.push(Check { frame: frame + 1, state: t.dump() })
+        }
+    }
+    std.sys.write_text("$folder/checks.json", std.json.encode(checks))?
+    std.sys.Stdio.eprintln("PASS progressive native replay: ${replay.rows.len()} fixed frames, ${checks.len()} pictures")
+}
+
+/// A readback reference that consumes the browser's recorded incoming and pipeline readiness in the same fixed frames.
+pub fn main() -> u8 {
+    provide { std.sys.Host, platform.VoiceCalls, platform.Loader, platform.Sdl, platform.SdlGpu, platform.SdlDriver, platform.InTurn, platform.Careful, gpu.ImmediatePlans, gpu.ImmediateCompiler, render.Engine, std.tasks.PoolTasks, BrowserSamples, light.Dynamic(light.Options { tier: .Low }), lens.Film, screen.Screen } {
+        let basic = std.os.args().contains("--basic")
+        let progress = !std.os.args().contains("--omit-picture-progress")
+        let okay = true
+        pictures(basic, progress) catch {
+            platform.Error { what, why } => { std.sys.Stdio.eprintln("platform $what: $why"); okay = false }
+            gpu.Error { what, why } => { std.sys.Stdio.eprintln("gpu $what: $why"); okay = false }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("file $path: $kind"); okay = false }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("malformed text at $at"); okay = false }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("malformed replay JSON"); okay = false }
+        }
+        if okay { 0 } else { 1 }
+    }
+}
+
+layer BrowserSamples: gpu.Driver needs { gpu.Driver } {
+    fn takes_samples(device: u64, format: gpu.Format, samples: u32) -> bool { (samples == 1 || samples == 4) && gpu.Driver.takes_samples(device, format, samples) }
+    ..
+}

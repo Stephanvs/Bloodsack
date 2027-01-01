@@ -489,3 +489,30 @@ pipeline refusals and explicitly marks the known native-only VFX and virtual-
 geometry paths. Any new unclassified refusal fails the run. This submits no
 GPU commands and makes no timing or image claim. The committed summary is
 [the complete Edge audit](../../docs/design/webgpu-edge-audit.json).
+
+For default full-light parity after progressive startup, use an owned scratch
+copy of a fresh 3D starter inside this checkout's `.scratch` directory:
+
+```
+python tools/web/progressive_fixture.py .scratch/STARTER
+node tools/web/progressive-prove.mjs .scratch/STARTER
+node tools/web/progressive-prove.mjs .scratch/STARTER --replay --omit-full
+node tools/web/progressive-prove.mjs .scratch/STARTER --replay --omit-picture-progress
+```
+
+The last two commands must fail. The creator refreshes the scratch engine from
+this checkout, instruments only its private web copy, and builds the native
+reference and browser delivery. The game source stays unchanged; the scratch
+delivery becomes a test fixture and must not be used for startup timing.
+`--native-only` rebuilds its reference without repeating the browser build.
+
+The browser records actual incoming picture progress and raw input. The native
+reference replays those inputs and the same accepted pipeline inventory for
+every attempted frame, including waits. Both keep default quality and jitter.
+The prover enters Play through the real menu, requires unpaused simulation,
+clears the title for 20 game frames, and compares six complete visible full-light
+pictures plus raw state strings. A full-light render plan behind an opaque menu
+cannot pass as this proof. Private trace messages use 60013/60014 and are consumed
+before the production host; typing and rumble messages 13/14 pass through.
+The [recorded result](../../docs/design/webgpu-progressive.json) keeps the limits
+and negative-control evidence.

@@ -774,6 +774,43 @@ or disabled uniformity validation is used. The complete native-only key list is:
 The recommendation remains **adopt for some platforms and effects**: browser
 2D and the validated core 3D/light/film paths, with native WebGPU as an explicit
 backend choice. Keep Direct3D 12/Vulkan for full GPU VFX, virtual geometry,
-hardware rays and the other recorded feature gaps. The fixed-time comparison
-of the progressively prepared full-light game is still pending; the prior
-unchanged-starter image/state proof predates progressive startup.
+hardware rays and the other recorded feature gaps. The progressive full-light
+comparison below now covers visible gameplay as well as loading-state replay.
+
+## Visible full light after progressive startup
+
+PASS on source `a22c699e61b95bb9e11a797fa7789bedf2f3253e8bdd003317c39d4063bf871e`,
+based on `c1aa765cbc8fa1f5239f06d1b72936af2832f8363a677b0e24869d30e23ddd0c`.
+The [structured result](webgpu-progressive.json) records all six pictures.
+
+The unmodified 3D starter uses its default quality and temporal jitter. A private
+instrumented engine records each browser frame's actual incoming `Arriving`,
+raw input, resize/density and accepted pipeline-cache entries. The native
+Direct3D 12 reference replays the same attempted frames and successful frames,
+with the same rendering layers and supported sample counts. Inventory names
+must match; no missing pipeline is compiled implicitly during replay.
+
+The probe enters Play through the actual menu, checks that gameplay is unpaused,
+then leaves 20 gameplay frames for the title to clear before capturing six
+complete 480 by 270 pictures. In this run the checkpoints are frames 201, 202,
+203, 208, 216 and 232, covering game ticks 21 through 52. All six raw world/clock
+strings match exactly, including floating-point spellings and large integers.
+All six pictures have zero pixels over six channel levels, with maximum
+difference one. The existing limit remains at most one pixel in a thousand
+over six. No filtering, quality change or jitter override is used.
+
+An initial plan-only full-light check captured the opaque title/loading page.
+Its exact image matches were insufficient evidence: removing full light still
+passed. The corrected probe requires visible gameplay. Removing Later/full-light
+preparation now fails its first picture with 29,463 of 129,600 pixels over six
+and maximum difference 22, while raw game state still matches. Dropping recorded
+picture progress instead fails raw-state equality on the first checkpoint,
+including a one-tick simulation difference. Both controls use the same recorded
+browser run.
+
+This is one functional run with six picture/state samples, not a startup timing
+measurement. Its first complete submitted renderer frame is 29, which still may
+be behind a menu; its first captured visible full-light frame is 201. Existing
+native Windows/Linux picture results and the separately repeated startup timing
+results retain their own scope. This run does not establish parity for every
+optional effect, browser or graphics adapter. Full CI remains pending.
