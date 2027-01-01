@@ -48,6 +48,7 @@ next step. [Evidence and limits](design/research/design-view-step-one.md).
 - **A game can distinguish a terrain file wait from a wall.** After a physics step,
   `w.phys.waiting_on_pages(entity)` reports whether that body or mover was held for fine ground.
   The completed-step status stays exact through a snapshot, including a refused source workspace.
+- **An initial sea or pool waits for its drawing programs.** Liquid depth copies, active pool kernels and lent sea surfaces belong before the first live-picture gate. An ordinary frame loop no longer reports a late liquid-depth pipeline after an exact screenshot had already worked. Programs for unused pool choices stay later.
 
 **Engine systems have plain calls taking the context first.** For example,
 `sack.draw_meshes(mut cx, w.transform, w.mesh)` and

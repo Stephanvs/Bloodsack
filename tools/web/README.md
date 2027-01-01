@@ -636,3 +636,13 @@ the material/model controls. The report names every served fault. The safe-area
 command is discovered from Edge's protocol; an explicit CSS environment-value
 fallback is labelled when native emulation is unavailable. Frozen/active pages
 use focus/active emulation before touch resumes.
+
+## Running picture costs
+
+`frame-fixtures.py examples` reproduces the eight `frame_cost_*` packages from the existing starter, mirror room, terrain, sea and pond. Four default-tier lamps are the starter's only addition in its lamp variant. The pond omits its separately registered demonstration glass pane. The generator copies no engine and starts nothing. Each package has its normal browser main and an offscreen `frame_NAME.native.main` entry.
+
+Build the native entry with the pinned compiler and the browser main with ordinary `sack build --web`. `frame-cost.mjs DELIVERY OUTPUT WIDTH HEIGHT` opens fresh muted Edge and runs the normal animation loop. It waits for the complete picture and a stable pipeline cache, warms 60 frames, records 60 frames of page work without GPU-query instrumentation, then records 60 frames with asynchronous GPU timestamps. CDP TaskDuration includes page-thread tasks; synchronous `Host.step` durations and frame-start intervals are kept separately. No GPU wait or mapping blocks the measured frame. The timing device requests only the additional timestamp-query feature when supported, including on the otherwise baseline device. Native D3D12 has no timestamps in SDL: its separately labelled render proxy repeats a recorded draw sixteen times between completion waits.
+
+Use `--play` for starter/lamp play, `--rays` to require actual ray changeover, `--baseline` for baseline rendering limits and `--require PREFIX[,PREFIX]` to require actual submitted feature programs. `--both` measures 720p then 1080p in one fresh profile for fixtures without an author end page. Starters use one short interval per fresh profile so their authored end page never replaces play. All result files retain per-frame samples, the saved world, actual program entries, device requests and payload hashes.
+
+Run every timing command through the workstation's `card.py`; alternate browser and native turns and repeat each row in several separately released turns. `frame-turn.py PREFIX -- COMMAND` records total CPU load and the native CPU window marked by the fixture. The browser result records CPU load over its measured CPU window too. `frame-pair.py PREFIX EXE` runs the two native dimensions in one turn. These tools change no delivery and make no phone-performance claim.
