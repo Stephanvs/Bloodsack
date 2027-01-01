@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 61 types and 131
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 62 types and 134
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -18,6 +18,7 @@ functions of the package, in the namespace `gpu`.
 | `readback` | Reading from the GPU in every frame, a few frames late and without waiting |
 | `shaders` | `shaders` |
 | `staging` | Moving data to the GPU |
+| `submission` | A lazy CPU receipt for work handed to the driver |
 | `summed` | One number for all that a program sends to the card, to prove that a change of the code changes nothing |
 | `types` | What resources and pipelines are made of |
 
@@ -181,7 +182,8 @@ pub struct TextureWrite {
     pub layer: u32 = 0
 }
 
-/// The backend's number for it. Only a backend needs one.
+/// The backend's number for it. Only a backend needs one. It can be reused after submit;
+/// a staging owner uses `submission` to tell a still-open list from a submitted one.
 pub fn Commands.id(c: Commands) -> u64
 
 /// Hands the work to the GPU and returns at once. Fails with the first thing that went wrong since
@@ -984,6 +986,26 @@ pub fn mip_bytes(t: Texture, mip: u32) -> u64
 /// Records the copies. Draws and dispatches recorded later see the new data. Afterwards the staging
 /// memory is empty again, also when the GPU still reads the last frame's.
 pub fn Staging.flush(mut s: Staging, g: Gpu, mut c: Commands) needs { Driver }
+```
+
+## `submission.blood`: A lazy CPU receipt for work handed to the driver
+
+```blood
+/// A command submission receipt. Close it once after use, as with Readback.
+/// Its number belongs to this receipt, independently of reusable backend command handles.
+pub struct Submission {
+    // private state
+}
+
+/// Obtains a receipt for this list. It becomes sent after submit, submit_and_wait or hand_in hands this list to the driver.
+/// This allocates only when requested. A new list after hand_in has a separate receipt.
+pub fn Commands.submission(mut c: Commands) -> Submission fails { Error }
+
+/// Whether this list has actually been submitted. False for a still-open or closed receipt, or when the driver refused the list.
+pub fn Submission.sent(s: Submission) -> bool
+
+/// Releases this receipt's CPU state. Other receipts for the same submission remain independent.
+pub fn Submission.close(move s: Submission)
 ```
 
 ## `summed.blood`: One number for all that a program sends to the card, to prove that a change of the code changes nothing
