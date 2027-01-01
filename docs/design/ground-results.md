@@ -297,3 +297,15 @@ difference 1.1641532e-10. Nine saved paged pictures and 18 stable ordinary pictu
 byte-identical to their pre-instancing baselines. Both forced-busy native paths also compare
 byte for byte. CPU caching and batching therefore retain the existing pictures, including the
 uniform path when storage upload slots are busy.
+
+Before rebasing, the affected packages passed: worlds 94, ground 43, gpu 48, render 157, web 12,
+platform 173 with six Linux-only skips, and assets 242. The 18 generated WGSL modules and layouts
+validated. Deliberate faults caught unsent uploads borrowing completion, omitted spatial inventory,
+ignored viewer height and merging across a changing neighbour stride; all faults were restored.
+
+After rebasing onto joined source
+`c7e94b263ca0674a1dadcf102566da0a37a5c133950ce1e54a27a88e437484e6`, the native ground suite
+again passed 16 tests, and edit-check passed three. A fresh development tool passed the inspector
+copy and new-3D-game proofs. Quick checks passed for all changed engine packages and both game
+fixtures, and the generated API documentation was current. No timing was repeated on that later
+base; the numbers retain their exact measured SHA above. Full verification remains pending CI.
