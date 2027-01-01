@@ -855,7 +855,8 @@ pub fn Detail.check_pages(d: Detail, build: assets.GroundBuild) fails { assets.B
 /// Missing data changes only its area's supplying page. The drawing sampler blends ancestor contributions at shared global points.
 pub fn page_patches(build: assets.GroundBuild, eye: math.Vec3, height: f32, available: assets.GroundKey -> bool, d: Detail = Detail {}) -> PageView fails { assets.BadGround }
 
-/// A morphed vertex, in the source world's local metres. The same canonical diagonal is used by ordinary terrain.
+/// A raw page vertex in source-local metres, for the complete-data border oracle. It uses ordinary terrain's canonical diagonal.
+/// It does not blend missing-page edges; presentation must sample the global GroundStream drawing field for those.
 pub fn PagePatch.vertex(p: PagePatch, page: assets.GroundPage, i: u32, j: u32, eye: math.Vec3, height: f32) -> math.Vec3
 ```
 
