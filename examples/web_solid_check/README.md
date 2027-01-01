@@ -52,3 +52,20 @@ corrupts just the served split shader and must fail the moving pictures. None
 of these controls edits a delivered file. Full-size PNGs, device metadata,
 actual loaded-model reports and channel differences go to the output folder.
 This is desktop browser emulation, not a physical phone test.
+
+## Fast baseline round
+
+After building a fresh 3D starter and this fixture, run:
+
+```text
+node tools/web/baseline-prove.mjs PATH_TO_STARTER_DELIVERY .scratch/baseline
+```
+
+The optional third argument replaces `build/web/web_solid_check`. This one
+command opens fresh muted headless Edge profiles with exactly the default
+limits and no optional features. It runs the starter's complete portrait and
+landscape touch flow, checks score contrast and the horizon, then loads all five
+animated fixture models at frames 12, 24 and 36 and checks device recovery. It
+keeps the reflection history active. It normally finishes within a minute or
+two using already built deliveries. It reports actual execution; run the native
+model comparison above separately for pixel agreement.

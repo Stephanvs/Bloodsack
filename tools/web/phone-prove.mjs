@@ -1,5 +1,5 @@
 // Restricted-device pictures first; phone layout, touch and lifecycle proofs share this runner.
-// Usage: node tools/web/phone-prove.mjs CASES.json OUTPUT [--only NAME]
+// Usage: node tools/web/phone-prove.mjs CASES.json OUTPUT [--only NAME] [--baseline-only] [--full-device]
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
@@ -10,7 +10,8 @@ import {provePhone} from './phone-flows.mjs';
 const [caseFile,output]=process.argv.slice(2);assert(caseFile&&output,'need CASES.json OUTPUT');
 const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1],breakMotion=process.argv.includes('--break-motion'),omitModels=process.argv.includes('--omit-model-files'),brokenModel=process.argv.includes('--broken-model');
 const cases=JSON.parse(readFileSync(caseFile,'utf8')).filter(c=>!only||c.name===only),rows=[];
-const modelsOnly=process.argv.includes('--models-only');
+const modelsOnly=process.argv.includes('--models-only'),baselineOnly=process.argv.includes('--baseline-only');
+assert(!(modelsOnly&&baselineOnly),'choose models-only or baseline-only');
 const software=process.argv.includes('--software');
 const fault=process.argv.find(a=>['--break-thumbs','--break-checkpoint','--break-page-pause','--break-density','--break-checkpoint-policy','--break-storage-identity','--break-control-consumption'].includes(a)),servedFaults=new Set();
 assert(cases.length,'no cases');mkdirSync(output,{recursive:true});
@@ -76,7 +77,7 @@ function healthy(state,c,allowed=[]){
 async function compareSolids(c,entry){
   const pictures=new Map(),reports=[],differences=[];
   if(modelsOnly)assert(entry.native,'--models-only needs a desktop reference');
-  for(const profile of modelsOnly?['desktop']:[...(entry.native?['desktop']:[]),'full','full-core','baseline']){
+  for(const profile of baselineOnly?['baseline']:modelsOnly?['desktop']:[...(entry.native?['desktop']:[]),'full','full-core','baseline']){
     const baseline=profile==='baseline';coreFilm=profile==='full-core';
     mutateMotion=baseline&&breakMotion;
     await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?manual&mute${baseline?'&test-device=baseline':''}`});
@@ -129,7 +130,7 @@ async function compareSolids(c,entry){
         differences.push({reference:'desktop',frame,maxChannelDifference:max,pixelsOverSix:pixelsOver,pixels:want.width*want.height});
       }
       if(!baseline)pictures.set(`${profile}-${frame}`,got.decoded);
-      else{
+      else if(!baselineOnly){
         for(const reference of ['full','full-core']){
         const want=pictures.get(`${reference}-${frame}`),max=[0,0,0,0];let pixelsOver=0;
         assert.equal(got.decoded.width,want.width);assert.equal(got.decoded.height,want.height);
@@ -151,7 +152,7 @@ async function compareSolids(c,entry){
     await c.evaluate('sack.close()');
   }
   const passed=differences.filter(d=>d.reference==='full-core').every(d=>d.pixelsOverTwo===0)&&differences.filter(d=>d.reference==='desktop').every(d=>d.pixelsOverSix*1000<=d.pixels);
-  const result={name:entry.name,status:passed?'PASS':'FAIL',reports,differences};
+  const result={name:entry.name,status:passed?'PASS':'FAIL',mode:baselineOnly?'baseline execution':'pixel comparison',reports,differences};
   writeFileSync(join(output,entry.name+'-comparison.json'),JSON.stringify(result,null,2));
   assert(passed,'solid pictures differ beyond rounding with the same Film format: '+JSON.stringify(differences));
   return result;
