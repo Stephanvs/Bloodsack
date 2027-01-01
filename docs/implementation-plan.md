@@ -27,7 +27,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Ropes, springs, motors that go to a place, joints that break and a hand that carries and throws. Cloth, ropes and soft bodies. Pools, streams that fill them and things that float | Water that overturns or fills caves. Soft bodies on the graphics card |
 | Effects | 15 finished effects, and a game's own, which change in the inspector while one watches, a million particles on the graphics card, rain and sparks that bounce off whatever stands there | Nothing may stop the game when it shows for the first time. Games prepare their programs behind the loading page, in the browser and on the desktop; sky, water and the other optional layers too |
 | Sound | A mixer in 2D and 3D space, effects, adaptive music, songs from a file with one line, six small sounds without a file, walls that muffle | A test with real speakers |
-| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Files that are read in parts, for worlds larger than the memory |
+| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Solid ground and digging in worlds larger than the memory, which are read in parts and drawn today |
 | Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end. Larger letters, stronger contrast, less motion and mono for whoever wishes them, a voice that reads the menus on Windows, and captions for sounds. Text through the input method of the computer or the phone, and Chinese, Japanese and Korean with a font that the game brings along | A voice on Linux and macOS. Trials with people who need these |
 | Cameras | Follow, orbit, first person, rails, framing, everybody in one picture, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |
@@ -44,10 +44,11 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-01:
 
-1. **No stop at the first use of anything on the desktop.** A 3D game prepares its programs behind a loading page. On a computer that has never seen them, the first effect no longer stops the game for two seconds, and the 3D starter can be played after 2.9 seconds instead of 3.3. Sky, water and the other optional layers take part too. The game's own loading page in place of a plain bar is next. [`design/research/sdl-loading.md`](design/research/sdl-loading.md) has the measurements.
-2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. [`design/world-pages.md`](design/world-pages.md) has the proposal.
+1. **A shorter first start on the desktop.** Nothing stops a game any more when it shows for the first time, and the game's own loading page is there while the drawing programs are made. They are made one after another, and next on several cores, if SDL allows it. [`design/research/sdl-loading.md`](design/research/sdl-loading.md) and [`design/research/loading-ui.md`](design/research/loading-ui.md) have the measurements.
+2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. Loading and drawing work. Better shadows far away come next, and then the walk. [`design/world-pages.md`](design/world-pages.md) has the record.
 3. **A newcomer who writes a 3D game with the guide alone,** after the one who wrote a browser game.
 4. **A browser game on a phone,** as far as a computer can prove it: the smaller limits of its graphics card, the touch controls, the turning of the screen and the return from another app. What stopped the newcomer who wrote a browser game is repaired: [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) has the list.
+5. **A traced picture without grain while something moves.**
 
 Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
