@@ -309,3 +309,15 @@ again passed 16 tests, and edit-check passed three. A fresh development tool pas
 copy and new-3D-game proofs. Quick checks passed for all changed engine packages and both game
 fixtures, and the generated API documentation was current. No timing was repeated on that later
 base; the numbers retain their exact measured SHA above. Full verification remains pending CI.
+
+## January 2027: plain terrain in Edge
+
+The joined instance renderer still reproduced the newcomer's plain-terrain failure on both ordinary and baseline Edge devices: `ground_instances_vs / ground_fs` bound 256 bytes where the shader required 336. Ordinary `numbers` supplied 44 floats and omitted the unused material tail, although every Ground shader declares it. Supplying the full 84 floats fixes this without changing the generated shaders or the layered payload.
+
+`tools/web/ground-layout-test.py` now discovers all 18 generated ground entries and computes their WGSL uniform layouts. It compares all 38 uniform declarations with samples from the actual CPU packers, the shared frame's driver writes and `PatchDraw.send`'s inline block. An unknown layout form or a new uniform without a packet sample fails explicitly. With the padding deliberately removed, it rejects `ground_vs`: 176 CPU bytes against a generated minimum of 336. The repair was restored and the audit passed again.
+
+`examples/web_ground_modes` and `tools/web/ground-modes.mjs` cover ordinary and paged terrain, each with and without material layers. All eight mode/device combinations passed in isolated, muted Edge at 480 by 270. The baseline requests default limits and no optional features; the ordinary device uses the full solid pass. Every terrain picture differs from its out-of-view control at 55,723 to 55,993 pixels over 6/255, above the 1,000-pixel requirement. Layers visibly change both storage modes. Game and GPU diagnostics are empty, and completing drawing programs changes neither world nor frame count. These are correctness checks, not timing measurements. The matrix lends both families initially and leaves the unused island out of view, so it does not claim to test a family arriving late.
+
+The final changed-package run passed 46 tests: 45 in ground and one in the fixture, including six cached verdicts. The focused ABI test failed before the repair. `baseline-prove.mjs` includes the layout audit and this eight-case matrix, with `build/web/web_ground_modes` as its default terrain delivery. Full verification remains pending CI.
+
+A separate proven defect remains for the next change: after an ordinary-only first picture, the first paged terrain requests programs outside the frozen host inventory and produces an unprepared-pipeline diagnostic. This matrix keeps that transition separate from the uniform repair.

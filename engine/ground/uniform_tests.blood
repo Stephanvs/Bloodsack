@@ -1,0 +1,77 @@
+/// Plain and layered shaders declare the same complete Ground uniform, including unused material fields.
+namespace ground
+
+test "plain terrain supplies the full uniform declared by both instance paths" {
+    let ids = sack.Entities.new()
+    let land = Land { entity: ids.spawn(), terrain: worlds.Terrain.new(32, 1.0), at: sack.Transform3 {}, before: sack.Transform3 {} }
+    let patch = worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 0.0, morph_to: 1.0 }
+    let plain = numbers(land, patch, math.Vec3.Y, Style {})
+    let layered = numbers(land, patch, math.Vec3.Y, Style { layers: [Layer {}] })
+    assert plain.len() == 84 && plain.len() == layered.len()
+    assert plain[0..44] == layered[0..44]
+    assert plain[44..].all { value => value == 0.0 }
+}
+
+@derive(Copy)
+struct BoundBytes { frame: u64 = 0, inline: u64 = 0 }
+service UniformBytes { fn bound() -> BoundBytes; fn note(stage: gpu.Stage, slot: u32, bytes: u64); }
+fn release_bound(move held: std.sync.Shared<std.sync.Mutex<BoundBytes>>) { std.sync.Shared.release_mutex(move held) }
+layer CaptureUniformBytes: UniformBytes {
+    let held: std.sync.Shared<std.sync.Mutex<BoundBytes>> = std.sync.Shared.new_mutex(BoundBytes {});
+    defer release_bound(move held);
+    fn bound() -> BoundBytes { held.with_mutex { mut bytes => bytes } }
+    fn note(stage: gpu.Stage, slot: u32, count: u64) {
+        held.with_mutex { mut bytes =>
+            if slot == 0 { bytes.frame = std.num.max(bytes.frame, count) }
+            if stage == .Vertex && slot == 1 { bytes.inline = std.num.max(bytes.inline, count) }
+        }
+    }
+}
+layer MeasureUniformBytes: gpu.Driver needs { gpu.Driver, UniformBytes } {
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        UniformBytes.note(stage, slot, data.len() * 4)
+        gpu.Driver.uniform_f32(c, stage, slot, data)
+    }
+    ..
+}
+
+/// The layout check reads these actual packers and driver writes instead of repeating their byte counts in Python.
+test "ground uniform byte packets for generated layout validation" {
+    let ids = sack.Entities.new()
+    let land = Land { entity: ids.spawn(), terrain: worlds.Terrain.new(32, 1.0), at: sack.Transform3 {}, before: sack.Transform3 {} }
+    let patch = worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 0.0, morph_to: 1.0 }
+    let page = PagedLand { entity: ids.spawn(), source: page_test_source(worlds.GROUND_MEMORY, 0.0, 1)?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+    let plain = numbers(land, patch, math.Vec3.Y, Style {})
+    let layered = numbers(land, patch, math.Vec3.Y, Style { layers: [Layer {}] })
+    let paged = page_numbers(page, patch, math.Vec3.Y, Style {}, 0.0)
+    let paged_layers = page_numbers(page, patch, math.Vec3.Y, Style { layers: [Layer {}] }, 0.0)
+    let frame: u64 = 0
+    provide { gpu.Sim, CaptureUniformBytes, MeasureUniformBytes, render.Engine, Show } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let (terrain, transform, _) = ground.land()
+        show(terrain, transform)
+        let _ = r.snapshot(mut g, scene(), 64, 64)?
+        frame = UniformBytes.bound().frame
+    }
+    let inline: u64 = 0
+    // Only the bytes that PatchDraw sends matter here; the browser matrix checks the resulting pictures.
+    provide { gpu.Memory, CaptureUniformBytes, MeasureUniformBytes } {
+        let g = gpu.simulated(); defer g.close()
+        let buffer = g.buffer(48, gpu.BufferUse { storage: true })?
+        let c = g.commands()?
+        let pass = c.render([], .None)
+        let d = PatchDraw { buffer, counts: [1, 0, 0, 0, 0, 0, 0, 0], firsts: [0; 8], inline: true }
+        let records: Vec<f32> = Vec.filled(12, 0.0)
+        d.send(mut c, mut pass, plain, records)
+        d.send(mut c, mut pass, paged, records)
+        pass.end()
+        c.submit()?
+        inline = UniformBytes.bound().inline
+    }
+    let packets: Vec<u64> = [
+        plain.len() * 4, layered.len() * 4, paged.len() * 4, paged_layers.len() * 4
+        inline, page_field(page, true).len() * 4, gpu.matrix(math.Mat4.IDENTITY).len() * 4, numeric_numbers(true).len() * 4, frame
+    ]
+    let _ = dbg("GROUND_BOUND_BYTES ${std.json.encode(packets)}")
+}
