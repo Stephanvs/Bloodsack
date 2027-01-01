@@ -1,0 +1,27 @@
+# Default desktop backend: keep SDL for now
+
+**Recommendation: not yet on Windows or Linux, including for 3D.** Keep native Vulkan available to games that ask for hardware rays, shader preparation and exact GPU clocks. The default has not changed. Its pictures on the tested hardware are convincing; universal startup, fallback and desktop behaviour are not established. The owner makes the default decision.
+
+**Evidence.** The drawing matrix passes 487 checks per backend override, plus eight starter gameplay checks. Eight gallery pictures are byte-identical between native and SDL Vulkan on Windows hardware and Linux lavapipe. First-light's maximum same-driver RGB difference is 4 on Windows and 3 on Linux, with no pixels over 6. At 1080p, native and SDL Vulkan are identical for both starters and Harbour; street has 126 of 2,073,600 pixels over 6, maximum 63 and mean error 0.0189. The [evidence and samples](default-backend-evidence.md) report that exception and all limits.
+
+**Cost.** Two ten-second runs per backend and scene on one RTX 3090 give these completed-frame medians, in milliseconds. Values average the two run medians; drawing is offscreen and waits after every frame. This is rendering cost, not displayed FPS or full game update time.
+
+| 1920 by 1080 | SDL D3D12 | SDL Vulkan | Native Vulkan |
+|---|---:|---:|---:|
+| 2D starter | 0.302 | 0.274 | 0.188 |
+| 3D starter | 1.345 | 1.371 | 1.095 |
+| Street, 1,000 | 8.159 | 8.151 | 7.658 |
+| Harbour | 1.837 | 1.754 | 1.588 |
+
+Native reduces CPU recording, but memory is not neutral: the 2D fixture peaks at 309.0 MiB of WDDM GPU commitment versus 69.9 on SDL D3D12 and 194.6 on SDL Vulkan. That is allocation, not physical VRAM residency. The standalone 2D executable adds 399,872 bytes (4.59%). Startup, exact/estimated GPU times, worst frames and memory are in the evidence.
+
+**Before changing the default, in order of player risk:**
+
+1. Make a Linux program start without a Vulkan loader. Its ELF dependency on `libvulkan.so.1` can prevent `main` and a friendly diagnostic or SDL attempt. The disposable-runner smoke covers this case; corrected CI execution is pending.
+2. Check the whole graphics setup and fallback through renderer, shader and resource creation, including low-memory failures. Opening and window attachment can fall back; an ordinary later pipeline failure generally cannot. Bound the 64 MiB pool cost and retry an exact-size allocation when a full block fails. Adapter selection is repaired: check every adapter before ranking; try SDL when only CPU/virtual Vulkan works; keep explicit software Vulkan usable in CI.
+3. Exercise integrated, AMD and Intel cards and visible Windows, X11 and Wayland desktops: minimise/restore, focus/fullscreen, mixed DPI/refresh monitors, sleep/wake, overlays and capture. Existing evidence is hidden-window resize/vsync, offscreen pictures and injected losses. Output is SDR; an HDR-enabled desktop still needs checking.
+4. Choose the public desktop bundle. `vulkan` depends on `platform`; adding the reverse dependency to make `platform.Native` carry it creates a cycle. Put the combined provider above them, or move their common interface below them. Preserve the workspace/FFI packaging route used by `sack add vulkan`.
+
+**What the player sees.** With fallback allowed, a startup native-open or attachment refusal gives SDL the first visible frame and records the reason in `gpu_note()`. That route can be invisible. Device loss retains the world but rebuilds graphics; native receives the first third of the default ten-second recovery budget before SDL, so the picture may pause for seconds. Explicit `--gpu vulkan`, `BLOODSACK_GPU=vulkan` or `or_sdl: false` retains the requested backend.
+
+Linux: tested in CI on a software card, no real card, no window manager. Full verification and the corrected Linux comparison remain subject to CI. Detailed methods and lifecycle coverage are in [default-backend-evidence.md](default-backend-evidence.md).
