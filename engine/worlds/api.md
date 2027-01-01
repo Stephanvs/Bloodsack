@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 172
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 174
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -535,6 +535,12 @@ pub fn GroundStream.tick(s: GroundStream) -> u64
 
 /// Immutable source identity, changed when an index with different bytes is adopted.
 pub fn GroundStream.revision(s: GroundStream) -> u64
+
+/// Changes only when resident content or its requested selection changes, never with a picture or fade tick.
+pub fn GroundStream.content(s: GroundStream) -> u64
+
+/// Whether this page is pinned by the last recorded follow selection.
+pub fn GroundStream.keeps(s: GroundStream, key: assets.GroundKey) -> bool
 
 /// The last update's player places, without allocating a copy.
 pub fn GroundStream.viewer_places(s: GroundStream) -> [math.Vec3]

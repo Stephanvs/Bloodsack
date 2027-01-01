@@ -5,6 +5,39 @@ Plan and implementation record, 2027-01-01. Initial source audit:
 The file format, offline builders, source cache and read-only drawing are implemented.
 Collision and the finished walking proof remain separate parts. Later sections retain their estimates.
 
+## Follow-up to the read-only drawing piece
+
+The source now has 384 slots and saved shape version 3. Older stream shapes are refused before their
+different arrays are read. A direct directory-to-slot table replaces resident scans during sampling.
+Unchanged presentation loans use a content stamp. Settled uploads return before polling fences or
+writing the mapping table; game-tick fades and changed player positions still update it.
+
+`follow` chooses distant caster requests from recorded directory errors and the given player places,
+without a drawing-to-update channel or a saved environment in Ctx. A greedy quadtree refines the largest
+error in far-map texels. Its sun-independent bound uses a minimum solar height of 15 degrees; tilted
+terrain uses the full caster reach and a conservative displacement bound. Extra leaves reserve at
+most one eighth of the same limit, charging each for source, retained CPU and GPU bytes. Visual pages
+come first. When four distant players overflow the slots, shadow requests go first, then equal far
+rings for every player; centre pages precede all rings. Complete rings are not promised for four
+distant players at the defaults.
+
+Drawing uses the finest pinned page actually uploaded for each 128-metre fine-page tile. Its raw
+mesh stitches to the larger stride on each neighbouring tile. The selection, immutable content and
+placement determine caster identity; fade ticks and pictures do not. Far depth is drawn only when
+the existing map round clears its layer, so arrivals schedule the usual future refresh. A settled
+receiver-error bound over the 0.2 texel aim names actions instead of warning about every nonzero root
+error. This remains "as good as memory allows", not a universal 0.2 texel promise.
+
+Admission counts one GPU atlas lifetime. An old atlas, table and all three staging buffers remain
+charged until the marker after its last submitted picture completes, including replacements with
+larger or smaller worlds. Drawing names that temporary wait in `unfinished`, rather than treating
+it as a permanent game problem. Ordinary and paged loans accumulate for the picture, retain their
+own styles, and share one surface render pass. Both shadow passes keep the depth already drawn by
+models and other ground.
+
+The earlier measurements below describe the previous implementation at their named commits.
+The landscape and new timing record will accompany the complete follow-up handover.
+
 ## The CPU piece
 
 The single wire-format implementation is in `assets`, beside the other baked formats. Offline

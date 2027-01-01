@@ -1,0 +1,135 @@
+namespace ground
+
+priv struct GroundWatch {
+    allocations: Map<u64, u64> = Map.new()
+    live: u64 = 0
+    most: u64 = 0
+    group: str = ""
+    surfaces: u32 = 0
+    ordinary: u32 = 0
+    paged: u32 = 0
+    clears: u32 = 0
+    colors: Vec<math.Vec3> = []
+}
+priv service GroundObserved { fn taken() -> GroundWatch; fn restart(); fn edit(write: (mut GroundWatch) -> ()); }
+priv fn end_watch(move held: std.sync.Shared<std.sync.Mutex<GroundWatch>>) { std.sync.Shared.release_mutex(move held) }
+priv layer WatchState: GroundObserved {
+    let held: std.sync.Shared<std.sync.Mutex<GroundWatch>> = std.sync.Shared.new_mutex(GroundWatch {});
+    defer end_watch(move held);
+    fn taken() -> GroundWatch { std.sync.Shared.with_mutex(held) { mut h => h.clone() } }
+    fn restart() { std.sync.Shared.with_mutex(held) { mut h => h.most = h.live; h.surfaces = 0; h.ordinary = 0; h.paged = 0; h.clears = 0; h.colors.clear() } }
+    fn edit(write: (mut GroundWatch) -> ()) { std.sync.Shared.with_mutex(held) { mut h => write(mut h) } }
+}
+priv layer WatchGround: gpu.Driver needs { gpu.Driver, GroundObserved } {
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } {
+        let id = gpu.Driver.make_buffer(device, bytes, uses)?
+        GroundObserved.edit { mut h => h.allocations.insert(id, bytes.to_u64()); h.live += bytes.to_u64(); h.most = std.num.max(h.most, h.live) }; id
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
+        let id = gpu.Driver.make_staging(device, bytes)?
+        GroundObserved.edit { mut h => h.allocations.insert(id, bytes.to_u64()); h.live += bytes.to_u64(); h.most = std.num.max(h.most, h.live) }; id
+    }
+    fn drop(device: u64, kind: gpu.Kind, id: u64) {
+        if kind == .Buffer || kind == .Staging { GroundObserved.edit { mut h => if h.allocations.remove(id) is .Some(bytes) { h.live -= bytes } } }
+        gpu.Driver.drop(device, kind, id)
+    }
+    fn group(c: u64, name: str) { GroundObserved.edit { mut h => h.group = name.clone() }; gpu.Driver.group(c, name) }
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        GroundObserved.edit { mut h =>
+            if h.group == "ground surface" { h.surfaces += 1 }
+            if (h.group == "ground shadows" || h.group == "ground far shadows") && depth is .Some(d) && d.clear.is_some() { h.clears += 1 }
+        }
+        gpu.Driver.begin_render(c, colors, depth)
+    }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) {
+        GroundObserved.edit { mut h => if h.group == "ground surface" && stage == .Vertex { if xs.len() == 1 { h.ordinary += 1 }; if xs.len() == 2 { h.paged += 1 } } }
+        gpu.Driver.bind_buffers(p, stage, xs)
+    }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        if stage == .Fragment && slot == 1 && data.len() >= 44 { GroundObserved.edit { mut h => if h.group == "ground surface" { h.colors.push(math.Vec3.new(data[40], data[41], data[42])) } } }
+        gpu.Driver.uniform_f32(c, stage, slot, data)
+    }
+    ..
+}
+
+test "larger and smaller source replacements own only the admitted atlas lifetime while old pictures retire" {
+    for (first, next) in [(1u32, 4u32), (4u32, 1u32)] {
+        provide { gpu.Sim, WatchState, WatchGround } {
+            let g = gpu.simulated(); defer g.close()
+            let ids = sack.Entities.new(); let e = ids.spawn()
+            let source = page_test_source(worlds.GROUND_MEMORY, 0.0, first)?
+            let land = PagedLand { entity: e, source, at: sack.Transform3 {}, before: sack.Transform3 {} }
+            let pipeline = g.pipeline(page_shadow_spec(true))?
+            let target = g.texture(gpu.TextureSpec { width: 32, height: 32, format: .Depth16, uses: gpu.TextureUse { target: true } })?
+            let c = g.commands()?
+            let made = try {
+                land.upload(mut g, mut c, true)?
+                if land.buffer is .Some(buffer) && land.table is .Some(table) {
+                    let pass = c.render([], .Some(gpu.DepthTarget { texture: target, keep: true })); pass.bind(pipeline); pass.vertex_buffers([buffer, table])
+                    c.vertex_uniform(0, (render.View {}).numbers()); c.vertex_uniform(1, page_numbers(land, worlds.Patch { x: 0, z: 0, cells: 16, step: 1, level: 0, morph_from: 1.0e30, morph_to: 2.0e30 }, math.Vec3.ZERO, Style {}, 0.0))
+                    c.vertex_uniform(2, gpu.matrix(math.Mat4.IDENTITY)); c.vertex_uniform(3, page_field(land, true, true)); pass.draw(16 * 16 * 6); pass.end()
+                }
+            }
+            let sent = try c.submit(); made?; sent?
+            let old = land.buffer; assert land.ready() && old.is_some()
+            let old_build = (land.source.index() ?? { assert false; return }).build
+            let newer = page_test_source(worlds.GROUND_MEMORY, 0.0, next)?
+            let build = (newer.index() ?? { assert false; return }).build
+            let room = page_replacement_room(newer, build, land)
+            assert room <= newer.limit()
+            assert page_room(newer, build) >= newer.source_bound() + std.num.min(page_entries(build), DRAW_SLOTS) * PAGE_BYTES + page_gpu_room(build)
+            GroundObserved.restart()
+            land.source.copy_for_draw(newer)?; land.reset = true; land.reserved = room
+            let c = g.commands()?; let made = try land.upload(mut g, mut c, true); let sent = try c.submit(); made?; sent?
+            assert land.buffer == old && !land.ready() && land.copied == 0
+            assert GroundObserved.taken().live == page_gpu_room(old_build)
+            let c = g.commands()?; let made = try land.upload(mut g, mut c, true); let sent = try c.submit(); made?; sent?
+            assert land.buffer != old && land.ready()
+            assert GroundObserved.taken().most <= std.num.max(page_gpu_room(old_build), page_gpu_room(build))
+            assert GroundObserved.taken().live == page_gpu_room(build)
+            land.close(mut g)
+            assert GroundObserved.taken().live == 0
+        }
+    }
+}
+
+test "unchanged arrived pages and finished fades write no bytes and make no driver calls" {
+    provide { gpu.Sim, gpu.Summed } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let land = PagedLand { entity: e, source: page_test_source()?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        for _ in 0..5 { let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent? }
+        assert !land.pending
+        let c = g.commands()?; let before = gpu.Sums.taken(); let allocs = std.perf.heap_allocs()
+        let result = try { for _ in 0..100 { land.upload(mut g, mut c, true)?; assert land.copied == 0 } }
+        assert gpu.Sums.taken() == before && std.perf.heap_allocs() == allocs
+        c.submit()?; result?; land.close(mut g)
+    }
+}
+
+test "ordinary and paged loans keep their own styles in either order and share one preserved surface" {
+    provide { gpu.Sim, WatchState, WatchGround, render.Engine } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let (ordinary, transform, e) = land()
+        let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, page_test_source()?)
+        let blue = Style { color: sack.Color { r: 0.1, g: 0.2, b: 0.8, a: 1.0 } }
+        let red = Style { color: sack.Color { r: 0.8, g: 0.2, b: 0.1, a: 1.0 }, layers: [Layer {}] }
+        let kept = keep_ground()?; defer drop_ground(kept)
+        provide { render.Retained([("ground.Show", kept)]), Show } {
+        for frame in 0..8 {
+            if frame % 2 == 0 { show(ordinary, transform, blue); show(pages, transform, red) }
+            else { show(pages, transform, red); show(ordinary, transform, blue) }
+            GroundObserved.restart()
+            let _ = r.snapshot(mut g, scene(), 64, 64)?
+            if frame < 5 { continue }
+            let observed = GroundObserved.taken()
+            assert observed.surfaces == 1 && observed.ordinary == 1 && observed.paged == 1 && observed.clears == 0
+            assert observed.colors.contains(math.Vec3.new(0.1, 0.2, 0.8)) && observed.colors.contains(math.Vec3.new(0.8, 0.2, 0.1))
+            assert r.problems().is_empty()
+        }
+        show(ordinary, transform, blue); GroundObserved.restart(); let _ = r.snapshot(mut g, scene(), 64, 64)?
+        assert GroundObserved.taken().ordinary == 1 && GroundObserved.taken().paged == 0
+        }
+    }
+}

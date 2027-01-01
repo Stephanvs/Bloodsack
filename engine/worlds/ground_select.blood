@@ -1,0 +1,154 @@
+/// Recorded, sun-independent source selection. No drawing state feeds this planner.
+namespace worlds
+
+fn ground_address(build: assets.GroundBuild, key: assets.GroundKey) -> u64 {
+    let side = build.pages.to_u64(); let at: u64 = 0
+    for _ in 0..key.level { at += side * side; side /= 2 }
+    at + key.z.to_u64() * side + key.x.to_u64()
+}
+
+fn GroundStream.reindex(mut s: GroundStream) {
+    let .Some(index) = s.directory else { return }
+    if s.lookup.len() != index.entries().len() || s.lookup.cap() != index.entries().len() { s.lookup = Vec.filled(index.entries().len(), 0) }
+    for value in mut s.lookup { value = 0 }
+    for n in 0..s.slots.len() { if s.slots[n].key is .Some(key) { s.lookup[ground_address(index.build, key)] = (n + 1).to_u32() } }
+}
+
+@overflow(wrap)
+fn GroundStream.changed(mut s: GroundStream) {
+    // A counter alone aliases two fresh streams, or two replay branches, with the same path.
+    // This cached identity describes the supplied immutable pages and their actual slot selection.
+    let mark = s.owner ^ s.revision ^ 0xcbf29ce484222325
+    for r in s.slots {
+        let key = if r.key is .Some(k) { ((k.level.to_u64() * 128 + k.x.to_u64()) * 128 + k.z.to_u64()) + 1 } else { 0 }
+        let words: [u64; 6] = [key, r.arrived, r.priority.to_u64(), if r.page.is_some() { 1u64 } else { 0 }, if r.wanted { 1u64 } else { 0 }, if r.failed { 1u64 } else { 0 }]
+        for word in words { mark = (mark ^ word) * 1099511628211 }
+    }
+    s.content = mark
+}
+
+fn GroundStream.resident(s: GroundStream, key: assets.GroundKey) -> Option<view GroundResident> from { s } {
+    let .Some(n) = s.resident_slot(key) else { return .None }
+    .Some(s.slots[n])
+}
+
+fn GroundStream.resident_slot(s: GroundStream, key: assets.GroundKey) -> Option<u64> {
+    let .Some(index) = s.directory else { return .None }
+    if !index.build.contains(key) { return .None }
+    let at = ground_address(index.build, key)
+    if at >= s.lookup.len() || s.lookup[at] == 0 { return .None }
+    .Some(s.lookup[at].to_u64() - 1)
+}
+
+@derive(Copy)
+priv struct ShadowRegion { key: assets.GroundKey, score: f32, extra: bool }
+
+priv fn ground_admits(a: GroundGoal, b: GroundGoal, root: u32, covered: bool) -> bool {
+    if (a.key.level == root) != (b.key.level == root) { return a.key.level == root }
+    if a.feet != b.feet { return a.feet }
+    ground_before(a, b, root, covered)
+}
+
+// The far maps have 500/2048 and 1600/2048 metre texels, with receiver ends 390.625
+// and 1250 metres. A caster can reach at most 3360 metres toward their receivers.
+// Height error projects by cot(15 degrees). These are a ranking, not a quality promise.
+priv fn shadow_score(index: assets.GroundIndex, key: assets.GroundKey, viewers: [assets.GroundKey], scale: f32, upright: bool, mixed: [u32]) -> f32 {
+    if key.level == 0 { return 0.0 }
+    let entry = index.entry(key) ?? { return 0.0 }
+    let root = index.entry(assets.GroundKey { level: (index.build.levels() ?? 1) - 1 }) ?? { return 0.0 }
+    let fine = index.build.spacing * 128.0
+    let width = (1u32 << key.level).to_f32()
+    let x = key.x.to_f32() * width; let z = key.z.to_f32() * width
+    let distance = std.f32.INFINITY
+    for viewer in viewers {
+        if viewer.level == std.u32.MAX { continue }
+        // The entire viewer tile, so moving within it cannot invalidate the cached selection.
+        let dx = std.num.max(std.num.max(x - viewer.x.to_f32() - 1.0, viewer.x.to_f32() - x - width), 0.0)
+        let dz = std.num.max(std.num.max(z - viewer.z.to_f32() - 1.0, viewer.z.to_f32() - z - width), 0.0)
+        distance = std.num.min(distance, std.f32.sqrt(dx * dx + dz * dz) * fine * scale)
+    }
+    let travel = if upright { std.num.min(std.num.max(entry.high - root.low, 0.0) * scale * 3.7320508, 3360.0) } else { 3360.0 }
+    distance = std.num.max(distance - travel, 0.0)
+    if distance > 1250.0 { return 0.0 }
+    let texel = if distance <= 390.625 { 0.244140625 } else { 0.78125 }
+    let score = entry.error * scale * if upright { 3.7320508 } else { 4.7320508 } / texel
+    if !mixed.is_empty() {
+        let side = (128u32 << key.level) / index.build.pages
+        let a = key.x.to_u64() * side.to_u64(); let b = key.z.to_u64() * side.to_u64()
+        let c = a + side.to_u64(); let d = b + side.to_u64()
+        let count = mixed[d * 129 + c] + mixed[b * 129 + a] - mixed[d * 129 + a] - mixed[b * 129 + c]
+        if count > 0 { score = std.num.max(score, 1.0e20) }
+    }
+    score
+}
+
+fn GroundStream.select(mut s: GroundStream) {
+    let .Some(index) = s.directory else { return }
+    let build = index.build; let levels = build.levels() ?? 1
+    let candidates = Vec.filled(index.entries().len(), GroundGoal { near: std.u32.MAX })
+    for level in 0..levels {
+        let side = (build.pages >> level).to_i32()
+        for n in 0..s.viewer_count {
+            let viewer = s.viewers[n]
+            if viewer.level == std.u32.MAX { continue }
+            let x = viewer.x / (1u32 << level).to_i32(); let z = viewer.z / (1u32 << level).to_i32()
+            let radius = s.radius.to_i32()
+            let seen: [u32; 19] = [0; 19]
+            for dz in -radius..radius + 1 { for dx in -radius..radius + 1 {
+                let key = assets.GroundKey { level, x: x + dx, z: z + dz }
+                if key.x < 0 || key.z < 0 || key.x >= side || key.z >= side { continue }
+                let at = ground_address(build, key); let near = (dx * dx + dz * dz).to_u32()
+                // Equal rings cycle through the same offset for every player before the next offset.
+                let order = seen[near.to_u64()] * GROUND_SLOTS.to_u32() + n.to_u32()
+                seen[near.to_u64()] += 1
+                if near < candidates[at].near || (near == candidates[at].near && order < candidates[at].order) { candidates[at] = GroundGoal { key, near, order, feet: level == 0 && near == 0 } }
+            } }
+        }
+    }
+    let wanted: Vec<GroundGoal> = []
+    for goal in candidates { if goal.near != std.u32.MAX { wanted.push(goal) } }
+    let covered = s.get(assets.GroundKey { level: levels - 1 }).is_some()
+    wanted.sort_by { a, b => if ground_admits(a, b, levels - 1, covered) { .Less } else if ground_admits(b, a, levels - 1, covered) { .Greater } else { .Equal } }
+    s.count = std.num.min(wanted.len(), GROUND_SLOTS)
+    for n in 0..s.count { s.goals[n] = wanted[n] }
+    if wanted.len() > GROUND_SLOTS { s.note("ground's 384 page slots keep player centres first and trim every player's far rings evenly; reduce separated players or prefetch for complete rings") }
+    if s.count == 0 || s.count == GROUND_SLOTS { return }
+    let visual = Vec.filled(index.entries().len(), false)
+    for n in 0..s.count { visual[ground_address(build, s.goals[n].key)] = true }
+    // At most an eighth of the same total byte limit. Each extra page reserves source,
+    // retained CPU drawing bytes and GPU atlas bytes. Player pages always take the slots first.
+    let allowance = std.num.min(s.limit / 8 / (3 * assets.GROUND_PAGE_BYTES), GROUND_SLOTS - s.count)
+    if allowance == 0 { return }
+    let mixed: Vec<u32> = []
+    let root = assets.GroundKey { level: levels - 1 }
+    if s.get(root) is .Some(page) {
+        mixed = Vec.filled(129 * 129, 0)
+        let all = 1u32 << (2 * root.level)
+        for z in 0..128u64 { for x in 0..128u64 {
+            let count = (page.cell(x.to_i32(), z.to_i32()) ?? assets.GroundValue {}).open.to_u32()
+            mixed[(z + 1) * 129 + x + 1] = mixed[z * 129 + x + 1] + mixed[(z + 1) * 129 + x] - mixed[z * 129 + x] + if count > 0 && count < all { 1 } else { 0 }
+        } }
+    }
+    let regions: Vec<ShadowRegion> = [ShadowRegion { key: root, score: shadow_score(index, root, s.viewers[0..s.viewer_count], s.world_scale, s.upright, mixed), extra: false }]
+    let used: u64 = 0
+    loop {
+        let chosen: Option<u64> = .None; let best = 0.2f32
+        for n in 0..regions.len() {
+            let r = regions[n]
+            if r.score <= best || r.key.level == 0 { continue }
+            let cost: u64 = 0
+            for dz in 0..2i32 { for dx in 0..2i32 { if !visual[ground_address(build, assets.GroundKey { level: r.key.level - 1, x: r.key.x * 2 + dx, z: r.key.z * 2 + dz })] { cost += 1 } } }
+            if used + cost > allowance + if r.extra { 1 } else { 0 } { continue }
+            chosen = .Some(n); best = r.score
+        }
+        let .Some(n) = chosen else { break }
+        let r = regions[n]; if r.extra { used -= 1 }
+        let _ = regions.swap_remove(n) ?? r
+        for dz in 0..2i32 { for dx in 0..2i32 {
+            let key = assets.GroundKey { level: r.key.level - 1, x: r.key.x * 2 + dx, z: r.key.z * 2 + dz }
+            let extra = !visual[ground_address(build, key)]; if extra { used += 1 }
+            regions.push(ShadowRegion { key, extra, score: shadow_score(index, key, s.viewers[0..s.viewer_count], s.world_scale, s.upright, mixed) })
+        } }
+    }
+    for r in regions { if r.extra { s.goals[s.count] = GroundGoal { key: r.key, shadow: true, near: std.u32.MAX }; s.count += 1 } }
+}

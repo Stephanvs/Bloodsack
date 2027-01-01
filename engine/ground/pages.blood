@@ -1,10 +1,11 @@
 /// Bounded presentation of an immutable ground source. Upload completion changes drawing only.
 namespace ground
 
-priv const DRAW_SLOTS: u64 = 288
+priv const DRAW_SLOTS: u64 = 384
 priv const PAGE_BYTES: u64 = 187008
 
 struct PageUpload { staging: gpu.Staging, fence: gpu.Readback, state: u32 = 0 }
+struct PageEye { view: u64, eye: math.Vec3, content: u64, height: f32 }
 struct PagedLand {
     entity: sack.Id
     source: worlds.GroundStream
@@ -17,11 +18,21 @@ struct PagedLand {
     keys: Vec<Option<assets.GroundKey>> = []
     ticks: Vec<u64> = []
     words: Vec<u32> = []
+    owners: Vec<u32> = []
+    owner_mark: u64 = 0
+    shadow_error: f32 = 0.0
+    mapping: u64 = std.u64.MAX
+    pending: bool = true
+    fade_until: u64 = 0
+    table_tick: u64 = 0
+    table_exact: bool = false
     uploads: Vec<PageUpload> = []
     retirement: gpu.Readback = gpu.Readback.new()
     retiring: bool = false
     copied: u64 = 0
     reserved: u64 = 0
+    style: Style = Style {}
+    eyes: Vec<PageEye> = []
 }
 
 fn page_entries(build: assets.GroundBuild) -> u64 {
@@ -37,16 +48,30 @@ fn page_table_bytes(build: assets.GroundBuild) -> u64 { (page_entries(build) * 2
 fn page_staging_bytes(build: assets.GroundBuild) -> u64 { (PAGE_BYTES + 511) / 512 * 512 + page_table_bytes(build) }
 fn page_room(source: worlds.GroundStream, build: assets.GroundBuild) -> u64 {
     let count = std.num.min(page_entries(build), DRAW_SLOTS)
-    // Source reservations, the retained CPU copy, two atlas lifetimes, table CPU/GPU, three fenced
+    // Source reservations, the retained CPU copy, one atlas lifetime, table CPU/GPU, three fenced
     // staging allocations and the two temporary page copies used while validating a new CPU loan.
-    source.source_bound() + page_entries(build) * 32 + DRAW_SLOTS * 192 + count * PAGE_BYTES * 3 + page_table_bytes(build) * 2 + page_staging_bytes(build) * 3 + PAGE_BYTES * 2 + page_entries(build) * 64 + 128 + 65536 + 6 * 1024 * 1024
+    source.source_bound() + page_entries(build) * 32 + DRAW_SLOTS * 192 + count * PAGE_BYTES * 2 + page_table_bytes(build) * 2 + page_staging_bytes(build) * 3 + PAGE_BYTES * 2 + page_entries(build) * 64 + 128 + 65536 + 6 * 1024 * 1024 + (build.pages * build.pages).to_u64() * 4
+}
+
+fn page_gpu_room(build: assets.GroundBuild) -> u64 { std.num.min(page_entries(build), DRAW_SLOTS) * PAGE_BYTES + page_table_bytes(build) + page_staging_bytes(build) * 3 }
+fn PagedLand.gpu_room(land: PagedLand) -> u64 {
+    let bytes: u64 = 0
+    if land.buffer is .Some(b) { bytes += b.bytes.to_u64() }
+    if land.table is .Some(b) { bytes += b.bytes.to_u64() }
+    for upload in land.uploads { bytes += upload.staging.bytes }
+    bytes
+}
+fn page_replacement_room(source: worlds.GroundStream, build: assets.GroundBuild, land: PagedLand) -> u64 {
+    // The old atlas, table and all fenced staging stay charged until their marker completes.
+    // Old CPU table/owner capacities remain too, including a larger world's metadata.
+    let gpu = land.gpu_room(); let next = page_gpu_room(build)
+    let old_cpu = land.words.len() * 4 + land.owners.len() * 4
+    let next_cpu = page_table_bytes(build) + (build.pages * build.pages).to_u64() * 4
+    page_room(source, build) + gpu - std.num.min(gpu, next) + old_cpu - std.num.min(old_cpu, next_cpu)
 }
 
 fn Picture.keep_pages(mut s: Picture, terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: Style) {
-    for land in mut s.lands { land.active = false }
-    for land in mut s.pages { land.active = false }
-    s.notes.clear()
-    s.style = style.clone()
+    s.borrowing()
     if style.layers.len() > 4 { s.notes.push("ground.Style.layers holds at most four materials") }
     for layer in style.layers { if !(layer.size > 0.0 && layer.size.is_finite()) { s.notes.push("a ground layer needs a finite positive size in metres") } }
     sack.read(terrain) { e, source =>
@@ -54,28 +79,26 @@ fn Picture.keep_pages(mut s: Picture, terrain: sack.Store<worlds.GroundStream>, 
         let .Some(raw) = transform.get(e) else { s.notes.push("ground entity ${e.index()} needs Transform3 for its place"); return }
         if !raw.pos.is_finite() || !raw.rotation.is_finite() || !(raw.scale > 0.0 && raw.scale.is_finite()) { s.notes.push("ground needs a finite Transform3 with positive scale"); return }
         let .Some(index) = source.index() else { return }
-        s.style.detail.check_pages(index.build) catch { error => { s.notes.push(error.text()); return } }
+        style.detail.check_pages(index.build) catch { error => { s.notes.push(error.text()); return } }
         let found: Option<u64> = .None
         for n in 0..s.pages.len() { if s.pages[n].entity == e { found = .Some(n); break } }
         let room = page_room(source, index.build)
-        if found is .Some(n) && s.pages[n].buffer is .Some(buffer) {
-            let next = std.num.min(page_entries(index.build), DRAW_SLOTS) * PAGE_BYTES
-            room += buffer.bytes.to_u64() - std.num.min(buffer.bytes.to_u64(), next)
-        }
+        if found is .Some(n) { room = page_replacement_room(source, index.build, s.pages[n]) }
         if room > source.limit() { s.notes.push("paged ground needs $room bytes for source, drawing and fenced uploads; raise ground `limit` from ${source.limit()}"); return }
         let at = sack.Transform3 { rotation: raw.rotation.normalize_or_identity(), ..raw.to_owned() }
         if found is .None { s.pages.push(PagedLand { entity: e, source: worlds.GroundStream.open("draw.ground-index"), at, before: at }) ; found = .Some(s.pages.len() - 1) }
         let n = found ?? 0
         let land = std.mem.replace(mut s.pages[n], PagedLand { entity: e, source: worlds.GroundStream.open("draw.ground-index"), at, before: at })
         land.before = land.at; land.at = at; land.active = true; land.reserved = room
-        if land.source.revision() != source.revision() { land.reset = true }
+        if !same_appearance(land.style, style) { land.style = style.clone() } else { land.style.detail = style.detail }
+        if land.source.revision() != source.revision() || source.tick() < land.source.tick() { land.reset = true }
         land.source.copy_for_draw(source) catch { error => { s.notes.push(error.text()); land.active = false } }
         s.pages[n] = move land
     }
 }
 
 fn PagedLand.forgot_device(mut land: PagedLand) {
-    land.buffer = .None; land.table = .None; land.keys.clear(); land.ticks.clear(); land.words.clear(); land.uploads.clear(); land.reset = false; land.retirement = gpu.Readback.new(); land.retiring = false
+    land.buffer = .None; land.table = .None; land.keys.clear(); land.ticks.clear(); land.words.clear(); land.owners.clear(); land.owner_mark = 0; land.mapping = std.u64.MAX; land.pending = true; land.fade_until = 0; land.uploads.clear(); land.reset = false; land.retirement = gpu.Readback.new(); land.retiring = false
 }
 
 fn PagedLand.retired(mut land: PagedLand, g: gpu.Gpu) -> bool needs { gpu.Driver } fails { gpu.Error } {
@@ -92,18 +115,20 @@ fn PagedLand.ready(land: PagedLand) -> bool {
 }
 
 fn PagedLand.shadow_note(land: PagedLand, mut plan: render.Plan) {
+    if land.pending || land.mapping != land.source.content() || land.source.waiting() != 0 { return }
     let .Some(sun) = plan.outside.sun else { return }
     if !sun.shadow || !plan.far_shadows { return }
-    let .Some(index) = land.source.index() else { return }
-    let level = (index.build.levels() ?? 1) - 1
-    let root = index.entry(assets.GroundKey { level }) ?? { return }
-    if root.error > 0.0 {
-        plan.note("paged distant shadows use parent level $level with ${root.error} metres of geometric error; accurate distant sun shadows still need ordinary terrain")
+    let vertical = if sun.toward.y.abs() >= 0.000001 { sun.toward.y } else { -0.000001 }
+    let up = land.at.rotation.mul_vec3(math.Vec3.Y)
+    let projection = up.sub(sun.toward.scale(up.y / vertical)).length()
+    let error = land.shadow_error * projection
+    if error > 0.2 {
+        plan.note("paged far-shadow error bound is $error texels, above the 0.2 texel aim. Raise ground `limit` or reduce `prefetch` for more caster pages, repair missing pages, or rebuild with smaller height errors; selection reserves one eighth at a minimum sun height of 15 degrees")
     }
 }
 
-fn PagedLand.close(mut land: PagedLand, mut g: gpu.Gpu) needs { gpu.Driver } {
-    if land.buffer.is_some() || land.table.is_some() { g.wait() }
+fn PagedLand.close(mut land: PagedLand, mut g: gpu.Gpu, wait: bool = true) needs { gpu.Driver } {
+    if wait && (land.buffer.is_some() || land.table.is_some()) { g.wait() }
     while !land.uploads.is_empty() {
         let upload = land.uploads.pop() ?? { break }
         upload.fence.close(g); g.release_staging(move upload.staging)
@@ -122,7 +147,7 @@ fn PagedLand.has(land: PagedLand, key: assets.GroundKey) -> bool {
 
 fn PagedLand.upload(mut land: PagedLand, mut g: gpu.Gpu, mut c: gpu.Commands, exact: bool) needs { gpu.Driver } fails { gpu.Error } {
     land.copied = 0
-    if land.reset { if !land.retired(g)? { return }; land.close(mut g) }
+    if land.reset { if !land.retired(g)? { return }; land.close(mut g, false) }
     let .Some(index) = land.source.index() else { return }
     let build = index.build
     if land.buffer.is_none() {
@@ -132,10 +157,17 @@ fn PagedLand.upload(mut land: PagedLand, mut g: gpu.Gpu, mut c: gpu.Commands, ex
         land.keys = Vec.filled(count, .None)
         land.ticks = Vec.filled(count, 0)
         land.words = Vec.filled(page_table_bytes(build) / 4, 0)
+        land.owners = Vec.filled((build.pages * build.pages).to_u64(), 0)
         for _ in 0..3 { land.uploads.push(PageUpload { staging: g.staging(page_staging_bytes(build).to_u32())?, fence: gpu.Readback.new() }) }
     }
     let .Some(buffer) = land.buffer else { return }
     let .Some(table) = land.table else { return }
+    let mapping = land.mapping != land.source.content()
+    let positions = page_entries(build) * 2
+    let moved = false
+    for n in 0..land.source.viewer_places().len() { let p = land.source.viewer_places()[n]; if land.words[positions + n * 2] != p.x.to_bits() || land.words[positions + n * 2 + 1] != p.z.to_bits() { moved = true; break } }
+    let fading = !exact && land.table_tick != land.source.tick() && land.table_tick < land.fade_until
+    if !mapping && !land.pending && !moved && !fading && land.table_exact == exact { return }
     let free: Option<u64> = .None
     for n in 0..land.uploads.len() {
         let ring = land.uploads[n]
@@ -152,8 +184,10 @@ fn PagedLand.upload(mut land: PagedLand, mut g: gpu.Gpu, mut c: gpu.Commands, ex
     let tick = land.source.tick()
     let copied: u64 = 0
     let chosen: Option<u32> = .None; let first = std.u32.MAX
+    let missing: u64 = 0
+    if mapping || land.pending { for key in keys { if key is .Some(k) { let at = page_address(build, k) * 2; words[at] = 0; words[at + 1] = 0 } } }
     land.source.visit { slot, page, _, priority =>
-        if slot.to_u64() < keys.len() && keys[slot.to_u64()] != .Some(page.key) && priority < first { chosen = .Some(slot); first = priority }
+        if slot.to_u64() < keys.len() && keys[slot.to_u64()] != .Some(page.key) { missing += 1; if priority < first { chosen = .Some(slot); first = priority } }
     }
     if chosen is .Some(slot) {
         land.source.visit { at, page, _, _ => if at == slot {
@@ -161,23 +195,25 @@ fn PagedLand.upload(mut land: PagedLand, mut g: gpu.Gpu, mut c: gpu.Commands, ex
             keys[slot.to_u64()] = .Some(page.key); ticks[slot.to_u64()] = tick; copied = PAGE_BYTES
         } }
     }
-    for word in mut words { word = 0 }
+    let fade_until: u64 = 0
     land.source.visit { slot, page, arrived, _ =>
         if slot.to_u64() < keys.len() && keys[slot.to_u64()] == .Some(page.key) {
             let at = page_address(build, page.key) * 2
             words[at] = slot + 1
             let began = std.num.max(arrived, ticks[slot.to_u64()])
+            fade_until = std.num.max(fade_until, began + 30)
             let age = if tick >= began { std.num.min(tick - began, 30).to_f32() / 30.0 } else { 0.0 }
             words[at + 1] = (if exact { 1.0 } else { age }).to_bits()
         }
     }
-    let positions = page_entries(build) * 2
     for n in 0..land.source.viewer_places().len() { let p = land.source.viewer_places()[n]; words[positions + n * 2] = p.x.to_bits(); words[positions + n * 2 + 1] = p.z.to_bits() }
     uploads[free].staging.u32s(g, table, 0, words)
     uploads[free].staging.flush(g, mut c)
     uploads[free].state = 1
     copied += page_table_bytes(build)
     land.keys = move keys; land.ticks = move ticks; land.words = move words; land.uploads = move uploads; land.copied = copied
+    land.mapping = land.source.content(); land.pending = missing > 1 || (missing > 0 && chosen.is_none()); land.fade_until = fade_until; land.table_tick = tick; land.table_exact = exact
+    if mapping || chosen.is_some() { land.choose_casters() }
 }
 
 fn page_field(land: PagedLand, exact: bool, far: bool = false) -> [f32; 8] {
@@ -188,7 +224,7 @@ fn page_field(land: PagedLand, exact: bool, far: bool = false) -> [f32; 8] {
     [build.pages.to_f32(), build.spacing, root.to_f32(), land.source.viewer_places().len().to_f32(), low, high, if exact { 1.0 } else { 0.0 }, if far { root.to_f32() } else { 0.0 }]
 }
 
-fn page_numbers(land: PagedLand, p: worlds.Patch, eye: math.Vec3, style: Style) -> Vec<f32> {
+fn page_numbers(land: PagedLand, p: worlds.Patch, eye: math.Vec3, style: Style, height: f32) -> Vec<f32> {
     let out: Vec<f32> = []
     for t in [land.at, land.before] {
         let x = t.rotation.mul_vec3(math.Vec3.X).scale(t.scale); let y = t.rotation.mul_vec3(math.Vec3.Y).scale(t.scale); let z = t.rotation.mul_vec3(math.Vec3.Z).scale(t.scale)
@@ -196,8 +232,6 @@ fn page_numbers(land: PagedLand, p: worlds.Patch, eye: math.Vec3, style: Style) 
     }
     let .Some(index) = land.source.index() else { return out }
     let build = index.build
-    let x = std.num.clamp(eye.x, 0.0, (build.pages * 128).to_f32() * build.spacing); let z = std.num.clamp(eye.z, 0.0, (build.pages * 128).to_f32() * build.spacing)
-    let height = land.source.shown_height(x, z, exact: true) ?? 0.0
     out.append_copy([(build.pages * 128).to_f32(), build.spacing, 0.0, 0.0, p.x.to_f32(), p.z.to_f32(), p.step.to_f32(), p.cells.to_f32(), p.morph_from, p.morph_to, std.num.max(eye.y - height, 0.0), 0.0, eye.x, eye.z, style.roughness, (land.entity.key() % 1023 + 1).to_f32(), style.color.r, style.color.g, style.color.b, 0.0])
     out.append_copy([std.num.min(style.layers.len(), 4).to_f32(), 0.0, std.num.clamp(style.blend, 0.01, 1.0), land.at.scale, style.high, std.num.max(style.height_fade, 0.001), style.steep, std.num.max(style.slope_fade, 0.001)])
     for k in 0..4 {
@@ -207,18 +241,32 @@ fn page_numbers(land: PagedLand, p: worlds.Patch, eye: math.Vec3, style: Style) 
     out
 }
 
-fn PagedLand.patches(land: PagedLand, eye: math.Vec3, detail: worlds.Detail, far: bool = false) -> Vec<worlds.Patch> {
+fn PagedLand.eye_height(land: PagedLand, eye: math.Vec3) -> f32 {
+    for saved in land.eyes { if saved.eye == eye && saved.content == land.source.content() { return saved.height } }
+    land.sample_eye(eye)
+}
+
+fn PagedLand.remember_eye(mut land: PagedLand, view: u64, world: math.Vec3) {
+    let eye = land.at.to_local(world)
+    for n in 0..land.eyes.len() {
+        if land.eyes[n].view != view { continue }
+        if land.eyes[n].eye != eye || land.eyes[n].content != land.source.content() { land.eyes[n] = PageEye { view, eye, content: land.source.content(), height: land.sample_eye(eye) } }
+        return
+    }
+    let saved = PageEye { view, eye, content: land.source.content(), height: land.sample_eye(eye) }
+    if land.eyes.len() < 4 { land.eyes.push(move saved) } else { land.eyes[0] = move saved }
+}
+
+fn PagedLand.sample_eye(land: PagedLand, eye: math.Vec3) -> f32 {
+    let .Some(index) = land.source.index() else { return 0.0 }
+    let end = (index.build.pages * 128).to_f32() * index.build.spacing
+    land.source.shown_height(std.num.clamp(eye.x, 0.0, end), std.num.clamp(eye.z, 0.0, end), exact: true) ?? 0.0
+}
+
+fn PagedLand.patches(land: PagedLand, eye: math.Vec3, detail: worlds.Detail, height: f32) -> Vec<worlds.Patch> {
     let out: Vec<worlds.Patch> = []
     let .Some(index) = land.source.index() else { return out }
-    let root = (index.build.levels() ?? 1) - 1
     if !land.ready() { return out }
-    if far {
-        let stride = 1u32 << root
-        for z in 0..4u32 { for x in 0..4u32 { out.push(worlds.Patch { x: x * 32 * stride, z: z * 32 * stride, step: stride, cells: 32, level: root, morph_from: 1.0e30, morph_to: 2.0e30 }) } }
-        return out
-    }
-    let end = (index.build.pages * 128).to_f32() * index.build.spacing
-    let height = land.source.shown_height(std.num.clamp(eye.x, 0.0, end), std.num.clamp(eye.z, 0.0, end), exact: true) ?? 0.0
     let view = worlds.page_patches(index.build, eye, height, { key => land.has(key) }, detail) catch { _ => return out }
     for p in view.patches { out.push(p.patch) }
     out
@@ -241,31 +289,29 @@ fn page_caster(land: PagedLand) -> render.ShadowCaster {
     for z in [0.0f32, end] { for x in [0.0f32, end] { for y in [root.low, root.high] {
         let p = land.at.to_world(math.Vec3.new(x, y, z)); min = math.Vec3.new(std.num.min(min.x, p.x), std.num.min(min.y, p.y), std.num.min(min.z, p.z)); max = math.Vec3.new(std.num.max(max.x, p.x), std.num.max(max.y, p.y), std.num.max(max.z, p.z))
     } } }
-    let mark = land.source.revision()
+    let mark = land.owner_mark
     for x in [land.at.pos.x, land.at.pos.y, land.at.pos.z, land.at.rotation.x, land.at.rotation.y, land.at.rotation.z, land.at.rotation.w, land.at.scale] { mark = (mark ^ x.to_bits().to_u64()) * 1099511628211 }
     render.ShadowCaster { min, max, mark }
 }
 
-fn Picture.page_surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, pictures: [gpu.Sampled], available: [f32]) needs { gpu.Driver } fails { gpu.Error } {
-    if !s.pages.any({ land => land.active && land.ready() }) { return }
-    let layered = !s.style.layers.is_empty()
-    let pipeline = f.pipeline(mut g, if layered { "ground pages layers" } else { "ground pages surface" }) { => page_surface_spec(layered) }?
-    let pass = f.render(mut c, ["surface", "albedo", "glow", "motion"], "depth"); pass.bind(pipeline)
-    if layered { pass.textures(pictures) }
-    for land in s.pages {
+fn Picture.page_surface(s: Picture, mut c: gpu.Commands, f: render.Frame, mut pass: gpu.RenderPass, materials: [SurfaceMaterial]) needs { gpu.Driver } {
+    for n in 0..s.pages.len() {
+        let land = s.pages[n]; let material = materials[n]
         if !land.active { continue }
+        let .Some(pipeline) = material.pipeline else { continue }; pass.bind(pipeline)
+        let layered = !land.style.layers.is_empty(); if layered { pass.textures(material.pictures) }
         let .Some(buffer) = land.buffer else { continue }; let .Some(table) = land.table else { continue }
         pass.vertex_buffers([buffer, table]); if layered { pass.buffers([buffer, table]) } else { pass.buffers([table]) }
         let field = page_field(land, s.exact); c.vertex_uniform(3, field); c.fragment_uniform(2, field)
         let eye = land.at.to_local(f.view.eye)
-        for patch in land.patches(eye, s.style.detail) {
+        let height = land.eye_height(eye)
+        for patch in land.patches(eye, land.style.detail, height) {
             if !page_visible(land, patch, f.view.to_clip) { continue }
-            let nums = page_numbers(land, patch, eye, s.style)
-            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = available[k * 3 + map] } } }
+            let nums = page_numbers(land, patch, eye, land.style, height)
+            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = material.available[k * 3 + map] } } }
             c.vertex_uniform(1, nums); c.fragment_uniform(1, nums); pass.draw(patch.cells * patch.cells * 6)
         }
     }
-    pass.end()
 }
 
 fn Picture.page_shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
@@ -283,9 +329,19 @@ fn Picture.page_shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: 
             let .Some(buffer) = land.buffer else { continue }; let .Some(table) = land.table else { continue }
             pass.vertex_buffers([buffer, table]); c.vertex_uniform(3, page_field(land, s.exact, far))
             let eye = land.at.to_local(f.view.eye)
-            for patch in land.patches(eye, s.style.detail, far) {
+            if far {
+                for (patch, slot, edges) in land.caster_patches(look.to_clip) {
+                    let field = page_field(land, true); field[7] = -slot.to_f32(); c.vertex_uniform(3, field)
+                    let nums = page_numbers(land, patch, eye, land.style, 0.0)
+                    nums[26] = edges[0].to_f32(); nums[27] = edges[1].to_f32(); nums[35] = edges[2].to_f32(); nums[43] = edges[3].to_f32()
+                    c.vertex_uniform(1, nums); pass.draw(patch.cells * patch.cells * 6)
+                }
+                continue
+            }
+            let height = land.eye_height(eye)
+            for patch in land.patches(eye, land.style.detail, height) {
                 if !page_visible(land, patch, look.to_clip) { continue }
-                c.vertex_uniform(1, page_numbers(land, patch, eye, s.style)); pass.draw(patch.cells * patch.cells * 6)
+                c.vertex_uniform(1, page_numbers(land, patch, eye, land.style, height)); pass.draw(patch.cells * patch.cells * 6)
             }
         }
         pass.end()

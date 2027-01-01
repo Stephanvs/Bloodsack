@@ -76,22 +76,34 @@ struct Land {
     cuts: Vec<u64> = []
     full: bool = true
     painted: bool = false
+    style: Style = Style {}
 }
 
 struct Picture {
     lands: Vec<Land> = []
     pages: Vec<PagedLand> = []
     exact: bool = false
-    style: Style = Style {}
+    borrowing: bool = false
     device: u64 = 0
     notes: Vec<str> = []
-    images: Vec<GroundImage> = []
-    blank: Option<gpu.Texture> = .None
-    tiled: Option<gpu.Sampler> = .None
+    materials: MaterialImages = MaterialImages {}
     lapsed: bool = false
 }
 
 struct GroundImage { source: gpu.Texture, texture: gpu.Texture, numbers: bool, used: bool = true }
+struct MaterialImages { images: Vec<GroundImage> = [], blank: Option<gpu.Texture> = .None, tiled: Option<gpu.Sampler> = .None }
+struct SurfaceMaterial { pipeline: Option<gpu.Pipeline> = .None, pictures: Vec<gpu.Sampled> = [], available: Vec<f32> = [] }
+
+fn same_appearance(a: Style, b: Style) -> bool {
+    a.layers == b.layers && a.high == b.high && a.height_fade == b.height_fade && a.steep == b.steep && a.slope_fade == b.slope_fade && a.blend == b.blend && a.color == b.color && a.roughness == b.roughness
+}
+
+fn Picture.borrowing(mut s: Picture) {
+    if s.borrowing { return }
+    s.borrowing = true; s.notes.clear()
+    for land in mut s.lands { land.active = false }
+    for land in mut s.pages { land.active = false }
+}
 
 @overflow(wrap)
 fn mark_of(t: worlds.Terrain) -> u64 {
@@ -101,13 +113,9 @@ fn mark_of(t: worlds.Terrain) -> u64 {
 }
 
 fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) {
-    for land in mut s.pages { land.active = false }
-    let appearance = s.style.layers != style.layers || s.style.high != style.high || s.style.height_fade != style.height_fade || s.style.steep != style.steep || s.style.slope_fade != style.slope_fade || s.style.blend != style.blend || s.style.color != style.color || s.style.roughness != style.roughness
-    if appearance { s.style = style.clone() } else { s.style.detail = style.detail }
-    s.notes.clear()
+    s.borrowing()
     if style.layers.len() > 4 { s.notes.push("ground.Style.layers holds at most four materials") }
     for layer in style.layers { if !(layer.size > 0.0 && layer.size.is_finite()) { s.notes.push("a ground layer needs a finite positive size in metres") } }
-    for land in mut s.lands { land.active = false }
     sack.read(terrain) { e, t =>
         let .Some(raw) = transform.get(e) else { s.notes.push("ground entity ${e.index()} needs Transform3 for its place"); return }
         if !raw.pos.is_finite() || !raw.rotation.is_finite() || !(raw.scale > 0.0 && raw.scale.is_finite()) || !(t.spacing() > 0.0 && t.spacing().is_finite()) {
@@ -118,12 +126,14 @@ fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: 
         let found: Option<u64> = .None
         for i in 0..s.lands.len() { if s.lands[i].entity == e { found = .Some(i); break } }
         if found is .Some(i) {
+            let appearance = !same_appearance(s.lands[i].style, style)
+            if appearance { s.lands[i].style = style.clone() } else { s.lands[i].style.detail = style.detail }
             s.lands[i].before = s.lands[i].at
             s.lands[i].at = at
             s.lands[i].active = true
             s.lands[i].refresh(t, !style.layers.is_empty())
             if appearance { s.lands[i].cut = true }
-        } else { s.lands.push(Land { entity: e, terrain: t.clone(), at, before: at, mark: mark_of(t), painted: !style.layers.is_empty() }) }
+        } else { s.lands.push(Land { entity: e, terrain: t.clone(), at, before: at, mark: mark_of(t), painted: !style.layers.is_empty(), style: style.clone() }) }
     }
 }
 
@@ -262,6 +272,7 @@ pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, ren
         if plan.is_first() && !lent.open() { plan.refuse(render.not_lent("ground.Show", "ground.show(w.terrain, w.transform)")) }
         let draws = false
         std.sync.Shared.with_mutex(held) { mut s =>
+            if plan.is_first() { s.borrowing = false }
             s.exact = plan.exact
             for note in s.notes { plan.note(note) }
             if s.lands.any({ land => land.active || land.buffer.is_some() }) || !s.pages.is_empty() {
@@ -272,7 +283,11 @@ pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, ren
                     if plan.has("depth") { plan.pass("ground surface", at: .Surface, writes: ["depth", "surface", "albedo", "glow", "motion"]) }
                     else { plan.pass("ground surface", at: .Surface, makes: [render.Make { name: "depth", format: .Depth32 }, render.Make { name: "surface" }, render.Make { name: "albedo", format: .Rgba8 }, render.Make { name: "glow" }, render.Make { name: "motion", format: .Rg16Float }]) }
                     for land in s.lands { if land.active { plan.shadow_casters.push(caster(land)) } }
-                    for land in s.pages { if land.active && land.ready() { plan.shadow_casters.push(page_caster(land)); land.shadow_note(mut plan) } }
+                    for land in mut s.pages {
+                        if !land.active { continue }
+                        land.remember_eye(plan.view, plan.eye.pos)
+                        if land.ready() { plan.shadow_casters.push(page_caster(land)); land.shadow_note(mut plan) }
+                    }
                 }
             }
         }
@@ -309,9 +324,10 @@ fn hold_ground() -> std.sync.Shared<std.sync.Mutex<Picture>> needs { render.Laye
 }
 
 fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
-    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; for land in mut s.pages { land.forgot_device() }; s.images.clear(); s.blank = .None; s.tiled = .None; s.device = g.id() }
+    s.borrowing = false
+    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; for land in mut s.pages { land.forgot_device() }; s.materials.images.clear(); s.materials.blank = .None; s.materials.tiled = .None; s.device = g.id() }
     for land in mut s.pages {
-        if !land.active { if land.retired(g)? { land.close(mut g) }; continue }
+        if !land.active { if land.retired(g)? { land.close(mut g, false) }; continue }
         land.upload(mut g, mut c, s.exact)?
     }
     s.pages.retain { land => land.active || land.buffer.is_some() }
@@ -341,7 +357,7 @@ fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
         land.dirty = false; land.full = false; land.rows.clear()
     }
     s.lands.retain { land => land.active }
-    if s.lands.is_empty() && s.pages.is_empty() { for image in s.images { g.release_texture(image.texture) }; s.images.clear(); if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None; if s.tiled is .Some(t) { g.release_sampler(t) }; s.tiled = .None }
+    if s.lands.is_empty() && s.pages.is_empty() { s.materials.close(mut g) }
 }
 
 /// Heights followed by sums of open cells at each power-of-two level. A coarse hole follows Terrain.mesh's majority rule.
@@ -443,7 +459,7 @@ fn numbers(land: Land, p: worlds.Patch, eye: math.Vec3, style: Style) -> Vec<f32
     out
 }
 
-fn Picture.image(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, path: str, numbers: bool) -> Option<gpu.Texture> needs { gpu.Driver } fails { gpu.Error } {
+fn MaterialImages.image(mut s: MaterialImages, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, path: str, numbers: bool) -> Option<gpu.Texture> needs { gpu.Driver } fails { gpu.Error } {
     if path.is_empty() { return .None }
     let .Some(source) = f.loaded_image(path) else { return .None }
     for image in mut s.images { if image.source == source && image.numbers == numbers { image.used = true; return .Some(image.texture) } }
@@ -460,12 +476,11 @@ fn Picture.image(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: ren
     .Some(texture)
 }
 
-fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
-    let layered = !s.style.layers.is_empty()
-    let pipeline = f.pipeline(mut g, if layered { "ground layers" } else { "ground surface" }) { => surface_spec(layered) }?
-    let pictures: Vec<gpu.Sampled> = []
-    let available: Vec<f32> = []
-    for image in mut s.images { image.used = false }
+fn MaterialImages.for_style(mut s: MaterialImages, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, style: Style, paged: bool) -> SurfaceMaterial needs { gpu.Driver } fails { gpu.Error } {
+    let layered = !style.layers.is_empty()
+    let pipeline = if paged { f.pipeline(mut g, if layered { "ground pages layers" } else { "ground pages surface" }) { => page_surface_spec(layered) }? }
+        else { f.pipeline(mut g, if layered { "ground layers" } else { "ground surface" }) { => surface_spec(layered) }? }
+    let out = SurfaceMaterial { pipeline: .Some(pipeline) }
     if layered {
         if s.tiled is .None { s.tiled = .Some(g.sampler(gpu.SamplerSpec { repeat: true, anisotropy: 16.0 })?) }
         if s.blank is .None {
@@ -473,40 +488,56 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
             let staging = g.staging(4)?; staging.image(g, t, [255, 255, 255, 255]); staging.flush(g, mut c); g.release_staging(move staging)
             s.blank = .Some(t)
         }
-        let .Some(blank) = s.blank else { return }
+        let .Some(blank) = s.blank else { return out }
         for k in 0..4 {
-            let paths = if k < s.style.layers.len() { [s.style.layers[k].picture.clone(), s.style.layers[k].normal.clone(), s.style.layers[k].height.clone()] } else { ["", "", ""] }
+            let paths = if k < style.layers.len() { [style.layers[k].picture.clone(), style.layers[k].normal.clone(), style.layers[k].height.clone()] } else { ["", "", ""] }
             for map in 0..3 {
                 let texture = s.image(mut g, mut c, mut f, paths[map], map != 0)?
-                available.push(if texture is .Some(t) { if t.format == .Rgba8Srgb { 1.0 } else { 2.0 } } else { 0.0 })
-                pictures.push(gpu.Sampled { texture: texture ?? blank, sampler: s.tiled ?? f.tiled })
+                out.available.push(if texture is .Some(t) { if t.format == .Rgba8Srgb { 1.0 } else { 2.0 } } else { 0.0 })
+                out.pictures.push(gpu.Sampled { texture: texture ?? blank, sampler: s.tiled ?? f.tiled })
             }
         }
     }
-    for image in s.images { if !image.used { g.release_texture(image.texture) } }
-    s.images.retain { image => image.used }
-    if !layered { if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None; if s.tiled is .Some(t) { g.release_sampler(t) }; s.tiled = .None }
+    out
+}
+
+fn MaterialImages.close(mut s: MaterialImages, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for image in s.images { g.release_texture(image.texture) }; s.images.clear()
+    if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None
+    if s.tiled is .Some(t) { g.release_sampler(t) }; s.tiled = .None
+}
+
+fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    for land in s.pages { if land.active && !land.ready() { f.unfinished = if land.reset { "paged ground waits for its last submitted picture before replacing the source atlas" } else { "paged ground waits for its root page to finish uploading" } } }
+    for image in mut s.materials.images { image.used = false }
+    let ordinary: Vec<SurfaceMaterial> = []; let paged: Vec<SurfaceMaterial> = []
+    for land in s.lands { ordinary.push(if land.active { s.materials.for_style(mut g, mut c, mut f, land.style, false)? } else { SurfaceMaterial {} }) }
+    for land in s.pages { paged.push(if land.active && land.ready() { s.materials.for_style(mut g, mut c, mut f, land.style, true)? } else { SurfaceMaterial {} }) }
+    for image in s.materials.images { if !image.used { g.release_texture(image.texture) } }
+    s.materials.images.retain { image => image.used }
+    if !s.lands.any({ land => land.active && !land.style.layers.is_empty() }) && !s.pages.any({ land => land.active && !land.style.layers.is_empty() }) { s.materials.close(mut g) }
     let pass = f.render(mut c, ["surface", "albedo", "glow", "motion"], "depth")
-    pass.bind(pipeline)
-    if layered { pass.textures(pictures) }
     c.vertex_uniform(2, gpu.matrix(f.view.to_clip))
-    for land in s.lands {
+    for n in 0..s.lands.len() {
+        let land = s.lands[n]; let material = ordinary[n]
         if !land.active { continue }
         let .Some(buffer) = land.buffer else { continue }
+        let .Some(pipeline) = material.pipeline else { continue }; pass.bind(pipeline)
+        let layered = !land.style.layers.is_empty(); if layered { pass.textures(material.pictures) }
         let eye = land.at.to_local(f.view.eye)
         pass.vertex_buffers([buffer])
         pass.buffers([buffer])
-        for patch in land.terrain.patches(eye, s.style.detail) {
+        for patch in land.terrain.patches(eye, land.style.detail) {
             if !visible(land.terrain, patch, land.at, f.view.to_clip) { continue }
-            let nums = numbers(land, patch, eye, s.style)
-            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = available[k * 3 + map] } } }
+            let nums = numbers(land, patch, eye, land.style)
+            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = material.available[k * 3 + map] } } }
             c.vertex_uniform(1, nums)
             c.fragment_uniform(1, nums)
             pass.draw(patch.cells * patch.cells * 6)
         }
     }
+    s.page_surface(mut c, f, mut pass, paged)
     pass.end()
-    s.page_surface(mut g, mut c, mut f, pictures, available)?
 }
 
 fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
@@ -525,11 +556,11 @@ fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
             if !land.active { continue }
             let .Some(buffer) = land.buffer else { continue }
             let eye = land.at.to_local(f.view.eye)
-            let detail = if far { worlds.Detail { near: land.terrain.width() * 2.0 } } else { s.style.detail }
+            let detail = if far { worlds.Detail { near: land.terrain.width() * 2.0 } } else { land.style.detail }
             pass.vertex_buffers([buffer])
             for patch in land.terrain.patches(eye, detail) {
                 if !visible(land.terrain, patch, land.at, look.to_clip) { continue }
-                c.vertex_uniform(1, numbers(land, patch, eye, s.style))
+                c.vertex_uniform(1, numbers(land, patch, eye, land.style))
                 pass.draw(patch.cells * patch.cells * 6)
             }
         }

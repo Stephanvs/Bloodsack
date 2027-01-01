@@ -1305,10 +1305,22 @@ page. Drawing reserves its CPU copies, atlas and pending uploads under the same 
 and names a budget that is too small. Paged `Detail.near` allows at most eight patch widths;
 reduce it or increase `Detail.patch` when that limit is named.
 
+Distant sun maps use selected resident pages. Recorded follow requests spend at most one eighth
+of the same limit on their casters, after player pages, using height error in map texels and a
+minimum solar height of 15 degrees. This gives the best available detail within memory, with a
+0.2 texel aim rather than a promise. A settled larger error names actions. Better arrivals enter
+the next normal map round; they do not restart it every picture. Ordinary and paged terrain can
+both be shown in one picture, each with its own style.
+
+The default 384 slots support the four players of a split picture. One player gets the complete
+three-page prefetch ring at every level. Four widely separated players keep the pages under their
+feet; if complete rings exceed the slots, shadow pages go first and distant player rings shrink
+evenly. Reduce `prefetch` for complete smaller rings. An old saved stream shape is refused by name
+after a cache-layout change.
+
 Paged drawing and file loading are ready. Collision and the walking proof are the next piece:
-use ordinary `Terrain` when a game needs solid ground today. Distant sun maps currently use the
-root parent, with a named limitation when it has geometric error. Accurate distant shadows still
-need ordinary terrain. [The paging record](design/world-pages.md) has the pictures and measured limits.
+use ordinary `Terrain` when a game needs solid ground today.
+[The paging record](design/world-pages.md) has the pictures and measured limits.
 
 ### A body that floats
 

@@ -3,7 +3,7 @@ namespace worlds
 
 /// Default budget for a paged world's source data and the drawing and collision that use it.
 pub const GROUND_MEMORY: u64 = 384 * 1024 * 1024
-priv const GROUND_SLOTS: u64 = 288
+priv const GROUND_SLOTS: u64 = 384
 priv const GROUND_READS: u64 = 4
 priv const GROUND_INDEX_BYTES: u64 = 64 + 21845 * 32
 
@@ -40,7 +40,7 @@ priv struct GroundRead {
 }
 
 @derive(Copy, Eq, sack.Saved)
-priv struct GroundGoal { key: assets.GroundKey = assets.GroundKey {}, near: u32 = 0 }
+priv struct GroundGoal { key: assets.GroundKey = assets.GroundKey {}, near: u32 = 0, order: u32 = 0, shadow: bool = false, feet: bool = false }
 
 /// What a fine sample means. Unread ground is never a zero height or an empty cell.
 @derive(Eq, Show)
@@ -71,9 +71,12 @@ impl GroundFollow for sack.Store<GroundStream> {
                 source.note("ground needs a finite Transform3 with positive scale")
                 cx.problems.pass_on("worlds", source.problems()); return
             }
-            if eyes.len() > GROUND_SLOTS { source.note("ground follow accepts at most $GROUND_SLOTS player places"); cx.problems.pass_on("worlds", source.problems()); return }
+            if eyes.len() >= GROUND_SLOTS { source.note("ground follow accepts at most ${GROUND_SLOTS - 1} player places, leaving one slot for its root"); cx.problems.pass_on("worlds", source.problems()); return }
             let at = sack.Transform3 { rotation: raw.rotation.normalize_or_identity(), ..raw.to_owned() }
-            let local: [math.Vec3; 288] = [math.Vec3.ZERO; 288]
+            if source.world_scale != at.scale { source.world_scale = at.scale; source.replan = true }
+            let upright = at.rotation.mul_vec3(math.Vec3.Y).distance(math.Vec3.Y) < 0.000001
+            if source.upright != upright { source.upright = upright; source.replan = true }
+            let local: [math.Vec3; 384] = [math.Vec3.ZERO; 384]
             for n in 0..eyes.len() { local[n] = at.to_local(eyes[n]) }
             source.follow(mut cx, local[0..eyes.len()])
         }
@@ -90,6 +93,7 @@ pub struct GroundStream {
     priv revision: u64 = 0
     priv directory: Option<assets.GroundIndex> = .None
     priv slots: Vec<GroundResident> = []
+    priv lookup: Vec<u32> = []
     priv reads: Vec<GroundRead> = []
     priv goals: Vec<GroundGoal> = []
     priv viewers: Vec<assets.GroundKey> = []
@@ -97,6 +101,10 @@ pub struct GroundStream {
     priv viewer_count: u64 = 0
     priv clock_tick: u64 = 0
     priv reconsider: bool = true
+    priv replan: bool = true
+    priv world_scale: f32 = 1.0
+    priv upright: bool = true
+    priv content: u64 = 0
     priv count: u64 = 0
     priv serial: u64 = 0
     priv generation: u64 = 1
@@ -132,11 +140,13 @@ impl sack.Dump for GroundStream {
             for n in 0..GROUND_READS { reads[n] = std.mem.replace(mut s.reads[n], move GroundRead {}) }
             s.slots = move slots; s.reads = move reads; s.goals = move goals; s.viewers = move viewers; s.places = move places
         }
+        s.reindex()
+        s.changed()
         s
     }
     /// A name and no fields: a request number that somebody changes in the inspector would lose its answer. Count the version
     /// up when the saved fields change, so that an older snapshot is refused.
-    fn shape(_probe: Option<GroundStream>, mut out: sack.Shapes) { out.put("worlds.GroundStream, version 2") }
+    fn shape(_probe: Option<GroundStream>, mut out: sack.Shapes) { out.put("worlds.GroundStream, version 3") }
 }
 
 /// Opens a source with the 384 MiB walking defaults, without reading it yet.
@@ -158,10 +168,12 @@ pub fn GroundStream.with(path: str, how: GroundStreamOptions) -> GroundStream {
 
 priv fn ground_table_room() -> u64 {
     // Fixed upper bounds keep admission identical on 32- and 64-bit hosts. Layout tests check the real capacities fit.
-    512 + GROUND_SLOTS * (128 + 32 + 16 + 16) + GROUND_READS * (64 + 2048) + 32 * 1024
+    512 + GROUND_SLOTS * (128 + 32 + 16 + 16) + GROUND_READS * (64 + 2048) + 32 * 1024 + 21845 * 4
 }
 
-priv fn GroundStream.note(mut s: GroundStream, line: str) {
+fn ground_plan_room(entries: u64) -> u64 { entries * 96 + 129 * 129 * 4 + GROUND_SLOTS * 32 }
+
+fn GroundStream.note(mut s: GroundStream, line: str) {
     let bounded = line[0..line.floor_char_boundary(std.num.min(line.len(), 512))].clone()
     if s.notes.len() < 32 && !s.notes.contains(bounded) { s.notes.push(bounded) }
 }
@@ -178,7 +190,8 @@ pub fn GroundStream.waiting(s: GroundStream) -> u64 { let n: u64 = 0; for r in s
 pub fn GroundStream.index(s: GroundStream) -> Option<view assets.GroundIndex> from { s } { if s.directory is .Some(i) { .Some(i) } else { .None } }
 /// Borrows a complete page. Pending, failed and absent pages have no payload to borrow.
 pub fn GroundStream.get(s: GroundStream, key: assets.GroundKey) -> Option<view assets.GroundPage> from { s } {
-    for r in s.slots { if r.key == .Some(key) && r.page is .Some(p) { return .Some(p) } }
+    let .Some(n) = s.resident_slot(key) else { return .None }
+    if s.slots[n].page is .Some(p) { return .Some(p) }
     .None
 }
 
@@ -191,13 +204,17 @@ pub fn GroundStream.visit(s: GroundStream, read: (u32, assets.GroundPage, u64, u
 pub fn GroundStream.tick(s: GroundStream) -> u64 { s.clock_tick }
 /// Immutable source identity, changed when an index with different bytes is adopted.
 pub fn GroundStream.revision(s: GroundStream) -> u64 { s.owner ^ s.revision }
+/// Changes only when resident content or its requested selection changes, never with a picture or fade tick.
+pub fn GroundStream.content(s: GroundStream) -> u64 { s.content }
+/// Whether this page is pinned by the last recorded follow selection.
+pub fn GroundStream.keeps(s: GroundStream, key: assets.GroundKey) -> bool { if s.resident(key) is .Some(r) { r.wanted } else { false } }
 /// The last update's player places, without allocating a copy.
 pub fn GroundStream.viewer_places(s: GroundStream) -> [math.Vec3] { s.places.view_of()[0..s.viewer_count] }
 
 /// A fixed upper bound on this source's capacities, including outstanding replies. Retained drawing and collision reserve separately.
 pub fn GroundStream.source_bound(s: GroundStream) -> u64 {
     let entries = if s.directory is .Some(index) { index.entries().len() } else { 21845 }
-    std.num.min(s.limit, ground_table_room() + entries * 32 + std.num.min(entries, GROUND_SLOTS) * assets.GROUND_PAGE_BYTES + GROUND_READS * 3 * GROUND_INDEX_BYTES)
+    std.num.min(s.limit, ground_table_room() + ground_plan_room(entries) + entries * 32 + std.num.min(entries, GROUND_SLOTS) * assets.GROUND_PAGE_BYTES + GROUND_READS * 3 * GROUND_INDEX_BYTES)
 }
 
 /// Updates a presentation copy, cloning only changed immutable pages. The copy sends no requests and is not another live source.
@@ -212,15 +229,19 @@ pub fn GroundStream.copy_for_draw(mut into: GroundStream, source: GroundStream) 
     into.clock_tick = source.clock_tick; into.viewer_count = source.viewer_count
     for n in 0..source.viewer_count { into.places[n] = source.places[n] }
     let .Some(index) = source.directory else { return }
+    if into.content == source.content { return }
     for n in 0..source.slots.len() {
         let r = source.slots[n]
         if into.slots[n].key == r.key && into.slots[n].page.is_some() && r.page.is_some() {
             into.slots[n].priority = r.priority; into.slots[n].wanted = r.wanted
+            into.slots[n].arrived = r.arrived; into.slots[n].used = r.used; into.slots[n].failed = r.failed
             continue
         }
         into.slots[n] = GroundResident { key: r.key, arrived: r.arrived, priority: r.priority, wanted: r.wanted, failed: r.failed, used: r.used }
         if r.page is .Some(page) { into.slots[n].page = .Some(assets.GroundPage.read(page.bytes().to_vec(), index.build, page.key)?) }
     }
+    into.content = source.content
+    into.reindex()
 }
 
 /// Capacity accounting is independent of allocator observations: all retained arrays are created at their exact fixed size.
@@ -228,7 +249,7 @@ pub fn GroundStream.copy_for_draw(mut into: GroundStream, source: GroundStream) 
 pub fn GroundStream.memory(s: GroundStream) -> GroundMemory {
     let resident = s.loaded() * assets.GROUND_PAGE_BYTES
     let directory = if s.directory is .Some(i) { i.entries().len() * 32 } else { 0 }
-    let tables = if s.slots.is_empty() { 512 + s.path.len() + 32 * 1024 } else { ground_table_room() }
+    let tables = if s.slots.is_empty() { 512 + s.path.len() + 32 * 1024 } else { ground_table_room() + if s.directory is .Some(i) { ground_plan_room(i.entries().len()) } else { 0 } }
     let arriving: u64 = 0
     for r in s.reads { if r.id != 0 { arriving += 3 * if r.key.is_some() { assets.GROUND_PAGE_BYTES } else { GROUND_INDEX_BYTES } } }
     GroundMemory { resident, directory, tables, arriving, total: resident + directory + tables + arriving, most: s.peak }
@@ -239,6 +260,7 @@ priv fn GroundStream.record_room(mut s: GroundStream) { s.peak = std.num.max(s.p
 /// Selects required pages without doing I/O. Custom hosts use this with `take_wants` and `supply`.
 /// Ordinary games use `follow`, which also exchanges recorded file input.
 pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
+    if eyes.len() >= GROUND_SLOTS { s.note("ground follow accepts at most ${GROUND_SLOTS - 1} player places, leaving one slot for its root. Use fewer places; the previous selection is retained"); return }
     if s.slots.is_empty() {
         if !s.notes.is_empty() { return }
         s.slots = Vec.filled(GROUND_SLOTS, GroundResident {})
@@ -254,9 +276,9 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
     let build = index.build
     let levels = build.levels() ?? 0
     let extent = (build.pages * 128).to_f32() * build.spacing
-    let viewers = std.num.min(eyes.len(), GROUND_SLOTS)
-    if viewers != eyes.len() { s.note("ground follow accepts at most 288 viewer places; use fewer viewers") }
-    let changed = s.reconsider || s.viewer_count != viewers
+    let viewers = eyes.len()
+    let changed = s.reconsider || s.replan || s.viewer_count != viewers
+    let replan = s.replan || s.viewer_count != viewers
     for n in 0..viewers {
         let eye = eyes[n]
         s.places[n] = eye
@@ -266,34 +288,12 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
             let width = build.spacing * 128.0
             key = assets.GroundKey { x: std.num.min((eye.x / width).to_i32(), build.pages.to_i32() - 1), z: std.num.min((eye.z / width).to_i32(), build.pages.to_i32() - 1) }
         }
-        if s.viewers[n] != key { changed = true; s.viewers[n] = key }
+        if s.viewers[n] != key { changed = true; replan = true; s.viewers[n] = key }
     }
     if !changed { return }
-    s.viewer_count = viewers; s.reconsider = false
-    s.turn += 1; s.count = 0
-    let level = levels
-    while level > 0 {
-        level -= 1
-        let side = (build.pages >> level).to_i32()
-        for n in 0..s.viewer_count {
-            let viewer = s.viewers[n]
-            if viewer.level == std.u32.MAX { continue }
-            let x = viewer.x / (1u32 << level).to_i32()
-            let z = viewer.z / (1u32 << level).to_i32()
-            let radius = s.radius.to_i32()
-            for dz in -radius..radius + 1 { for dx in -radius..radius + 1 {
-                let key = assets.GroundKey { level, x: x + dx, z: z + dz }
-                if key.x < 0 || key.z < 0 || key.x >= side || key.z >= side { continue }
-                let near = (dx * dx + dz * dz).to_u32()
-                let found = false
-                for n in 0..s.count { if s.goals[n].key == key { s.goals[n].near = std.num.min(s.goals[n].near, near); found = true; break } }
-                if !found {
-                    if s.count == GROUND_SLOTS { s.note("the viewers need more than 288 ground pages; use fewer separated viewers or another source"); continue }
-                    s.goals[s.count] = GroundGoal { key, near }; s.count += 1
-                }
-            } }
-        }
-    }
+    s.viewer_count = viewers; s.reconsider = false; s.replan = false
+    s.turn += 1
+    if replan { s.select() }
     let covered = s.get(assets.GroundKey { level: levels - 1 }).is_some()
     // One root comes first. Then centres precede rings; with a cover present, finer centres win ties.
     for n in 1..s.count {
@@ -320,13 +320,17 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
         let free = s.free_slot()
         if free is .Some(slot) { s.start_read(.Some(key), slot, n.to_u32()) }
     }
+    s.changed()
+    s.reindex()
     s.record_room()
 }
 
-priv fn ground_before(a: GroundGoal, b: GroundGoal, root: u32, covered: bool) -> bool {
+fn ground_before(a: GroundGoal, b: GroundGoal, root: u32, covered: bool) -> bool {
     if (a.key.level == root) != (b.key.level == root) { return a.key.level == root }
+    if a.shadow != b.shadow { return !a.shadow }
     if a.near != b.near { return a.near < b.near }
     if a.key.level != b.key.level { return if covered { a.key.level < b.key.level } else { a.key.level > b.key.level } }
+    if a.order != b.order { return a.order < b.order }
     if a.key.z != b.key.z { return a.key.z < b.key.z }
     a.key.x < b.key.x
 }
@@ -390,7 +394,7 @@ pub fn GroundStream.supply(mut s: GroundStream, want: GroundWant, move bytes: Ve
     let job = s.reads[n]
     if job.cancelled {
         if job.key.is_some() { s.slots[job.slot] = GroundResident {} }
-        s.reads[n] = GroundRead {}; return false
+        s.reads[n] = GroundRead {}; s.changed(); s.reindex(); return false
     }
     let failure = why[0..why.floor_char_boundary(std.num.min(why.len(), 512))].clone()
     if bytes.len() > want.max_bytes { failure = "the reply exceeds its reserved ${want.max_bytes} bytes. Refuse an oversized file before reading its body" }
@@ -398,7 +402,10 @@ pub fn GroundStream.supply(mut s: GroundStream, want: GroundWant, move bytes: Ve
         if want.key is .Some(key) && s.directory is .Some(index) {
             match try assets.GroundPage.read(move bytes, index.build, key) {
                 .Ok(p) => {
-                    if index.accepts(p) { s.slots[job.slot].page = .Some(move p); s.slots[job.slot].arrived = s.clock_tick; s.reads[n] = GroundRead {}; s.record_room(); return true }
+                    if index.accepts(p) {
+                        if key.level + 1 == (index.build.levels() ?? 1) { s.replan = true }
+                        s.slots[job.slot].page = .Some(move p); s.slots[job.slot].arrived = s.clock_tick; s.reads[n] = GroundRead {}; s.changed(); s.record_room(); return true
+                    }
                     failure = "the page does not match the immutable checksum and bounds in its index. Rebuild the source"
                 }
                 .Err(e) => failure = e.why.clone()
@@ -406,14 +413,14 @@ pub fn GroundStream.supply(mut s: GroundStream, want: GroundWant, move bytes: Ve
         } else {
             let made = try assets.GroundIndex.read(bytes)
             match move made {
-                .Ok(i) => { s.revision = std.hash.xxh64(bytes, 0); s.directory = .Some(move i); s.reads[n] = GroundRead {}; s.record_room(); return true }
+                .Ok(i) => { s.revision = std.hash.xxh64(bytes, 0); s.directory = .Some(move i); s.reads[n] = GroundRead {}; s.changed(); s.replan = true; s.reindex(); s.record_room(); return true }
                 .Err(e) => failure = e.why.clone()
             }
         }
     }
     s.note("${want.path}: $failure")
     if want.key.is_some() { s.slots[job.slot].failed = true } else { s.index_failed = true }
-    s.reads[n] = GroundRead {}; s.record_room()
+    s.reads[n] = GroundRead {}; s.changed(); s.record_room()
     false
 }
 
@@ -427,6 +434,7 @@ pub fn GroundStream.retry(mut s: GroundStream) {
         else { if s.reads[n].key.is_some() { s.slots[s.reads[n].slot] = GroundResident {} }; s.reads[n] = GroundRead {} }
     }
     for n in 0..s.slots.len() { if s.slots[n].failed { s.slots[n] = GroundResident {} } }
+    s.changed(); s.reindex()
 }
 
 /// Reads a finest-grid height and cell only when the corresponding fine page is resident.
@@ -437,8 +445,7 @@ pub fn GroundStream.sample(s: GroundStream, x: f32, z: f32) -> GroundSample {
     if x < 0.0 || z < 0.0 || x > end || z > end { return .Outside }
     let width = index.build.spacing * 128.0
     let key = assets.GroundKey { x: std.num.min((x / width).to_i32(), index.build.pages.to_i32() - 1), z: std.num.min((z / width).to_i32(), index.build.pages.to_i32() - 1) }
-    for r in s.slots {
-        if r.key != .Some(key) { continue }
+    if s.resident(key) is .Some(r) {
         if r.failed { return .Failed }
         if r.page is .Some(p) {
             let u = (x - key.x.to_f32() * width) / index.build.spacing

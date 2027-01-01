@@ -1,0 +1,108 @@
+namespace worlds
+
+// Directory-only planning fixture. No payload with these arbitrary sums is ever supplied.
+fn selection_index(pages: u32 = 128, error: bool = true) -> assets.GroundIndex fails { assets.BadGround } {
+    let build = assets.GroundBuild { pages }
+    let table = std.bytes.Bytes.new(); let count: u32 = 0
+    for level in 0..build.levels()? { for z in 0..pages >> level { for x in 0..pages >> level {
+        table.push_u32_le(level); table.push_u32_le(x); table.push_u32_le(z)
+        table.push_u32_le(0); table.push_u32_le(100.0f32.to_bits())
+        table.push_u32_le((if error { level.to_f32() * level.to_f32() } else { 0.0 }).to_bits()); table.push_u64_le(1); count += 1
+    } } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0x3158444e49474b53); bytes.push_u32_le(1); bytes.push_u32_le(pages); bytes.push_u32_le(1.0f32.to_bits()); bytes.push_u32_le(count)
+    bytes.push_u64_le(std.hash.xxh64(table.view_of(), 0)); for _ in 0..4 { bytes.push_u64_le(0) }; bytes.push_bytes(table.view_of())
+    assets.GroundIndex.read(bytes.view_of())?
+}
+
+test "shadow requests use a bounded eighth after player pages and flat terrain adds none" {
+    for error in [false, true] {
+        let s = GroundStream.open("land.ground-index")
+        s.look([math.Vec3.ZERO]); let opening = s.take_wants()[0].clone()
+        assert s.supply(opening, selection_index(128, error)?.bytes()?)
+        s.look([math.Vec3.new(8192.0, 3.0, 8192.0)])
+        let shadow: u64 = 0; let visual: u64 = 0
+        for n in 0..s.count {
+            if s.goals[n].shadow { shadow += 1 } else { assert shadow == 0; visual += 1 }
+            for other in n + 1..s.count { assert s.goals[n].key != s.goals[other].key }
+        }
+        assert visual == 266 && s.count <= 384
+        if error { assert shadow > 0 && shadow * assets.GROUND_PAGE_BYTES * 3 <= s.limit() / 8 }
+        else { assert shadow == 0 }
+        let before = s.content(); let turn = s.turn
+        for _ in 0..20 { s.look([math.Vec3.new(8200.0, 3.0, 8200.0)]) }
+        assert s.content() == before && s.turn == turn
+    }
+}
+
+test "four corner players lose shadow pages then far rings evenly and keep all feet" {
+    let s = GroundStream.open("land.ground-index")
+    s.look([math.Vec3.ZERO]); let opening = s.take_wants()[0].clone()
+    assert s.supply(opening, selection_index()?.bytes()?)
+    let points = [math.Vec3.new(384.0, 0.0, 384.0), math.Vec3.new(15900.0, 0.0, 384.0), math.Vec3.new(384.0, 0.0, 15900.0), math.Vec3.new(15900.0, 0.0, 15900.0)]
+    s.look(points)
+    assert s.count == 384 && s.problems().any({ line => line.contains("far rings evenly") })
+    let feet: [bool; 4] = [false; 4]; let fine: [u32; 4] = [0; 4]
+    for n in 0..s.count {
+        let goal = s.goals[n]; assert !goal.shadow
+        for player in 0..4u64 {
+            if goal.key == s.viewers[player] { feet[player] = true }
+            if goal.key.level == 0 && (goal.key.x - s.viewers[player].x).abs() <= 3 && (goal.key.z - s.viewers[player].z).abs() <= 3 { fine[player] += 1 }
+        }
+    }
+    for n in 0..4u64 { assert feet[n]; assert fine[n] >= 16; for other in 0..4u64 { assert (fine[n].to_i32() - fine[other].to_i32()).abs() <= 1 } }
+}
+
+test "the old ground stream shape is refused by name before its different slot layout is read" {
+    let t = sack.headless<GroundFollowWorld>()
+    let bytes = sack.snapshot(t.world, t.cx)?
+    let needle = std.bytes.of_str("worlds.GroundStream, version 3")
+    let found = false
+    for at in 0..bytes.len() - needle.len() + 1 {
+        if bytes[at..at + needle.len()] == needle.view_of() { bytes[at + needle.len() - 1] = '2'; found = true; break }
+    }
+    assert found
+    let result = try sack.restore(mut t.world, mut t.cx, bytes)
+    assert result is .Err(why) && why.text().contains("land") && why.text().contains("worlds.GroundStream, version 2")
+}
+
+test "direct page lookup follows eviction cancellation and saved restore" {
+    let index = stream_test_index(2)?
+    let s = GroundStream.with("land.ground-index", prefetch: 0)
+    for _ in 0..4 { s.look([math.Vec3.new(20.0, 3.0, 30.0)]); for w in s.take_wants() { assert s.supply(w, stream_test_answer(index, w)?) } }
+    let key = assets.GroundKey {}
+    assert s.get(key).is_some() && s.keeps(key)
+    let slot = s.resident_slot(key) ?? { assert false; return }
+    s.slots[slot] = GroundResident {}; s.reindex()
+    assert s.get(key).is_none() && !s.keeps(key) && s.sample(20.0, 30.0) is .Waiting
+}
+
+test "presentation identity distinguishes equal counters in fresh streams and replay branches" {
+    let index = stream_test_index()?
+    let first = GroundStream.with("land.ground-index", prefetch: 0)
+    let second = GroundStream.with("land.ground-index", prefetch: 0)
+    let a = math.Vec3.new(20.0, 3.0, 30.0); let b = math.Vec3.new(990.0, 3.0, 990.0)
+    for _ in 0..5 {
+        first.look([a]); for w in first.take_wants() { assert first.supply(w, stream_test_answer(index, w)?) }
+        second.look([b]); for w in second.take_wants() { assert second.supply(w, stream_test_answer(index, w)?) }
+    }
+    assert first.turn == second.turn && first.serial == second.serial && first.content() != second.content()
+    let draw = GroundStream.open("draw.ground-index"); draw.copy_for_draw(first)?
+    assert draw.sample(a.x, a.z) is .Ready(_)
+    draw.copy_for_draw(second)?
+    assert draw.sample(b.x, b.z) == second.sample(b.x, b.z) && draw.sample(b.x, b.z) is .Ready(_)
+    assert draw.sample(a.x, a.z) is .Waiting
+}
+
+test "admission reserves every accepted foot before optional ancestors and refuses excess places whole" {
+    let s = GroundStream.open("land.ground-index")
+    s.look([math.Vec3.ZERO]); let opening = s.take_wants()[0].clone()
+    assert s.supply(opening, selection_index()?.bytes()?)
+    let eyes: Vec<math.Vec3> = []
+    for n in 0..383u32 { let key = (n * 43) % (128 * 128); eyes.push(math.Vec3.new((key % 128).to_f32() * 128.0 + 16.0, 3.0, (key / 128).to_f32() * 128.0 + 16.0)) }
+    s.look(eyes)
+    assert s.count == 384
+    for n in 0..383u64 { assert s.goals.any({ goal => goal.key == s.viewers[n] }) }
+    let before = s.content(); eyes.push(math.Vec3.new(10.0, 0.0, 1000.0)); s.look(eyes)
+    assert s.content() == before && s.viewer_count == 383 && s.problems().any({ line => line.contains("at most 383") && line.contains("previous selection") })
+}
