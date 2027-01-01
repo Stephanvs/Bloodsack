@@ -52,3 +52,16 @@ test('leaving the canvas releases held input and pauses until it regains focus',
   assert.deepEqual(fake.queue,[{kind:'blur'}]);
   assert.equal(Host.prototype.step.call(fake),true);
 });
+
+test('message eleven brackets pipeline preparation without taking window message ten', () => {
+  const modes = [], windows = [];
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const host = Object.assign(Object.create(Host.prototype), { exports: { memory },
+    renderer: { imports: () => ({}), setPreparation: on => modes.push(on) }, followWindow: want => windows.push(want) });
+  const message = host.imports().env.sack_web_message, bytes = new Uint8Array(memory.buffer);
+  bytes[0] = 1; message(11, 0, 1); bytes[0] = 0; message(11, 0, 1);
+  const request = new TextEncoder().encode('{"title":"Game"}'); bytes.set(request); message(10, 0, request.length);
+  assert.deepEqual(modes, [true, false]); assert.deepEqual(windows, [{ title: 'Game' }]);
+  bytes[0] = 2; assert.throws(() => message(11, 0, 1), /invalid pipeline preparation mode/);
+  assert.throws(() => message(11, 0, 0), /invalid pipeline preparation mode/);
+});

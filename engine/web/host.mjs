@@ -50,6 +50,11 @@ export class Host {
         else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
         else if (kind === 9) this.renderer.discardNext = true;
         else if (kind === 10) this.followWindow(JSON.parse(text));
+        else if (kind === 11) {
+          const bytes = this.bytes(p, n);
+          if (bytes.length !== 1 || bytes[0] > 1) throw Error('invalid pipeline preparation mode');
+          this.renderer.setPreparation(bytes[0] === 1);
+        }
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...this.renderer.imports(),

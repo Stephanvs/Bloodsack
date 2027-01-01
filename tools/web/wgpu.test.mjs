@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { shaderBindings, WebGPUHost } from '../../engine/web/wgpu.mjs';
+import { shaderBindings, WebGPUHost, PIPELINE_WAIT } from '../../engine/web/wgpu.mjs';
 
 test('a refused picture consumes the list without encoding or submitting GPU work', () => {
   const host = new WebGPUHost();
@@ -10,6 +10,88 @@ test('a refused picture consumes the list without encoding or submitting GPU wor
   assert.equal(host.object(ticket, 8).state, 1);
   assert.equal(host.discardNext, false);
   assert.throws(() => host.submit(new Uint32Array(), new Uint8Array()), /refused work reached the GPU/);
+});
+
+function compilerHost() {
+  const host = new WebGPUHost(), modules = [], compiles = [];
+  const device = {
+    createShaderModule(spec) { modules.push(spec); return { spec, getCompilationInfo: async () => ({ messages: [] }) }; },
+    createRenderPipelineAsync(spec) { return pending('render', spec); },
+    createComputePipelineAsync(spec) { return pending('compute', spec); },
+    createRenderPipeline() { throw Error('prepared pipeline used the synchronous compiler'); },
+    createComputePipeline() { throw Error('prepared pipeline used the synchronous compiler'); },
+  };
+  function pending(kind, spec) {
+    let resolve, reject;
+    const promise = new Promise((ok, no) => { resolve = ok; reject = no; });
+    compiles.push({ kind, spec, resolve, reject }); return promise;
+  }
+  Object.assign(host, { device, objects: new Map(), next: 0, errors: [] });
+  host.setPreparation(true);
+  const shader = (entry, code, metadata = [0,0,0,0,0,0,0]) => host.create(4, [...metadata, entry.length], new TextEncoder().encode(`${entry}\0${code}`));
+  const graphics = (v, f, cull = 0) => [v,f,0,1,0,0,0,0,cull,0,1,0,0,0,3,0];
+  return { host, modules, compiles, shader, graphics };
+}
+
+test('prepared pipelines share exact modules and full requests across released shader IDs', async () => {
+  const { host, modules, compiles, shader, graphics } = compilerHost();
+  const code = '@vertex fn v() {} @fragment fn f() {}';
+  const v = shader('v', code), f = shader('f', code);
+  const words = new Uint32Array(graphics(v, f));
+  assert.equal(host.guard(() => host.create(5, words, new Uint8Array())), 0);
+  assert.equal(host.pipelineWaiting, true); assert.deepEqual(host.errors, []);
+  assert.equal(PIPELINE_WAIT, 'its pipeline is still being prepared');
+  words.fill(255);
+  host.drop(4, v); host.drop(4, f);
+  assert.throws(() => host.object(v, 4), /invalid WebGPU object/);
+  const v2 = shader('v', code), f2 = shader('f', code);
+  host.setPreparation(false);
+  assert.equal(host.guard(() => host.create(5, graphics(v2, f2), new Uint8Array())), 0);
+  assert.equal(modules.length, 1); assert.equal(compiles.length, 1);
+  assert.equal(compiles[0].spec.primitive.cullMode, 'none');
+  assert.equal([...host.pipelineCache.values()][0].demanded, true);
+  const pipeline = { compiled: true }; compiles[0].resolve(pipeline); await Promise.resolve();
+  const ready = host.guard(() => host.create(5, graphics(v2, f2), new Uint8Array()));
+  assert.equal(host.object(ready, 5).pipeline, pipeline); assert.equal(host.pipelineWaiting, false);
+  host.guard(() => host.create(5, graphics(v2, f2, 1), new Uint8Array()));
+  assert.equal(compiles.length, 2, 'different fixed state needs a different complete request');
+  const changed = shader('f', code + ' // changed');
+  host.guard(() => host.create(5, graphics(v2, changed), new Uint8Array()));
+  assert.equal(modules.length, 2); assert.equal(compiles.length, 3);
+  const layout = shader('f', code, [0,1,0,0,0,0,0]);
+  host.guard(() => host.create(5, graphics(v2, layout), new Uint8Array()));
+  assert.equal(compiles.length, 4, 'resource metadata is part of the full request');
+  assert.deepEqual(host.errors, []);
+});
+
+test('async compute requests run together and retain failures for their demanded request', async () => {
+  const { host, compiles, shader } = compilerHost();
+  const a = shader('a', '@compute @workgroup_size(1) fn a() {}'), b = shader('b', '@compute @workgroup_size(1) fn b() {}');
+  for (const id of [a,b,a]) assert.equal(host.guard(() => host.create(6, [id], [])), 0);
+  assert.equal(compiles.length, 2, 'both distinct requests start before either completes');
+  compiles[0].reject(Error('bad binding layout')); compiles[1].resolve({ second: true }); await Promise.resolve();
+  assert.deepEqual(host.errors, [], 'background refusal waits for the drawing site');
+  assert.equal(host.guard(() => host.create(6, [a], []), 0, true), 0);
+  assert.match(host.returnError, /a: bad binding layout/);
+  assert.deepEqual(host.errors, [], 'preparation retains the failed request for its drawing site');
+  host.setPreparation(false);
+  const ready = host.guard(() => host.create(6, [b], []));
+  assert.equal(host.object(ready, 6).pipeline.second, true);
+  assert.equal(host.guard(() => host.create(6, [a], [])), 0);
+  assert.equal(host.pipelineWaiting, false); assert.match(host.errors.at(-1), /a: bad binding layout/);
+  assert.equal(compiles.length, 2);
+});
+
+test('old device async results never become handles or problems', async () => {
+  for (const flag of ['closed', 'lost']) {
+    const { host, compiles, shader } = compilerHost();
+    const id = shader('a', '@compute @workgroup_size(1) fn a() {}');
+    host.guard(() => host.create(6, [id], []));
+    host[flag] = true; compiles[0].resolve({ stale: true }); await Promise.resolve();
+    assert.equal([...host.pipelineCache.values()][0].state, 'pending');
+    assert.deepEqual(host.errors, []);
+    assert.throws(() => host.create(6, [id], []), /closed or lost/);
+  }
 });
 test('WGSL binding reflection accepts Slang and conventional attribute order', () => {
   const got = shaderBindings('@binding(2) @group(0) var t:texture_2d<f32>;\n@group(3)\n@binding(1) var<uniform> u:vec4f;');

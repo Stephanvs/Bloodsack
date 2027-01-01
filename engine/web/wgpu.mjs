@@ -9,6 +9,9 @@ const bits = new DataView(new ArrayBuffer(4));
 const f32 = n => { bits.setUint32(0, n, true); return bits.getFloat32(0, true); };
 const aligned = (n, to = 4) => Math.ceil(n / to) * to;
 const block = format => format >= 16 && format <= 22 ? 4 : 1;
+// Matches gpu.PIPELINE_WAIT. This goes through the error return, never the developer problem list.
+export const PIPELINE_WAIT = 'its pipeline is still being prepared';
+class PipelinePending extends Error { constructor() { super(PIPELINE_WAIT); } }
 
 export function shaderBindings(code) {
   const groups = new Map();
@@ -39,13 +42,22 @@ export class WebGPUHost {
   words(p, n) { return new Uint32Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   keep(kind, value) { const id = ++this.next; this.objects.set(id, { kind, ...value }); return id; }
   object(id, kind) { const o = this.objects.get(id); if (!o || o.kind !== kind) throw Error(`invalid WebGPU object ${id}, kind ${kind}`); return o; }
-  guard(fn, fallback = 0) { try { return fn(); } catch (e) { this.fail(e.message); return fallback; } }
+  guard(fn, fallback = 0, deferFailure = false) {
+    this.pipelineWaiting = false;
+    this.returnError = undefined;
+    try { return fn(); } catch (e) {
+      this.returnError = e.message;
+      this.pipelineWaiting = e instanceof PipelinePending;
+      if (!this.pipelineWaiting && !deferFailure) this.fail(e.message);
+      return fallback;
+    }
+  }
   imports() {
     return {
       sack_wgpu_open: () => { if (this.closed || this.opened) return 0; this.opened = true; return 1; },
       sack_wgpu_info: (_, p, n) => { const l = this.device.limits; this.words(p, Math.min(n, 10)).set([0, this.lost ? 1 : 0, l.maxSamplersPerShaderStage, l.maxStorageTexturesPerShaderStage, l.maxStorageBuffersPerShaderStage, l.maxUniformBuffersPerShaderStage, l.maxColorAttachments, l.maxColorAttachmentBytesPerSample || 32, l.minUniformBufferOffsetAlignment, this.errors.length].slice(0, n)); return this.closed || this.lost ? -1 : 1; },
-      sack_wgpu_error: (_, p, n) => { const b = encoder.encode(this.errors.at(-1) || ''); this.bytes(p, Math.min(n, b.length)).set(b.subarray(0, n)); return BigInt(b.length); },
-      sack_wgpu_create: (_, kind, p, n, data, count) => this.guard(() => this.create(kind, this.words(p, n), this.bytes(data, count))),
+      sack_wgpu_error: (_, p, n) => { const b = encoder.encode(this.returnError ?? this.errors.at(-1) ?? ''); this.bytes(p, Math.min(n, b.length)).set(b.subarray(0, n)); return BigInt(b.length); },
+      sack_wgpu_create: (_, kind, p, n, data, count) => this.guard(() => this.create(kind, this.words(p, n), this.bytes(data, count)), 0, this.preparing && kind >= 4 && kind <= 6),
       sack_wgpu_drop: (_, kind, id) => this.guard(() => this.drop(kind, id)),
       sack_wgpu_submit: (_, p, n, data, count) => this.guard(() => this.submit(this.words(p, n), this.bytes(data, count))),
       sack_wgpu_read: (_, kind, id, p, n) => this.guard(() => this.read(kind, id, this.words(p, n))),
@@ -63,6 +75,7 @@ export class WebGPUHost {
   }
   create(kind, words, data) {
     const w = Array.from(words), d = this.device;
+    if (this.closed || this.lost) throw Error('the WebGPU device was closed or lost');
     if (kind === 1) {
       let usage = GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
       if (w[1] & 1) usage |= GPUBufferUsage.VERTEX; if (w[1] & 2) usage |= GPUBufferUsage.INDEX;
@@ -82,9 +95,19 @@ export class WebGPUHost {
     if (kind === 4) {
       if (w.length !== 8 || w[7] >= data.length || data[w[7]] !== 0) throw Error('invalid shader descriptor');
       const entry = decoder.decode(data.subarray(0, w[7])), code = decoder.decode(data.subarray(w[7] + 1));
-      const module = d.createShaderModule({ code, label: entry });
-      void module.getCompilationInfo().then(info => { for (const m of info.messages) if (m.type === 'error') this.fail(`${entry}:${m.lineNum}: ${m.message}`); });
-      return this.keep(kind, { module, entry, words: w, bindings: shaderBindings(code) });
+      this.moduleCache ||= new Map();
+      let shared = this.moduleCache.get(code);
+      if (!shared) {
+        const module = d.createShaderModule({ code, label: entry });
+        shared = { module, moduleKey: this.moduleCache.size + 1, bindings: shaderBindings(code) };
+        this.moduleCache.set(code, shared);
+        // Async pipeline creation returns validation failures to the exact request. Unused prepared choices stay quiet.
+        if (!this.preparationSeen) {
+          const checked = module.getCompilationInfo().then(info => { if (!this.closed && !this.lost) for (const m of info.messages) if (m.type === 'error') this.fail(`${entry}:${m.lineNum}: ${m.message}`); });
+          if (this.track) this.track(checked); else void checked.catch(e => { if (!this.closed && !this.lost) this.fail(e.message); });
+        }
+      }
+      return this.keep(kind, { ...shared, entry, words: w });
     }
     if (kind === 5) {
       const vs = this.object(w[0], 4), fs = this.object(w[1], 4), buffers = [], targets = []; let at = 14, location = 0;
@@ -95,12 +118,43 @@ export class WebGPUHost {
       }
       for (let i = 0; i < w[3]; i++) { const format = formats[w[at++]], blend = w[at++]; targets.push({ format, ...(blend ? { blend: this.blend(blend) } : {}) }); }
       if (w[11]) throw Error('WebGPU does not support wireframe');
-      const pipeline = d.createRenderPipeline({ layout: 'auto', vertex: { module: vs.module, entryPoint: vs.entry, buffers }, ...(targets.length ? { fragment: { module: fs.module, entryPoint: fs.entry, targets } } : {}), primitive: { topology: ['triangle-list','triangle-strip','line-list','line-strip','point-list'][w[7]], cullMode: ['none','front','back'][w[8]], frontFace: w[9] ? 'cw' : 'ccw' }, multisample: { count: w[10] }, ...(w[4] ? { depthStencil: { format: formats[w[4] - 1], depthCompare: compare[w[5]], depthWriteEnabled: !!w[6], depthBias: Math.trunc(f32(w[12])), depthBiasSlopeScale: f32(w[13]) } } : {}) });
-      return this.keep(kind, { pipeline, vs, fs });
+      const descriptor = { layout: 'auto', vertex: { module: vs.module, entryPoint: vs.entry, buffers }, ...(targets.length ? { fragment: { module: fs.module, entryPoint: fs.entry, targets } } : {}), primitive: { topology: ['triangle-list','triangle-strip','line-list','line-strip','point-list'][w[7]], cullMode: ['none','front','back'][w[8]], frontFace: w[9] ? 'cw' : 'ccw' }, multisample: { count: w[10] }, ...(w[4] ? { depthStencil: { format: formats[w[4] - 1], depthCompare: compare[w[5]], depthWriteEnabled: !!w[6], depthBias: Math.trunc(f32(w[12])), depthBiasSlopeScale: f32(w[13]) } } : {}) };
+      return this.preparedPipeline(kind, w.slice(2), [vs, fs], descriptor);
     }
-    if (kind === 6) { const vs = this.object(w[0], 4); return this.keep(kind, { pipeline: d.createComputePipeline({ layout: 'auto', compute: { module: vs.module, entryPoint: vs.entry } }), vs }); }
+    if (kind === 6) { const vs = this.object(w[0], 4); return this.preparedPipeline(kind, [], [vs], { layout: 'auto', compute: { module: vs.module, entryPoint: vs.entry } }); }
     if (kind === 7) return this.keep(kind, { current: 0 });
     throw Error(`unknown create kind ${kind}`);
+  }
+  setPreparation(on) { this.preparing = on; if (on) this.preparationSeen = true; }
+  preparedPipeline(kind, state, shaders, descriptor) {
+    // The opening painter is needed before the wasm session exists. Its one pipeline keeps the opening path.
+    if (!this.preparationSeen) {
+      const pipeline = kind === 5 ? this.device.createRenderPipeline(descriptor) : this.device.createComputePipeline(descriptor);
+      return this.keep(kind, { pipeline, vs: shaders[0], ...(kind === 5 ? { fs: shaders[1] } : {}) });
+    }
+    this.pipelineCache ||= new Map();
+    const key = JSON.stringify([kind, state, shaders.map(s => [s.moduleKey, s.entry, s.words.slice(0, 7)])]);
+    let ticket = this.pipelineCache.get(key);
+    if (!ticket) {
+      ticket = { state: 'pending', demanded: !this.preparing };
+      this.pipelineCache.set(key, ticket);
+      // Requests arrive in the shared inventory's order. Start them now, so the browser can compile in parallel.
+      // An ordinary draw starts its exact missing request immediately, with no second catalogue or queue.
+      let promise;
+      try { promise = kind === 5 ? this.device.createRenderPipelineAsync(descriptor) : this.device.createComputePipelineAsync(descriptor); }
+      catch (error) { ticket.state = 'failed'; ticket.error = `${shaders.at(-1).entry}: ${error.message}`; throw Error(ticket.error); }
+      const finished = promise.then(pipeline => {
+        if (!this.closed && !this.lost) { ticket.state = 'ready'; ticket.pipeline = pipeline; }
+      }, error => {
+        if (!this.closed && !this.lost) { ticket.state = 'failed'; ticket.error = `${shaders.at(-1).entry}: ${error.message}`; }
+      });
+      if (this.track) this.track(finished);
+      else void finished.catch(e => { if (!this.closed && !this.lost) this.fail(e.message); });
+    }
+    if (!this.preparing) ticket.demanded = true;
+    if (ticket.state === 'failed') throw Error(ticket.error);
+    if (ticket.state !== 'ready') throw new PipelinePending();
+    return this.keep(kind, { pipeline: ticket.pipeline, vs: shaders[0], ...(kind === 5 ? { fs: shaders[1] } : {}) });
   }
   blend(mode) {
     const color = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
