@@ -1,15 +1,17 @@
 /// The retained layers supported by the generated browser entry.
 namespace sack_tool
 
-enum WebUse { Menu, FlatLight, Spatial, Provided, Glaze, Captions }
+enum WebUse { Menu, FlatLight, Spatial, Provided, Glaze, Captions, Scene }
 struct WebLayer { name: str, keep: str, drop: str, order: u32, when: WebUse, arguments: str = "", folder: str = "" }
 
 // Adding a retained layer requires one row. Selection, ownership, imports and ordering share it.
-const WEB_LAYERS: [WebLayer; 7] = [
+const WEB_LAYERS: [WebLayer; 9] = [
     WebLayer { name: "_glazes.Ready", keep: "", drop: "", order: 5, when: .Glaze, folder: "engine/glazes/" }
     WebLayer { name: "light2.Lamps", keep: "light2.keep_lamps", drop: "light2.drop_lamps", order: 10, when: .FlatLight }
     WebLayer { name: "light.Dynamic", keep: "light.keep_dynamic", drop: "light.drop_dynamic", order: 15, when: .Provided, arguments: "light.Options {}" }
     WebLayer { name: "lens.Film", keep: "lens.keep_film", drop: "lens.drop_film", order: 20, when: .Spatial }
+    WebLayer { name: "rays.Tracing", keep: "rays.keep_tracing", drop: "rays.drop_tracing", order: 21, when: .Scene }
+    WebLayer { name: "lens.SceneReflections", keep: "", drop: "", order: 22, when: .Scene }
     WebLayer { name: "ground.Show", keep: "ground.keep_ground", drop: "ground.drop_ground", order: 25, when: .Provided }
     WebLayer { name: "screen.Screen", keep: "screen.keep_screen", drop: "screen.drop_screen", order: 30, when: .Menu }
     WebLayer { name: "sack_probe.Captioned", keep: "", drop: "", order: 35, when: .Captions, folder: "engine/screen/" }
@@ -27,8 +29,9 @@ struct WebRecipe {
     captioned: bool = false
 }
 
-fn web_recipe(provided: Vec<str>, menu: bool, spatial: bool, dark: bool, constructors: Vec<(str, str)> = [], captions: bool = false) -> WebRecipe {
+fn web_recipe(provided: Vec<str>, menu: bool, spatial: bool, dark: bool, constructors: Vec<(str, str)> = [], captions: bool = false, scene_rays: bool = false) -> WebRecipe {
     let native = provided.contains("platform.Native")
+    let wants_rays = spatial && (scene_rays || provided.contains("rays.Tracing") || provided.contains("lens.SceneReflections"))
     let selected: Vec<WebLayer> = []
     for layer in WEB_LAYERS {
         if layer.when is .Glaze {
@@ -36,10 +39,11 @@ fn web_recipe(provided: Vec<str>, menu: bool, spatial: bool, dark: bool, constru
         } else if match layer.when {
             .Menu => menu
             .FlatLight => dark && (native || provided.contains(layer.name))
-            .Spatial => spatial && (native || provided.contains(layer.name))
+            .Spatial => spatial && (native || provided.contains(layer.name) || layer.name == "lens.Film" && wants_rays)
             .Provided => provided.contains(layer.name)
             .Glaze => false
             .Captions => menu || captions
+            .Scene => wants_rays
         } { selected.push(layer.clone()) }
     }
     selected.sort_by { a, b => if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal } }
@@ -65,15 +69,19 @@ fn web_recipe(provided: Vec<str>, menu: bool, spatial: bool, dark: bool, constru
         let arguments = layer.arguments.clone()
         for (name, values) in constructors { if name == layer.name { arguments = values.clone() } }
         providers.push(if arguments.is_empty() { layer.name.clone() } else { "${layer.name}($arguments)" })
+        r.names.push(layer.name.clone())
+        let dependency = "Dep { name: ${std.json.encode(space(layer.name))} }, "
+        if !r.deps.contains(dependency) { r.deps.push(dependency) }
+        // Stateless adapters need a provider and a dependency, but no host handle.
+        if layer.keep.is_empty() { continue }
         let variable = "kept_${layer.name.replace(".", "_")}"
         let key = std.json.encode(layer.name)
-        r.names.push(layer.name.clone())
         handles.push("($key, $variable)")
         r.keeps.push("let $variable = ${layer.keep}($arguments) ?? { ${r.drops}wgpu.drop_driver(kept)\n        return 0 }\n    ")
         r.reads.push("let $variable = web.layer<GAME_WORLD>(id, $key)\n    ")
         r.drops = "${layer.drop}($variable)\n    ${r.drops}"
         r.saves.push("let _ = web.keep_layer<GAME_WORLD>(id, $key, $variable)\n    ")
-        r.deps.push("Dep { name: ${std.json.encode(space(layer.name))} }, ")
+
     }
     if !handles.is_empty() { r.layers = ", render.Retained([${std.text.join(handles, ", ")}])" }
     if !providers.is_empty() { r.layers.push(", ${std.text.join(providers, ", ")}") }
@@ -103,8 +111,10 @@ fn web_shader_folders(entry: str) -> Vec<str> {
     out
 }
 
-fn web_shader_root(c: Caller, folders: Vec<str>, spatial: bool) -> bool {
+fn web_shader_root(c: Caller, folders: Vec<str>, spatial: bool, scene_rays: bool = false) -> bool {
     if is_test_file(c.file) { return false }
+    // Sharing Lens's folder must not make its optional adapter a shader root for every 3D game.
+    if c.name == "lens.SceneReflections" && !scene_rays { return false }
     c.file == "engine/web/draw.blood" || c.file == "tools/probe/probe.blood" || spatial && c.name == "render.Standard" || c.kind == "layer" && folders.any({ folder => c.file.starts_with(folder) })
 }
 
@@ -132,6 +142,19 @@ fn web_lamps(folders: Vec<str>) -> bool needs { std.sys.Fs } fails { Stop } {
         if folder.starts_with("engine/") { continue }
         for path in package_files(folder)? {
             if path.ends_with(".blood") && is_source(path) && path != PACKAGE_FILE && web_dark(text_of("$folder/$path")?) { return true }
+        }
+    }
+    false
+}
+
+// Like scene-construction detection, this examines game-owned source only. Comments, strings and tests pay nothing.
+fn web_scene_rays(folders: Vec<str>) -> bool needs { std.sys.Fs } fails { Stop } {
+    for folder in folders {
+        if folder.starts_with("engine/") { continue }
+        for path in package_files(folder)? {
+            if !path.ends_with(".blood") || !is_source(path) || path == PACKAGE_FILE { continue }
+            let text = bones(text_of("$folder/$path")?).replace(" ", "").replace("\t", "").replace("\r", "").replace("\n", "")
+            if text.contains(".ScreenAndRays") { return true }
         }
     }
     false

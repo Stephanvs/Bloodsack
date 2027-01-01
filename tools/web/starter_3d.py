@@ -22,6 +22,9 @@ def main():
         subprocess.run(['blood', *args], cwd=cwd, env=env, check=True)
 
     run('run', 'sack_tool.main', '--', 'new', str(folder), '--3d', cwd=ROOT)
+    # Keep a size guard on the untouched starter, before this comparison fixture adds Dynamic.
+    run('run', 'sack_tool.main', '--', 'build', '--web', '--out', 'build/plain-starter')
+    subprocess.run(['node', str(ROOT / 'tools/web/starter-size.mjs'), str(folder / 'build/plain-starter')], cwd=ROOT, env=env, check=True)
     run('run', 'sack_tool.main', '--', 'add', 'light')
     game = folder / 'game/game.blood'
     source = game.read_text(encoding='utf-8')
