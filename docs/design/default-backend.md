@@ -24,4 +24,4 @@ Native reduces CPU recording, but memory is not neutral: the 2D fixture peaks at
 
 **What the player sees.** With fallback allowed, a startup native-open or attachment refusal gives SDL the first visible frame and records the reason in `gpu_note()`. That route can be invisible. Device loss retains the world but rebuilds graphics; native receives the first third of the default ten-second recovery budget before SDL, so the picture may pause for seconds. Explicit `--gpu vulkan`, `BLOODSACK_GPU=vulkan` or `or_sdl: false` retains the requested backend.
 
-Linux: tested in CI on a software card, no real card, no window manager. Full verification and the corrected Linux comparison remain subject to CI. Detailed methods and lifecycle coverage are in [default-backend-evidence.md](default-backend-evidence.md).
+Linux: tested in CI on a software card, no real card, no window manager. The corrected Linux comparison passed in CI on `d4e2167e`. Detailed methods and lifecycle coverage are in [default-backend-evidence.md](default-backend-evidence.md).
