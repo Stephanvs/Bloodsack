@@ -70,6 +70,21 @@ The 3D starter browser build completed in 64.92 seconds with cold compiled objec
 
 The sack tool passed 153 tests, with one Linux-only skip. The ray example passed 18, including its CPU drawing and documentation checks. The new frame-forwarding regression, 12 inventory selections across the changed rendering packages, two desktop-loading tests, four browser-inventory checks, four compiler-free guard tests, and native migration-command checks passed. The migration-command test fails on the previous tool. The broad rendering-package test batch reached its three-minute cap without a final count and is not reported as passing; the coordinator runs the complete package round after joining. The inspector copy proof, 3D starter proof, package quick check, guide example, guide markers and generated API checks passed. The multi-command 3D proof needed a longer verification limit after its first three-minute cutoff. A quiet before/after comparison remains pending. Full repository verification remains pending CI; it was not run locally.
 
+## Fixed backend exceptions
+
+Four compile-only copies of the untouched 3D starter used the same dependency set, including Vulkan, fresh query stores and an existing native object cache. Each had a three-minute process-tree limit. One observation of each, in two overlapping pairs, was taken beside other work on a 16-core, 32-thread computer, with recorded machine use around 58 to 67 percent. No diagnostic executable was run.
+
+| Backend stack | Query wave | Blood CPU | Whole tree CPU |
+| --- | ---: | ---: | ---: |
+| Protected Native | 11.36 s | 74.61 s | 88.78 s |
+| Native without Careful and InTurn | 11.82 s | 79.19 s | 106.75 s |
+| Protected Native with Vulkan Backend | 11.05 s | 85.39 s | 113.81 s |
+| Protected Native with Vulkan Backend and Traced | 11.96 s | 88.20 s | 120.41 s |
+
+These differences include implementation and reachability changes, so they do not isolate evidence-hashing cost. Removing the two protection layers gave no query-phase saving in this diagnostic. Vulkan and tracing added reachable work, without recreating the growing single-task rounds. There is no measured several-second query gain to justify merging `platform.Cards` into `gpu.Driver`. Careful, InTurn, Beside and Traced therefore remain the four exact guard exceptions, each appearing once below the author's layers.
+
+No quiet interval was reserved: other work continues. The useful bound is that the first cold build of full Last light took under a minute beside other work, while its earlier full-render build did not finish within ten minutes. Exact paired timings remain for CI; neither these observations nor the table promise a time on another computer.
+
 ## First commands and missing packages
 
 The follow-up repair handles the pinned compiler's structured `workspace_refused` answer for a missing official package receipt. It runs `blood pkg fetch`, using the same compiler, environment and working folder, then retries the original query once. Successful query output stays exact; fetched output does not enter its JSON. Unrelated errors and already-cached answers trigger no fetch. A failed fetch names the one recovery command and does not retry the query.
