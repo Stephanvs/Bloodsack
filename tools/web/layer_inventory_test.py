@@ -22,6 +22,7 @@ NATIVE = {
     'liquid.Show': ('engine/liquid/look.blood', 'Show'),
     'paths.Traced': ('engine/paths/tracer.blood', 'Traced'),
     'rays.Tracing': ('engine/rays/tracing.blood', 'Tracing'),
+    'lens.SceneReflections': ('engine/lens/scene_rays.blood', 'SceneReflections'),
     'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
     'vgeo.Clustered': ('engine/vgeo/clustered.blood', 'Clustered'),
     'screen.Over': ('engine/screen/screen.blood', 'Over'),
