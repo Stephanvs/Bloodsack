@@ -59,7 +59,7 @@ def metrics(case, data, log, prepared):
 
 def compact_report(report):
     result = {k: report[k] for k in ['status', 'source', 'base', 'branch', 'build', 'cpuBefore', 'method', 'counts']}
-    result['files'] = {'creations': 'sdl-loading.csv', 'inventoryAudit': 'sdl-loading-inventory.csv',
+    result['files'] = {'creations': 'sdl-loading-before-trim.csv', 'inventoryAudit': 'sdl-loading-inventory.csv',
         'oldFresh': 'sdl-fresh-first-use.json', 'oldWarm': 'sdl-first-use.json',
         'shaderHashColumns': ['key', 'baseSha256', 'freshSha256']}
     result['runs'] = report['runs']
@@ -80,6 +80,10 @@ def compact_report(report):
         result['starterInventoryGroups'].append({'group': group, 'specifications': len(rows),
             'freshMs': [sum(r['freshMs'][i] for r in rows) for i in range(3)],
             'warmMs': [sum(r['warmMs'][i] for r in rows) for i in range(3)]})
+    return json_lines(result)
+
+
+def json_lines(result):
     # Each process occupies one line; detailed creations/specifications occur only in the CSVs.
     lines = ['{']
     for n, (key, value) in enumerate(result.items()):
@@ -178,7 +182,7 @@ def main():
         'compiledBodies': sum(len(s['rows']) for s in report['shaderSets']),
         'substitutedBodies': sum(len(s['replacedKeys']) for s in report['shaderSets']),
         'picturePairs': sum(len(p['pictures']) for p in report['proofs']), 'statePairs': 2}
-    target = ROOT / 'docs/design/research/sdl-loading'
+    target = ROOT / 'docs/design/research/sdl-loading-before-trim'
     target.with_suffix('.json').write_text(compact_report(report), encoding='utf-8', newline='\n')
     with target.with_suffix('.csv').open('w', encoding='utf-8', newline='') as file:
         writer = csv.writer(file, lineterminator='\n')

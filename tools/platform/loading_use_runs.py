@@ -10,13 +10,18 @@ DEST = ROOT / '.scratch/sdl-loading'
 
 
 def main():
+    global DEST
+    trimmed = '--trimmed' in sys.argv
+    if trimmed:
+        DEST = ROOT / '.scratch/sdl-trimmed'
     case, number = sys.argv[1], int(sys.argv[2])
     assert case in {'starter3', 'fx3d', 'flat'} and number in {1, 2, 3}
     build = json.loads((DEST / 'build.json').read_text())
     assert build['build'] == 'optimized'
     assert hashlib.sha256((DEST / 'probe.exe').read_bytes()).hexdigest() == build['executableSha256']
     warm = '--warm' in sys.argv
-    body = ROOT / f'.scratch/sdl-fresh/{case}-{600 + number if case == "starter3" else 610 + number}'
+    base = (700 if trimmed else 600) + (0 if case == 'starter3' else 10)
+    body = ROOT / f'.scratch/sdl-fresh/{case}-{base + number}'
     if case == 'flat':
         argument = 'base'
         tag = f'control-{number}-flat'

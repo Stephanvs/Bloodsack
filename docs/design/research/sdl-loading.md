@@ -2,19 +2,40 @@ ISSUES
 
 # SDL loading before play
 
-Preparing the chosen programs removes the delayed effects bank's multi-second first-use stop. It shows a progress picture early and takes longer before play. It does not promise a smooth loading animation or eliminate first-use resource work.
+Preparing the chosen programs removes the delayed effects bank's multi-second first-use stop. It shows a progress picture early and keeps play behind loading until the chosen work is ready. It does not promise a smooth loading animation or eliminate first-use resource work.
 
-Measured source: `a64da075cdf78e827a636df9ccf8226ee54d299bd576afa02d1e760d73c2a81f`, branch `feature/swarm-1-bones-graphics-layer-under-our`, base `4228be41fda95226cb3c209e15460ab4a664cf3555391be678cdd4cf64638941`. Blood 0.0.27, Slang 2026.24.2, SDL 3.4.22 and Direct3D 12 remain pinned. The optimized executable and fixture hashes are in [the compact JSON](sdl-loading.json), alongside one row per process, loading-order counts and shader hashes. [The CSV](sdl-loading.csv) names every creation call and complete fixed-state variant without duplicating them in the JSON.
+Corrected measured source: `d67da6c52a39ffe511dbdcbfdf3f2735d10664687f5eec92dc372cfec68543a3`, branch `feature/swarm-1-bones-graphics-layer-under-our`, base `c6c7392a47dc86d223cd09a6b28b1805e3f972024b33fba6b280ddb015a34552`. Blood 0.0.27, Slang 2026.24.2, SDL 3.4.22 and Direct3D 12 remain pinned. The optimized executable and fixture hashes are in [the compact JSON](sdl-loading.json), alongside one row per process, loading-order counts and shader hashes. [The CSV](sdl-loading.csv) names every creation call and complete fixed-state variant without duplicating them in the JSON.
 
 ## Method
 
 Three bounded `card.py` turns, in forward, reverse, then forward case order. Each turn ran a fresh starter process followed by a warm process with exactly those shader bodies, the equivalent fresh/warm delayed-effects pair, and an original-program Swarm 2D control. Fifteen processes presented 9,720 frames and made 2,535 successful pipeline calls, including the separately measured optional group. No cache was removed, disabled or relocated. All six final fresh shader sets remained unsubmitted until their accepted turn. Their 768 optimized DXIL bodies retain the inactive guard; 741 bodies were substituted with zero missing mappings.
 
-The preceding five-second total CPU sample was 6.1279% mean and 11.2991% maximum. Each card turn was bounded to 115 seconds. The quiet interval was released immediately after turn three, before analysis. All runs used a hidden 1280 by 720 real-time host at 60 Hz with dummy sound and default rendering quality and jitter. Hidden runs submit/read back offscreen; these are not measurements of physical display or compositor latency.
+The corrected run's preceding five-second total CPU sample was 6.0455% mean and 13.0469% maximum. Each card turn was bounded to 115 seconds. The quiet interval was released immediately after turn three, before analysis. All runs used a hidden 1280 by 720 real-time host at 60 Hz with dummy sound and default rendering quality and jitter. Hidden runs submit/read back offscreen; these are not measurements of physical display or compositor latency.
 
 The production scheduler runs on the drawing thread in eight-millisecond portions. One driver call is indivisible. SDL waits for First and Later only; it neither waits for nor background-compiles Last. The fixture measures Last privately after its final game picture and state, subtracting that optional interval from the last frame. That measurement is not production behavior.
 
-## Opening and play
+## Corrected opening and play
+
+Milliseconds, medians of three processes, comparing the original demand-only host with the corrected loading implementation. The common opening clock starts just after SDL initialization. The first-picture column compares the old complete game picture with the new minimal progress picture. Play possible means a completed Title picture in starter, or the first ordinary ground picture in page-free FX; scripted Enter delay is excluded. Worst Play excludes loading, Title and End pages, and its work excludes pacing.
+
+| Case | First picture, original / corrected | Play possible, original / corrected | Longest loading-picture gap, corrected | Worst frame in play, original / corrected |
+| --- | ---: | ---: | ---: | ---: |
+| Starter, fresh | 3312.367 / 162.314 | 3320.382 / 2875.972 | 290.732 | 3.053 / 9.734 |
+| Starter, warm | 300.100 / 183.199 | 307.825 / 335.143 | 40.608 | 3.023 / 2.214 |
+| Delayed FX, fresh | 1228.341 / 140.673 | 1228.341 / 3066.412 | 255.084 | 2262.939 / 25.167 |
+| FX, warm | 294.815 / 174.016 | 294.815 / 308.781 | 40.360 | 7.521 / 23.377 |
+
+Starter's earlier 552 ms fresh opening penalty is gone in this measured corrected build: play is possible 444.409 ms earlier than the original demand-only host and 996.428 ms earlier than before the model trim. Warm starter retains 27.318 ms of additional opening latency, down from 68.041 ms before the trim. These are repeated complete-configuration measurements with different synthetic fresh shader bodies, not an isolated subtraction experiment. The ordinary first-few-frame recording tail still exists in fresh starter; the warm run's worst Play median is 2.214 ms, with no claim that caching alone caused that change.
+
+All twelve corrected spatial processes create zero programs after their first complete game picture. All thirteen spatial library effects appear. Three 2D controls still create one program, no inventory and no loading frames. Corrected functional proof contains eight starter and twenty FX retained pictures, all byte-identical to replay with the actual recorded inputs and default jitter, and two byte-identical final states. Screenshot costs are excluded from timing.
+
+Corrected fresh starter progress appears in 146.413 to 252.829 ms and play is possible in 2821.533 to 3214.307 ms. Fresh FX progress appears in 137.589 to 149.673 ms and play is possible in 2968.430 to 3140.952 ms. The largest gap between loading pictures is 388.574 ms for starter and 307.784 ms for FX; the largest selected individual calls are 387.975 and 302.646 ms. A loading update still cannot divide one of those calls.
+
+On the independent fixture-setup / window-created clocks, corrected first-progress medians are 418.217 / 151.434 ms for fresh starter, 442.144 / 171.490 ms warm starter, 392.615 / 128.566 ms fresh FX, and 434.859 / 161.837 ms warm FX. These measure command submission, not the physical display.
+
+## Before the model trim
+
+This earlier measured version used `a64da075cdf78e827a636df9ccf8226ee54d299bd576afa02d1e760d73c2a81f`, base `4228be41fda95226cb3c209e15460ab4a664cf3555391be678cdd4cf64638941`. Its process rows and hashes remain in [the before-trim JSON](sdl-loading-before-trim.json), and its complete creation calls remain in [the before-trim CSV](sdl-loading-before-trim.csv). Its separate five-second CPU sample was 6.1279% mean, 11.2991% maximum. The values below are retained without relabelling them as corrected results.
 
 Milliseconds, medians of three processes. Each cell gives old demand-only result, then prepared result. The opening clock is the existing host clock immediately after SDL initialization. The first-picture column compares the old complete game picture with the new minimal host progress picture; the old host had no early progress picture. Play possible means a completed Title picture in the starter, or the first ordinary ground picture in the page-free effects fixture. It excludes the scripted delay before Enter. Frame work excludes the host pacing wait.
 
@@ -32,6 +53,17 @@ Fresh starter first progress ranged from 144.200 to 218.893 ms; play possible fr
 The new fixture additionally measures from just before host setup and from window creation. First progress medians on those clocks were 447.189 / 175.725 ms for fresh starter, 455.450 / 175.950 ms warm starter, 395.486 / 132.757 ms fresh FX, and 432.643 / 163.730 ms warm FX. The earlier fixtures did not record those two clocks, so their values cannot be reconstructed.
 
 ## Chosen and optional work
+
+Corrected complete specifications and median creation milliseconds. Counts include the already-opening painter in the chosen group. Last is measured only by the private fixture after the final game picture/state.
+
+| Case | First | Later | Last | Chosen calls | Fresh chosen ms | Warm chosen ms | Fresh optional ms | Warm optional ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Starter, corrected | 22 | 33 | 156 | 55 | 2542.638 | 33.025 | 3517.483 | 35.788 |
+| Delayed FX, corrected | 21 | 59 | 131 | 80 | 2779.464 | 41.865 | 2306.264 | 29.966 |
+
+Some retained starter families never bind in this particular game but can become visible without a model arrival. Their corrected fresh creation totals, medians of three sums, are: future unmapped-lamp ray shadows (`direct_rays_fs`, `shade_rays_cs`, `shade_steady_cs`, `shade_smooth_cs`) 543.335 ms; six card/band ways 54.355 ms; puffs 25.411 ms; five sprite paint/blend variants 41.171 ms; and shared surface lighting (`given_fs`) 166.421 ms. They remain prepared. The CSV keeps each specification and sample so a future policy decision can treat an expensive family separately.
+
+Before the trim:
 
 Counts are complete specifications. Creation milliseconds are medians, including the already-opening painter in the chosen group.
 
@@ -55,9 +87,9 @@ The subsequent model-based correction moves the 43 ruled-out specifications to L
 
 World caches the model kinds, mirrored kinds and bending/glass/transparency/cluster flags. Arrival, replacement, retirement and a newly uploaded level list refresh them; ordinary drawing borrows the cached kind slices and reads flags. It neither walks all loaded models nor allocates a kind list per shadow or lamp pass. Older versions that still serve a pose remain represented until they retire.
 
-The original fresh starter opening penalty was 552.019 ms in the latency medians. The omitted group alone cost a median 848.138 ms of creation in those accepted runs. Subtracting these contributions suggests a residual of about -296 ms; the corresponding warm residual is about 54 ms after removing 14.275 ms. These are arithmetic attributions, not measured opening times for the corrected build. They do not include changed pacing/portion boundaries and must not be presented as a new latency result. The opening tables and JSON above retain the measured source rather than relabelling it as the corrected implementation.
+Before the corrected build was measured, the original 552.019 ms fresh opening penalty minus the omitted group's 848.138 ms creation contribution suggested a residual of about -296 ms; the analogous warm estimate was about 54 ms. Those were arithmetic attributions. The corrected main table now supersedes them with actual residuals of -444.409 ms fresh and +27.318 ms warm, including the changed pacing and portion boundaries.
 
-## The first play frames
+## The first play frames before the trim
 
 The worst accepted starter Play frames were fresh 62 / 61 / 62, at 9.714 / 12.077 / 9.726 ms, and warm 9 / 9 / 13, at 10.005 / 10.503 / 3.144 ms. They occur in the first few Play submissions. There are no program creations in them. The fresh samples make no textures, buffers or staging allocations there; 7.303 / 8.907 / 7.551 ms is inside ordinary pass recording, with about 0.6 ms of upload mapping and 0.8 to 1.1 ms of submission. The first two warm samples also spend about 3.44 ms preparing new UI glyphs and make one atlas texture; the third spends 1.714 ms in the font loan.
 
