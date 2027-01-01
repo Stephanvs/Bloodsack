@@ -34,7 +34,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, generated layouts, things that stream | Terrain and tiles that stream in pieces |
 | Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
-| Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, captions, saves and gamepads in a browser with `sack build --web`; the first picture of a 3D game comes after 2.4 seconds in Edge. An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
+| Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, captions, saves and gamepads in a browser with `sack build --web`; the first picture of a 3D game comes after 2.4 seconds in Edge. An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A game's own 3D models in a browser, which show as pink boxes today. A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
 
 ## What is built next
 
