@@ -2,8 +2,123 @@
 
 Plan and implementation record, 2027-01-01. Initial source audit:
 `31321a2c19656c3894f391d3b530431b3d785199f7373f7dbab52d3f09fec478`.
-The file format, offline builders, source cache and read-only drawing are implemented.
-Collision and the finished walking proof remain separate parts. Later sections retain their estimates.
+The file format, offline builders, source cache, drawing, local collision and the rough walking
+proof are implemented. Later sections retain the estimates and intermediate results that led here.
+
+## Rough landscape: completed player and car routes
+
+Physics proof source: `0d61bb463f7135e0daa46f389a568f0224f4dfa5a5bcc8204ea08bf402341972`.
+Native picture and timing source: `55411e92fd63cfd31c6b9741ced46418e1ec2e8336c704152a0afcd07ba9100f`.
+Both use Blood 0.0.30. [The runner](../../examples/ground_check/LANDSCAPE.md) gives the build and
+run commands. [The evidence](world-pages-rough/proof.json) contains every route report, the native
+frame rows and each capture's game tick and actual solver position. The guide's `wide_land`
+program includes a page function, player controls, follow, collision and drawing, with a window
+entry and tests against absent and supplied fine bytes.
+
+The immutable rough revision adds nine ridged octaves from 512 to 2 metres, branching cuts and
+ledges on the mountain sides. A bounded baker regenerated 4,739 entries, of which 3,721 changed;
+1,018 reused their existing immutable bytes. All metadata outside the revision remains identical.
+The base index is preserved. The rough index's SHA-256 is
+`e2aa910fcc618a1bab93ee00bafe57c691d38ee0ed4393f2b6841dd8035ee744`.
+Four deterministic periodic materials supply colour, normal and height pictures without external
+art. Height and slope choose grass, rock, scree and snow through noisy transitions.
+
+Each CPU-only run traverses the actual winding valley from z=512 to z=15,872, with collision,
+fine-source sampling, a real mover or a normal `phys3.Car` component. It does not impose actor
+positions. The slow host delays replies by two seconds, serializes transfer at 8 MiB/s and reverses
+simultaneous request batches. The same four outstanding terrain reads remain in use.
+
+| Actor and file delivery | Travel, m | Startup held steps | Later held steps | Falls / missing fine samples | Replay / restored continuation |
+|---|---:|---:|---:|---:|---|
+| Player, 8 m/s, fast | 15,891.215 | 7 | 0 | 0 / 0 | exact / exact |
+| Player, 8 m/s, slow | 15,891.215 | 248 | 0 | 0 / 0 | exact / exact |
+| Car, 30 m/s, fast | 15,893.852 | 7 | 0 | 0 / 0 | exact / exact |
+| Car, 30 m/s, slow | 15,893.852 | 248 | 0 | 0 / 0 | exact / exact |
+
+`waiting_on_pages` reads the actual completed-step hold, rather than inferring it from a stopped
+actor. Each run compares the complete Space bytes and world dump with its own recorded replay
+and checkpoint continuation. Different delivery schedules may retain different caches; equality
+across fast and slow complete worlds is not claimed. Slow delivery reordered 1,320 player replies
+and 518 car replies. The early checkpoint is about 1.8 to 2.2 MiB. The proof releases the original
+world before replay and loads one frame's recorded file bytes at a time; it keeps trace metadata,
+not an archive of the hundreds of megabytes read along the route.
+
+Before the priority repair, the slow car waited for nine steps together near x=8,634, z=2,421.
+Optional ancestor reads occupied its four delayed request slots ahead of the next fine row.
+`follow` now reads the direction from successive player places and, after root cover exists,
+requests the next two fine rows before optional ancestors. It adds no author argument, saved
+field, selected page, read slot or memory allowance. The full route then has no later hold.
+Two isolated deliberate faults, removing the motion ranking and disabling the covered-view
+comparison, each fail the intended regression. Existing idle selection remains allocation-free.
+
+The peak source capacity accounting is **76,391,128 bytes (72.85 MiB)**. With the complete
+conservative drawing and collision reservations, peak terrain admission is **386,344,904 bytes
+(368.45 MiB)**, inside the existing 384 MiB limit. Peak queued host file bodies are 748,032 bytes,
+already covered by source arrival reservations. This is terrain admission, not complete process
+memory: render targets, material pictures, ordinary game state and the proof trace metadata have
+their own costs. The CPU fixture reserves presentation room without opening a graphics device;
+the native pictures use the real renderer.
+
+### Native frame cost and pictures before material projection changes
+
+The real hidden, silent Vulkan desktop host runs at 1280 by 720 with `air.Outdoors` at Low.
+Three player and three car runs alternate **walk/car, car/walk, walk/car**, under one scheduled
+card interval. Each warms for 300 pictures and measures the next 600 complete pictures. Nothing
+is timed in game hooks. Continuous drawing-thread processor time gives the mean; frame cycles
+calibrated against the same run give the estimated maximum and percentile. Waiting on the driver
+or scheduler contributes no thread CPU time. The wall maximum includes pacing and those waits.
+There is no periodic PNG readback or encoding during measurement, and the final picture and
+shutdown are outside it. All six runs report zero on-demand program misses.
+
+| Run | Mean thread CPU, ms | Estimated maximum CPU, ms | 99th percentile CPU, ms | Maximum complete wall frame, ms |
+|---|---:|---:|---:|---:|
+| Walk 1 | 1.224 | 6.606 | 5.439 | 23.553 |
+| Walk 2 | 1.510 | 7.182 | 5.460 | 21.315 |
+| Walk 3 | 1.484 | 7.655 | 6.967 | 23.625 |
+| Car 1 | 2.135 | 8.762 | 7.982 | 23.289 |
+| Car 2 | 1.927 | 9.222 | 8.430 | 23.485 |
+| Car 3 | 2.891 | 14.033 | 10.767 | 26.384 |
+
+These are complete native host costs, including source adoption, collision work and presentation,
+not GPU ground-pass times. The worst measured frame exceeds a 60-Hz interval. Median run means
+are 1.484 ms for walking and 2.135 ms for the car; no tighter peak promise is made.
+[The chart](world-pages-rough/timings.svg) compares the complete runs in their measured order.
+
+| Static view | Original textured picture |
+|---|---|
+| Winding valley | [valley](world-pages-rough/valley.png) |
+| Steep ridge | [ridge](world-pages-rough/ridge.png) |
+| High view within the finite landscape | [above](world-pages-rough/above.png) |
+| Low sun | [sun](world-pages-rough/sun.png) |
+| Same ridge with fine `(64,58)` absent | [missing](world-pages-rough/missing.png) |
+
+Twelve consecutive full-size walking pictures span game seconds 3 through 14. They cross the
+fine-page edge z=7,040 with actual solver motion. Two car pictures use seconds 3 and 9.
+
+| Walk 1–4 | Walk 5–8 | Walk 9–12 |
+|---|---|---|
+| [1](world-pages-rough/walk-01.png) | [5](world-pages-rough/walk-05.png) | [9](world-pages-rough/walk-09.png) |
+| [2](world-pages-rough/walk-02.png) | [6](world-pages-rough/walk-06.png) | [10](world-pages-rough/walk-10.png) |
+| [3](world-pages-rough/walk-03.png) | [7](world-pages-rough/walk-07.png) | [11](world-pages-rough/walk-11.png) |
+| [4](world-pages-rough/walk-04.png) | [8](world-pages-rough/walk-08.png) | [12](world-pages-rough/walk-12.png) |
+
+Car: [first](world-pages-rough/car-01.png), [later](world-pages-rough/car-02.png).
+PNG recompression preserves every scanline byte; no picture is scaled or cropped.
+Inspection of all twelve stills found no open geometry seam or hole at the crossing. One-second
+captures do not establish freedom from subframe shimmer or popping.
+
+Collision and residency pass. Material projection remains an explicit visual limit: top-down
+sampling smears the textures on steep walls, near detail is soft, and distant material variation
+is weak. These are now a separate renderer follow-up, including ordinary terrain and the browser.
+The rough source also raises the conservative distant-shadow error bound: the walking view names
+95.34 texels and the high view settles near 84.34, both above the one-texel allowance. The bound is
+not a measured raster difference. A reference image is still needed before saying whether that
+shadow error is visible; these pictures make no rough-shadow quality guarantee.
+
+Validation for this piece: phys3 **277/277**, sack **478/478**, worlds **102/102**, vocabulary
+**3/3**, pure source **5/5**, bounded baker **1/1**, and the guide's **2/2** plus its native entry
+compilation. The incremental file checksum regression fails with its guard deliberately removed.
+Whole-repository verification remains pending in CI.
 
 ## Room for collision
 
@@ -124,13 +239,13 @@ Unchanged actor ranges and ready selected chunks reuse their plan without sortin
 The focused adapter suite includes exact continued stepping after snapshot,
 sleeping contact preservation, disabled and directly added bodies, a connected joint group,
 late first data, delayed teleports, movers, custom seconds and raised replacement chunks.
-The finished rough-landscape walk and speed/I/O measurements are not yet claimed.
+The finished rough-landscape route and I/O results are recorded above.
 The crowded-source test walks 2,160 steps among 300 distant sleeping crates: the player is never held,
 reaches and pushes a 20-kg crate, while a distant crate stays asleep. A 2,000-body source saves more
 than the former 768 KiB physics cap and continues byte for byte after restore. The paged-to-ordinary
 stand_on refusal passes. Disabling the solver mask or writing expanded checkpoint meshes makes the
 intended focused test fail; both deliberate faults were restored. Final package counts and repeated
-CPU times are recorded with their measured source below. No finished-walk claim is made yet.
+CPU times are recorded with their measured source below; the completed walking proof is above.
 
 ### Collision processor cost and repair checks
 
