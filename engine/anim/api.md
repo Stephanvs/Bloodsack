@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Animation for 2D and 3D games. The comment in [`package.blood`](package.blood) says how to begin. These are the 61 types and 156
+Animation for 2D and 3D games. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 165
 functions of the package, in the namespace `anim`.
 
 | File | What it holds |
@@ -11,6 +11,7 @@ functions of the package, in the namespace `anim`.
 | `clip` | Keyed motion, and how to describe it |
 | `player` | Playing motions, one after the other, with fades |
 | `graph` | State machines as data |
+| `matching` | Choosing a clip by pose and the wanted path |
 | `module` | The component, the layers and the systems for a world |
 | `sprite` | Sprite strips and sheets |
 | `skeleton` | Joints, the rest pose, matrices and masks |
@@ -366,6 +367,78 @@ pub fn Graph.step<S: Copy + Eq, Q: Copy>(g: Graph<S, Q>, mut m: Machine<S>, mut 
 /// and a way out that never opens: behind one that is always open, back to the state itself, or at the end of a
 /// motion that loops. Empty when all is well. Ask it in a test.
 pub fn Graph.problems<S: Copy + Eq + Show, Q: Copy + Show>(g: Graph<S, Q>, rig: Rig) -> Vec<str>
+```
+
+## `matching.blood`: Choosing a clip by pose and the wanted path
+
+```blood
+/// The wanted position and facing at 0.2, 0.5 and 1 second ahead, in the character's coordinates.
+/// Prefer `velocity` or `way`: both accept world coordinates and do the conversion themselves.
+@derive(Copy)
+pub struct Trajectory {
+    pub positions: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    pub directions: [math.Vec3; 3] = [math.Vec3.Z; 3]
+    // private state
+}
+
+/// A world-space stick request in metres a second. `follow` bends the predicted path from the current
+/// velocity and turn towards this request, with a critically damped response of `response` seconds.
+pub fn Trajectory.velocity(wanted: math.Vec3, place: sack.Transform3, response: f32 = 0.3) -> Trajectory
+
+/// The next second of a navigation route. Pass the remaining `nav.Route.points`, starting at the next
+/// corner, the actual character transform, and metres a second. The prediction stops at the last point.
+/// No navigation package is needed by animation.
+pub fn Trajectory.way(points: [math.Vec3], place: sack.Transform3, speed: f32) -> Trajectory
+
+/// A shared, immutable search asset, baked once after loading the clips and registering two feet.
+/// It contains no character state. A world snapshot checks its fingerprint rather than saving it again.
+pub struct MotionSet {
+    // private state
+}
+
+/// A set that is not loaded yet. `Matcher.follow` reports a problem until a baked set replaces it.
+pub fn MotionSet.empty() -> MotionSet
+
+/// Bakes hips, soles, velocities, contacts and the next second of root travel at 30 Hz, then builds an
+/// exact bounding-box search. Give ordinary, non-additive clips of `rig`, including idle and stops.
+/// The rig must have exactly two registered feet. Rebuild the set if the rig's clips or feet change.
+pub fn MotionSet.build(rig: Rig, clips: [Motion]) -> MotionSet fails { Error }
+
+/// How many baked poses the set can choose from.
+pub fn MotionSet.len(s: MotionSet) -> u64
+
+/// Bytes occupied by the sample and tree payloads, excluding vector headers, names and allocator slack.
+pub fn MotionSet.bytes(s: MotionSet) -> u64
+
+/// One character's motion selection. Add it beside `Animator`; call `follow` before the usual animate,
+/// carry, stand and skin steps. All fields are saved. The inspector explains the last selection.
+@derive(sack.Component)
+pub struct Matcher {
+    /// Seconds for the inertial transition. The existing player keeps joint velocity through it.
+    pub fade: f32 = 0.2
+    /// The chosen clip's name and time, and squared quantized pose/contact and path errors.
+    pub clip: str = ""
+    pub second: f32 = 0.0
+    pub pose_distance: u64 = 0
+    pub path_distance: u64 = 0
+    /// Samples actually examined by the last search, and searches made so far.
+    pub visited: u64 = 0
+    pub searches: u64 = 0
+    pub changed: bool = false
+    pub problem: Option<str> = .None
+    // private state
+}
+
+/// A selector for one character. For a crowd, `for_entity` also spreads the periodic searches.
+pub fn Matcher.new() -> Matcher
+
+/// Spreads the periodic searches of a crowd over six fixed steps, deterministically by entity index.
+pub fn Matcher.for_entity(entity: sack.Id) -> Matcher
+
+/// Chooses a clip and time for the requested world-space path. Call once per fixed update, then advance
+/// the ordinary animator. Stops, starts and turns over 45 degrees search immediately. Other searches
+/// are spread by `Matcher.for_entity`. Root travel and foot locking remain the animator's work.
+pub fn Matcher.follow(mut m: Matcher, set: MotionSet, rig: Rig, mut a: Animator, request: Trajectory)
 ```
 
 ## `module.blood`: The component, the layers and the systems for a world

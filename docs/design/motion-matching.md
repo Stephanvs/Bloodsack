@@ -10,10 +10,12 @@ and bake `MotionSet.build(rig, clips)` once. The set is a shared asset. Give the
 component, `anim.Matcher {}`, beside its ordinary `anim.Animator`. In the character's fixed update:
 
 ```blood
-matcher.follow(set, rig, mut animator, anim.Trajectory.velocity(wanted))
+matcher.follow(set, rig, mut animator, anim.Trajectory.velocity(wanted, transform))
 ```
 
-`wanted` is metres a second in the character's coordinates. `Trajectory.way(route.points, place,
+`wanted` is metres a second in the world; `transform` is the character's `sack.Transform3`. The helper
+converts it, including character scale. `follow` predicts a curve from the current velocity and turn,
+with a critically damped response of 0.3 seconds (an optional third argument). `Trajectory.way(route.points, place,
 speed)` takes the points of an `engine/nav` route, measured in the world. An author may supply the
 three future positions and facing directions directly. Run the existing animation, root travel,
 `Animator.stand` and skinning afterwards, in their usual order. The selector neither teleports the
@@ -33,7 +35,8 @@ Quantize the features before indexing and scoring. Squared integer distances, fi
 ties resolved by original clip/sample order make the choice independent of tree traversal order.
 The query uses the current pose and its previous fixed step for body features, and replaces the
 future path with the author's request. Search on the first step and then every six fixed steps;
-between searches the selected clip continues. Keep continuing when a new candidate offers no useful
+between searches the selected clip continues. `Matcher.for_entity` spreads those searches over six
+steps by entity index; starts, stops and turns over 45 degrees search immediately. Keep continuing when a new candidate offers no useful
 improvement. A jump to another time uses `Player.play` with `again`, `from` and the existing inertial
 fade. `Animator.stand` then retains the existing world-space foot locks.
 
@@ -48,8 +51,10 @@ sorting work plus clip sampling. A sample needs about 144 bytes and a binary tre
 sample at full leaves: roughly 0.32 MiB for a minute, shared by every character. These are layout
 estimates; the measurements will report sample counts, visits, bytes and timings separately.
 
-The set has no mutable simulation state. The matcher saves its fixed-step search counter, selected
-sample and diagnostic state through the normal component snapshot machinery. The existing animator
+The set has no mutable simulation state. The matcher saves its fixed-step search counter, lane, last
+wish and diagnostic state through the normal component snapshot machinery. Its inspector fields name
+the last candidate clip and second, pose/contact and path squared distances, sample visits, and whether
+that candidate caused a transition. The existing animator
 saves every pose, inertial offset, root drift and foot lock. Selection reads no clock, capacity,
 thread or rendering state. Fixed updates select and advance; drawing only observes. Quantization
 does not prove identical floating-point clip evaluation on untested platforms: cross-machine replay

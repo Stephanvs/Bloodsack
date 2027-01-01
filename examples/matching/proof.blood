@@ -1,0 +1,131 @@
+/// Measurements use the evaluated poses, not the features used by the search.
+namespace matching
+
+/// A deliberate fault, used to prove that the quality checks notice it.
+@derive(Copy, Eq, Show)
+pub enum Fault { None, Unlocked, Cut, WrongPath }
+
+/// A character for the headless measurements. The game itself uses ordinary component stores.
+pub struct Actor {
+    pub animator: anim.Animator = anim.Animator { rig: anim.RigId {} }
+    pub matcher: anim.Matcher = anim.Matcher.new()
+    pub place: sack.Transform3 = sack.Transform3 {}
+    pub machine: anim.Machine<Move> = anim.Machine.at(Move.Stand)
+}
+
+/// Reproducible world-space stick input: stand, walk, run, a sharp right turn, stop, walk back, stop.
+pub fn wish(tick: u64) -> math.Vec3 {
+    if tick < 30 { math.Vec3.ZERO }
+    else if tick < 120 { math.Vec3.Z.scale(1.2) }
+    else if tick < 210 { math.Vec3.Z.scale(4.0) }
+    else if tick < 300 { math.Vec3.X.scale(4.0) }
+    else if tick < 360 { math.Vec3.ZERO }
+    else if tick < 450 { math.Vec3.Z.scale(-1.2) }
+    else { math.Vec3.ZERO }
+}
+
+/// Evaluates one fixed step, including root motion, the existing foot solver, and skinning.
+pub fn Actor.step(mut a: Actor, rig: anim.Rig, set: anim.MotionSet, graph: anim.Graph<Move, Ask>, wanted: math.Vec3, baseline: bool = false, fault: Fault = Fault.None) {
+    if baseline {
+        let speed = wanted.length()
+        let _ = graph.step(mut a.machine, mut a.animator.player, sack.TICK) { ask => match ask {
+            .Stops => speed < 0.1, .Walks => speed >= 0.1 && speed < 2.0, .Runs => speed >= 2.0,
+        } }
+        if speed > 0.1 {
+            let to = math.Quat.from_rotation_y(std.f32.atan2(wanted.x, wanted.z))
+            a.place.rotation = a.place.rotation.slerp(to, 0.15)
+        }
+    } else {
+        a.matcher.fade = if fault == .Cut { 0.0 } else { 0.2 }
+        let direction = if fault == .WrongPath { math.Vec3.new(wanted.z, 0.0, -wanted.x) } else { wanted }
+        a.matcher.follow(set, rig, mut a.animator, anim.Trajectory.velocity(direction, a.place))
+        assert a.matcher.problem.is_none()
+    }
+    a.animator.advance(rig, sack.TICK)
+    let from = anim.Transform { pos: a.place.pos, rotation: a.place.rotation }
+    let to = from.mul(a.animator.player.travel)
+    a.place.pos = to.pos
+    a.place.rotation = to.rotation
+    if fault != .Unlocked { a.animator.stand(rig, to, sack.TICK) { _ => anim.Ground {} } }
+    a.animator.finish(rig)
+    assert a.animator.problem().is_none()
+}
+
+/// One fixed step's actual model joints and sole positions in the world.
+pub struct Picture {
+    pub joints: Vec<math.Vec3>
+    pub feet: [math.Vec3; 2]
+    pub down: [bool; 2]
+    pub actual: math.Vec3
+    pub wanted: math.Vec3
+}
+
+/// Measured distances in millimetres. A joint jump includes the normal movement in one 1/60 s step.
+@derive(Copy, sack.Dump)
+pub struct Quality {
+    pub slide_max: f32 = 0.0
+    pub slide_mean: f32 = 0.0
+    pub contacts: u64 = 0
+    pub contact_gap_max: f32 = 0.0
+    pub path_max: f32 = 0.0
+    pub path_mean: f32 = 0.0
+    pub joint_step_max: f32 = 0.0
+    pub joint_accel_max: f32 = 0.0
+    pub searches: u64 = 0
+    pub visits: u64 = 0
+}
+
+/// Runs eight seconds of identical input for the matcher or the state-machine baseline. The contact
+/// oracle reads the existing solver's locks; the unlocked fault uses the same clip marks via a second
+/// locked evaluator, so it cannot hide sliding by claiming every moving foot is in the air.
+pub fn trial(rig: anim.Rig, set: anim.MotionSet, graph: anim.Graph<Move, Ask>, baseline: bool = false, fault: Fault = Fault.None) -> (Quality, Vec<Picture>) {
+    let actor = Actor {}
+    let contact = Actor {}
+    let out = Quality {}
+    let pictures: Vec<Picture> = []
+    let target = math.Vec3.ZERO
+    let previous: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    let stood = [false; 2]
+    let history: Vec<Vec<math.Vec3>> = []
+    for tick in 0..480u64 {
+        let desired = wish(tick)
+        actor.step(rig, set, graph, desired, baseline, fault)
+        if fault == .Unlocked { contact.step(rig, set, graph, desired, baseline, .None) }
+        target = target.add(desired.scale(sack.TICK))
+        let place = anim.Transform { pos: actor.place.pos, rotation: actor.place.rotation }
+        let joints = [place.point(m.pos()) for m in actor.animator.model]
+        let feet = [
+            place.point(actor.animator.model[anim_check.LEFT_LEG.end.to_u64()].point(math.Vec3.new(0.0, -0.06, 0.0))),
+            place.point(actor.animator.model[anim_check.RIGHT_LEG.end.to_u64()].point(math.Vec3.new(0.0, -0.06, 0.0))),
+        ]
+        let down = if fault == .Unlocked { [contact.animator.steps.is_down(0), contact.animator.steps.is_down(1)] } else { [actor.animator.steps.is_down(0), actor.animator.steps.is_down(1)] }
+        for side in 0..2u64 {
+            if tick > 0 && down[side] && stood[side] {
+                let delta = feet[side].sub(previous[side])
+                let slide = math.Vec3.new(delta.x, 0.0, delta.z).length() * 1000.0
+                out.slide_max = std.f32.max(out.slide_max, slide)
+                out.slide_mean += slide
+                out.contacts += 1
+                out.contact_gap_max = std.f32.max(out.contact_gap_max, feet[side].y.abs() * 1000.0)
+            }
+            previous[side] = feet[side]
+        }
+        stood = down
+        let error = actor.place.pos.distance(target) * 1000.0
+        out.path_max = std.f32.max(out.path_max, error)
+        out.path_mean += error
+        if tick > 0 {
+            for j in 0..joints.len() { out.joint_step_max = std.f32.max(out.joint_step_max, joints[j].distance(history[history.len() - 1][j]) * 1000.0) }
+        }
+        if tick > 1 {
+            for j in 0..joints.len() { out.joint_accel_max = std.f32.max(out.joint_accel_max, joints[j].sub(history[history.len() - 1][j].scale(2.0)).add(history[history.len() - 2][j]).length() * 1000.0) }
+        }
+        history.push(joints.clone())
+        pictures.push(Picture { joints: move joints, feet, down, actual: actor.place.pos, wanted: target })
+        if actor.matcher.searches != out.searches { out.visits += actor.matcher.visited }
+        out.searches = actor.matcher.searches
+    }
+    out.slide_mean /= std.num.max(out.contacts, 1).to_f32()
+    out.path_mean /= 480.0
+    (out, move pictures)
+}

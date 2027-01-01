@@ -63,6 +63,7 @@ FILES = {
         ("clip", "Keyed motion, and how to describe it"),
         ("player", "Playing motions, one after the other, with fades"),
         ("graph", "State machines as data"),
+        ("matching", "Choosing a clip by pose and the wanted path"),
         ("module", "The component, the layers and the systems for a world"),
         ("sprite", "Sprite strips and sheets"),
         ("skeleton", "Joints, the rest pose, matrices and masks"),

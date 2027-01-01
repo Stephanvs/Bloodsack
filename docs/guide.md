@@ -1521,6 +1521,96 @@ While you work on the file, start the game with `--watch`: `blood run stroll.cli
 
 The model here is `examples/walkers/assets/rogue.glb`, which is in the public domain. A test gives it to the game as bytes, because a test reads no asset folder by itself: `provide { std.sys.Host } { sack.headless<Stroll>(files: headless.files()?) }`. `headless.files()` reads the folder `assets`, and `headless.files("examples/walkers/assets")` another one. A game from `sack new` has it in its first test. `main` is the one of program 10, in a package of its own: [`examples/stroll_cli`](../examples/stroll_cli/).
 
+### Choosing animation by where the character should go
+
+`anim.Matcher` replaces the hand-written animation state machine. Bake a shared `anim.MotionSet`
+after loading ordinary clips and registering the two feet. The one `m.follow` call below takes a
+world-space stick velocity and the actual character transform. It predicts a curved path, chooses a
+clip and second, and keeps the existing inertial transitions and foot locks. Pass the remaining
+`nav.Route.points` to `anim.Trajectory.way` for a navigation path. The inspector shows the candidate,
+pose and path errors, and whether it caused a transition.
+
+This complete example draws the character's joints. `matching.collection()` supplies the disclosed
+procedural stand-in clips in [examples/matching/clips.blood](../examples/matching/clips.blood); they
+are not motion capture. For glTF, bake the same set from the rig and clip handles that the file loaded.
+The [design and measurements](design/motion-matching.md) give the limits and the comparison.
+
+<!-- motion-matching-program -->
+<!-- file: examples/matching/matching.blood -->
+```blood
+/// A whole game with one new animation component and one selection call. See clips.blood for the
+/// generated stand-in assets; a loaded glTF rig uses the same MotionSet.build call.
+namespace matching
+
+/// A character follows the world-space direction of the arrow keys, without an animation state machine.
+@derive(sack.World)
+pub struct Matching {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub anim: anim.Part = anim.Part {}
+    pub matcher: sack.Store<anim.Matcher> = sack.Store.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub set: anim.MotionSet
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Matching, mut cx: sack.Ctx) }
+
+@derive(System)
+fn follow(mut matcher: sack.Store<anim.Matcher>, mut animator: sack.Store<anim.Animator>, transform: sack.Store<sack.Transform3>, rigs: anim.Rigs, set: anim.MotionSet, input: sack.Input) {
+    let stick = input.move_dir()
+    let wanted = math.Vec3.new(stick.x, 0.0, -stick.y).scale(2.4)
+    sack.both3(mut matcher, mut animator, transform) { _, mut m, mut a, t =>
+        m.follow(set, rigs.get(a.rig), mut a, anim.Trajectory.velocity(wanted, t))
+    }
+}
+
+@derive(System)
+fn feet(mut animator: sack.Store<anim.Animator>, transform: sack.Store<sack.Transform3>, rigs: anim.Rigs, time: sack.Time) {
+    sack.each2(mut animator, transform) { _, mut a, t =>
+        a.stand(rigs.get(a.rig), anim.Transform { pos: t.pos, rotation: t.rotation }, time.dt) { _ => anim.Ground {} }
+    }
+}
+
+@derive(System)
+fn draw(animator: sack.Store<anim.Animator>, transform: sack.Store<sack.Transform3>, mut scene: sack.Scene) {
+    scene.sun(math.Vec3.new(-0.5, -1.0, -0.5))
+    scene.model(sack.GROUND, sack.Transform3 {})
+    sack.read2(animator, transform) { _, a, t =>
+        scene.look(t.pos.add(math.Vec3.new(2.5, 2.0, 4.0)), t.pos.add(math.Vec3.Y.scale(0.7)))
+        for joint in a.model {
+            scene.model(sack.BALL, sack.Transform3 { pos: t.pos.add(t.rotation.mul_vec3(joint.pos())), scale: 0.07 }, color: sack.Color.rgb(0.25, 0.65, 0.8))
+        }
+    }
+}
+
+fn build_game() -> Matching fails { anim.Error } {
+        let (rig, set, _) = collection()?
+        let w = Matching { set: move set }
+        let body = w.anim.rigs.add(move rig)
+        let e = w.ids.spawn()
+        w.transform.add(e, sack.Transform3 {})
+        w.anim.animator.add(e, anim.Animator { rig: body })
+        w.matcher.add(e, anim.Matcher.for_entity(e))
+        w
+}
+
+impl sack.Game for Matching {
+    fn start(mut cx: sack.Ctx) -> Matching {
+        build_game() catch { anim.Error { why } => { assert why == ""; Matching { set: anim.MotionSet.empty() } } }
+    }
+    fn fixed_update(mut w: Matching, mut cx: sack.Ctx) {
+        System_for_follow(mut w, mut cx)
+        anim.System_for_animate(mut w.anim, mut cx)
+        anim.Unbound_for_carry(mut cx.run, mut w.transform, w.anim.animator)
+        System_for_feet(mut w, mut cx)
+        anim.Unbound_for_trail(mut cx.run, mut w.anim.animator, w.anim.rigs, w.transform, cx.time)
+        anim.System_for_skin(mut w.anim, mut cx)
+    }
+    fn draw(w: Matching, mut cx: sack.Ctx) { System_for_draw(w, mut cx) }
+}
+```
+<!-- /motion-matching-program -->
+
 ## 12. A level from a file
 
 Blood has no `include`. Texts and data lie in the folder `assets`, a constant names them, and `cx.files.read` brings them. For a level `worlds.open_file` does that, and puts everything into the world that the level names. `sack add worlds` and `sack add phys2` bring the two packages.

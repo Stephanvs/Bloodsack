@@ -1,0 +1,185 @@
+namespace anim
+
+fn match_test_rig() -> (Rig, MotionSet) fails { Error } {
+    let rig = Rig.new(Skeleton.build(stander())?)
+    let clips: Vec<Motion> = []
+    for speed in [0.0f32, 0.5, 1.0, 2.0, 4.0] { for side in [-1.0f32, 0.0, 1.0] {
+        clips.push(rig.add(ClipSource {
+            name: "speed $speed side $side", seconds: 1.0, loops: true,
+            tracks: [pos_track(0, [(0.0, v3(0.0, 0.9, 0.0)), (1.0, v3(side * speed, 0.9, speed))])],
+            travel: .Some(Travel { joint: 0 }),
+            marks: [Mark { at: 0.0, name: "left down" }, Mark { at: 0.5, name: "left up" }, Mark { at: 0.5, name: "right down" }, Mark { at: 0.99, name: "right up" }],
+        })?)
+    } }
+    rig.add_feet(0, two_feet())?
+    let set = MotionSet.build(rig, clips)?
+    (move rig, move set)
+}
+
+fn exhaustive_match(set: MotionSet, query: [i32; 32]) -> MatchBest {
+    let best = MatchBest {}
+    for i in 0..set.frames.len() {
+        let score = feature_distance(set.frames[i].features, query, 0, MATCH_FEATURES)
+        if score < best.score || (score == best.score && set.frames[i].order < best.order) {
+            best.index = i
+            best.score = score
+            best.order = set.frames[i].order
+        }
+    }
+    best
+}
+
+@tag("anim-matching")
+test "bounded motion search agrees with every-frame oracle and prunes separated poses" {
+    let set = MotionSet {}
+    for i in 0..1024u64 {
+        let features: [i32; 32] = [0; 32]
+        for k in 0..32u64 { features[k] = ((i * (k + 3) * 17) % 60001).to_i32() - 30000 }
+        set.frames.push(MatchFrame { features, clip: 0, at: 0.0, order: i })
+    }
+    // Equal-distance ties cross tree branches, and must still choose the original first sample.
+    set.frames.push(MatchFrame { features: set.frames[0].features, clip: 0, at: 0.0, order: 1024 })
+    let n = set.frames.len()
+    let _ = split_matches(mut set.frames, mut set.nodes, 0, n)
+    let visited: u64 = 0
+    for i in 0..120u64 {
+        let query = set.frames[(i * 73) % n].features
+        query[i % 32] += 3
+        let best = MatchBest {}
+        search_matches(set, 0, query, mut best)
+        let oracle = exhaustive_match(set, query)
+        assert best.score == oracle.score && best.order == oracle.order
+        visited += best.visited
+    }
+    assert visited < 120 * n / 4
+    let tied = MatchBest {}
+    search_matches(set, 0, set.frames[0].features, mut tied)
+    assert tied.order == exhaustive_match(set, set.frames[0].features).order
+}
+
+@tag("anim-matching")
+test "wanted velocity is in the world and predicts a curved start and turn" {
+    let p = Player {}
+    let request = Trajectory.velocity(math.Vec3.X.scale(4.0), sack.Transform3 { rotation: math.Quat.from_rotation_y(std.f32.PI * 0.5) })
+    let path = predict_trajectory(request, p)
+    assert path.positions[0].x.abs() < 0.0001
+    assert path.positions[0].z > 0.0 && path.positions[0].z < 0.8
+    assert path.positions[2].z > path.positions[0].z
+    let turned = predict_trajectory(Trajectory.velocity(math.Vec3.X, sack.Transform3 {}), p)
+    assert turned.directions[0].x > 0.0 && turned.directions[0].z > 0.0
+    // A hard, uncurved request is detectably different.
+    let hard = predict_trajectory(Trajectory.velocity(math.Vec3.X, sack.Transform3 {}, 0.0), p)
+    assert turned.positions[0].distance(hard.positions[0]) > 0.05
+    let route = Trajectory.way([math.Vec3.Z, math.Vec3.new(1.0, 0.0, 1.0)], sack.Transform3 {}, 4.0)
+    assert route.positions[0].distance(math.Vec3.Z.scale(0.8)) < 0.0001
+    assert route.positions[2].distance(math.Vec3.new(1.0, 0.0, 1.0)) < 0.0001
+}
+
+@tag("anim-matching")
+test "matching bakes ordinary clips and sharp requests bypass its staggered search" {
+    let (rig, set) = match_test_rig()?
+    assert set.len() == 450 && set.bytes() < 120000
+    let a = Animator { rig: RigId {} }
+    let m = Matcher { lane: 5 }
+    let request = Trajectory.velocity(math.Vec3.Z, sack.Transform3 {})
+    m.follow(set, rig, mut a, request)
+    assert m.problem.is_none() && m.changed && m.searches == 1 && !m.clip.is_empty()
+    a.advance(rig, sack.TICK)
+    m.follow(set, rig, mut a, request)
+    assert m.searches == 1
+    m.follow(set, rig, mut a, Trajectory.velocity(math.Vec3.X, sack.Transform3 {}))
+    assert m.searches == 2
+    m.follow(set, rig, mut a, Trajectory.velocity(math.Vec3.ZERO, sack.Transform3 {}))
+    assert m.searches == 3
+    let ids = sack.Entities.new()
+    let lanes: Vec<u64> = []
+    for _ in 0..12 { lanes.push(Matcher.for_entity(ids.spawn()).lane) }
+    assert lanes == [0u64, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5]
+    let empty = Rig.new(Skeleton.build(stander())?)
+    assert (try MotionSet.build(empty, [])) is .Err(_)
+    m.follow(set, empty, mut a, request)
+    assert m.problem is .Some(why) && why.contains("does not fit")
+    m.follow(set, rig, mut a, Trajectory.velocity(math.Vec3.new(std.f32.NAN, 0.0, 0.0), sack.Transform3 {}))
+    assert m.problem.is_some()
+}
+
+@derive(sack.World)
+struct MatchingSave {
+    ids: sack.Entities = sack.Entities.new()
+    matcher: sack.Store<Matcher> = sack.Store.new()
+    animator: sack.Store<Animator> = sack.Store.new()
+    set: MotionSet
+}
+
+fn matching_save_step(mut w: MatchingSave, rig: Rig, request: Trajectory) {
+    matching_saved_parts(mut w.matcher, mut w.animator, w.set, rig, request)
+}
+
+fn matching_saved_parts(mut matcher: sack.Store<Matcher>, mut animator: sack.Store<Animator>, set: MotionSet, rig: Rig, request: Trajectory) {
+    sack.both2(mut matcher, mut animator) { _, mut m, mut a =>
+        m.follow(set, rig, mut a, request)
+        a.advance(rig, sack.TICK)
+    }
+}
+
+@tag("anim-matching")
+test "a matcher and inertial animator continue bit for bit from a saved world" {
+    let (rig, set) = match_test_rig()?
+    let w = MatchingSave { set: move set }
+    let e = w.ids.spawn()
+    w.matcher.add(e, Matcher { lane: 4 })
+    w.animator.add(e, Animator { rig: RigId {} })
+    let cx = sack.Ctx {}
+    let request = Trajectory.velocity(math.Vec3.Z.scale(2.0), sack.Transform3 {})
+    for _ in 0..17 { matching_save_step(mut w, rig, request) }
+    let bytes = sack.snapshot(w, cx)?
+    let back = MatchingSave { set: w.set.clone() }
+    sack.restore(mut back, mut cx, bytes)?
+    for i in 0..120 {
+        let path = if i < 13 { request } else { Trajectory.velocity(math.Vec3.X, sack.Transform3 {}) }
+        matching_save_step(mut w, rig, path)
+        matching_save_step(mut back, rig, path)
+        assert sack.dump_world(w) == sack.dump_world(back)
+        assert sack.snapshot(w, cx)? == sack.snapshot(back, cx)?
+    }
+}
+
+@tag("anim-matching")
+test "the saved motion set notices tracks outside its search features" {
+    let checks: Vec<u64> = []
+    for blink in [0.1f32, 0.2] {
+        let rig = Rig.new(Skeleton.build(stander(), [Value { name: "blink" }])?)
+        let clip = rig.add(ClipSource { name: "idle", seconds: 1.0, loops: true, tracks: [value_track("blink", [(0.0, blink)])] })?
+        rig.add_feet(0, two_feet())?
+        let set = MotionSet.build(rig, [clip])?
+        checks.push(set.check)
+    }
+    assert checks[0] != checks[1]
+}
+
+@tag("anim-matching")
+test "a crowd spreads periodic motion searches over all six fixed steps" {
+    let (rig, set) = match_test_rig()?
+    let ids = sack.Entities.new()
+    let matchers: Vec<Matcher> = []
+    let animators: Vec<Animator> = []
+    let request = Trajectory.velocity(math.Vec3.Z, sack.Transform3 {})
+    for _ in 0..12 {
+        matchers.push(Matcher.for_entity(ids.spawn()))
+        animators.push(Animator { rig: RigId {} })
+    }
+    for i in 0..12u64 {
+        matchers[i].follow(set, rig, mut animators[i], request)
+        animators[i].advance(rig, sack.TICK)
+    }
+    for _ in 0..6 {
+        let searches: u64 = 0
+        for i in 0..12u64 {
+            let before = matchers[i].searches
+            matchers[i].follow(set, rig, mut animators[i], request)
+            animators[i].advance(rig, sack.TICK)
+            searches += matchers[i].searches - before
+        }
+        assert searches == 2
+    }
+}

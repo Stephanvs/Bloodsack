@@ -5,6 +5,11 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 ## January 2027
 
 - **Rough floors with `light.Dynamic` keep their light.** Full Native floors can be about a third brighter than with the old screen filter, as they should be against the path tracer. Scenes tuned by eye may need another look. Screen reflection ownership fades to Dynamic over roughness 0.3 to 0.5; its implementation is unchanged. The `light_check` room/floor, `lens_check` lamp and `whole_check` day-room captures are affected; gallery goldens use Plain without these layers. [Measurements](design/research/mirrors-sheen.md#dynamic-ownership-and-brightness).
+- **A character can choose its clips by motion matching.** Bake `anim.MotionSet.build` after loading
+  ordinary clips and registering two feet. Add `anim.Matcher.for_entity` beside the animator and call
+  `follow` with a world-space `anim.Trajectory.velocity` or navigation route. It reuses inertial
+  transitions and foot locks. The inspector names its candidate, pose and path errors. The generated
+  stand-in collection, comparison and limits are in `docs/design/motion-matching.md`.
 
 - **The 3D starter keeps its dark desktop ground.** Only narrow windows darken the sky to match the sunlit lower background, with a small fill light for shaded objects. `Eye3.fit(corner, opposite, aspect)` now frames a box given by two opposite corners.
 - **First commands fetch missing Blood packages automatically.** Compiler metadata queries can now fetch the versions in `package.lock` before retrying once, so a first `sack build --web` does not stop at a missing cache receipt. Fetch progress uses the normal stderr and log. If fetching fails, the message names `blood pkg fetch` as the recovery command.

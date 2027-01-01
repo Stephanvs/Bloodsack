@@ -1,0 +1,420 @@
+/// Pose and future-path matching, following Clavet (GDC 2016) and Holden's open description (2020).
+/// No vendor code. The transition and foot solvers are this package's existing ones.
+namespace anim
+
+priv const MATCH_FEATURES: u64 = 32
+priv const MATCH_RATE: f32 = 30.0
+priv const MATCH_LEAF: u64 = 16
+priv const MATCH_TIMES: [f32; 3] = [0.2, 0.5, 1.0]
+
+/// The wanted position and facing at 0.2, 0.5 and 1 second ahead, in the character's coordinates.
+/// Prefer `velocity` or `way`: both accept world coordinates and do the conversion themselves.
+@derive(Copy)
+pub struct Trajectory {
+    pub positions: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    pub directions: [math.Vec3; 3] = [math.Vec3.Z; 3]
+    priv wanted: Option<math.Vec3> = .None
+    priv response: f32 = 0.3
+}
+
+/// A world-space stick request in metres a second. `follow` bends the predicted path from the current
+/// velocity and turn towards this request, with a critically damped response of `response` seconds.
+pub fn Trajectory.velocity(wanted: math.Vec3, place: sack.Transform3, response: f32 = 0.3) -> Trajectory {
+    Trajectory { wanted: .Some(turn(place.rotation.conjugate(), on_plan(wanted)).scale(1.0 / place.scale)), response }
+}
+
+/// The next second of a navigation route. Pass the remaining `nav.Route.points`, starting at the next
+/// corner, the actual character transform, and metres a second. The prediction stops at the last point.
+/// No navigation package is needed by animation.
+pub fn Trajectory.way(points: [math.Vec3], place: sack.Transform3, speed: f32) -> Trajectory {
+    let out = Trajectory {}
+    for k in 0..3u64 {
+        let left = std.f32.max(speed, 0.0) * MATCH_TIMES[k]
+        let at = place.pos
+        let facing = turn(place.rotation, math.Vec3.Z)
+        for p in points {
+            let delta = on_plan(p.sub(at))
+            let length = delta.length()
+            if length <= 0.000_001 { continue }
+            facing = delta.scale(1.0 / length)
+            if left <= length {
+                at = at.add(facing.scale(left))
+                break
+            }
+            at = p
+            left -= length
+        }
+        out.positions[k] = turn(place.rotation.conjugate(), on_plan(at.sub(place.pos))).scale(1.0 / place.scale)
+        out.directions[k] = turn(place.rotation.conjugate(), facing)
+    }
+    out
+}
+
+priv fn predict_trajectory(t: Trajectory, p: Player) -> Trajectory {
+    let .Some(goal) = t.wanted else { return t }
+    let out = t
+    let current = p.pace.ahead
+    let direction = if goal.length_sq() > 0.000_001 { goal.normalize_or_zero() } else { math.Vec3.Z }
+    let angle = std.f32.atan2(direction.x, direction.z)
+    for k in 0..3u64 {
+        let time = MATCH_TIMES[k]
+        if t.response <= 0.0 {
+            out.positions[k] = goal.scale(time)
+            out.directions[k] = direction
+            continue
+        }
+        // Integral of v(t) = goal + (current-goal)(1+w*t)exp(-w*t).
+        let w = 6.0 / t.response
+        let decay = std.f32.exp(-w * time)
+        let carried = 2.0 / w - (time + 2.0 / w) * decay
+        out.positions[k] = goal.scale(time).add(current.sub(goal).scale(carried))
+        let turn_to = motion.sample(motion.Spring { duration: t.response, bounce: 0.0 }, 0.0, p.pace.turn.y, angle, time)
+        out.directions[k] = math.Vec3.new(std.f32.sin(turn_to.x), 0.0, std.f32.cos(turn_to.x))
+    }
+    out
+}
+
+@derive(Copy)
+priv struct MatchFrame { priv features: [i32; 32], priv clip: u32, priv at: f32, priv order: u64 }
+
+@derive(Copy)
+priv struct MatchNode {
+    priv low: [i32; 32], priv high: [i32; 32]
+    priv begin: u64, priv end: u64
+    priv left: u64 = 0, priv right: u64 = 0
+}
+
+/// A shared, immutable search asset, baked once after loading the clips and registering two feet.
+/// It contains no character state. A world snapshot checks its fingerprint rather than saving it again.
+pub struct MotionSet {
+    priv frames: Vec<MatchFrame> = []
+    priv nodes: Vec<MatchNode> = []
+    priv rig_check: u32 = 0
+    priv motions: Vec<(Motion, f32)> = []
+    priv check: u64 = 0
+    priv sources: u64 = 0
+}
+
+/// A set that is not loaded yet. `Matcher.follow` reports a problem until a baked set replaces it.
+pub fn MotionSet.empty() -> MotionSet { MotionSet {} }
+
+/// Bakes hips, soles, velocities, contacts and the next second of root travel at 30 Hz, then builds an
+/// exact bounding-box search. Give ordinary, non-additive clips of `rig`, including idle and stops.
+/// The rig must have exactly two registered feet. Rebuild the set if the rig's clips or feet change.
+pub fn MotionSet.build(rig: Rig, clips: [Motion]) -> MotionSet fails { Error } {
+    if rig.shoes.len() != 2 { fail Error { why: "motion matching needs two feet: call `rig.add_feet(hips, feet)` before `MotionSet.build`" } }
+    if clips.is_empty() { fail Error { why: "motion matching needs clips: give walking, turning and standing clips to `MotionSet.build`" } }
+    let out = MotionSet { rig_check: rig.skeleton.check }
+    let pose = Pose {}
+    let next = Pose {}
+    for m in clips {
+        if !(m is .Clip(_)) || !rig.has(m) { fail Error { why: "motion matching needs ordinary clips of this rig, not a blend space or a foreign motion" } }
+        let index = m.place()
+        let c = rig.clip(index)
+        if c.seconds < sack.TICK || c.seconds > 1_000_000.0 / MATCH_RATE || out.frames.len().to_f32() + std.f32.ceil(c.seconds * MATCH_RATE) > 1_000_000.0 {
+            fail Error { why: "motion matching needs clips at least one fixed step long and at most one million samples in total" }
+        }
+        if c.additive { fail Error { why: "motion matching cannot use additive clip `${c.name}`: give whole-body locomotion clips" } }
+        if out.motions.any({ x => x.0 == m }) { fail Error { why: "motion matching was given `${c.name}` twice: give each clip once" } }
+        out.motions.push((m, c.seconds))
+        out.sources = source_fingerprint(out.sources, c)
+        let count = std.num.max(1, std.f32.ceil(c.seconds * MATCH_RATE).to_u64())
+        for i in 0..count {
+            let at = c.seconds * i.to_f32() / count.to_f32()
+            let features = frame_features(rig, index, at, mut pose, mut next)
+            out.frames.push(MatchFrame { features, clip: index, at, order: out.frames.len() })
+        }
+    }
+    out.check = motion_fingerprint(out)
+    let n = out.frames.len()
+    let _ = split_matches(mut out.frames, mut out.nodes, 0, n)
+    out
+}
+
+/// How many baked poses the set can choose from.
+pub fn MotionSet.len(s: MotionSet) -> u64 { s.frames.len() }
+
+/// Bytes occupied by the sample and tree payloads, excluding vector headers, names and allocator slack.
+pub fn MotionSet.bytes(s: MotionSet) -> u64 { s.frames.len() * 144 + s.nodes.len() * 288 }
+
+@overflow(wrap)
+priv fn motion_fingerprint(s: MotionSet) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325 ^ s.rig_check.to_u64() ^ s.sources
+    for f in s.frames {
+        h = (h ^ f.clip.to_u64()) * 0x0000_0100_0000_01b3
+        h = (h ^ f.at.to_bits().to_u64()) * 0x0000_0100_0000_01b3
+        for x in f.features { h = (h ^ (x + 32767).to_u64()) * 0x0000_0100_0000_01b3 }
+    }
+    h
+}
+
+/// Include tracks outside the search features too, so changing an arm cannot keep a saved set valid.
+@overflow(wrap)
+priv fn source_fingerprint(seed: u64, c: Clip) -> u64 {
+    let h = seed ^ c.base.fingerprint() ^ c.seconds.to_bits().to_u64()
+    h = hash_match_numbers(h, c.times)
+    h = hash_match_numbers(h, c.data)
+    h = hash_match_numbers(h, c.packed)
+    for t in c.path {
+        for x in [t.pos.x, t.pos.y, t.pos.z, t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w] { h = (h ^ x.to_bits().to_u64()) * 0x0000_0100_0000_01b3 }
+    }
+    for ch in c.channels {
+        let piece: u64 = match ch.part { .Pos => 1, .Rotation => 2, .Scale => 3, .Value => 4 }
+        let curve: u64 = match ch.curve { .Step => 1, .Linear => 2, .Smooth => 3, .Cubic => 4 }
+        for x in [ch.target.to_u64(), ch.at.to_u64(), piece, curve] { h = (h ^ x) * 0x0000_0100_0000_01b3 }
+    }
+    for pack in c.packs { for j in pack.targets { h = (h ^ j.to_u64()) * 0x0000_0100_0000_01b3 } }
+    for m in c.marks {
+        h = (h ^ m.at.to_bits().to_u64()) * 0x0000_0100_0000_01b3
+        let bytes: [u8] = m.name
+        for b in bytes { h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+    }
+    h ^ (if c.loops { 1u64 } else { 0 })
+}
+
+@overflow(wrap)
+priv fn hash_match_numbers(seed: u64, data: [f32]) -> u64 {
+    let h = seed
+    for x in data { h = (h ^ x.to_bits().to_u64()) * 0x0000_0100_0000_01b3 }
+    h
+}
+
+impl sack.Dump for MotionSet {
+    fn dump(s: MotionSet, mut out: str) {
+        sack.dump_member(mut out, "{\"samples\":", s.len())
+        sack.dump_member(mut out, ",\"bytes\":", s.bytes())
+        out.push("}")
+    }
+    fn about(probe: Option<MotionSet>) -> str { "Shared motion-matching clips and their bounded search index." }
+    fn save(s: MotionSet, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(s.check, mut out)? }
+    fn load_over(mut s: MotionSet, mut from: sack.Loader) -> bool fails { sack.BadSnapshot } {
+        let check: u64 = sack.Saved.load(mut from)?
+        if check != s.check { fail sack.BadSnapshot { at: "", why: "the motion-matching clips differ: load and bake the same clips before restoring" } }
+        true
+    }
+    fn shape(probe: Option<MotionSet>, mut out: sack.Shapes) { out.put("anim.MotionSet 1") }
+}
+
+priv fn feature_number(x: f32) -> i32 {
+    std.num.clamp(std.f32.round(x * 1024.0), -32767.0, 32767.0).to_i32()
+}
+
+priv fn feature_vec(mut out: [i32; 32], at: u64, v: math.Vec3) {
+    out[at] = feature_number(v.x)
+    out[at + 1] = feature_number(v.y)
+    out[at + 2] = feature_number(v.z)
+}
+
+priv fn path_features(mut out: [i32; 32], path: Trajectory) {
+    for k in 0..3u64 {
+        // Future travel leads the choice. Fast swinging feet must not trap it in a slow gait.
+        out[18 + k * 4] = feature_number(path.positions[k].x * 3.0)
+        out[19 + k * 4] = feature_number(path.positions[k].z * 3.0)
+        out[20 + k * 4] = feature_number(path.directions[k].x)
+        out[21 + k * 4] = feature_number(path.directions[k].z)
+    }
+}
+
+priv fn match_spot(rig: Rig, p: Pose, i: u64) -> math.Vec3 {
+    if i == 0 { rig.skeleton.place(p, rig.hips).pos } else { sole_of(rig.skeleton, p, rig.shoes[i - 1]) }
+}
+
+priv fn clip_time(c: Clip, at: f32) -> f32 {
+    if c.loops { std.f32.rem_euclid(at, c.seconds) } else { std.num.clamp(at, 0.0, c.seconds) }
+}
+
+priv fn future_travel(c: Clip, at: f32, later: f32) -> Transform {
+    let end = at + later
+    c.travel_between(at, clip_time(c, end), if c.loops { std.f32.floor(end / c.seconds).to_u32() } else { 0 })
+}
+
+priv fn frame_features(rig: Rig, clip: u32, at: f32, mut pose: Pose, mut next: Pose) -> [i32; 32] {
+    let out: [i32; 32] = [0; 32]
+    let c = rig.clip(clip)
+    let gap: f32 = 1.0 / 60.0
+    c.sample(at, mut pose)
+    c.sample(clip_time(c, at + gap), mut next)
+    let travel = future_travel(c, at, gap)
+    for i in 0..3u64 {
+        let p = match_spot(rig, pose, i)
+        feature_vec(mut out, i * 3, p)
+        feature_vec(mut out, 9 + i * 3, travel.point(match_spot(rig, next, i)).sub(p).scale(0.125 / gap))
+    }
+    let path = Trajectory {}
+    for k in 0..3u64 {
+        let step = future_travel(c, at, MATCH_TIMES[k])
+        path.positions[k] = step.pos
+        path.directions[k] = turn(step.rotation, math.Vec3.Z)
+    }
+    path_features(mut out, path)
+    let cue = Cue { clip, weight: 1.0, from: at / c.seconds, to: at / c.seconds, laps: 0 }
+    for i in 0..2u64 { out[30 + i] = if contact_of(rig, [cue], 1.0, i).down { 1024 } else { 0 } }
+    out
+}
+
+priv fn query_features(rig: Rig, p: Player, path: Trajectory) -> [i32; 32] {
+    let out: [i32; 32] = [0; 32]
+    for i in 0..3u64 {
+        let spot = if fits(rig.skeleton, p.pose) { match_spot(rig, p.pose, i) } else { match_spot(rig, rig.skeleton.rest(), i) }
+        feature_vec(mut out, i * 3, spot)
+        if p.gap > 0.0 && fits(rig.skeleton, p.before) {
+            let before = p.travel.inverse().point(match_spot(rig, p.before, i))
+            feature_vec(mut out, 9 + i * 3, spot.sub(before).scale(0.125 / p.gap))
+        }
+    }
+    path_features(mut out, path)
+    for i in 0..2u64 { out[30 + i] = if contact_of(rig, p.cues, newest_speed(p), i).down { 1024 } else { 0 } }
+    out
+}
+
+priv fn split_matches(mut frames: Vec<MatchFrame>, mut nodes: Vec<MatchNode>, begin: u64, end: u64) -> u64 {
+    let node = MatchNode { low: [32767; 32], high: [-32767; 32], begin, end }
+    for i in begin..end { for k in 0..MATCH_FEATURES {
+        node.low[k] = std.num.min(node.low[k], frames[i].features[k])
+        node.high[k] = std.num.max(node.high[k], frames[i].features[k])
+    } }
+    let at = nodes.len()
+    nodes.push(node)
+    if end - begin <= MATCH_LEAF { return at }
+    let axis: u64 = 0
+    for k in 1..MATCH_FEATURES { if node.high[k] - node.low[k] > node.high[axis] - node.low[axis] { axis = k } }
+    std.slice.sort_by(mut frames.items.slice_mut(begin, end), { a, b =>
+        if a.features[axis] < b.features[axis] { .Less } else if a.features[axis] > b.features[axis] { .Greater }
+        else if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
+    })
+    let middle = begin + (end - begin) / 2
+    let left = split_matches(mut frames, mut nodes, begin, middle)
+    let right = split_matches(mut frames, mut nodes, middle, end)
+    nodes[at].left = left
+    nodes[at].right = right
+    at
+}
+
+priv fn feature_distance(a: [i32; 32], b: [i32; 32], begin: u64, end: u64) -> u64 {
+    let sum: u64 = 0
+    for k in begin..end {
+        let d = a[k].to_i64() - b[k].to_i64()
+        sum += (d * d).to_u64()
+    }
+    sum
+}
+
+priv fn box_distance(node: MatchNode, query: [i32; 32]) -> u64 {
+    let sum: u64 = 0
+    for k in 0..MATCH_FEATURES {
+        let d = (query[k] - std.num.clamp(query[k], node.low[k], node.high[k])).to_i64()
+        sum += (d * d).to_u64()
+    }
+    sum
+}
+
+@derive(Copy)
+priv struct MatchBest { priv index: u64 = 0, priv score: u64 = std.u64.MAX, priv order: u64 = std.u64.MAX, priv visited: u64 = 0 }
+
+priv fn search_matches(set: MotionSet, at: u64, query: [i32; 32], mut best: MatchBest) {
+    let node = set.nodes[at]
+    if box_distance(node, query) > best.score { return }
+    if node.left == 0 {
+        for i in node.begin..node.end {
+            let f = set.frames[i]
+            let score = feature_distance(f.features, query, 0, MATCH_FEATURES)
+            best.visited += 1
+            if score < best.score || (score == best.score && f.order < best.order) {
+                best.index = i
+                best.score = score
+                best.order = f.order
+            }
+        }
+        return
+    }
+    let a = box_distance(set.nodes[node.left], query)
+    let b = box_distance(set.nodes[node.right], query)
+    let first = if a <= b { node.left } else { node.right }
+    let second = if a <= b { node.right } else { node.left }
+    search_matches(set, first, query, mut best)
+    search_matches(set, second, query, mut best)
+}
+
+/// One character's motion selection. Add it beside `Animator`; call `follow` before the usual animate,
+/// carry, stand and skin steps. All fields are saved. The inspector explains the last selection.
+@derive(sack.Component)
+pub struct Matcher {
+    /// Seconds for the inertial transition. The existing player keeps joint velocity through it.
+    pub fade: f32 = 0.2
+    /// The chosen clip's name and time, and squared quantized pose/contact and path errors.
+    pub clip: str = ""
+    pub second: f32 = 0.0
+    pub pose_distance: u64 = 0
+    pub path_distance: u64 = 0
+    /// Samples actually examined by the last search, and searches made so far.
+    pub visited: u64 = 0
+    pub searches: u64 = 0
+    pub changed: bool = false
+    pub problem: Option<str> = .None
+    priv tick: u64 = 0
+    priv lane: u64 = 0
+    priv last_wish: math.Vec3 = math.Vec3.ZERO
+}
+
+/// A selector for one character. For a crowd, `for_entity` also spreads the periodic searches.
+pub fn Matcher.new() -> Matcher { Matcher {} }
+
+/// Spreads the periodic searches of a crowd over six fixed steps, deterministically by entity index.
+pub fn Matcher.for_entity(entity: sack.Id) -> Matcher { Matcher { lane: entity.index() % 6 } }
+
+/// Chooses a clip and time for the requested world-space path. Call once per fixed update, then advance
+/// the ordinary animator. Stops, starts and turns over 45 degrees search immediately. Other searches
+/// are spread by `Matcher.for_entity`. Root travel and foot locking remain the animator's work.
+pub fn Matcher.follow(mut m: Matcher, set: MotionSet, rig: Rig, mut a: Animator, request: Trajectory) {
+    m.changed = false
+    if set.frames.is_empty() || set.rig_check != rig.skeleton.check || rig.shoes.len() != 2 || set.motions.any({ x => !rig.has(x.0) || rig.clip(x.0.place()).seconds != x.1 }) {
+        m.problem = .Some("the motion set does not fit this rig: bake the set from this rig after adding its clips and two feet")
+        return
+    }
+    if !m.fade.is_finite() || m.fade < 0.0 || !request.response.is_finite() || request.response < 0.0 {
+        m.problem = .Some("motion matching needs finite, non-negative transition and response times")
+        return
+    }
+    let path = predict_trajectory(request, a.player)
+    for k in 0..3u64 { for v in [path.positions[k], path.directions[k]] {
+        if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+            m.problem = .Some("the wanted motion path is not finite: check the stick or the navigation route")
+            return
+        }
+    } }
+    m.problem = .None
+    let wish = request.wanted ?? path.positions[2]
+    let old_speed = m.last_wish.length_sq()
+    let speed = wish.length_sq()
+    let sharp = (speed < 0.0001) != (old_speed < 0.0001) || (speed > 0.0001 && old_speed > 0.0001 && wish.dot(m.last_wish) < 0.707_106_77 * std.f32.sqrt(speed * old_speed))
+    let due = m.searches == 0 || m.tick % 6 == m.lane || sharp || a.player.ended()
+    m.tick += 1
+    m.last_wish = wish
+    if !due { return }
+    let query = query_features(rig, a.player, path)
+    let best = MatchBest {}
+    search_matches(set, 0, query, mut best)
+    m.visited = best.visited
+    m.searches += 1
+    let chosen = set.frames[best.index]
+    let c = rig.clip(chosen.clip)
+    let jump = a.player.playing().is_none() || a.player.ended()
+    if a.player.playing() is .Some(.Clip(current)) {
+        let index = current & PLACE_MASK
+        if rig.has(.Clip(current)) {
+            let at = a.player.phase() * rig.clip(index).seconds
+            let features = frame_features(rig, index, at, mut a.player.own.now, mut a.player.own.next)
+            let continuing = feature_distance(features, query, 0, MATCH_FEATURES)
+            let nearby = chosen.clip == index && (chosen.at - at).abs() < 0.1
+            if !nearby && best.score * 100 < continuing * 95 { jump = true }
+        } else { jump = true }
+    } else if a.player.playing().is_some() { jump = true }
+    if m.clip != c.name { m.clip = c.name.clone() }
+    m.second = chosen.at
+    m.pose_distance = feature_distance(chosen.features, query, 0, 18) + feature_distance(chosen.features, query, 30, 32)
+    m.path_distance = feature_distance(chosen.features, query, 18, 30)
+    if jump {
+        a.play(.Clip(rig.clip_marks[chosen.clip.to_u64()]), Play { from: chosen.at / c.seconds, again: true, fade: m.fade })
+        m.changed = true
+    }
+}
