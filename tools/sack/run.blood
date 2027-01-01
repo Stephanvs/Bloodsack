@@ -1,19 +1,63 @@
 /// Building finishes before the game starts, so progress never times the player.
 namespace sack_tool
 
+struct RunSlot { guard: std.os.Fd, program: str, library: str }
+
+fn run_file_free(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return true }
+    let fd = std.sys.Fs.open(path, .ReadWrite) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+/// A separate folder keeps an updated SDL library away from an older running game.
+fn try_run_slot(number: u64) -> Option<RunSlot> needs { std.sys.Fs } fails { Stop } {
+    let folder = "build/.run/${if number == 1 { "game" } else { "game-$number" }}"
+    std.sys.Fs.make_dir_all(folder) catch { e => fail cannot("make $folder", e) }
+    let guard = std.sys.Fs.open("$folder/lease", .ReadWriteCreate) catch { e => fail cannot("open the run lease in $folder", e) }
+    match try std.sys.Fs.lock(guard, .ExclusiveNonBlocking) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move guard)
+            if e.kind == .WouldBlock { return .None }
+            fail cannot("claim the run lease in $folder", e)
+        }
+    }
+    let program = "$folder/game${if std.os.windows() { ".exe" } else { "" }}"
+    let library = "$folder/SDL3.dll"
+    if !run_file_free(program) || (std.os.windows() && !run_file_free(library)) {
+        std.sys.Fs.close_quiet(move guard)
+        return .None
+    }
+    .Some(RunSlot { guard, program, library })
+}
+
+fn run_slot() -> RunSlot needs { std.sys.Fs } fails { Stop } {
+    for number in 1..=1024 { if try_run_slot(number)? is .Some(slot) { return slot } }
+    fail Stop { code: FAILED, why: "too many games are running from this project. Close a running game before starting another" }
+}
+
 fn run_built(folder: str, entry: str, words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
-    let program = "build/.run/game${if std.os.windows() { ".exe" } else { "" }}"
-    let made = blood(["build", entry.clone(), "--dev", "-o", program.clone()], [])?
-    if made != DONE { return made }
+    let slot = run_slot()?
+    defer std.sys.Fs.close_quiet(move slot.guard)
+    let program = slot.program.clone()
+    let made = blood_says(["build", entry.clone(), "--dev", "-o", program.clone()])?
+    // stdout belongs to the game. Keep compiler diagnostics on stderr and omit
+    // its routine success line on a quick build.
+    for line in made.stdout.lines() {
+        if !went_well(made) || !line.starts_with("ok: built ") { std.sys.Stdio.eprintln(line) }
+    }
+    if !made.stderr.is_empty() { std.sys.Stdio.write_err_bytes(std.bytes.of_str(made.stderr)) catch { _ => {} } }
+    if !went_well(made) { return FAILED }
     if std.os.windows() {
         let library = get("$SDL/bin/SDL3.dll")?
-        if (std.sys.Fs.read("build/.run/SDL3.dll") ?? []) != library { put("build/.run/SDL3.dll", library)? }
+        if (std.sys.Fs.read(slot.library) ?? []) != library { put(slot.library, library)? }
     }
     let c = std.sys.command(std.sys.Fs.resolve(program) ?? program)
     c.args = words.clone()
     c.stdout = .Inherit
     c.stderr = .Inherit
-    say("sack: starting your game\n")
+    std.sys.Stdio.eprintln("sack: starting your game")
     let ended = if words.contains("--watch") { start_with_glaze_watch(c, folder)? } else { start(c)? }
     match ended.status {
         .Code { code } => if code == 0 { DONE } else if code == 2 { USAGE } else { FAILED }

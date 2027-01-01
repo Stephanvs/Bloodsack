@@ -6,6 +6,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 - **Long builds, checks and tests show their progress.** Every ten seconds `sack` reports the task and elapsed time on stderr. `build/sack-progress.log` keeps those lines and the exact commands, with a final status when the task ends. Steps under ten seconds stay quiet. `sack run` builds first and announces the launch once, then stays quiet while you play. Captured compiler answers keep their original stdout.
 
+- **A second game can start while the first stays open.** `sack run` keeps each running program and its SDL library apart, including after an edit or a library update. Tool status goes to stderr, leaving stdout for the game.
+
 - **Things on terrain cast their shadow again.** Drawing the terrain's own shadow emptied the shadow map first, so models, and terrain that was drawn before, lost theirs under the sun.
 - **Paged sun shadows use selected resident pages.** Recorded follow requests spend at most one eighth of the same memory limit on distant casters, after player pages. The 384 slots trim distant player rings evenly when necessary, retaining the pages under their feet. Far-map geometry stays fixed until its next normal round. Both ordinary and paged terrain can be lent in one picture, each with its own style; their shadow passes preserve earlier depth. GroundStream snapshots from saved shape version 2 are refused by name after the slot change to version 3.
 

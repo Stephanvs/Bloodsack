@@ -23,6 +23,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     }
     if !args.is_empty() && args[0] == "build" {
         if std.sys.Env.var("PROGRESS_BUILD_WAIT") is .Some(_) {
+            if std.sys.Env.var("PROGRESS_PID_FILE") is .Some(path) { std.sys.write_text(path, "${std.sys.Process.pid()}")? }
             std.sys.Stdio.write_out("PID:${std.sys.Process.pid()}\n")?
             std.sys.Clock.sleep(std.time.millis(10300))
         }
@@ -33,6 +34,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
             }
         }
         return 0
+    }
+    if args.contains("--hold") {
+        std.sys.Stdio.write_out("GAME_STARTED\n")?
+        std.sys.Stdio.write_out("EXE:${std.sys.Process.self_path()?}\n")?
+        let release = ""
+        for i in 0..args.len() { if args[i] == "--hold" && i + 1 < args.len() { release = args[i + 1].clone() } }
+        let began = std.sys.Clock.now()
+        while !(std.sys.Fs.exists(release) ?? false) && std.sys.Clock.now() - began < 30_000_000_000 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        return if std.sys.Fs.exists(release) ?? false { 0 } else { 99 }
     }
     if args.contains("--fake-long") {
         std.sys.Stdio.write_out("GAME_STARTED\n")?
@@ -67,6 +79,17 @@ def run(program, compiler, root, command, slow):
     )
 
 
+def make_compiler(root):
+    driver = root / "driver"
+    driver.mkdir()
+    (driver / "package.blood").write_text('Package { name: "progress_child", caps: [.Fs, .Stdio, .Env, .Clock, .Process] }', encoding="utf-8")
+    (driver / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["."] }', encoding="utf-8")
+    (driver / "child.blood").write_text(CHILD, encoding="utf-8")
+    compiler = root / ("child.exe" if os.name == "nt" else "child")
+    subprocess.run(["blood", "build", "progress_child.main", "--dev", "-o", str(compiler)], cwd=driver, check=True, timeout=60)
+    return compiler
+
+
 def interrupt_game(program, compiler, root, building=False):
     """Send Ctrl+C to a private hidden console, without desktop input."""
     if os.name != "nt":
@@ -85,6 +108,7 @@ def interrupt_game(program, compiler, root, building=False):
     env = {**os.environ, "BLOOD": str(compiler)}
     if building:
         env["PROGRESS_BUILD_WAIT"] = "1"
+        env["PROGRESS_PID_FILE"] = str(root / "building.pid")
     game = subprocess.Popen([program, "run", "--offscreen", "--fake-long"], cwd=root,
                             env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NEW_CONSOLE,
@@ -92,13 +116,22 @@ def interrupt_game(program, compiler, root, building=False):
     pid = None
     child = None
     try:
-        while True:
-            line = game.stdout.readline()
-            assert line, "game ended before the interrupt test"
-            if line.startswith("PID:"):
-                pid = int(line[4:])
-                child = k.OpenProcess(0x100001, False, pid)
-                break
+        if building:
+            path = root / "building.pid"
+            deadline = time.monotonic() + 8
+            while not path.exists() and time.monotonic() < deadline:
+                assert game.poll() is None, "compiler ended before the interrupt test"
+                time.sleep(0.01)
+            assert path.exists(), "compiler never reached its interrupt gate"
+            pid = int(path.read_text(encoding="utf-8"))
+        else:
+            while True:
+                line = game.stdout.readline()
+                assert line, "game ended before the interrupt test"
+                if line.startswith("PID:"):
+                    pid = int(line[4:])
+                    break
+        child = k.OpenProcess(0x100001, False, pid)
         k.FreeConsole()
         assert k.AttachConsole(game.pid), ctypes.WinError(ctypes.get_last_error())
         try:
@@ -109,6 +142,8 @@ def interrupt_game(program, compiler, root, building=False):
             k.FreeConsole()
             k.SetConsoleCtrlHandler(None, False)
         game.wait(timeout=5)
+        if building:
+            assert "GAME_STARTED" not in game.stdout.read(), "interrupt test reached the game instead of the compiler"
         if child:
             assert k.WaitForSingleObject(child, 0) == 0, "Ctrl+C left the child running"
     finally:
@@ -126,14 +161,7 @@ def main():
     program = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="sack-progress-") as folder:
         root = Path(folder)
-        driver = root / "driver"
-        driver.mkdir()
-        (driver / "package.blood").write_text('Package { name: "progress_child", caps: [.Fs, .Stdio, .Env, .Clock, .Process] }', encoding="utf-8")
-        (driver / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["."] }', encoding="utf-8")
-        child = driver / "child.blood"
-        child.write_text(CHILD, encoding="utf-8")
-        compiler = root / ("child.exe" if os.name == "nt" else "child")
-        subprocess.run(["blood", "build", "progress_child.main", "--dev", "-o", str(compiler)], cwd=driver, check=True, timeout=60)
+        compiler = make_compiler(root)
         (root / "game").mkdir()
         (root / "game/package.blood").write_text('Package { name: "progress_game" }', encoding="utf-8")
         log = root / "build/sack-progress.log"
@@ -167,7 +195,7 @@ def main():
         assert f"CWD:{playing}" in game.stdout, game.stdout
         assert not (playing / "build/sack-progress.log").exists(), "sack reported progress while the game was playing"
         assert "so far" not in game.stderr and "sack: finished" not in game.stderr, game.stderr
-        assert "sack: starting your game" in game.stdout, game.stdout
+        assert "sack: starting your game" in game.stderr and "sack:" not in game.stdout, game.stderr
         interrupt_game(program, compiler, playing)
         interrupt_game(program, compiler, playing, building=True)
         print("progress: quick commands quiet; both pipes drained; failures and append log preserved; long game quiet; arguments, cwd, exit 2 and build/game Ctrl+C intact")
