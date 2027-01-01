@@ -34,6 +34,12 @@ Particle ground and wall projections also keep f32 dot sums, matching their
 existing shaders. This preserves exact CPU/GPU parity for bouncing hill sparks
 and constrained particle budgets. [Method](research/fx-precision.md).
 
+Walkers' stored `made.glb` is regenerated with the unchanged 0.0.30 generator.
+Its JSON, geometry, animation names and 51,972-byte size are unchanged. Small
+inverse-bind and walk-rotation roundoff differences remain below the unchanged
+independent oracle limits; twelve sampled poses render byte-identically.
+[Measurements](research/walkers-0.0.30.json).
+
 The mechanical patterns are:
 
 1. Change `toolchain: "0.0.27"` to `toolchain: "0.0.30"` in workspace manifests
