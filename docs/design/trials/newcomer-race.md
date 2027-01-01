@@ -4,14 +4,7 @@ ISSUES
 
 I used the author guide as a reader familiar with C#, TypeScript and Rust. The game works, but the trial found a browser terrain failure and a difference between raw-asset and baked-asset replay. I changed my game to get past the first. I did not change the engine.
 
-The source project is [last_lap](E:/bloodsack-swarm/work/newcomer-race/last_lap). The final distribution is [playable-package](E:/bloodsack-swarm/work/newcomer-race/playable-package), and the browser build is [build/web/last_lap](E:/bloodsack-swarm/work/newcomer-race/last_lap/build/web/last_lap). The live log was kept in `.scratch/newcomer/log.md`, with timestamps, commands, exact output and elapsed times. Stop durations below are approximate and include investigation; build durations in the log are measured.
-
-Four pictures:
-
-1. [Title after reopening the saved best lap](E:/bloodsack-swarm/work/newcomer-race/title-playable.png).
-2. [Two players, two cameras and four cars](E:/bloodsack-swarm/work/newcomer-race/split-playable.png).
-3. [A completed recorded race](E:/bloodsack-swarm/work/newcomer-race/race-completed.png).
-4. [Baseline browser mode with phone controls](E:/bloodsack-swarm/work/newcomer-race/web-baseline-playing.png).
+The project, its packages, the pictures and the recordings were kept outside of the repository. Stop durations below are approximate and include investigation; build durations are measured.
 
 ## What was made and checked
 
@@ -38,9 +31,9 @@ buffer: {type: BufferBindingType::Uniform, minBindingSize: 336, hasDynamicOffset
 ground_vs / ground_fs, group 1
 ```
 
-Normal mode and `?test-device=baseline` gave the same error. This was not established from my racing scene alone: [starter_probe](E:/bloodsack-swarm/work/newcomer-race/starter_probe) reproduces it with one 32-cell sloping terrain, a camera and sun, and the guide's drawing loan. It needs no cars, physics, pages or external assets. Its [31-line program](E:/bloodsack-swarm/work/newcomer-race/starter_probe/game/game.blood), [error picture](E:/bloodsack-swarm/work/newcomer-race/web-terrain-probe-failure.png) and [browser diagnostics](E:/bloodsack-swarm/work/newcomer-race/ground-probe-diagnostics.json) are preserved.
+Normal mode and `?test-device=baseline` gave the same error. This was not established from my racing scene alone: starter_probe reproduces it with one 32-cell sloping terrain, a camera and sun, and the guide's drawing loan. It needs no cars, physics, pages or external assets. Its 31-line program, error picture and browser diagnostics are preserved.
 
-Shortest reproduction: build that project with `sack build --web`, serve its web output as the guide describes, and open it in Edge. The scene stops at the uniform-binding error. The original failing race web folder is also preserved as [web-ground-failure-build](E:/bloodsack-swarm/work/newcomer-race/web-ground-failure-build).
+Shortest reproduction: build that project with `sack build --web`, serve its web output as the guide describes, and open it in Edge. The scene stops at the uniform-binding error. The original failing race web folder is also preserved as web-ground-failure-build.
 
 My workaround was to generate a glTF grid from the same heights and draw that model. Physics still uses `worlds.Terrain` and `stand_on`; neither the heightfield nor its collisions was replaced. This let the same game source run on desktop and browser without changing engine files. The smallest preventive engine change is to make the browser ground binding agree with its shader and include this plain-heightfield startup in browser verification. A guide warning would help authors meanwhile, but would not fix the failure.
 
@@ -48,7 +41,7 @@ My workaround was to generate a glTF grid from the same heights and draw that mo
 
 At about 17:01 CET I inspected the packaged recording's picture rather than treating exit status 0 as proof of a finish. It had reached only checkpoint 14 of 24. The matching headless and development runs finished at checkpoint 24, with a lap of 1,019 ticks, or 16.98 seconds.
 
-I kept the exact version used for this comparison. Use [final-package](E:/bloodsack-swarm/work/newcomer-race/final-package) with [replay-probe-race.txt](E:/bloodsack-swarm/work/newcomer-race/replay-probe-race.txt). Its matching [source](E:/bloodsack-swarm/work/newcomer-race/replay-probe-game.blood.txt), [tests](E:/bloodsack-swarm/work/newcomer-race/replay-probe-tests.blood.txt) and [headless state](E:/bloodsack-swarm/work/newcomer-race/replay-probe-headless.json) are preserved separately from subsequent control changes.
+I kept the exact version used for this comparison. Use final-package with replay-probe-race.txt. Its matching source, tests and headless state are preserved separately from subsequent control changes.
 
 From that package folder:
 
@@ -57,13 +50,13 @@ From that package folder:
 ./last_lap.exe --offscreen --silent --assets ../last_lap/assets --replay ../replay-probe-race.txt --dump raw.json
 ```
 
-The ordinary package run ended at engine tick 1,199 with 14 checkpoints and no best-lap save. Changing only `--assets` on the same release executable produced tick 1,200, all 24 checkpoints, the best-lap save, and exactly the headless state. The development executable agreed with that result too. [package-final.json](E:/bloodsack-swarm/work/newcomer-race/package-final.json) and [package-raw-final.json](E:/bloodsack-swarm/work/newcomer-race/package-raw-final.json) retain the comparison.
+The ordinary package run ended at engine tick 1,199 with 14 checkpoints and no best-lap save. Changing only `--assets` on the same release executable produced tick 1,200, all 24 checkpoints, the best-lap save, and exactly the headless state. The development executable agreed with that result too. package-final.json and package-raw-final.json retain the comparison.
 
 This isolates the observed difference to the asset-root/baked-asset path; it does not prove a release compiler or physics arithmetic fault. I did not inspect the internal cause. Startup/load scheduling is a possible explanation for the first differing tick. The preventive change is to preserve recorded behavior when packing assets, or clearly report an incompatible replay. A test comparing raw and packed playback would have caught this case. Using the original asset folder is a working author workaround.
 
 ## Bad messages and tool behavior
 
-- **Project folder versus package folder, about 1 minute.** I tried `sack run E:/bloodsack-swarm/work/newcomer-race/last_lap` because `run --help` accepts `FOLDER`. It answered that `last_lap/package.blood` was missing. Its own `new` had put the manifest in `game/package.blood`. Changing into the project and running `sack run` worked. Accepting a generated project root, or naming `FOLDER/game` explicitly in help, would prevent this stop.
+- **Project folder versus package folder, about 1 minute.** I tried `sack run last_lap` because `run --help` accepts `FOLDER`. It answered that `last_lap/package.blood` was missing. Its own `new` had put the manifest in `game/package.blood`. Changing into the project and running `sack run` worked. Accepting a generated project root, or naming `FOLDER/game` explicitly in help, would prevent this stop.
 - **Generic ownership hint, about 1 minute within the car investigation.** A borrowed optional `Car` could not be assigned back; the compiler's alternatives included `.to_owned()`. That call was then refused because this payload was a `phys3.Car`, not a value with that method. Explicit `.clone()` worked. Naming the applicable operation for the actual payload would have saved a round trip. Most other compiler messages gave the exact correction.
 - **Failure output repeats all tests, about 1 extra minute.** One failed full check first ran `blood --json test game` for 31 seconds, then `blood test --show-output game` for 26 seconds. Four passing tests and the failure ran twice before the useful answer appeared. These exact commands are in the tool's progress log. Reusing the first output, or rerunning only failed tests, would remove this extra wait. The ten-second progress messages themselves were useful.
 
