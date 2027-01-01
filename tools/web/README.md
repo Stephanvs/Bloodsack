@@ -185,3 +185,26 @@ python tools/web/link_ir.py probe.ll objects --link probe.wasm
 `link_ir.py` uses the exact compiler flags from Blood's manifest. It installs
 nothing. This split is useful when the machine that does compilation has clang
 but no wasm linker.
+
+To reproduce the fresh 3D starter comparison on Windows:
+
+```
+python tools/web/starter_3d.py .scratch/starter
+node tools/web/starter-prove.mjs .scratch/starter/build/web/starter .scratch/starter/.scratch/native
+node tools/web/starter-prove.mjs .scratch/starter/build/web/starter .scratch/starter/.scratch/native --budget-32
+```
+
+The creator uses `sack new --3d` and `sack add light`, selects Dynamic Low in
+the game's ordinary desktop main, and checks that main before building either
+reference. It captures the Direct3D 12 reference and builds the browser delivery
+from the same game source. Its temporary reference package stays under scratch.
+Choose a destination that does not exist yet.
+
+The prover starts its own muted, headless Edge profile, steps twenty fixed frames
+with the same menu and movement input, and compares six pictures and complete
+raw state dump strings. Comparing the strings preserves negative zero and large
+integers across the debugger transport. It writes `starter-proof.json` beside
+the delivery. `--budget-32` instead checks the named refusal when a device allows
+only 32 colour attachment bytes per sample; this 3D renderer needs 36. A card
+that supports a larger budget is requested automatically by the normal host.
+Startup timings require the shared card turn, as with `prove.mjs` above.

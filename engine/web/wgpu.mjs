@@ -25,7 +25,7 @@ export class WebGPUHost {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw Error('No WebGPU adapter is available');
     const optional = ['shader-f16','float32-filterable','texture-compression-bc','depth32float-stencil8','indirect-first-instance','rg11b10ufloat-renderable'];
-    const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)), requiredLimits: { maxStorageTexturesPerShaderStage: Math.min(8, adapter.limits.maxStorageTexturesPerShaderStage) } });
+    const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)), requiredLimits: { maxStorageTexturesPerShaderStage: Math.min(8, adapter.limits.maxStorageTexturesPerShaderStage), maxColorAttachmentBytesPerSample: Math.min(128, adapter.limits.maxColorAttachmentBytesPerSample) } });
     const host = new WebGPUHost();
     Object.assign(host, { canvas, adapter, device, memory, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
     host.context = canvas.getContext('webgpu'); const format = 'rgba8unorm'; host.format = `${format}-srgb`;

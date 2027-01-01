@@ -514,6 +514,45 @@ Full CI and multi-frame Edge Dynamic pictures remain pending.
 
 ## Browser Dynamic construction and later-frame gate
 
+The fresh starter now has an actual Edge proof. `tools/web/starter_3d.py`
+creates a new 3D project, adds Dynamic Low to its ordinary desktop main,
+checks that main, captures native frames and makes the ordinary browser build.
+Its native reference is only a temporary workspace member, so it does not
+change the game's dependency and capability boundary. `starter-prove.mjs`
+replays twenty fixed-time frames, including the title, Play and movement.
+All six 480x270 pictures match Direct3D 12 exactly: 777,600 pixels, maximum
+difference zero. All six complete raw state protocol texts match byte for byte.
+Reading raw text avoids the debugger's normalization of negative zero in
+nested returned objects. Browser profiles, processes and debugging ports are
+private to each run and are closed afterwards; test audio is muted.
+
+The device must enable enough colour attachment bytes per sample, as well as
+storage textures. The [WebGPU format table](https://www.w3.org/TR/webgpu/#plain-color-formats)
+charges RGBA8 and the packed RGB formats eight bytes a sample, despite their
+four-byte copy footprint. With component alignment, the engine's five-output
+frame costs 36, above the default 32. The browser requests the smaller of the
+adapter limit and 128. The driver validates this cost before creating shaders
+and reports the pass and enabled budget on refusal. A forced-32 Edge run
+confirms a named refusal with no asynchronous GPU errors. Adapters whose real
+limit is 32 still need a more compact or split 3D layout; flat rendering stays
+available. This is a platform restriction, not a Low Dynamic setting.
+
+For the reproducible starter on this handover source, the delivered response
+bodies total 5,325,610 bytes, including 5,284,684 bytes of wasm. Per-response
+gzip level 6 and Brotli quality 6 estimates total 1,823,203 and 1,402,496 bytes.
+A single new-profile Edge run under the shared GPU turn shows its first
+picture at 17,285.5 ms. An earlier build gave 15,987.8 ms. These are individual
+functional-proof samples, not a repeated startup result. Startup is the next
+gate: three cold profiles and three warm visits, with download, wasm, device,
+module, pipeline and first GPU work separated. The target is below 3 seconds
+cold and 1.5 seconds warm. Further scene proofs wait for that investigation.
+
+The attachment-limit change passes all eighteen native WebGPU driver and
+picture tests and eight JavaScript host tests on Windows. Three deliberate
+faults are caught: using copy size for RGBA8's attachment cost, skipping the
+budget refusal, and forgetting the browser's required colour limit. Full CI
+is pending.
+
 The later-frame defect below is fixed in the native and browser host blend
 mapping. Add uses source-alpha/one for colour, and zero/one for alpha.
 Multiply uses zero/source-colour for colour and zero/one for alpha. Both keep

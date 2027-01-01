@@ -29,3 +29,22 @@ test('light blending scales source colour and preserves destination object keys'
     }
   }
 });
+
+test('device creation enables supported colour and storage attachment budgets', async () => {
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const usageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'GPUTextureUsage');
+  try {
+    Object.defineProperty(globalThis, 'GPUTextureUsage', { configurable: true, value: { RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2, COPY_SRC: 4 } });
+    for (const [storage, colour] of [[4,32],[8,128],[16,256]]) {
+      let requested;
+      const device = { addEventListener() {}, lost: new Promise(() => {}) };
+      const adapter = { features: new Set(), limits: { maxStorageTexturesPerShaderStage: storage, maxColorAttachmentBytesPerSample: colour }, async requestDevice(options) { requested = options; return device; } };
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu: { async requestAdapter() { return adapter; } } } });
+      await WebGPUHost.open({ getContext() { return { configure() {} }; } }, () => null);
+      assert.deepEqual(requested.requiredLimits, { maxStorageTexturesPerShaderStage: Math.min(8,storage), maxColorAttachmentBytesPerSample: Math.min(128,colour) });
+    }
+  } finally {
+    if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor); else delete globalThis.navigator;
+    if (usageDescriptor) Object.defineProperty(globalThis, 'GPUTextureUsage', usageDescriptor); else delete globalThis.GPUTextureUsage;
+  }
+});
