@@ -22,6 +22,8 @@ linear struct PipelineLoading {
     ready: Vec<gpu.PipelineJob> = []
     first: Vec<gpu.PipelineJob> = []
     ready_total: u64 = 0
+    first_total: u64 = 0
+    planned: u64 = 0
 }
 
 priv fn discard_pipeline(move x: PipelineReply) needs { gpu.PipelinePlanning } {
@@ -96,21 +98,31 @@ fn PipelineLoading.start(mut l: PipelineLoading, mut g: gpu.Gpu, p: render.Prepa
     l.ready = p.jobs_through(g, .Later)
     l.first = p.jobs_through(g, .First)
     l.ready_total = l.ready.len()
-    if at_once || l.requests is .None { l.waiting = move jobs; return }
-    let plans: Vec<gpu.PipelinePlan> = Vec.new_linear()
-    for job in jobs {
-        if move g.plan_pipeline(job) is .Some(plan) { plans.push_linear(move plan) } else { l.complete += 1 }
+    l.first_total = l.first.len()
+    l.waiting = move jobs
+    if !at_once && l.requests.is_some() { l.send_plans(mut g)? }
+}
+
+// Even worker inputs may cost driver time. Do not construct Later or Last before First can draw.
+fn PipelineLoading.send_plans(mut l: PipelineLoading, mut g: gpu.Gpu) needs { gpu.Driver, gpu.PipelinePlanning } fails { gpu.Error } {
+    let began = gpu.Driver.now_ns()
+    while !l.waiting.is_empty() {
+        if !l.first.is_empty() && l.planned >= l.first_total { break }
+        let .Ok(job) = (try l.waiting.remove(0)) else { break }
+        l.planned += 1
+        if job.is_ready(g) { l.complete += 1; continue }
+        if move g.plan_pipeline(job) is .Some(plan) {
+            let broken: bool = false
+            if l.requests is .Some(to) {
+                match move to.send(move plan) {
+                    .Ok(_) => {}
+                    .Err(std.sync.SendError.Full { item }) | .Err(std.sync.SendError.Closed { item }) => { item.close(); broken = true }
+                }
+            } else { plan.close(); broken = true }
+            if broken { fail gpu.Error { what: "prepare pipelines", why: "the pipeline worker's queue is closed" } }
+        } else { l.complete += 1 }
+        if gpu.Driver.now_ns() - began >= 8_000_000 { break }
     }
-    let broken: bool = false
-    plans.drain_with { move plan =>
-        if l.requests is .Some(to) {
-            match move to.send(move plan) {
-                .Ok(_) => {}
-                .Err(std.sync.SendError.Full { item }) | .Err(std.sync.SendError.Closed { item }) => { item.close(); broken = true }
-            }
-        } else { plan.close(); broken = true }
-    }
-    if broken { fail gpu.Error { what: "prepare pipelines", why: "the pipeline worker's queue is closed" } }
 }
 
 fn PipelineLoading.pending(l: PipelineLoading) -> bool { l.complete < l.total }
@@ -138,7 +150,9 @@ fn PipelineLoading.poll(mut l: PipelineLoading, mut g: gpu.Gpu) needs { gpu.Driv
         missed.drain_with { move x => l.accept(mut g, move x) catch { e => error = .Some(e.clone()) } }
         if error is .Some(e) { fail e.clone() }
     }
-    l.complete += render.prepare_turn(mut l.waiting, mut g)?
+    l.refresh(g)
+    if l.requests.is_some() { l.send_plans(mut g)? }
+    else { l.complete += render.prepare_turn(mut l.waiting, mut g)? }
     l.refresh(g)
 }
 

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 68 types and 213
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 68 types and 214
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -1207,6 +1207,9 @@ pub struct Preparation {
     pub wishes: sack.Wishes = sack.Wishes {}
     pub active_samples: u32 = 1
     pub far_shadows: bool = true
+    /// The first scene names darkness or flat lamps. Unused lighting families go behind loading.
+    pub flat_lighting: bool = false
+    pub flat_bounce: bool = false
     pub wants: Vec<PipelineWant> = []
 }
 
@@ -1348,6 +1351,9 @@ pub fn Renderer.draw_views(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands,
 
 /// The union for the provided layers. It does not consume loans or change a frame, and flat pictures ask for no 3D.
 pub fn Renderer.preparation(r: Renderer, space: bool, wishes: sack.Wishes = sack.Wishes {}) -> Preparation needs { Prepares }
+
+/// Orders the inventory for what the first scene announces, leaving unused flat lighting behind loading.
+pub fn Renderer.preparation_for(r: Renderer, scene: sack.Scene) -> Preparation needs { Prepares }
 
 /// Prepares the provided layers in the device cache before drawing. Hosts schedule this inventory while loading; a tool can call this before its own drawing loop.
 pub fn Renderer.prepare(mut r: Renderer, mut g: gpu.Gpu, space: bool) needs { gpu.Driver, Prepares } fails { gpu.Error }
