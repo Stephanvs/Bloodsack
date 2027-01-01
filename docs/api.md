@@ -17,6 +17,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`figure`](../engine/figure/package.blood) | Characters from glTF files, in a game | [list](../engine/figure/api.md) |
 | [`fx`](../engine/fx/package.blood) | Particle effects: described as plain data, baked to a flat binary form, and simulated from it | [list](../engine/fx/api.md) |
 | [`gpu`](../engine/gpu/package.blood) | The engine's own GPU contract | [list](../engine/gpu/api.md) |
+| [`ground`](../engine/ground/package.blood) | Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows | [list](../engine/ground/api.md) |
 | [`gui`](../engine/gui/package.blood) | The UI kit: menus, settings, inventories, score displays, and labels over things in the game | [list](../engine/gui/api.md) |
 | [`headless`](../engine/headless/package.blood) | Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on | [list](../engine/headless/api.md) |
 | [`inspect`](../engine/inspect/package.blood) | Looks into a running game: why does this thing not do what I think? Namespace `inspect` | [list](../engine/inspect/api.md) |
@@ -73,7 +74,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 189 types and 506 functions, in the namespace `sack`.
+Every game has it. These are its 190 types and 506 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -122,6 +123,7 @@ Every game has it. These are its 189 types and 506 functions, in the namespace `
 | `eyes` | Colours for people who do not see all of them |
 | `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
+| `ground` | Height ground shared by terrain authors and physics, without a dependency on either package |
 | `inspection` | A tool can ask a resource for its editor without the engine knowing the package that owns it |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
@@ -3980,6 +3982,26 @@ pub fn Framing.rest(f: Framing, needs: f32, least: f32, most: f32) -> (f32, f32)
 
 /// The place nearest to `at` from which the picture shows nothing outside of the level. It is the middle of a level that is smaller.
 pub fn Framing.place(f: Framing, at: math.Vec2, tall: f32) -> math.Vec2
+```
+
+## `ground.blood`: Height ground shared by terrain authors and physics, without a dependency on either package
+
+```blood
+/// A square of upward-facing triangles, with 32-cell chunks. Its origin is the first height at X=0, Z=0.
+/// Every cell uses the diagonal from (x,z) to (x+1,z+1). A placed Transform3 moves and scales that same origin.
+pub trait HeightGround {
+    /// Cells on each side. At least 32 and a multiple of 32.
+    fn cells(g: Self) -> u32;
+    /// World units between adjacent heights before the entity's scale.
+    fn spacing(g: Self) -> f32;
+    /// Height at a grid point, including the last row and column.
+    fn height_at(g: Self, x: u32, z: u32) -> f32;
+    /// True for a missing cell. No triangle belongs there.
+    fn is_open(g: Self, x: u32, z: u32) -> bool;
+    /// A mark of a chunk's geometry, including its one-cell neighbours. Different geometry needs a different mark,
+    /// also after replacing a component. An unchanged mark avoids reading or rebuilding its triangles.
+    fn stamp(g: Self, chunk_x: u32, chunk_z: u32) -> u64;
+}
 ```
 
 ## `inspection.blood`: A tool can ask a resource for its editor without the engine knowing the package that owns it

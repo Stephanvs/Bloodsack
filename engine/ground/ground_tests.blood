@@ -1,0 +1,153 @@
+namespace ground
+
+fn land() -> (sack.Store<worlds.Terrain>, sack.Store<sack.Transform3>, sack.Id) {
+    let ids = sack.Entities.new()
+    let e = ids.spawn()
+    let terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+    let transform: sack.Store<sack.Transform3> = sack.Store.new()
+    let t = worlds.Terrain.new(64, 1.0)
+    t.fill { x, z => x * 0.1 + z * 0.05 }
+    terrain.add(e, move t)
+    transform.add(e, sack.Transform3.at(math.Vec3.new(-32.0, -3.0, -32.0)))
+    (terrain, transform, e)
+}
+
+fn scene() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.look(math.Vec3.new(0.0, 10.0, 15.0), math.Vec3.ZERO)
+    s.sun(math.Vec3.new(-0.5, -0.5, -0.7))
+    s
+}
+
+test "the ground layer without terrain has the ordinary plan and picture" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let before = r.snapshot(mut g, scene(), 64, 64)?
+        let plan = r.plan()
+        provide { Show } {
+            let terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+            let transform: sack.Store<sack.Transform3> = sack.Store.new()
+            show(terrain, transform)
+            let after = r.snapshot(mut g, scene(), 64, 64)?
+            assert before == after && r.plan() == plan
+        }
+        r.close(g)
+    }
+}
+
+test "ground data has the same heights and holes at every level as the terrain" {
+    let t = worlds.Terrain.new(32, 1.0)
+    t.fill { x, z => x + z * 2.0 }
+    t.dig_hole(8.5, 8.5, 2.0)
+    let data = ground_data(t)
+    let n: u64 = 33 * 33
+    assert data.len() == n + 1365
+    assert data[2 + 3 * 33] == 8.0
+    assert data[n + 8 + 8 * 32] == 1.0 && data[n + 1] == 0.0
+    let offset = n
+    let side: u64 = 32
+    while side > 1 {
+        let next = offset + side * side
+        for z in 0..side / 2 { for x in 0..side / 2 {
+            let a = offset + z * 2 * side + x * 2
+            assert data[next + z * (side / 2) + x] == data[a] + data[a + 1] + data[a + side] + data[a + side + 1]
+        } }
+        offset = next; side /= 2
+    }
+    assert data[data.len() - 1] > 4.0
+}
+
+test "unchanged loans keep the terrain copy and buffers and edits refresh them" {
+    let (terrain, transform, e) = land()
+    let s = Picture {}
+    s.keep(terrain, transform, Style {})
+    let allocs = std.perf.heap_allocs()
+    for _ in 0..10 { s.keep(terrain, transform, Style {}) }
+    assert std.perf.heap_allocs() == allocs
+    assert s.lands.len() == 1 && !s.lands[0].cut
+    provide { gpu.Sim } {
+        let g = gpu.simulated()
+        defer g.close()
+        let c = g.commands()?
+        let result = try {
+        s.prepare(mut g, mut c)?
+        let before = s.lands[0].buffer
+        s.keep(terrain, transform, Style {})
+        s.prepare(mut g, mut c)?
+        assert s.lands[0].buffer == before && !s.lands[0].dirty
+        let old = s.lands[0].mark
+        terrain.edit(e) { mut t => t.dig_hole(4.5, 4.5, 1.0) }
+        s.keep(terrain, transform, Style {})
+        assert s.lands[0].dirty && s.lands[0].cut && s.lands[0].mark != old
+        s.prepare(mut g, mut c)?
+        assert s.lands[0].buffer == before
+        terrain.remove(e)
+        s.keep(terrain, transform, Style {})
+        s.prepare(mut g, mut c)?
+        assert s.lands.is_empty()
+        }
+        c.submit()?
+        result?
+    }
+}
+
+test "a replaced terrain with the same edit count still refreshes its content" {
+    let (terrain, transform, e) = land()
+    let s = Picture {}
+    s.keep(terrain, transform, Style {})
+    let old = s.lands[0].mark
+    let t = worlds.Terrain.new(64, 1.0)
+    t.fill { _, _ => 40.0 }
+    terrain.add(e, move t)
+    s.keep(terrain, transform, Style {})
+    assert s.lands[0].mark != old && s.lands[0].terrain.at(0, 0) == 40.0
+}
+
+test "patch culling uses each light frustum separately from the camera" {
+    let t = worlds.Terrain.new(64, 1.0)
+    let at = sack.Transform3 { pos: math.Vec3.new(-32.0, 0.0, -32.0), rotation: math.Quat.from_rotation_y(0.4), scale: 2.0 }
+    let p = worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 60.0, morph_to: 70.0 }
+    let (middle, radius) = bounds(t, p, at)
+    assert radius > 20.0 && middle == at.to_world(math.Vec3.new(8.0, 0.0, 8.0))
+    let close = math.Mat4.orthographic_rh_zo(-100.0, 100.0, -100.0, 100.0, -100.0, 100.0)
+    let away = math.Mat4.orthographic_rh_zo(1000.0, 1100.0, 1000.0, 1100.0, -100.0, 100.0)
+    assert visible(t, p, at, close) && !visible(t, p, at, away)
+}
+
+test "a quarter turn of square ground changes its shadow mark even when the box stays the same" {
+    let (terrain, transform, _) = land()
+    let s = Picture {}
+    s.keep(terrain, transform, Style {})
+    let before = caster(s.lands[0])
+    s.lands[0].at.rotation = math.Quat.from_rotation_y(std.f32.PI * 0.5)
+    let after = caster(s.lands[0])
+    assert before.mark != after.mark
+}
+
+test "terrain surfaces and near and far shadows have valid bindings in every view" {
+    provide { gpu.Sim, render.Engine, Show } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let (terrain, transform, e) = land()
+        // A broad non-flat terrain needs far maps even without any ordinary model.
+        transform.edit(e) { mut t => t.scale = 5.0 }
+        for _ in 0..3 {
+            show(terrain, transform)
+            let draw = try r.snapshot(mut g, scene(), 64, 64)
+            let error = if draw is .Err(e) { "${e.what}: ${e.why}" } else { "" }
+            if !error.is_empty() { dbg(error.clone()) }
+            assert error == ""
+            assert r.plan().contains("ground surface") && r.plan().contains("ground far shadows")
+        }
+        let target = g.texture(gpu.TextureSpec { width: 128, height: 64, uses: gpu.TextureUse { target: true, sampled: true } })?
+        show(terrain, transform)
+        let c = g.commands()?
+        let draw = try r.draw_views(mut g, mut c, scene(), target, [render.Viewer { eye: scene().eye, area: [0, 0, 64, 64] }, render.Viewer { eye: sack.Eye3 { pos: math.Vec3.new(12.0, 8.0, 20.0) }, area: [64, 0, 64, 64] }])
+        c.submit()?
+        draw?
+        r.close(g)
+    }
+}

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 63 types and 199
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 199
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `render`.
 | `agree` | A test for layers: does each view keep its own past? |
 | `arrive` | Models and images on their way to the GPU |
 | `cards` | Flat pictures, bands and balls of fog in 3D space, ready for the GPU |
+| `casters` | Bounds of solid things drawn by a layer, so their shadows have room and far maps know they are needed |
 | `dense` | Models of so many triangles that a layer draws them in a way of its own: `engine/vgeo`, as clusters |
 | `flat` | 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added |
 | `flat_light` | The light on flat things, between the scene that says it and the layer that works it out |
@@ -165,6 +166,15 @@ pub fn Cards.puff_buffer(x: Cards) -> gpu.Buffer
 /// reach. Sixteen numbers each, as in `puff_buffer`. Over the last fifth of the way they get thinner, and the pass `through` draws
 /// what is missing there and all of those that are farther.
 pub fn Cards.near_puffs(mut x: Cards, eye: math.Vec3, reach: f32) -> Vec<f32>
+```
+
+## `casters.blood`: Bounds of solid things drawn by a layer, so their shadows have room and far maps know they are needed
+
+```blood
+/// A world box around static geometry drawn outside the model lists. `mark` changes with its geometry.
+/// A layer lists these in Plan.shadow_casters; their map looks appear in Frame.world.looks with canvas Own.
+@derive(Copy, Eq)
+pub struct ShadowCaster { pub min: math.Vec3, pub max: math.Vec3, pub mark: u64 }
 ```
 
 ## `dense.blood`: Models of so many triangles that a layer draws them in a way of its own: `engine/vgeo`, as clusters
@@ -1072,6 +1082,8 @@ pub struct Plan {
     /// The sun casts shadows beyond 80 metres when anything stands there. `lens.Player.far_shadows` can turn them off.
     /// All views share the maps, so turning them off in one view turns them off for everybody.
     pub far_shadows: bool = true
+    /// Bounds of static solids drawn by layers, also when the camera cannot see them.
+    pub shadow_casters: Vec<ShadowCaster> = []
     pub passes: Vec<Pass> = []
     /// See `note`.
     notes: Vec<str> = []
@@ -1707,6 +1719,9 @@ pub struct Look {
     pub area: [u32; 4]
     /// It draws nothing in this frame, such as a map of a sun that is not there.
     pub idle: bool = false
+    /// An Own shadow map was cleared for the first frame of a new round. A layer with static geometry
+    /// draws all of it then; later frames of that round add only the engine's model slices.
+    pub cleared: bool = false
     /// One bit for each player. What is `hidden_from` one of them is not drawn.
     pub hides: u32 = 0
 
@@ -1842,6 +1857,8 @@ pub struct World {
     pub arrived: Vec<Whole> = []
     /// The ball around each instance: its middle, and its radius in `w`.
     pub balls: Vec<math.Vec4> = []
+    /// Bounds lent by layers for the sun's near and far maps.
+    pub shadow_casters: Vec<ShadowCaster> = []
     // private state
 }
 

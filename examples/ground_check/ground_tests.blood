@@ -1,0 +1,128 @@
+namespace ground_check
+
+fn terrain_model(t: worlds.Terrain, eye: math.Vec3, detail: worlds.Detail) -> render.Model {
+    let m = t.mesh(t.patches(eye, detail), eye)
+    render.Model { parts: [render.Part { positions: m.positions, normals: m.normals, indices: m.indices }], materials: [render.Material { color: sack.Color.rgb(0.24, 0.34, 0.19), roughness: 0.95 }] }
+}
+
+fn depth_at(bytes: [u8], i: u64) -> f32 {
+    let a = i * 4
+    std.f32.from_bits(bytes[a].to_u32() | bytes[a + 1].to_u32() << 8 | bytes[a + 2].to_u32() << 16 | bytes[a + 3].to_u32() << 24)
+}
+
+@timeout(ms: 120000)
+test "the native terrain shader matches CPU levels holes and placed physics on both backends" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let reference = render.Renderer.open(mut g)?
+            let result = try {
+                let ids = sack.Entities.new()
+                let e = ids.spawn()
+                let terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+                let transform: sack.Store<sack.Transform3> = sack.Store.new()
+                let t = worlds.Terrain.new(64, 1.0)
+                t.fill { x, z => std.f32.sin(x * 0.7) * 3.0 + z * 0.04 }
+                t.dig_hole(30.5, 28.5, 4.0)
+                let at = sack.Transform3 { pos: math.Vec3.new(-40.0, -3.0, -40.0), rotation: math.Quat.from_rotation_y(0.3), scale: 1.2 }
+                terrain.add(e, t.clone())
+                transform.add(e, at)
+                let phys = phys3.Part {}
+                phys.stand_on(terrain, transform)
+                let local = math.Vec3.new(12.25, t.height(12.25, 16.25) ?? 0.0, 16.25)
+                let point = at.to_world(local)
+                assert phys.space.ray(point.add(math.Vec3.Y.scale(20.0)), point.sub(math.Vec3.Y)) is .Some(h) && (h.distance - 20.0).abs() < 0.001
+                let s = sack.Scene.new()
+                s.look(math.Vec3.new(8.0, 26.0, 45.0), math.Vec3.new(0.0, 0.0, 0.0))
+                s.sun(math.Vec3.new(-0.5, -0.8, -0.3))
+                s.adapts = false
+                let style = ground.Style { detail: worlds.Detail { patch: 8, near: 32.0 } }
+                let eye = at.to_local(s.eye.pos)
+                reference.add_model(mut g, "terrain", terrain_model(t, eye, style.detail))?
+                let base = s.clone()
+                base.model(sack.Model { path: "terrain" }, at, key: 1)
+                reference.show = "depth"; r.show = "depth"
+                let wanted = reference.snapshot(mut g, base, 320, 180)?
+                let .Some(wanted_map) = reference.texture("depth") else { assert false; return }
+                let wanted_depth = g.read_texture(wanted_map)?
+                let actual = provide { ground.Show } {
+                    ground.show(terrain, transform, style)
+                    r.snapshot(mut g, s, 320, 180)?
+                }
+                let .Some(actual_map) = r.texture("depth") else { assert false; return }
+                let actual_depth = g.read_texture(actual_map)?
+                let different: u64 = 0
+                let wrong_depth: u64 = 0
+                let most: f32 = 0.0
+                let solid: u64 = 0
+                for i in 0..wanted.len() / 4 {
+                    if wanted[i * 4] > 0 { solid += 1 }
+                    let error = (actual[i * 4].to_i32() - wanted[i * 4].to_i32()).abs()
+                    if error > 1 { different += 1 }
+                    let delta = (depth_at(wanted_depth, i) - depth_at(actual_depth, i)).abs()
+                    most = std.num.max(most, delta)
+                    // CPU and shader arithmetic round separately; allow a few raster-edge pixels.
+                    if delta > 0.0000001 { wrong_depth += 1 }
+                }
+                if different > 20 { dbg("terrain depth differs at $different pixels of $solid solid pixels") }
+                if wrong_depth > 32 { dbg("terrain float depth differs at $wrong_depth pixels; max=$most") }
+                assert solid > 1000 && different <= 20 && wrong_depth <= 32
+                assert r.problems().is_empty() && reference.problems().is_empty() && phys.problems().is_empty()
+            }
+            r.close(g); reference.close(g)
+            result?
+            assert p.complaints().is_empty()
+        }
+    }
+}
+
+layer NearSun: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut plan: render.Plan) { plan.far_shadows = false; render.Passes.list(mut plan) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+@timeout(ms: 120000)
+test "off-camera terrain alone casts a far shadow into the view on both backends" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked, ground.Show } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let without = render.Renderer.open(mut g)?
+            let result = try {
+                let ids = sack.Entities.new()
+                let e = ids.spawn()
+                let terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+                let transform: sack.Store<sack.Transform3> = sack.Store.new()
+                let t = worlds.Terrain.new(128, 2.0)
+                t.fill { x, z => if (x - 224.0).abs() < 8.0 && (z - 128.0).abs() < 8.0 { 24.0 } else { 0.0 } }
+                terrain.add(e, move t)
+                transform.add(e, sack.Transform3.at(math.Vec3.new(-128.0, 0.0, -128.0)))
+                let s = sack.Scene.new()
+                s.camera.view = math.Vec2.new(320.0, 180.0)
+                s.look(math.Vec3.new(0.0, 30.0, 140.0), math.Vec3.ZERO)
+                s.eye.fov = 8.0
+                s.sun(math.Vec3.new(-4.0, -1.0, 0.0))
+                s.adapts = false
+                ground.show(terrain, transform)
+                let shaded = r.snapshot(mut g, s, 320, 180)?
+                ground.show(terrain, transform)
+                let lit = provide { NearSun } { without.snapshot(mut g, s, 320, 180)? }
+                let .Some(pixel) = s.pixel_of(math.Vec3.ZERO) else { assert false; return }
+                let at = (pixel.y.to_u64() * 320 + pixel.x.to_u64()) * 4
+                if !(lit[at].to_u32() > shaded[at].to_u32() + 8) { dbg("terrain far shadow red=${shaded[at]} without=${lit[at]}") }
+                assert lit[at].to_u32() > shaded[at].to_u32() + 8
+                assert r.problems().is_empty() && without.problems().is_empty()
+            }
+            r.close(g); without.close(g)
+            result?
+            assert p.complaints().is_empty()
+        }
+    }
+}

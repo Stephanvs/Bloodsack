@@ -1220,40 +1220,38 @@ test "the hand carries an eligible body and throws it with momentum" {
 
 ### Ground from heights
 
-`worlds.Terrain` uses coordinates from zero to `width()` on X and Z. A `phys3.Field` made from the same heights is centred on its body. With the body at zero, draw the model at `(-width / 2, 0, -width / 2)`. There are `size() + 1` heights on each side, because `size()` counts cells.
+`sack add ground` brings the terrain renderer; `sack add phys3` brings collision. Keep `worlds.Terrain` in a component store and place each terrain with its `Transform3`. In `fixed_update`, call `w.phys.stand_on(w.terrain, w.transform)` before physics. In `main`, provide `ground.Show` after `platform.Native` and lend `ground.show(w.terrain, w.transform)` through `platform.play_with`. Those two calls use the same triangles and the same origin: the first height is at local X=0,Z=0. Put the terrain where you want it once; no separate drawing offset or `NamedModel` is needed.
 
 <!-- program: ground_heights -->
 ```blood
 namespace guide.ground_heights
 
-fn ground_shape(mut space: phys3.Space, t: worlds.Terrain) -> Option<phys3.Shape> {
-    let .Some(field) = phys3.Field.from_heights(t.heights(), t.size().to_u64() + 1, t.spacing()) else { return .None }
-    let id = space.add_field(move field)
-    .Some(phys3.Shape.Field { id })
+@derive(sack.World)
+pub struct Island {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
 }
 
-fn ground_model(t: worlds.Terrain) -> render.Model {
-    let eye = math.Vec3.new(t.width() / 2.0, 8.0, t.width() / 2.0)
-    let mesh = t.mesh(t.patches(eye, worlds.Detail { near: t.width() * 2.0 }), eye)
-    render.Model { parts: [render.Part { positions: mesh.positions, normals: mesh.normals, indices: mesh.indices }] }
-}
-
-test "the drawn heights and the centred physics field meet at the same place" {
-    let ground = worlds.Terrain.new(32, 2.0)
-    ground.fill { x, _ => x * 0.05 }
-    let space = phys3.Space.new()
-    let .Some(shape) = ground_shape(mut space, ground) else { return assert false }
-    let _ = space.put(phys3.Body.fixed(), phys3.Collider.of(shape), phys3.Pose.at(math.Vec3.ZERO))
-    let .Some(hit) = space.ray(math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.new(0.0, -10.0, 0.0)) else { return assert false }
-    let middle = ground.height(ground.width() / 2.0, ground.width() / 2.0) ?? 0.0
-    assert (hit.distance - (10.0 - middle)).abs() < 0.001
-    let model = ground_model(ground)
-    model.check("ground")?
-    assert !model.parts[0].indices.is_empty()
+test "the terrain's placed origin belongs to both drawing and collision" {
+    let w = Island {}
+    let e = w.ids.spawn()
+    let t = worlds.Terrain.new(32, 2.0)
+    t.fill { x, _ => x * 0.05 }
+    let at = sack.Transform3.at(math.Vec3.new(10.0, 3.0, -7.0))
+    w.transform.add(e, at)
+    w.terrain.add(e, move t)
+    w.phys.stand_on(w.terrain, w.transform)
+    let point = at.to_world(math.Vec3.new(5.0, 0.25, 7.0))
+    assert w.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y)) is .Some(hit) && (hit.distance - 10.0).abs() < 0.001
+    w.terrain.edit(e) { mut t => t.dig_hole(5.0, 7.0, 2.0) }
+    w.phys.stand_on(w.terrain, w.transform)
+    assert w.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y)) is .None
 }
 ```
 
-Supply `ground_model(ground)` through `platform.NamedModel` in `DesktopOptions.models`, then draw that path with the offset above. Keep the physics `Space` in the world: its field ids belong to it. For ground that changes or has holes, rebuild the collider from the new geometry; a field does not know which cells of a `Terrain` are open.
+The physics part keeps its own chunk cache and saves it; an unchanged call allocates nothing and rebuilds nothing. Edits and holes refresh the affected chunks, including their seams. Removing the terrain or its transform removes its collision. Drawing chooses levels of detail and culls against each camera and each light, so an off-camera hill still casts a shadow. `ground.Style` changes the plain surface colour, roughness or detail. GPU heights and holes upload again only after an edit; a world without terrain adds no passes or resources. Own ground types can implement `sack.HeightGround` for physics.
 
 ### A body that floats
 

@@ -55,6 +55,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/phys3/`](engine/phys3/package.blood) ([list](engine/phys3/api.md)) | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
 | [`engine/soft/`](engine/soft/package.blood) ([list](engine/soft/api.md)) | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
 | [`engine/liquid/`](engine/liquid/package.blood) ([list](engine/liquid/api.md)) | Pools, continuous pours and floating bodies. Repeatable CPU volumes and buoyancy, visual GPU waves. Namespace `liquid` |
+| [`engine/ground/`](engine/ground/package.blood) ([list](engine/ground/api.md)) | Terrain entities with levels of detail, culled chunks and near and far shadows. Drawing and physics use one placed origin. Namespace `ground` |
 | [`engine/gpu/`](engine/gpu/package.blood) ([list](engine/gpu/api.md)) | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
 | [`engine/rays/`](engine/rays/package.blood) ([list](engine/rays/api.md)) | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
 | [`engine/paths/`](engine/paths/package.blood) ([list](engine/paths/api.md)) | Path traced pictures while a game stands still, switched on with one line. Namespace `paths` |

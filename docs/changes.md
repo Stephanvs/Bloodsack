@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **Terrain entities need one call for drawing and one for collision.** Lend `ground.show(w.terrain, w.transform)` under `ground.Show` in the desktop host; call `w.phys.stand_on(w.terrain, w.transform)` before physics. Both place the first height at the entity's local X=0,Z=0, including rotation and scale. Remove the old model and centred-field bridge. Edits and holes refresh cached physics chunks; unchanged calls allocate nothing. The renderer uses terrain levels of detail and separate camera and light culling, including off-camera far shadows. `sack.HeightGround` supports other ground types without a package dependency. Terrain and phys3.Part snapshots have a new shape and must be saved again.
 - **`sack add` points to the public API.** Every package success message includes `engine/PACKAGE/api.md`, alongside its existing setup instructions.
 - **Direct tile maps need no plan-hook notes.** `sack check` suggests `worlds.build` when the game or its own packages reference `TilePlan` or `GroundPlan`. It suggests `show_problem` for those plans or the level-opening APIs. References confined to tests do not activate those notes.
 - **Pack notes label possible debug calls.** Blood can include other methods with the same name in its caller list, including GUI text. `sack pack` reports the fully qualified candidate at the containing definition instead of asserting that GUI text disappears from a packed game.

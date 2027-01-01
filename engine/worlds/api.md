@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 138
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 140
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -1094,8 +1094,16 @@ pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Opti
 /// `GROUND_TILE` cells on a side.
 pub fn Terrain.version(t: Terrain, tile_x: u32, tile_z: u32) -> u64
 
+/// A cached mark of this tile's heights and holes and its one-cell neighbours. It also distinguishes a
+/// new terrain with the same edit count, so collision and drawing can reuse unchanged geometry safely.
+pub fn Terrain.stamp(t: Terrain, tile_x: u32, tile_z: u32) -> u64
+
 /// The lowest and the highest place of the ground.
 pub fn Terrain.range(t: Terrain) -> (f32, f32)
+
+/// Cached lowest and highest height of a 32-cell tile, including its border heights.
+/// Outside tiles have an empty range at zero.
+pub fn Terrain.tile_range(t: Terrain, tile_x: u32, tile_z: u32) -> (f32, f32)
 
 /// Sets every height from its place in the world. A height that is not a number becomes 0.
 pub fn Terrain.fill(mut t: Terrain, height: (f32, f32) -> f32)

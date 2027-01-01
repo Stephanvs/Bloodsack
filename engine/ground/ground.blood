@@ -1,0 +1,282 @@
+/// Terrain entities in the shared frame. Only presentation state and uploaded copies live here.
+namespace ground
+
+/// The ground's plain surface and its levels of detail. Colours are linear, like render.Material.
+@derive(Copy)
+pub struct Style {
+    pub color: sack.Color = sack.Color { r: 0.24, g: 0.34, b: 0.19, a: 1.0 }
+    pub roughness: f32 = 0.95
+    pub detail: worlds.Detail = worlds.Detail {}
+}
+
+/// Lends terrain to ground.Show. The layer is required, so forgetting it is a compile-time error.
+pub service Shelf { fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) }
+
+/// Shows all terrain entities at their Transform3, once per picture under platform.play_with.
+/// Positive scale, rotation, edits and holes have the same placement as Part.stand_on.
+pub fn show(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf } { Shelf.lend(terrain, transform, style) }
+
+struct Land {
+    entity: sack.Id
+    terrain: worlds.Terrain
+    at: sack.Transform3
+    before: sack.Transform3
+    active: bool = true
+    dirty: bool = true
+    cut: bool = true
+    mark: u64 = 1
+    buffer: Option<gpu.Buffer> = .None
+}
+
+struct Picture {
+    lands: Vec<Land> = []
+    style: Style = Style {}
+    device: u64 = 0
+    notes: Vec<str> = []
+}
+
+fn same_ground(a: worlds.Terrain, b: worlds.Terrain) -> bool {
+    if a.size() != b.size() || a.spacing() != b.spacing() { return false }
+    let tiles = a.size() / worlds.GROUND_TILE
+    for z in 0..tiles { for x in 0..tiles { if a.stamp(x, z) != b.stamp(x, z) { return false } } }
+    true
+}
+
+@overflow(wrap)
+fn mark_of(t: worlds.Terrain) -> u64 {
+    let mark: u64 = 1
+    for z in 0..t.size() / worlds.GROUND_TILE { for x in 0..t.size() / worlds.GROUND_TILE { mark = (mark ^ t.stamp(x, z)) * 1099511628211 } }
+    mark
+}
+
+fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) {
+    s.style = style
+    s.notes.clear()
+    for land in mut s.lands { land.active = false }
+    sack.read(terrain) { e, t =>
+        let .Some(raw) = transform.get(e) else { s.notes.push("ground entity ${e.index()} needs Transform3 for its place"); return }
+        if !raw.pos.is_finite() || !raw.rotation.is_finite() || !(raw.scale > 0.0 && raw.scale.is_finite()) || !(t.spacing() > 0.0 && t.spacing().is_finite()) {
+            s.notes.push("ground needs a finite Transform3 with positive scale and finite positive spacing")
+            return
+        }
+        let at = sack.Transform3 { rotation: raw.rotation.normalize_or_identity(), ..raw.to_owned() }
+        let found: Option<u64> = .None
+        for i in 0..s.lands.len() { if s.lands[i].entity == e { found = .Some(i); break } }
+        if found is .Some(i) {
+            let changed = !same_ground(s.lands[i].terrain, t)
+            s.lands[i].before = s.lands[i].at
+            s.lands[i].at = at
+            s.lands[i].active = true
+            s.lands[i].cut = changed
+            if changed { s.lands[i].terrain = t.clone(); s.lands[i].dirty = true; s.lands[i].mark = mark_of(t) }
+        } else { s.lands.push(Land { entity: e, terrain: t.clone(), at, before: at, mark: mark_of(t) }) }
+    }
+}
+
+fn end_loan(move l: render.Loan<bool>) { l.close() }
+fn end_picture(move h: std.sync.Shared<std.sync.Mutex<Picture>>) { std.sync.Shared.release_mutex(move h) }
+
+/// Adds terrain to the normal deferred surfaces and the sun's maps, with separate culling for every view.
+/// A game without terrain gets the ordinary plan and allocates no GPU resources.
+pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
+    let lent: render.Loan<bool> = render.Loan.new();
+    defer end_loan(move lent);
+    let held: std.sync.Shared<std.sync.Mutex<Picture>> = std.sync.Shared.new_mutex(Picture {});
+    defer end_picture(move held);
+
+    fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) {
+        std.sync.Shared.with_mutex(held) { mut s => s.keep(terrain, transform, style) }
+        lent.lend(!terrain.is_empty())
+    }
+
+    fn list(mut plan: render.Plan) {
+        if plan.is_first() && !lent.open() { plan.refuse(render.not_lent("ground.Show", "ground.show(w.terrain, w.transform)")) }
+        let draws = false
+        std.sync.Shared.with_mutex(held) { mut s =>
+            for note in s.notes { plan.note(note) }
+            if s.lands.any({ land => land.active || land.buffer.is_some() }) {
+                plan.pass("ground prepare", at: .Prepare, once: true)
+                if s.lands.any({ land => land.active }) {
+                    plan.space = true
+                    draws = true
+                    if plan.has("depth") { plan.pass("ground surface", at: .Surface, writes: ["depth", "surface", "albedo", "glow", "motion"]) }
+                    else { plan.pass("ground surface", at: .Surface, makes: [render.Make { name: "depth", format: .Depth32 }, render.Make { name: "surface" }, render.Make { name: "albedo", format: .Rgba8 }, render.Make { name: "glow" }, render.Make { name: "motion", format: .Rg16Float }]) }
+                    for land in s.lands { if land.active { plan.shadow_casters.push(caster(land)) } }
+                }
+            }
+        }
+        render.Passes.list(mut plan)
+        if draws {
+            plan.pass("ground shadows", at: .Shadow, writes: ["shadow"])
+            plan.pass("ground far shadows", at: .Shadow, once: true)
+        }
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if !f.name.starts_with("ground ") { return render.Passes.run(mut g, mut c, mut f)? }
+        let s = std.sync.Shared.with_mutex(held) { mut s => std.mem.replace(mut s, Picture {}) }
+        let done = try {
+            if f.name == "ground prepare" { s.prepare(mut g, mut c)? }
+            else if f.name == "ground surface" { s.surface(mut g, mut c, mut f)? }
+            else { let far = f.name == "ground far shadows"; s.shadows(mut g, mut c, mut f, far)? }
+        }
+        std.sync.Shared.with_mutex(held) { mut old => old = move s }
+        done?
+    }
+}
+
+fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true }; s.device = g.id() }
+    for land in mut s.lands {
+        if !land.active { if land.buffer is .Some(b) { g.release_buffer(b) }; land.buffer = .None; continue }
+        if !land.dirty { continue }
+        let data = ground_data(land.terrain)
+        let bytes = (data.len() * 4).to_u32()
+        if land.buffer is .Some(b) && b.bytes != bytes { g.release_buffer(b); land.buffer = .None }
+        if land.buffer is .None { land.buffer = .Some(g.buffer(bytes, gpu.BufferUse { storage: true })?) }
+        if land.buffer is .Some(b) {
+            let staging = g.staging(bytes)?
+            staging.f32s(g, b, 0, data)
+            staging.flush(g, mut c)
+            g.release_staging(move staging)
+        }
+        land.dirty = false
+    }
+    s.lands.retain { land => land.active }
+}
+
+/// Heights followed by sums of open cells at each power-of-two level. A coarse hole follows Terrain.mesh's majority rule.
+fn ground_data(t: worlds.Terrain) -> Vec<f32> {
+    let out = t.heights().to_vec()
+    let cells = t.size()
+    let level: Vec<f32> = []
+    for z in 0..cells { for x in 0..cells { level.push(if t.is_open(x.to_i32(), z.to_i32()) { 1.0 } else { 0.0 }) } }
+    let n = cells
+    loop {
+        out.append_copy(level)
+        if n == 1 { break }
+        let next: Vec<f32> = []
+        for z in 0..n / 2 { for x in 0..n / 2 {
+            let a = (z * 2 * n + x * 2).to_u64()
+            next.push(level[a] + level[a + 1] + level[a + n.to_u64()] + level[a + n.to_u64() + 1])
+        } }
+        level = move next
+        n /= 2
+    }
+    out
+}
+
+fn bounds(t: worlds.Terrain, p: worlds.Patch, at: sack.Transform3) -> (math.Vec3, f32) {
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    for z in p.z / 32..(p.z + p.cells * p.step - 1) / 32 + 1 {
+        for x in p.x / 32..(p.x + p.cells * p.step - 1) / 32 + 1 {
+            let range = t.tile_range(x, z)
+            low = std.num.min(low, range.0); high = std.num.max(high, range.1)
+        }
+    }
+    let side = (p.cells * p.step).to_f32() * t.spacing()
+    let middle = math.Vec3.new(p.x.to_f32() * t.spacing() + side * 0.5, (low + high) * 0.5, p.z.to_f32() * t.spacing() + side * 0.5)
+    (at.to_world(middle), math.Vec3.new(side, high - low, side).length() * 0.5 * at.scale)
+}
+
+fn visible(t: worlds.Terrain, p: worlds.Patch, at: sack.Transform3, clip: math.Mat4) -> bool {
+    let (middle, radius) = bounds(t, p, at)
+    render.Planes.of(clip).touch(middle, radius)
+}
+
+@overflow(wrap)
+fn caster(land: Land) -> render.ShadowCaster {
+    let (low, high) = land.terrain.range()
+    let min = math.Vec3.splat(std.f32.INFINITY)
+    let max = math.Vec3.splat(std.f32.NEG_INFINITY)
+    for z in [0.0f32, land.terrain.width()] { for x in [0.0f32, land.terrain.width()] { for y in [low, high] {
+        let p = land.at.to_world(math.Vec3.new(x, y, z))
+        min = math.Vec3.new(std.num.min(min.x, p.x), std.num.min(min.y, p.y), std.num.min(min.z, p.z))
+        max = math.Vec3.new(std.num.max(max.x, p.x), std.num.max(max.y, p.y), std.num.max(max.z, p.z))
+    } } }
+    let mark = land.mark
+    for x in [land.at.pos.x, land.at.pos.y, land.at.pos.z, land.at.rotation.x, land.at.rotation.y, land.at.rotation.z, land.at.rotation.w, land.at.scale] { mark = (mark ^ x.to_bits().to_u64()) * 1099511628211 }
+    render.ShadowCaster { min, max, mark }
+}
+
+fn height(t: worlds.Terrain, eye: math.Vec3) -> f32 {
+    let u = std.num.clamp(eye.x / t.spacing(), 0.0, t.size().to_f32())
+    let v = std.num.clamp(eye.z / t.spacing(), 0.0, t.size().to_f32())
+    let i = std.num.min(u.to_i32(), t.size().to_i32() - 1)
+    let j = std.num.min(v.to_i32(), t.size().to_i32() - 1)
+    let (x, z) = (u - i.to_f32(), v - j.to_f32())
+    let a = t.at(i, j); let b = t.at(i + 1, j + 1)
+    if x >= z { a + (t.at(i + 1, j) - a) * x + (b - t.at(i + 1, j)) * z }
+    else { a + (t.at(i, j + 1) - a) * z + (b - t.at(i, j + 1)) * x }
+}
+
+fn numbers(land: Land, p: worlds.Patch, eye: math.Vec3, style: Style) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for t in [land.at, land.before] {
+        let x = t.rotation.mul_vec3(math.Vec3.X).scale(t.scale)
+        let y = t.rotation.mul_vec3(math.Vec3.Y).scale(t.scale)
+        let z = t.rotation.mul_vec3(math.Vec3.Z).scale(t.scale)
+        out.append_copy([x.x, y.x, z.x, t.pos.x, x.y, y.y, z.y, t.pos.y, x.z, y.z, z.z, t.pos.z])
+    }
+    let n = land.terrain.size()
+    let holes = (n + 1) * (n + 1)
+    let side = n
+    let step: u32 = 1
+    while step < p.step { holes += side * side; side /= 2; step *= 2 }
+    out.append_copy([n.to_f32(), land.terrain.spacing(), std.f32.from_bits(holes), side.to_f32()])
+    out.append_copy([p.x.to_f32(), p.z.to_f32(), p.step.to_f32(), p.cells.to_f32()])
+    out.append_copy([p.morph_from, p.morph_to, std.num.max(eye.y - height(land.terrain, eye), 0.0), if land.cut { 0.0 } else { 1.0 }])
+    out.append_copy([eye.x, eye.z, style.roughness, (land.entity.key() % 1023 + 1).to_f32()])
+    out.append_copy([style.color.r, style.color.g, style.color.b, 0.0])
+    out
+}
+
+fn Picture.surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let pipeline = f.pipeline(mut g, "ground surface") { => gpu.GraphicsSpec { vertex: ground_vs(), fragment: ground_fs(), outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back } }?
+    let pass = f.render(mut c, ["surface", "albedo", "glow", "motion"], "depth")
+    pass.bind(pipeline)
+    c.vertex_uniform(2, gpu.matrix(f.view.to_clip))
+    for land in s.lands {
+        if !land.active { continue }
+        let .Some(buffer) = land.buffer else { continue }
+        let eye = land.at.to_local(f.view.eye)
+        pass.vertex_buffers([buffer])
+        for patch in land.terrain.patches(eye, s.style.detail) {
+            if !visible(land.terrain, patch, land.at, f.view.to_clip) { continue }
+            let nums = numbers(land, patch, eye, s.style)
+            c.vertex_uniform(1, nums)
+            c.fragment_uniform(1, nums)
+            pass.draw(patch.cells * patch.cells * 6)
+        }
+    }
+    pass.end()
+}
+
+fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
+    let pipeline = f.pipeline(mut g, if far { "ground far" } else { "ground shadow" }) { => gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: if far { .Depth16 } else { .Depth32 }, pass: .LessEqual, write: true }), cull: .Back } }?
+    for look in f.world.looks {
+        let other = look.canvas is .Own(_)
+        if far != other || (!far && (!(look.canvas is .Shadow) || look.layer >= 4)) || look.idle { continue }
+        if far && !look.cleared { continue }
+        // Every view has four near maps; this pass draws only those of its own view.
+        if !far && look.to_clip != f.view.shadows.to_clip[look.layer.to_u64()] { continue }
+        let texture = if look.canvas is .Own(t) { t } else { f.texture("shadow") }
+        let pass = c.render([], .Some(gpu.DepthTarget { texture, keep: true, layer: look.layer.to_u8() }))
+        pass.bind(pipeline)
+        c.vertex_uniform(2, gpu.matrix(look.to_clip))
+        for land in s.lands {
+            if !land.active { continue }
+            let .Some(buffer) = land.buffer else { continue }
+            let eye = land.at.to_local(f.view.eye)
+            let detail = if far { worlds.Detail { near: land.terrain.width() * 2.0 } } else { s.style.detail }
+            pass.vertex_buffers([buffer])
+            for patch in land.terrain.patches(eye, detail) {
+                if !visible(land.terrain, patch, land.at, look.to_clip) { continue }
+                c.vertex_uniform(1, numbers(land, patch, eye, s.style))
+                pass.draw(patch.cells * patch.cells * 6)
+            }
+        }
+        pass.end()
+    }
+}

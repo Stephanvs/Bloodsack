@@ -1,0 +1,161 @@
+/// Entity ground, cached in the physics part. It uses the same corner origin as the renderer.
+namespace phys3
+
+const GROUNDS: u64 = 0x3_0000_0000
+
+@derive(sack.Saved)
+priv struct GroundChunk {
+    priv mark: u64 = 0
+    priv ready: bool = false
+    priv body: Option<BodyId> = .None
+    priv collider: Option<ColliderId> = .None
+    priv mesh: Option<MeshId> = .None
+}
+
+@derive(sack.Saved)
+priv struct KnownGround {
+    priv entity: sack.Id
+    priv alive: bool = true
+    priv seen: bool = false
+    priv cells: u32 = 0
+    priv spacing: f32 = 0.0
+    priv at: sack.Transform3 = sack.Transform3 {}
+    priv chunks: Vec<GroundChunk> = []
+}
+
+@derive(sack.Saved)
+priv struct GroundCache {
+    priv rows: Vec<KnownGround> = []
+    priv free: Vec<MeshId> = []
+}
+
+/// Keeps every ground entity solid, including holes and edits, before `step`. Its Transform3 places the
+/// first height at local X=0,Z=0 in drawing and collision alike. Scale must be positive and finite.
+/// Changed chunks rebuild; unchanged chunks allocate nothing. Removing either component removes its ground.
+/// The cache and its physics shapes save with Part; no extra field is needed in the game's world.
+pub fn Part.stand_on<G: sack.HeightGround + std.Storable>(mut p: Part, ground: sack.Store<G>, transform: sack.Store<sack.Transform3>) {
+    if ground.is_empty() && p.owners.ground.rows.is_empty() { return }
+    if p.owners.ahead > 0.0 { return note_in(mut p.owners.noted, "stand_on belongs before begin_step, while no physics step is running") }
+    let cache = std.mem.replace(mut p.owners.ground, GroundCache {})
+    for row in mut cache.rows { row.seen = false }
+    sack.read(ground) { e, g =>
+        let .Some(raw) = transform.get(e) else { note_in(mut p.owners.noted, "ground entity ${e.index()} needs Transform3 for its place"); return }
+        if !raw.pos.is_finite() || !raw.rotation.is_finite() || !(raw.scale > 0.0 && raw.scale.is_finite()) || g.cells() < 32 || g.cells() % 32 != 0 || !(g.spacing() > 0.0 && g.spacing().is_finite()) {
+            note_in(mut p.owners.noted, "ground needs a finite Transform3 with positive scale, positive spacing and cells in multiples of 32")
+            return
+        }
+        let at = sack.Transform3 { rotation: raw.rotation.normalize_or_identity(), ..raw.to_owned() }
+        let found: Option<u64> = .None
+        for i in 0..cache.rows.len() { if cache.rows[i].alive && cache.rows[i].entity == e { found = .Some(i); break } }
+        let i = if found is .Some(i) { i } else {
+            let free: Option<u64> = .None
+            for k in 0..cache.rows.len() { if !cache.rows[k].alive { free = .Some(k); break } }
+            if free is .Some(k) { cache.rows[k] = KnownGround { entity: e }; k }
+            else { cache.rows.push(KnownGround { entity: e }); cache.rows.len() - 1 }
+        }
+        let row = std.mem.replace(mut cache.rows[i], KnownGround { entity: e })
+        let tiles = g.cells() / 32
+        let different = row.cells != g.cells() || row.spacing != g.spacing() || row.at.scale != at.scale
+        if row.chunks.len() != (tiles * tiles).to_u64() {
+            for chunk in mut row.chunks { free_ground(mut p.space, mut chunk, mut cache.free, mut p.owners.gone, e) }
+            row.chunks = Vec.filled((tiles * tiles).to_u64(), GroundChunk {})
+        }
+        for z in 0..tiles { for x in 0..tiles {
+            let k = (z * tiles + x).to_u64()
+            let chunk = std.mem.replace(mut row.chunks[k], GroundChunk {})
+            if different || !chunk.ready || chunk.mark != g.stamp(x, z) {
+                rebuild_ground(mut p.space, mut chunk, mut cache.free, mut p.owners.gone, e, g, x, z, at, GROUNDS + i + 1)
+            } else if chunk.body is .Some(body) {
+                if !p.space.has(body) { chunk.ready = false; rebuild_ground(mut p.space, mut chunk, mut cache.free, mut p.owners.gone, e, g, x, z, at, GROUNDS + i + 1) }
+                else if row.at.pos != at.pos || row.at.rotation != at.rotation { p.space.teleport(body, Pose { pos: at.pos, rotation: at.rotation }) }
+            }
+            row.chunks[k] = move chunk
+        } }
+        row.cells = g.cells(); row.spacing = g.spacing(); row.at = at; row.seen = true
+        cache.rows[i] = move row
+    }
+    for row in mut cache.rows {
+        if row.alive && !row.seen {
+            let entity = row.entity
+            for chunk in mut row.chunks { free_ground(mut p.space, mut chunk, mut cache.free, mut p.owners.gone, entity) }
+            row.chunks.clear()
+            row.alive = false
+        }
+    }
+    p.owners.ground = move cache
+}
+
+fn ground_gone(mut s: Space, body: Option<BodyId>, mut gone: Vec<Walker>, entity: sack.Id) {
+    if body is .Some(b) {
+        gone.push(Walker { entity, body: b, seen: 0 })
+        if s.has(b) { s.remove(b) }
+    }
+}
+
+fn free_ground(mut s: Space, mut chunk: GroundChunk, mut free: Vec<MeshId>, mut gone: Vec<Walker>, entity: sack.Id) {
+    ground_gone(mut s, chunk.body, mut gone, entity)
+    if chunk.mesh is .Some(id) { s.lib.meshes[id.index.to_u64()] = empty_ground_mesh(); free.push(id) }
+    chunk = GroundChunk {}
+}
+
+fn empty_ground_mesh() -> Mesh { Mesh { points: [], tris: [], starts: [0], beside: [], tree: Tree.of([]), bounds: Bounds { min: math.Vec3.ZERO, max: math.Vec3.ZERO }, thin: false } }
+
+fn rebuild_ground<G: sack.HeightGround>(mut s: Space, mut chunk: GroundChunk, mut free: Vec<MeshId>, mut gone: Vec<Walker>, entity: sack.Id, g: G, x: u32, z: u32, at: sack.Transform3, tag: u64) {
+    let made = ground_mesh(g, x, z, at.scale)
+    chunk.mark = g.stamp(x, z); chunk.ready = true
+    let .Some(mesh) = made else {
+        ground_gone(mut s, chunk.body, mut gone, entity)
+        chunk.body = .None; chunk.collider = .None
+        if chunk.mesh is .Some(id) { s.lib.meshes[id.index.to_u64()] = empty_ground_mesh() }
+        return
+    }
+    let id = if chunk.mesh is .Some(id) { s.lib.meshes[id.index.to_u64()] = move mesh; id }
+        else if !free.is_empty() { let id = free.pop() ?? MeshId { index: 0 }; s.lib.meshes[id.index.to_u64()] = move mesh; id }
+        else { s.add_mesh(move mesh) }
+    chunk.mesh = .Some(id)
+    let outline = Collider.of(Shape.Mesh { id })
+    if chunk.body is .Some(b) && s.has(b) && chunk.collider is .Some(c) && s.has_collider(c) {
+        s.change_collider(c, outline)
+        s.teleport(b, Pose { pos: at.pos, rotation: at.rotation })
+    } else {
+        ground_gone(mut s, chunk.body, mut gone, entity)
+        let b = s.put(Body.fixed(), outline, Pose { pos: at.pos, rotation: at.rotation })
+        chunk.body = .Some(b)
+        chunk.collider = s.colliders_of(b).get_cloned(0)
+    }
+    if chunk.body is .Some(b) { s.set_tag(b, tag) }
+}
+
+/// One-cell neighbours tell the mesh how each border folds, but only the chunk's own triangles collide.
+fn ground_mesh<G: sack.HeightGround>(g: G, x: u32, z: u32, scale: f32) -> Option<Mesh> {
+    let x0 = x * 32
+    let z0 = z * 32
+    let ax = if x0 > 0 { x0 - 1 } else { 0 }
+    let az = if z0 > 0 { z0 - 1 } else { 0 }
+    let bx = std.num.min(x0 + 33, g.cells())
+    let bz = std.num.min(z0 + 33, g.cells())
+    let side = bx - ax + 1
+    let points: Vec<math.Vec3> = []
+    for j in az..bz + 1 { for i in ax..bx + 1 { points.push(math.Vec3.new(i.to_f32() * g.spacing(), g.height_at(i, j), j.to_f32() * g.spacing()).scale(scale)) } }
+    let triangles: Vec<u32> = []
+    for j in az..bz { for i in ax..bx {
+        if g.is_open(i, j) { continue }
+        let a = (j - az) * side + i - ax
+        triangles.append_copy([a, a + side + 1, a + 1, a, a + side, a + side + 1])
+    } }
+    let .Some(mesh) = Mesh.from_indices(points, triangles) else { return .None }
+    let kept: Vec<Tri> = []
+    let boxes: Vec<Bounds> = []
+    let spacing = g.spacing() * scale
+    for tri in mesh.tris {
+        let mid = tri.a.add(tri.b).add(tri.c).scale(1.0 / 3.0)
+        if mid.x < x0.to_f32() * spacing || mid.x >= (x0 + 32).to_f32() * spacing || mid.z < z0.to_f32() * spacing || mid.z >= (z0 + 32).to_f32() * spacing { continue }
+        kept.push(tri)
+        boxes.push(Bounds { min: lower3(tri.a, lower3(tri.b, tri.c)), max: upper3(tri.a, upper3(tri.b, tri.c)) })
+    }
+    if kept.is_empty() { return .None }
+    let bounds = boxes[0]
+    for b in boxes { bounds = bounds.join(b) }
+    mesh.tris = move kept; mesh.tree = Tree.of(boxes); mesh.bounds = bounds
+    .Some(move mesh)
+}

@@ -1,0 +1,126 @@
+namespace phys3
+
+/// A game's own ground satisfies the contract without importing worlds.
+@derive(sack.Component)
+pub struct OwnGround { pub height: f32 = 0.0, pub hole: bool = false, pub mark: u64 = 1 }
+
+impl sack.HeightGround for OwnGround {
+    fn cells(_g: OwnGround) -> u32 { 64 }
+    fn spacing(_g: OwnGround) -> f32 { 1.0 }
+    fn height_at(g: OwnGround, x: u32, z: u32) -> f32 { if x < 32 && z < 32 { g.height } else { 0.0 } }
+    fn is_open(g: OwnGround, x: u32, z: u32) -> bool { g.hole && x == 4 && z == 4 }
+    fn stamp(g: OwnGround, x: u32, z: u32) -> u64 { if x == 0 && z == 0 { g.mark } else { 1 } }
+}
+
+@derive(sack.World)
+pub struct GroundWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub terrain: sack.Store<OwnGround> = sack.Store.new()
+    pub phys: Part = Part {}
+}
+
+fn ground_world() -> (GroundWorld, sack.Id) {
+    let w = GroundWorld {}
+    let e = w.ids.spawn()
+    w.transform.add(e, sack.Transform3 { pos: math.Vec3.new(-10.0, 3.0, -20.0), rotation: math.Quat.from_rotation_y(0.4), scale: 2.0 })
+    w.terrain.add(e, OwnGround {})
+    w.phys.stand_on(w.terrain, w.transform)
+    (w, e)
+}
+
+test "placed ground uses its first height as origin and returns its entity" {
+    let (w, e) = ground_world()
+    let at: sack.Transform3 = (w.transform.get(e) ?? sack.Transform3 {}).to_owned()
+    let point = at.to_world(math.Vec3.new(4.25, 0.0, 4.25))
+    let .Some(hit) = w.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y)) else { return assert false }
+    assert (hit.distance - 10.0).abs() < 0.001
+    assert w.phys.entity_of(hit.body) == .Some(e)
+    assert w.phys.space.ray(at.to_world(math.Vec3.new(-1.0, 10.0, -1.0)), at.to_world(math.Vec3.new(-1.0, -1.0, -1.0))) is .None
+    assert w.phys.space.len() == 4 && w.phys.problems().is_empty()
+}
+
+test "ground edits and holes refresh one chunk and an unchanged call allocates nothing" {
+    let (w, e) = ground_world()
+    let before = w.phys.space.to_bytes()
+    let allocs = std.perf.heap_allocs()
+    for _ in 0..10 { w.phys.stand_on(w.terrain, w.transform) }
+    assert std.perf.heap_allocs() == allocs && w.phys.space.to_bytes() == before
+    let mesh_count = w.phys.space.lib.meshes.len()
+    w.terrain.edit(e) { mut g => g.height = 2.0; g.mark += 1 }
+    w.phys.stand_on(w.terrain, w.transform)
+    let at: sack.Transform3 = (w.transform.get(e) ?? sack.Transform3 {}).to_owned()
+    let point = at.to_world(math.Vec3.new(4.25, 2.0, 4.25))
+    assert w.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y)) is .Some(h) && (h.distance - 10.0).abs() < 0.001
+    assert w.phys.space.lib.meshes.len() == mesh_count
+    assert w.phys.owners.ground.rows[0].chunks[0].mark == 2 && w.phys.owners.ground.rows[0].chunks[1].mark == 1
+    w.terrain.edit(e) { mut g => g.hole = true; g.mark += 1 }
+    w.phys.stand_on(w.terrain, w.transform)
+    assert w.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y.scale(10.0))) is .None
+    w.transform.remove(e)
+    w.phys.stand_on(w.terrain, w.transform)
+    assert w.phys.space.len() == 0 && w.phys.owners.ground.free.len() == 4
+    w.transform.add(e, at)
+    w.phys.stand_on(w.terrain, w.transform)
+    assert w.phys.space.lib.meshes.len() == mesh_count && w.phys.space.len() == 4
+}
+
+test "ground moves and scales with its entity and its cache survives a snapshot" {
+    let (w, e) = ground_world()
+    w.transform.edit(e) { mut t => t.pos.y += 5.0; t.scale = 0.5 }
+    w.phys.stand_on(w.terrain, w.transform)
+    let cx = sack.Ctx {}
+    let copy = GroundWorld {}
+    let other = sack.Ctx {}
+    sack.restore(mut copy, mut other, sack.snapshot(w, cx)?)?
+    copy.phys.stand_on(copy.terrain, copy.transform)
+    assert copy.phys.space.to_bytes() == w.phys.space.to_bytes()
+    let point = (w.transform.get(e) ?? sack.Transform3 {}).to_world(math.Vec3.new(4.0, 0.0, 4.0))
+    assert copy.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y)) is .Some(h) && (h.distance - 10.0).abs() < 0.001
+}
+
+test "an unused ground call costs no allocation or physics change" {
+    let w = GroundWorld {}
+    let before = w.phys.space.to_bytes()
+    let allocs = std.perf.heap_allocs()
+    for _ in 0..100 { w.phys.stand_on(w.terrain, w.transform) }
+    assert std.perf.heap_allocs() == allocs && w.phys.space.to_bytes() == before
+}
+
+test "removing ground reports ended touches with the old terrain entity even when its cache slot is reused" {
+    let (w, e) = ground_world()
+    let item = w.ids.spawn()
+    let at = (w.transform.get(e) ?? sack.Transform3 {}).to_world(math.Vec3.new(4.0, 0.5, 4.0))
+    w.transform.add(item, sack.Transform3.at(at))
+    w.phys.body.add(item, Body {})
+    w.phys.collider.add(item, Collider.of(Shape.box(math.Vec3.ONE)))
+    let cx = sack.Ctx {}
+    cx.time.dt = sack.TICK
+    for _ in 0..120 { step(mut w.phys, mut w.transform, mut cx) }
+    w.terrain.remove(e)
+    w.phys.stand_on(w.terrain, w.transform)
+    let next = w.ids.spawn()
+    w.terrain.add(next, OwnGround {})
+    w.transform.add(next, sack.Transform3.at(math.Vec3.new(200.0, 0.0, 0.0)))
+    w.phys.stand_on(w.terrain, w.transform)
+    step(mut w.phys, mut w.transform, mut cx)
+    assert w.phys.bumps.list.any { b => b.phase == .Ended && b.other(item) == .Some(e) }
+    assert !w.phys.bumps.list.any { b => b.phase == .Ended && b.other(item) == .Some(next) }
+}
+
+test "a mover crosses cached chunk seams without catching their internal edges" {
+    let (w, e) = ground_world()
+    w.transform.edit(e) { mut t => t = sack.Transform3 {} }
+    w.phys.stand_on(w.terrain, w.transform)
+    let hero = w.ids.spawn()
+    w.transform.add(hero, sack.Transform3.at(math.Vec3.new(30.0, 0.91, 8.0)))
+    w.phys.mover.add(hero, Mover {})
+    let cx = sack.Ctx {}
+    cx.time.dt = sack.TICK
+    for _ in 0..180 {
+        w.phys.mover.edit(hero) { mut m => m.velocity.x = 3.0; m.velocity.y = if m.grounded { 0.0 } else { m.velocity.y - 9.81 * sack.TICK } }
+        step(mut w.phys, mut w.transform, mut cx)
+    }
+    assert w.transform.get(hero) is .Some(t) && t.pos.x > 38.0 && t.pos.y > 0.8 && t.pos.y < 1.0
+    assert w.phys.mover.get(hero) is .Some(m) && m.grounded && w.phys.problems().is_empty()
+}
