@@ -28,6 +28,7 @@ priv struct Heap {
     last: Map<u64, u64> = Map.new()
     /// The staging memory that an address is in, by the number that `map` counts up.
     open: Map<u64, u64> = Map.new()
+    mapping: u64 = 0
     buffers: Map<u64, Vec<u8>> = Map.new()
     staging: Map<u64, Vec<u8>> = Map.new()
     clock: u64 = 0
@@ -52,6 +53,11 @@ priv fn Heap.id(mut h: Heap, of: u64) -> u64 {
 
 priv fn Heap.give_back(mut h: Heap) { for id in move std.mem.take(mut h.dropped) { let _ = h.textures.remove(id) } }
 
+priv fn Heap.mapping_of(h: Heap, staging: u64) -> Option<u64> {
+    for i in 0..h.open.len() { if h.open.values_view()[i] == staging { return .Some(h.open.keys_view()[i]) } }
+    .None
+}
+
 priv fn drop_heap(move held: std.sync.Shared<std.sync.Mutex<Heap>>) { std.sync.Shared.release_mutex(move held) }
 
 /// The `n`th mapping starts at address `n << 32`, so an address says which staging memory it is in, also when two GPUs
@@ -59,22 +65,35 @@ priv fn drop_heap(move held: std.sync.Shared<std.sync.Mutex<Heap>>) { std.sync.S
 priv fn Heap.put(mut h: Heap, at: u64, data: [u8]) {
     let id = h.open.lookup(at >> 32) ?? 0
     let from_ = at & 0xFFFF_FFFF
-    let _ = h.staging.modify(id) { mut room => for i in 0..data.len() { room[from_ + i] = data[i] } }
+    let _ = h.staging.modify(id) { mut room => room.copy_from_slice(from_, data, 0, data.len()) }
 }
 
 priv fn Heap.upload(mut h: Heap, staging: u64, b: BufferCopy) {
-    let data = if h.staging.get_view(staging) is .Some(from_) { from_.view_of()[b.from_.to_u64()..(b.from_ + b.bytes).to_u64()].to_vec() } else { return }
-    h.write(b.to.raw, b.offset.to_u64(), data)
+    let .Some(from_) = h.staging.get_view(staging) else { return }
+    let data = from_.view_of()[b.from_.to_u64()..(b.from_ + b.bytes).to_u64()]
+    let _ = h.buffers.modify(b.to.raw) { mut to =>
+        if b.offset.to_u64() < to.len() { to.copy_from_slice(b.offset.to_u64(), data, 0, std.num.min(data.len(), to.len() - b.offset.to_u64())) }
+    }
 }
 
 priv fn Heap.write(mut h: Heap, id: u64, at: u64, data: [u8]) {
-    let _ = h.buffers.modify(id) { mut to => for i in 0..data.len() { if at + i < to.len() { to[at + i] = data[i] } } }
+    let _ = h.buffers.modify(id) { mut to => if at < to.len() { to.copy_from_slice(at, data, 0, std.num.min(data.len(), to.len() - at)) } }
 }
 
-priv fn words(data: [u32]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(data.len() * 4)
-    for x in data { out.push_u32_le(x) }
-    std.bytes.Bytes.into_vec(move out)
+priv fn Heap.put_words(mut h: Heap, at: u64, data: [u32]) {
+    let id = h.open.lookup(at >> 32) ?? 0
+    let from_ = at & 0xFFFF_FFFF
+    let _ = h.staging.modify(id) { mut room =>
+        for i in 0..data.len() { std.bytes.store_u32_le(mut room.items, from_ + i * 4, data[i]) }
+    }
+}
+
+priv fn Heap.put_floats(mut h: Heap, at: u64, data: [f32]) {
+    let id = h.open.lookup(at >> 32) ?? 0
+    let from_ = at & 0xFFFF_FFFF
+    let _ = h.staging.modify(id) { mut room =>
+        for i in 0..data.len() { std.bytes.store_u32_le(mut room.items, from_ + i * 4, data[i].to_bits()) }
+    }
 }
 
 /// `Driver` in memory. Shaders do not run: a texture reads back as zeros, and a buffer as what was
@@ -143,25 +162,28 @@ pub layer Memory: Driver, SimCounts {
     fn drop(_device: u64, kind: Kind, id: u64) {
         std.sync.Shared.with_mutex(held) { mut h =>
             if kind == .Buffer { let _ = h.buffers.remove(id) }
-            if kind == .Staging { let _ = h.staging.remove(id) }
+            if kind == .Staging {
+                let _ = h.staging.remove(id)
+                if h.mapping_of(id) is .Some(k) { let _ = h.open.remove(k) }
+            }
             if kind == .Texture { h.dropped.push(id) }
         }
     }
 
     fn map(_device: u64, staging: u64) -> u64 {
         std.sync.Shared.with_mutex(held) { mut h =>
-            let n = h.open.len() + 1
+            if h.mapping_of(staging) is .Some(n) { return n << 32 }
+            h.mapping += 1
+            let n = h.mapping
             let _ = h.open.put(n, staging)
             n << 32
         }
     }
     fn put_bytes(at: u64, data: [u8]) { std.sync.Shared.with_mutex(held) { mut h => h.put(at, data) } }
     fn put_f32(at: u64, data: [f32]) {
-        let raw: Vec<u32> = Vec.with_capacity(data.len())
-        for x in data { raw.push(x.to_bits()) }
-        std.sync.Shared.with_mutex(held) { mut h => h.put(at, words(raw)) }
+        std.sync.Shared.with_mutex(held) { mut h => h.put_floats(at, data) }
     }
-    fn put_u32(at: u64, data: [u32]) { std.sync.Shared.with_mutex(held) { mut h => h.put(at, words(data)) } }
+    fn put_u32(at: u64, data: [u32]) { std.sync.Shared.with_mutex(held) { mut h => h.put_words(at, data) } }
     fn unmap(_device: u64, _staging: u64) {}
 
     fn read_buffer(_device: u64, b: Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { Error } {
