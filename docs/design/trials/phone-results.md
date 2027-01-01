@@ -406,3 +406,7 @@ wider windows and an explicit fixed square.
 The core `in_3d` gate passes on the rebuilt tool: a fresh generated game checks
 with and without its empty asset folder, profiles, produces byte-identical
 repeated pictures, and diagnoses the deliberately omitted system package.
+
+The separate core `inspector` gate also passes: its generated copy checks,
+inspector tests pass and live-effect editing tests pass. Both requested core
+parts use fresh isolated projects and the rebuilt tool.
