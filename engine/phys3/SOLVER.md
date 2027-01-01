@@ -526,6 +526,47 @@ close the gap. The decision is to keep the measurements and the isolated prototy
 not add exact-tree jobs to this exchange scheme. A different ownership or movement plan
 needs its own evidence before more scheduling code is added.
 
+### Movement and preparation ownership
+
+Reading the paths and a separate sizing profile found no crowd-wide fallback to serial landing.
+`load_hefts`, each block's contact preparation, `land_eight`, initial fixed-wall sweeps and
+collider placement already run on private worker storage for both heaps and crowds. The owner
+then applies body and collider fields, mutates the shared box tree and moved list, checks
+moving obstacles, and stops joined trees. A joined tree is one stopping unit. Later moving
+queries may observe earlier stops, so those operations cannot simply be run together.
+Sleep islands, touched lists and contact/break events are separate shared owner work.
+
+Three alternating frozen/diagnostic rounds on eight actual threads, with reversed order in
+the second, used 240 steps of each named workload. All twelve final digests match. The
+diagnostic source was restored byte for byte. These are median run means from a shared
+machine, useful for sizing work rather than accepting a small speed gain.
+
+| Work, ms per step | 160 ragdolls | 5,000 mixed bodies |
+|---|---|---|
+| Apply body/collider fields and update the shared tree | 0.279 | 0.533 |
+| Stop joined trees at walls | 0.329 | 0 |
+| Scan moving obstacles and bullets | 0.007 | 0.025 |
+| Entire parallel landing round, including its waits | 0.054 | 0.409 |
+| Grow all joint trees, including all mass matrices | 0.069 | Less than 0.001 |
+| Split bodies into blocks | 0.034 | 0.142 |
+| Stable partition of pairs | 0.037 | 0.036 |
+
+On average 812 crowd colliders and 2,414 heap colliders need new tree boxes each step.
+Those updates share ancestor bounds, tree rotations and root/free links. Plain body and
+collider fields are independent, but publishing them through the current private-desk
+interface without extra copying would require a wider ownership change.
+
+Two smaller candidates avoid work on any number of threads. `grow_trees` builds weights
+for 1,760 seam slots before retaining only 44 exact-tree bodies; even making that entire
+function free saves less than 0.069 ms. Fixed-wall sweeps can also reject distant bodies
+before reconstructing their detailed swept geometry. All crowd joined-tree wall work is
+only 0.329 ms. Making both whole operations free would save less than 0.398 ms, below the
+0.5 ms scheduling target. For the heap, even removing its complete landing round would
+save 0.409 ms, below ten percent of its 5.257 ms frozen mean. Missed-overlap repair sometimes
+builds geometry before finding that both bodies are immovable, but costs only 0.0001 and
+0.0002 ms here. It cannot close the target. Thread scheduling is therefore left as it is;
+the two small avoidance candidates are separate from that decision.
+
 ## Choices that follow
 
 - **No EPA.** Every core is a point, a segment or a solid with flat faces. For those the separating axis test gives the exact depth, so a search with an expanding polytope would add nothing.
