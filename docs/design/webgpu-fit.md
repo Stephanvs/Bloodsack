@@ -512,6 +512,56 @@ synchronous pipeline-return value alone does not establish successful browser
 preparation. These findings do not alter the native picture results above.
 Full CI and multi-frame Edge Dynamic pictures remain pending.
 
+## Browser Dynamic construction and later-frame gate
+
+The single `WEB_LAYERS` table now includes `light.Dynamic` only when the game's
+desktop main provides it. The original constructor text supplies both
+`keep_dynamic` and Dynamic, so Low does not silently become High. The same
+table selects package folders for compiler-traced shader roots; a layer root
+within a selected package also covers bundles such as Film and its Lens.
+Options currently must be a qualified literal struct with literal booleans,
+numbers and enum values. Local values, function calls and spreads are refused
+with the layer's name before exports are made, because a generated export
+cannot borrow the desktop main's locals.
+
+A fresh 3D starter with only Dynamic Low added to its main passes the desktop
+check and the ordinary browser build. The generated keep and provider calls
+contain the identical explicit options. Its delivery has 89 reachable shader
+entries and reports 5.3 MB before compression. This is a build result, not an
+Edge picture or startup measurement.
+
+The first later-frame gate found a remaining picture difference at 480x270.
+Three frames use times 0, 1/60 and 2/60, Low Dynamic and default Film, with exact
+rendering. Within each backend, one uninterrupted scope and three separate
+scopes with both typed handles retained give byte-identical pictures. Across
+Direct3D 12 and SDL Vulkan all six pictures have zero pixels over 6/255, with a
+maximum difference of 2. WebGPU's solid frames have 0, 569 and 218 pixels over
+6/255, with maxima 1, 22 and 18; the evening frames have 0, 317 and 120, with
+maxima 2, 27 and 19. The allowed count remains one pixel in a thousand. This
+isolates a later-frame WebGPU rendering defect, rather than a state-retention
+defect or a reason to loosen the tolerance.
+
+Turning antialiasing off removes the difference in all three solid frames,
+with a maximum of 1. Removing Film does too. Disabling exposure adaptation or
+ray shadows leaves the original failure unchanged. Lens steady reads actual
+depth through `Frame.whole`, which supplies a sharp sampler; its integer depth
+fetches therefore correctly use nearest clamped texels. Jitter and temporal
+history are being split next. These diagnostic runs do not establish browser
+parity for default temporal antialiasing.
+
+With temporal antialiasing still enabled but jitter forced to zero, the later
+solid frames have 51 and 50 pixels over tolerance, with maxima 14 and 13.
+Keeping jitter but disabling only history reuse in `lens_steady` returns all
+three frames to zero pixels over tolerance and maximum 1. Thus the remaining
+difference is in the temporal history path. These are diagnostic alterations,
+not the default behavior offered to a game.
+
+On the Dynamic table handover source, all 112 package-owned sack-tool tests
+pass on Windows; one Linux-only case is skipped. Four deliberate faults are
+caught: losing the Dynamic row, losing its keep arguments, losing its shader
+root, and bypassing the production options guard. The original source is
+restored after each fault. API generation writes no files. Full CI is pending.
+
 
 The shared raw-shadow helpers also have two shader-test consumers in
 `far_check` and `light_check`. Their depth declarations and generated test
