@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **A recording keeps the whole loading progress.** The count of prepared drawing programs, which comes before the first picture is known, was left out, so a loading page could hear one answer more in the run than in its replay. Older recordings still play.
+
 - **A UI loads its font assets without a saved readiness flag.** Call `ui.load_font(mut cx.files, FONT)` in every update, including while paused. It caches the host checksum beside the decoded font, retries corrected files and names missing or broken files by path in `cx.problems`; built-in letters stay available. New projects link to the recipe. Desktop input methods receive a candidate-area update only when its rectangle or field changes, or text input reopens.
 
 - **An input method shows its selected clause and places candidates by the painted caret.** A composition preview visually replaces selected text; cancelling restores that text, and only committed text changes its value. Browser UTF-16 ranges and SDL scalar ranges become whole-grapheme highlights. New recordings retain clause events; older recordings keep a caret after the preview. Candidate rectangles are presentation data and stay out of snapshots.
