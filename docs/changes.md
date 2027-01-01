@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Unseen reflections are an optional browser choice.** A game's `.ScreenAndRays` source or explicit `rays.Tracing` selects the retained adapter. Full devices use software scene rays even without optional GPU features; four-storage devices keep Screen. The ordinary 3D starter carries no extra ray shaders. Cold browser shader preparation is much slower than Screen and keeps the loading picture visible. [Browser pictures, startup and size](design/research/mirrors-rays-web.md). A completed long compilation no longer produces a false idle-picture warning before its next player turn.
+
 - **Players can choose reflections of unseen things on the desktop.** `lens.Player { reflections: .ScreenAndRays }` uses the scene already shared by `rays.Tracing` and borrows Dynamic's light field. `platform.Native` supplies the adapter. Screen stays the default; Low quality and small devices join no ray scene. One local source witness checks scene hits and sky without global resets. [Pictures, costs and known bias](design/research/mirrors-rays.md).
 - **Headless recordings keep file arrivals.** `Sim.record()` now writes the same file sizes, checksums and arrival frames as a real run, without retaining asset bodies. Replay uses the recorded source or baked bytes even when another preferred form is present. Both native hosts read the alternatives separately during preflight. A folder with only incompatible baked files is refused before the game starts; include the original files or record the packaged game again. Older headless recordings without `files recorded` remain input scripts whose loading depends on the asset folder.
 

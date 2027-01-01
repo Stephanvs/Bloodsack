@@ -10,13 +10,15 @@ test('a repeated developer problem is kept and printed only once',()=>{
   assert.deepEqual(warnings,host.problems);
 });
 
-test('an incomplete idle picture names its wait after ten seconds and leaves compilation alone',()=>{
+test('an incomplete picture waits ten idle seconds after compilation before naming its wait',()=>{
   const problems=[],statuses=[],host={pictureWaitSince:100,waitingFor:'pass glazes town: glaze_fs',renderer:{pipelineCache:new Map()},problem:text=>problems.push(text),onStatus:text=>statuses.push(text)};
   Host.prototype.checkPictureWait.call(host,10099);assert.equal(problems.length,0);
   host.renderer.pipelineCache.set('busy',{state:'pending'});
   Host.prototype.checkPictureWait.call(host,11000);assert.equal(problems.length,0);
   host.renderer.pipelineCache.clear();
-  Host.prototype.checkPictureWait.call(host,11001);
+  Host.prototype.checkPictureWait.call(host,11001);assert.equal(problems.length,0);
+  Host.prototype.checkPictureWait.call(host,20999);assert.equal(problems.length,0);
+  Host.prototype.checkPictureWait.call(host,21001);
   assert.match(problems[0],/pass glazes town: glaze_fs/);assert.match(statuses[0],/glaze_fs/);
 });
 

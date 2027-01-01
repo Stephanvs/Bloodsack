@@ -186,8 +186,10 @@ export class Host {
   }
   problem(text) { if (!this.problems.includes(text)) { this.problems.push(text); console.warn(text); } }
   checkPictureWait(now = performance.now()) {
-    if (this.pictureWaitSince === undefined || now-this.pictureWaitSince < 10000 || this.stopped || this.pagePaused || this.recovery) return;
-    if ([...(this.renderer.pipelineCache?.values() || [])].some(ticket => ticket.state === 'pending')) return;
+    if (this.pictureWaitSince === undefined || this.stopped || this.pagePaused || this.recovery) return;
+    // Let the next player turn consume completed preparation jobs before calling a long compilation an idle wait.
+    if ([...(this.renderer.pipelineCache?.values() || [])].some(ticket => ticket.state === 'pending')) { this.pictureCompileAt=now;return; }
+    if (now-Math.max(this.pictureWaitSince,this.pictureCompileAt ?? this.pictureWaitSince)<10000) return;
     const words = `The game picture is waiting for ${this.waitingFor || 'the next drawable game frame'}. No shader is still compiling. Check the developer console for the named problem.`;
     if(this.pictureWaitMessage===words)return;
     this.pictureWaitMessage=words;this.problem(words);this.onStatus?.(words);

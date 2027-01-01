@@ -1,6 +1,6 @@
 # Reflections of unseen things through shared rays
 
-PASS for the optional desktop adapter. Adopt it for desktop players who choose it; keep screen reflections as the default. Browser integration is a separate follow-up and currently stays with the screen.
+PASS for the optional desktop adapter. Adopt it for desktop players who choose it; keep screen reflections as the default. [The later browser follow-up](mirrors-rays-web.md) records actual software-ray execution, recovery, startup and download cost separately from these desktop measurements.
 
 Implementation `8ab38dabb4f08e2319c50dc15cc7eafd57c4507b604c3da15e4d90f98f613a80`, on base `59321f50810cffcff7deff936acd851676d079f60ba7a0e213a10f8f7701e4bd` with the preceding Low setting. [Exact data](mirrors-rays.json) includes the measured binary hash, all 576 timestamp samples, the lossless picture hashes and the inspection metrics. The later change to stale retained-handle diagnostics does not affect the measured adapter or shaders.
 
@@ -62,7 +62,7 @@ An ordinary gallery materials scene also draws with Basic and both Dynamic tiers
 
 ## Checks and reproducibility
 
-All 132 saved default High screen RGB and coverage PFMs remain byte-identical across the door, bulb and rippled floor. The setting/device matrix covers twelve combinations of storage limit, source mode and quality; no-adapter fallback is explicit. Scene bindings use 15 sampled textures, six read buffers, three write textures, one write buffer and four uniform blocks. The separate temporal variant uses twelve sampled textures and four writes. WGSL translates, including portable atomic lost counters; actual browser execution of these new entries is still pending.
+All 132 saved default High screen RGB and coverage PFMs remain byte-identical across the door, bulb and rippled floor. The setting/device matrix covers twelve combinations of storage limit, source mode and quality; no-adapter fallback is explicit. Scene bindings use 15 sampled textures, six read buffers, three write textures, one write buffer and four uniform blocks. The separate temporal variant uses twelve sampled textures and four writes. WGSL translates, including portable atomic lost counters. Browser execution was pending at this desktop handover; the later proof is linked above.
 
 Native controls: 43 pass. They include all 524,288 screen coordinate/HDR pairs, 65,536 signed scene/sky/light/strength cases, stable and changed scene/sky history, mixed rejection, primary identity rejection, conservation, Dynamic ownership and Low. Scene-key luminance error is at most 1.35% in the codec fixture. The real hidden-source test records three strong bright-source invalidations in three stable frames and 36 in nine moving frames. Its inspection layer explicitly extends raw-image lifetimes so it cannot accidentally read a later allocation reuse.
 

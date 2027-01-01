@@ -9,6 +9,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 WEB = {
+    'rays.Tracing': ('engine/rays/tracing.blood', 'Tracing'),
+    'lens.SceneReflections': ('engine/lens/scene_rays.blood', 'SceneReflections'),
     'light2.Lamps': ('engine/light2/lamps.blood', 'Lamps'),
     'light.Dynamic': ('engine/light/light.blood', 'Dynamic'),
     'lens.Film': ('engine/lens/passes.blood', 'Lens'),
@@ -21,8 +23,6 @@ NATIVE = {
     'air.Outdoors': ('engine/air/outdoors.blood', 'Outdoors'),
     'liquid.Show': ('engine/liquid/look.blood', 'Show'),
     'paths.Traced': ('engine/paths/tracer.blood', 'Traced'),
-    'rays.Tracing': ('engine/rays/tracing.blood', 'Tracing'),
-    'lens.SceneReflections': ('engine/lens/scene_rays.blood', 'SceneReflections'),
     'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
     'vgeo.Clustered': ('engine/vgeo/clustered.blood', 'Clustered'),
     'screen.Over': ('engine/screen/screen.blood', 'Over'),
