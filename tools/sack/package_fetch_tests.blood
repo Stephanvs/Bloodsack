@@ -1,0 +1,63 @@
+namespace sack_tool
+
+struct FetchReplies { answers: Vec<std.sys.Output>, calls: Vec<Vec<str>> = [] }
+fn fetch_replies(answers: Vec<std.sys.Output>) -> std.sync.Shared<std.sync.Mutex<FetchReplies>> { std.sync.Shared.new_mutex(FetchReplies { answers: answers.clone() }) }
+fn drop_fetch_replies(move held: std.sync.Shared<std.sync.Mutex<FetchReplies>>) { std.sync.Shared.release_mutex(move held) }
+service FetchCalls { fn commands() -> Vec<Vec<str>>; }
+layer FetchProcess(answers: Vec<std.sys.Output>): std.sys.Process, FetchCalls needs { std.sys.Process } {
+    let held: std.sync.Shared<std.sync.Mutex<FetchReplies>> = fetch_replies(answers);
+    defer drop_fetch_replies(move held);
+    fn run_status(c: std.sys.Command) -> std.sys.Output {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let at = s.calls.len()
+            s.calls.push(c.args.clone())
+            assert at < s.answers.len()
+            s.answers[at].clone()
+        }
+    }
+    fn commands() -> Vec<Vec<str>> { std.sync.Shared.with_mutex(held) { mut s => s.calls.clone() } }
+    fn self_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
+    fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
+    fn exit(code: u8) { std.sys.Process.exit(code) }
+}
+
+const MISSING_RECEIPT: str = "{\"ok\":false,\"error\":\"workspace_refused\",\"message\":\"package.lock: official dependency flac is not cached (missing or invalid workspace receipt); run blood pkg fetch\"}"
+fn fetch_answer(text: str, code: u8 = 0, error: str = "") -> std.sys.Output { std.sys.Output { status: .Code { code }, stdout: text.clone(), stderr: error.clone() } }
+fn query_for_fetch() -> std.sys.Command { let c = std.sys.command("pretend-blood"); c.args = ["--json", "show", "camp.World"]; c }
+
+test "package fetch recovers missing receipts once and keeps the query answer exact" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, FetchProcess([fetch_answer(MISSING_RECEIPT, 1), fetch_answer("pkg: verified\n"), fetch_answer("{\"ok\":true}\n")]) } {
+        let out = compiler_reply(query_for_fetch(), "reading compiler information")?
+        assert went_well(out) && out.stdout == "{\"ok\":true}\n"
+        assert FetchCalls.commands() == [["--json", "show", "camp.World"], ["pkg", "fetch"], ["--json", "show", "camp.World"]]
+        assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "").is_empty()
+    }
+}
+
+test "package fetch failure names the one recovery command and does not retry the query" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, FetchProcess([fetch_answer(MISSING_RECEIPT, 1), fetch_answer("", 1, "offline")]) } {
+        let error = stop_text(try compiler_reply(query_for_fetch(), "reading compiler information"))
+        assert error.contains("blood pkg fetch") && error.contains("offline")
+        assert FetchCalls.commands() == [["--json", "show", "camp.World"], ["pkg", "fetch"]]
+    }
+}
+
+test "package fetch leaves cached answers and unrelated compiler errors alone" {
+    for answer in [fetch_answer("{\"ok\":true}"), fetch_answer("{\"ok\":false,\"error\":\"not_found\",\"message\":\"run blood pkg fetch\"}", 1), fetch_answer("bad source", 1)] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, FetchProcess([answer.clone()]) } {
+            let out = compiler_reply(query_for_fetch(), "reading compiler information")?
+            assert out.stdout == answer.stdout && out.status == answer.status
+            assert FetchCalls.commands() == [["--json", "show", "camp.World"]]
+        }
+    }
+}
+
+test "package fetch retries at most once even when the receipt is still refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Process.Test, FetchProcess([fetch_answer(MISSING_RECEIPT, 1), fetch_answer("pkg: verified"), fetch_answer(MISSING_RECEIPT, 1)]) } {
+        let out = compiler_reply(query_for_fetch(), "reading compiler information")?
+        assert !went_well(out) && out.stdout == MISSING_RECEIPT
+        assert FetchCalls.commands().len() == 3
+    }
+}

@@ -15,6 +15,8 @@ sack build --web
 
 The commands work on Windows and Linux. [Build SDL once on Linux](../../docs/linux.md); `run` then opens a window and `pack` makes an executable with SDL linked into it. The pack still carries SDL's licence.
 
+The first command that needs missing Blood packages fetches the versions in `package.lock` automatically, including before a browser build's compiler queries. A long fetch reports progress on stderr and in `build/sack-progress.log`. If fetching fails, the message names `blood pkg fetch` to run in the project after correcting the problem. A query is retried once after a successful fetch.
+
 `sack build --web` makes `build/web/NAME`, a folder for any static HTTP server. It discovers the game's world and writes the browser exports in a copied workspace. Game source stays unchanged. `sack build examples/swarm --web --out build/site` selects an example and another output folder. Browser support is copied from the engine when needed. The engine's 2D painter and shaders run through the shared WebGPU driver; see [browser support and its proof](../web/README.md).
 
 ## Is the game in order?
