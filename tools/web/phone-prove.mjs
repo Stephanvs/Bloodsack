@@ -87,6 +87,8 @@ async function compareSolids(c,entry){
       if(state.ready){
         // Native references contain the game canvas alone, without the browser host's menu chrome.
         await c.evaluate("document.querySelector('#page-menu').style.visibility='hidden'");
+        // The desktop draws in full quality. A page on a touch screen would choose smaller shadow maps by itself.
+        await c.evaluate("sack.quality==='native'||sack.setQuality('native')");
         await c.evaluate('sack.step();sack.settled()');state=await c.evaluate(inspect);
         warmup.push({step:state.frames,basic:state.basic,models:state.models.length,renderedFrame:await c.evaluate('sack.renderer.proofUniforms?.[118]')});
         if((entry.compare==='still'||state.models.length===5)&&state.basic){
