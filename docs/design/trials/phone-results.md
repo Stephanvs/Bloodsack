@@ -143,9 +143,9 @@ checks on Android and iOS. The hidden input uses at least a 16 CSS-pixel font to
 avoid focus zoom on browsers that zoom small text inputs.
 
 The 100-degree camera ceiling was chosen by inspecting board, follow and
-first-person native pictures. The starter's shallower portrait pose fits its
-actual floor edges and star appearance points with a five-percent margin; the
-board occupies about 82 percent of the width. Full widening is about 131 degrees
+first-person native pictures. The starter's shallower portrait pose fits the
+box containing its floor and star appearance points with a five-percent margin; the
+board occupies about 76 percent of the width. Full widening is about 131 degrees
 upright and makes the subject small. Native controls are byte-identical at
 16:9, wider, and for an explicit fixed square. The actual primary-renderer
 regression fails if its whole-window aspect is deliberately dropped. Explicit
@@ -313,9 +313,11 @@ model release the animated native-reference comparison passes at frames 12,
 tolerance; device recovery preserves the live dump. Scientific comparisons
 exclude browser menu chrome and explicitly keep their fixed camera projection.
 
-The starter's intentional background correction uses its horizon colour below
-the horizon, removing the dark band in the portrait board view. Other desktop
-render fixtures keep their original projections and shader programs.
+The starter retains its original dark ground, `rgb(0.04, 0.05, 0.12)`. Only
+the narrow-window branch changes the sky after `scene.day`, matching the light
+returned by the sunlit ground. A small fill light in that branch lifts the
+otherwise nearly black shaded board and objects. Wide desktop windows keep
+the original sky and lighting. `Eye3.fit` takes two opposite box corners.
 
 
 The required `python tools/core/prove.py SACK inspector in_3d` gate passes:
@@ -331,3 +333,61 @@ explicit fixed-square routing remains unchanged, and all seven saved native
 camera PNGs are byte-identical across the shadow-budget addition. The actual
 3D phone flow verifies Automatic uses 1024-square shadow arrays, Full resolution
 restores 2048, and Automatic restores 1024 again without changing canvas density.
+
+
+## Final sky and joined frame layers
+
+The phone work rebased once onto
+`31d61c1fb8943f6a064c0273d6ab058016ea6b5e67bd5f136b91616927fc159a`,
+which unifies preparation and loading under `render.Passes`. Its new reflection
+history also requires fresh native/browser comparisons. The earlier timing and
+allocation tables above identify their original source commits; no new timing
+claim is made for the changed reflection algorithm.
+
+The rejected lavender delivery is retained as a rendered negative control. Its
+actual score contrast is 2.77:1, correctly failing the required 4.5:1 assertion;
+its sky/land bands differ by 59.24 levels out of 255. The first dark trial also
+fails the band assertion at 14.42 levels. The final narrow sky uses side
+`rgb(0.1054, 0.1151, 0.217)` and top `rgb(0.0985, 0.1078, 0.2053)`.
+The calibrated portrait bands differ by less than 0.05 levels out of 255.
+The board spans 886 of 1170 canvas pixels (75.7 percent). A central shaded
+front-face pixel lifts from RGB 4/9/17 without the fill to 33/56/52 with it.
+Landscape uses the unchanged wide-window lighting; its camera sees no horizon
+in the measured background stripe.
+
+The pixel gate measures the actual painted score location, erodes its white
+glyph mask to exclude antialiased edges, and compares conservative ink and
+local background luminance. Both starter flows require at least 4.5:1 in both
+orientations. The 3D score measures 4.86:1 portrait and 4.94:1 landscape; the 2D
+score measures 5.28:1 in each. Synthetic dark, lavender and unmeasurable controls
+cover the measuring code. Horizon rows come from the submitted inverse
+projection, outside the shader's blend, rather than an assumed camera pitch.
+
+A fast round beside the native model comparison is now one command, using
+already built deliveries:
+
+```text
+node tools/web/baseline-prove.mjs PATH_TO_3D_STARTER_DELIVERY .scratch/baseline
+```
+
+Its optional third argument replaces `build/web/web_solid_check`. It runs the
+complete 3D starter touch/lifecycle flow and all five animated models at frames
+12, 24 and 36, including device recovery, strictly at default limits with no
+optional features. Reflections and their history stay enabled. It reports
+execution separately from the native pixel comparison. Before the new reflection
+repair this gate rejects the actual RGBA32Float/filterable history binding;
+the failure is preserved as integration evidence.
+
+
+The original and revised `draw_yard` functions were rendered through the same
+joined engine at 1280 by 720, replay seed 1 at two seconds. Their complete PNG
+bytes are identical (SHA-256
+`333c699387b6716d2aa0ac2f584c5648d0c7055cb8c38d2b77b879be1bdbea57`).
+This is the original dark-ground desktop appearance, rather than a comparison
+against the rejected lavender version.
+
+On the joined frame-layer base, affected suites pass: sack 461, pages 141,
+web 14, render 161, GUI 145, inspector 52, platform 173 and tool 154. Platform
+has six Linux-only skips and the tool one. Each of the field, touch-control and
+checkpoint fixtures passes its deterministic test, and all 71 Node web tests
+pass. The full-device 3D and baseline-device 2D touch/lifecycle flows pass.
