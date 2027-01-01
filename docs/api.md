@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 202 types and 523 functions, in the namespace `sack`.
+Every game has it. These are its 202 types and 524 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3598,11 +3598,17 @@ pub fn Recording.check_opening(r: Recording, opening: u64) fails { BadRecording 
 pub fn Recording.parse(text: str) -> Recording fails { BadRecording }
 
 /// The files that must be in the map given to `sack.replay` or `replay.open`, each once.
-pub fn Recording.files_needed(r: Recording) -> Vec<FileWant>
+/// With `frame`, only that frame's files, bounded by their recorded sizes, for `frame_with`.
+pub fn Recording.files_needed(r: Recording, frame: Option<u64> = .None) -> Vec<FileWant>
 
 /// Its frames, with the bytes of every file in place. A file that is gone or changed is refused,
 /// because the run would end differently. When both source and baked forms exist, the recorded bytes win.
 pub fn Recording.frames_with(r: Recording, files: Map<str, Vec<u8>>) -> Vec<FrameIn> fails { BadRecording }
+
+/// One frame with its recorded files checked and filled in. Read `files_needed(.Some(n))`
+/// and release each frame after advancing to replay large immutable sources in bounded memory.
+/// Unlike `frames_with`, this checks only this frame; it may refuse a changed file later in the run.
+pub fn Recording.frame_with(r: Recording, frame: u64, files: Map<str, Vec<u8>> = Map.new()) -> FrameIn fails { BadRecording }
 ```
 
 ## `host.blood`: The platform boundary

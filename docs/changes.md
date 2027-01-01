@@ -46,6 +46,12 @@ by the same table. A game's own `System` and `Unbound` derives stay as they are.
 
 - **The sea's portable shaders contain usable WGSL.** Native wave arithmetic keeps `precise`; the WGSL target omits that unsupported qualifier. A WebGPU test checks every program in the renderer and sea preparation inventory for missing code or a stored translation refusal, and an offscreen draw exercises the generated sea programs.
 - **Ray shadows repeat exactly.** World-cell hints now read the previous picture and merge observations into a separate table with atomic maximum. Repeated street and room runs match on Direct3D 12 and Vulkan, with the existing convergence and moving-lamp limits. The hint tables use 4 MiB instead of 2 MiB. No game code changes. [Method, timings and limits](design/research/street-determinism.md).
+- **A large recorded run can load one frame's files at a time.** Read `r.files_needed(.Some(n))`,
+  supply only those bounded files to `r.frame_with(n, files)?`, then release them after advancing.
+  Each frame checks the original sizes and checksums, including the recorded source/baked choice.
+  Whole-run `frames_with` and `replay` still validate all files before starting; the incremental form
+  can refuse a changed file when its frame is reached.
+
 - **A game can distinguish a terrain file wait from a wall.** After a physics step,
   `w.phys.waiting_on_pages(entity)` reports whether that body or mover was held for fine ground.
   The completed-step status stays exact through a snapshot, including a refused source workspace.
