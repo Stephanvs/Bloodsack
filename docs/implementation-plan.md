@@ -45,13 +45,15 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 These are under way side by side on 2027-01-01:
 
 1. **No stop at the first use of anything on the desktop.** What is built for the browser is there, and off for native Vulkan. SDL, which is the default, is being measured first.
-2. **Native Vulkan that never leaves a player without a picture.** When something fails while a game loads, SDL takes over. SDL stays the default: [`design/default-backend.md`](design/default-backend.md) says why, and what would have to change.
+2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. [`design/world-pages.md`](design/world-pages.md) has the proposal.
 3. **Chinese, Japanese and Korean,** with a font that the game brings along.
-4. **Checks on GitHub,** green in every lane.
+4. **Crowds of ragdolls on several threads.** The joints are solved in one sequential part so far, and eight threads are no faster than one.
+
+Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
 After them:
 
-- **Terrain and tiles that stream in pieces,** for worlds larger than the memory.
+- **Digging and tiles in worlds larger than the memory,** after the walk across one.
 - **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 - **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
