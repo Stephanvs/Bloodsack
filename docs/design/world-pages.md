@@ -21,6 +21,16 @@ the bound with the independent global planner over view phases, heights and ever
 halving the bound deliberately fails. Collision must still account for its complete retained
 capacities, builder scratch, pinned pages and deferred releases before using that room.
 
+A turn at one place also bounds the conservative culling union. Before the repair, the ordinary
+1,024-cell test scene began at 24,576 submitted triangles and ended a complete turn at 109,568
+for the same view. Submission was 4.46 times the current need. A cache now rebuilds
+from the current view before its proposed union exceeds both twice the visible triangle count
+and that count plus 1,024 triangles. Small turns retain their upload reuse. The full-turn test
+checks every visible patch remains included, the triangle bound at every angle, and zero
+allocation on the final unchanged view. Disabling the rebuild deliberately fails the test.
+The ground package passes 45 tests and the silent two-backend native suite passes 16 after these
+changes. No new processor-time claim is made for this memory and culling step.
+
 ## Follow-up to the read-only drawing piece
 
 The source now has 384 slots and saved shape version 3. Older stream shapes are refused before their
