@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 202
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 205
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -17,6 +17,7 @@ functions of the package, in the namespace `render`.
 | `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
 | `frame` | The frame while it is drawn: what a pass may use, and short ways to do what most passes do |
 | `glaze` | The optional sprite path |
+| `glaze_reload` | A whole developer shader delivery |
 | `kept` | State that a host keeps across separate provide scopes |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
 | `levels` | Simpler versions of a model |
@@ -549,6 +550,35 @@ pub fn Flat.ready_glaze(mut f: Flat, mut g: gpu.Gpu, id: u64, vertex: gpu.Shader
 
 /// The first sprite program that was drawn without its generated preparation layer.
 pub fn Flat.missing_glaze(f: Flat) -> Option<u64>
+```
+
+## `glaze_reload.blood`: A whole developer shader delivery
+
+```blood
+/// Versioned bytes written by `sack run --watch`. The id describes the component schema; revision describes its code.
+@derive(std.Json)
+pub struct GlazeCode {
+    pub version: u32 = 1
+    pub id: u64
+    pub revision: str
+    pub vertex_dxil: Vec<u8>
+    pub vertex_spirv: Vec<u8>
+    pub vertex_wgsl: str
+    pub vertex_msl: str
+    pub fragment_dxil: Vec<u8>
+    pub fragment_spirv: Vec<u8>
+    pub fragment_wgsl: str
+    pub fragment_msl: str
+}
+
+/// Keeps the generated delivery's identity beside prepared pipelines. It performs no file access.
+pub fn Flat.glaze_source(mut f: Flat, id: u64, source: str, revision: str)
+
+/// Developer deliveries used by this renderer. An ordinary game has none.
+pub fn Renderer.glaze_sources(r: Renderer) -> Vec<str>
+
+/// Replaces all blend variants together before a frame starts. Failure leaves the previous program ready.
+pub fn Renderer.reload_glaze(mut r: Renderer, mut g: gpu.Gpu, path: str, code: GlazeCode) -> bool needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `kept.blood`: State that a host keeps across separate provide scopes

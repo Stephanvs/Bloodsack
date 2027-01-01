@@ -30,10 +30,10 @@ pub fn bind<T: Sprite + Storable>(store: sack.Store<T>, mut scene: sack.Scene)
 pub fn sprite<T: Sprite>(p: T, mut scene: sack.Scene, original: sack.Sprite, place: sack.Transform2)
 
 /// One precompiled program in the generated catalog. A player never needs Slang.
-pub struct Program { pub id: u64, pub vertex: gpu.Shader, pub fragment: gpu.Shader }
+pub struct Program { pub id: u64, pub vertex: gpu.Shader, pub fragment: gpu.Shader, pub source: str = "", pub revision: str = "" }
 
 /// Builds a generated catalog entry. Shader bodies are kept only when the game uses this catalog.
-pub fn compiled(id: u64, vertex_dxil: Vec<u8>, vertex_spirv: Vec<u8>, vertex_wgsl: str, vertex_msl: str, fragment_dxil: Vec<u8>, fragment_spirv: Vec<u8>, fragment_wgsl: str, fragment_msl: str) -> Program
+pub fn compiled(id: u64, vertex_dxil: Vec<u8>, vertex_spirv: Vec<u8>, vertex_wgsl: str, vertex_msl: str, fragment_dxil: Vec<u8>, fragment_spirv: Vec<u8>, fragment_wgsl: str, fragment_msl: str, source: str = "", revision: str = "") -> Program
 
 /// Generated parameterless providers append their programs here. No function value crosses an inline game hook.
 pub service Catalog default NoCatalog {

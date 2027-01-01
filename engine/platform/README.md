@@ -26,7 +26,7 @@ A game that fetches this package from outside also lists `allow_callbacks: ["blo
 | `--record run.txt` | Writes down everything that happens |
 | `--replay run.txt --dump state.json` | Runs it again and writes the state at the end. The state is always the same, with a window or without one |
 | `--keep moments` | The player presses F9, and the last 30 seconds are a recording in that folder. `--replay` shows them |
-| `--watch` | Shows a picture, a model or a sound in its new form when its file changes, while the game runs. Every asset store of the game loads its changed files again too. A run in which that happened cannot be played back |
+| `--watch` | Shows a picture, a model, a sound or a compiled sprite shader in its new form while the game runs. `sack run --watch` also compiles changed sprite sources and their includes. Failed shader compilation or a changed component layout keeps the last good picture; layout changes need a restart. Every asset store loads its changed files again too. A run in which that happened cannot be played back |
 | `--measure 600` | Runs by the clock, unseen and unheard, and prints how even the frames and the sound were |
 
 `DesktopOptions` has the same settings for a program that provides `platform.Desktop` itself. Its `keep` also chooses the button and the seconds. A game that ships with it writes `platform.play<MyGame>("my_game", keep: .Some(platform.Keep {}))`.
