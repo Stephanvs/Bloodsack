@@ -7,9 +7,10 @@ import {withEdge} from './edge.mjs';
 
 const page=readFileSync(new URL('../../engine/web/index.html',import.meta.url));
 const host=readFileSync(new URL('../../engine/web/host.mjs',import.meta.url));
-let mode;const rows=[];
+let mode,faviconRequests=0;const rows=[];
 const server=createServer((request,response)=>{
   const path=new URL(request.url,'http://localhost').pathname;
+  if(path==='/favicon.ico')faviconRequests++;
   if(path==='/')response.writeHead(200,{'Content-Type':'text/html'}).end(page);
   else if(path==='/host.mjs'){
     if(mode==='recovered'){response.writeHead(200,{'Content-Type':'text/javascript'}).end('export class Host { async load() {} start() { window.recovered=true; } close() {} }');return;}
@@ -39,6 +40,7 @@ try{
       assert(recovered,'Try again reused the refused module instead of starting the fixed page');
     }
   });
-  const result={status:'PASS',rows};if(process.argv[2])writeFileSync(process.argv[2],JSON.stringify(result,null,2));
+  assert.equal(faviconRequests,0,'the page requested a separate favicon file');
+  const result={status:'PASS',faviconRequests,rows};if(process.argv[2])writeFileSync(process.argv[2],JSON.stringify(result,null,2));
   console.log(JSON.stringify(result));
 }finally{server.closeAllConnections();await new Promise(r=>server.close(r));}

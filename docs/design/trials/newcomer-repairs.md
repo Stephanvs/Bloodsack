@@ -96,3 +96,37 @@ Both `sack new --help` and `-h` previously tried to create a game and failed in
 an empty filesystem. Both now print the 2D/3D switches and final-folder naming
 rule without reading an engine checkout or writing files. Their regression is
 included in the passing 144-test package run, and the guide states the same rule.
+
+## Icon and final validation
+
+The favicon regression failed on the original page. Its embedded SVG now passes
+the regression, and the five fresh browser failure profiles requested no
+`favicon.ico`. No extra delivery file is needed. A final-review regression also
+showed that startup retry reused the failed import. Retry now reloads the
+document before modules are available; the actual missing-module browser case
+starts successfully after the server is corrected and Try again is pressed.
+
+The repaired timing row used the source in
+`eb3fa693f923def50a14a0d8fc0974ae4545434fa91824ef822cf55ad13fba63`.
+Those measurements preceded the fallback and diagnostic changes. The final
+rebuilt delivery was then checked in two fresh profiles, with a normal effect
+and a deliberately refused effect. Both drew complete pictures and kept
+stepping; the refused effect produced exactly one named compiler warning and
+the proof reported the same warning.
+
+Focused results:
+
+- sack_tool: 144 passed; one additional Linux-only case skipped.
+- render: 153 existing tests passed, then the added record-preservation case passed.
+- glazes: all five tests passed, including refused first-picture fallback.
+- web: all ten native tests passed after fetching its declared pinned dependency.
+- JavaScript: all 50 tests passed, followed by the additional startup-retry regression.
+- Actual browser bootstrap: five failure cases, successful retry after restoring
+  a missing module, and zero separate favicon requests.
+- The required `python tools/core/prove.py SACK inspector in_3d` passed: the
+  inspector copy compiled, inspector and live-effect tests passed, and a fresh
+  3D game passed checking, profiling and screenshot creation.
+- All six recorded original-project hashes remained unchanged.
+
+Full verification remains pending CI. These browser observations use Windows
+Edge; they do not establish timings or rendering on other browsers or systems.
