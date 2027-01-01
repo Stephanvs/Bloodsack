@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 76 types and 177
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 76 types and 178
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -522,6 +522,7 @@ pub trait GroundFollow {
 }
 
 /// One paged terrain component. A store uses `land.follow(mut cx, transform, [world_place])` once in update.
+/// Fine collision uses `phys.stand_on_pages(mut land, transform)` before the physics step; ordinary Terrain uses `phys.stand_on`.
 @derive(sack.Saved)
 pub struct GroundStream {
     // private state
@@ -539,6 +540,9 @@ pub fn GroundStream.problems(s: GroundStream) -> Vec<str>
 
 /// The configured total byte limit.
 pub fn GroundStream.limit(s: GroundStream) -> u64
+
+/// Bytes already reserved for this source's collision caches and their builders, separate from source and drawing.
+pub fn GroundStream.collision_bound(s: GroundStream) -> u64
 
 /// How many page payloads are currently resident.
 pub fn GroundStream.loaded(s: GroundStream) -> u64

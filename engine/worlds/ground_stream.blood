@@ -40,7 +40,7 @@ priv struct GroundRead {
 }
 
 @derive(Copy, Eq, sack.Saved)
-priv struct GroundGoal { key: assets.GroundKey = assets.GroundKey {}, near: u32 = 0, order: u32 = 0, shadow: bool = false, feet: bool = false }
+priv struct GroundGoal { key: assets.GroundKey = assets.GroundKey {}, near: u32 = 0, order: u32 = 0, shadow: bool = false, feet: bool = false, body: bool = false }
 
 /// What a fine sample means. Unread ground is never a zero height or an empty cell.
 @derive(Eq, Show)
@@ -84,6 +84,7 @@ impl GroundFollow for sack.Store<GroundStream> {
 }
 
 /// One paged terrain component. A store uses `land.follow(mut cx, transform, [world_place])` once in update.
+/// Fine collision uses `phys.stand_on_pages(mut land, transform)` before the physics step; ordinary Terrain uses `phys.stand_on`.
 @derive(sack.Saved)
 pub struct GroundStream {
     priv path: str
@@ -111,6 +112,9 @@ pub struct GroundStream {
     priv turn: u64 = 0
     priv peak: u64 = 0
     priv followed: Option<u64> = .None
+    priv body_pins: Vec<assets.GroundKey> = []
+    priv pin_count: u64 = 0
+    priv collision_bytes: u64 = 0
     priv index_failed: bool = false
     priv notes: Vec<str> = []
 }
@@ -122,6 +126,17 @@ impl sack.Dump for GroundStream {
     fn save(x: GroundStream, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(x, mut out)? }
     fn load(mut from: sack.Loader) -> GroundStream fails { sack.BadSnapshot } {
         let s: GroundStream = sack.Saved.load(mut from)?
+        if s.pin_count > GROUND_SLOTS || (!s.body_pins.is_empty() && s.body_pins.len() != GROUND_SLOTS) || (s.pin_count > 0 && s.body_pins.is_empty()) || s.collision_bytes > 64 * 1024 * 1024 {
+            fail sack.BadSnapshot { at: "ground stream", why: "saved collision pins or their byte reservation have the wrong size" }
+        }
+        if !s.body_pins.is_empty() {
+            let pins = Vec.filled(GROUND_SLOTS, assets.GroundKey {})
+            for n in 0..s.pin_count {
+                if s.body_pins[n].level != 0 || !(s.directory is .Some(index) && index.build.contains(s.body_pins[n])) { fail sack.BadSnapshot { at: "ground stream", why: "a saved collision pin names no fine page" } }
+                pins[n] = s.body_pins[n]
+            }
+            s.body_pins = move pins
+        }
         if !s.slots.is_empty() {
             if s.slots.len() != GROUND_SLOTS || s.reads.len() != GROUND_READS || s.goals.len() != GROUND_SLOTS || s.viewers.len() != GROUND_SLOTS || s.places.len() != GROUND_SLOTS {
                 fail sack.BadSnapshot { at: "ground stream", why: "saved cache tables have the wrong size" }
@@ -146,7 +161,7 @@ impl sack.Dump for GroundStream {
     }
     /// A name and no fields: a request number that somebody changes in the inspector would lose its answer. Count the version
     /// up when the saved fields change, so that an older snapshot is refused.
-    fn shape(_probe: Option<GroundStream>, mut out: sack.Shapes) { out.put("worlds.GroundStream, version 3") }
+    fn shape(_probe: Option<GroundStream>, mut out: sack.Shapes) { out.put("worlds.GroundStream, version 4") }
 }
 
 /// Opens a source with the 384 MiB walking defaults, without reading it yet.
@@ -168,7 +183,7 @@ pub fn GroundStream.with(path: str, how: GroundStreamOptions) -> GroundStream {
 
 priv fn ground_table_room() -> u64 {
     // Fixed upper bounds keep admission identical on 32- and 64-bit hosts. Layout tests check the real capacities fit.
-    512 + GROUND_SLOTS * (128 + 32 + 16 + 16) + GROUND_READS * (64 + 2048) + 32 * 1024 + 21845 * 4
+    512 + GROUND_SLOTS * (128 + 32 + 16 + 16 + 16) + GROUND_READS * (64 + 2048) + 32 * 1024 + 21845 * 4
 }
 
 fn ground_plan_room(entries: u64) -> u64 { entries * 96 + 129 * 129 * 4 + GROUND_SLOTS * 32 }
@@ -182,6 +197,8 @@ fn GroundStream.note(mut s: GroundStream, line: str) {
 pub fn GroundStream.problems(s: GroundStream) -> Vec<str> { s.notes.clone() }
 /// The configured total byte limit.
 pub fn GroundStream.limit(s: GroundStream) -> u64 { s.limit }
+/// Bytes already reserved for this source's collision caches and their builders, separate from source and drawing.
+pub fn GroundStream.collision_bound(s: GroundStream) -> u64 { s.collision_bytes }
 /// How many page payloads are currently resident.
 pub fn GroundStream.loaded(s: GroundStream) -> u64 { let n: u64 = 0; for r in s.slots { if r.page.is_some() { n += 1 } }; n }
 /// Requests still owned by the host, including cancelled ones awaiting their last reply.
@@ -228,6 +245,7 @@ pub fn GroundStream.copy_for_draw(mut into: GroundStream, source: GroundStream) 
         into.places = Vec.filled(source.places.len(), math.Vec3.ZERO)
     }
     into.clock_tick = source.clock_tick; into.viewer_count = source.viewer_count
+    into.collision_bytes = source.collision_bytes
     into.world_scale = source.world_scale; into.upright = source.upright
     for n in 0..source.viewer_count { into.places[n] = source.places[n] }
     let .Some(index) = source.directory else { return }
@@ -279,6 +297,20 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
     let levels = build.levels() ?? 0
     let extent = (build.pages * 128).to_f32() * build.spacing
     let viewers = eyes.len()
+    if s.pin_count > 0 {
+        let next: [assets.GroundKey; 384] = [assets.GroundKey { level: std.u32.MAX }; 384]
+        for n in 0..viewers {
+            let eye = eyes[n]
+            if eye.is_finite() && eye.x >= 0.0 && eye.z >= 0.0 && eye.x <= extent && eye.z <= extent {
+                let width = build.spacing * 128.0
+                next[n] = assets.GroundKey { x: std.num.min((eye.x / width).to_i32(), build.pages.to_i32() - 1), z: std.num.min((eye.z / width).to_i32(), build.pages.to_i32() - 1) }
+            }
+        }
+        if !ground_centres_fit(s.body_pins.view_of()[0..s.pin_count], next[0..viewers], assets.GroundKey { level: levels - 1 }) {
+            s.note("ground collision pins and player centres exceed the 384 page slots; the previous selection is retained. Reduce separated bodies or player places")
+            return
+        }
+    }
     let changed = s.reconsider || s.replan || s.viewer_count != viewers
     let replan = s.replan || s.viewer_count != viewers
     for n in 0..viewers {
@@ -327,6 +359,7 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
 
 fn ground_before(a: GroundGoal, b: GroundGoal, root: u32, covered: bool) -> bool {
     if (a.key.level == root) != (b.key.level == root) { return a.key.level == root }
+    if a.body != b.body { return a.body }
     if a.shadow != b.shadow { return !a.shadow }
     if a.near != b.near { return a.near < b.near }
     if a.key.level != b.key.level { return if covered { a.key.level < b.key.level } else { a.key.level > b.key.level } }

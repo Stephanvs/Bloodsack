@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 196 types and 521 functions, in the namespace `sack`.
+Every game has it. These are its 201 types and 521 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -126,6 +126,7 @@ Every game has it. These are its 196 types and 521 functions, in the namespace `
 | `framing` | The rules by which a camera shows several at once |
 | `glaze` | The optional data of a sprite function |
 | `ground` | Height ground shared by terrain authors and physics, without a dependency on either package |
+| `ground_pages` | The small contract between a paged source and physics |
 | `inspection` | A tool can ask a resource for its editor without the engine knowing the package that owns it |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
@@ -4152,6 +4153,56 @@ pub trait HeightGround {
     /// A mark of a chunk's geometry, including its one-cell neighbours. Different geometry needs a different mark,
     /// also after replacing a component. An unchanged mark avoids reading or rebuilding its triangles.
     fn stamp(g: Self, chunk_x: u32, chunk_z: u32) -> u64;
+}
+```
+
+## `ground_pages.blood`: The small contract between a paged source and physics
+
+```blood
+/// A 32-cell collision chunk in the global fine grid.
+@derive(Copy, Eq, Hash, Saved)
+pub struct GroundChunkKey { pub x: u32 = 0, pub z: u32 = 0 }
+
+/// Source geometry and the collision room left after source and drawing reservations.
+/// Zero cells means its index has not arrived. `followed` names the last update frame, even then.
+@derive(Copy)
+pub struct PagedGroundInfo {
+    pub cells: u32 = 0
+    pub spacing: f32 = 0.0
+    pub revision: u64 = 0
+    pub followed: Option<u64> = .None
+    pub room: u64 = 0
+    pub failed: bool = false
+}
+
+/// One fine chunk and its one-cell halo, in global coordinates. It is temporary builder input.
+/// Heights have `width` entries a row; open cells have `width - 1`. Unused array entries are zero.
+@derive(Copy)
+pub struct GroundChunk {
+    pub key: GroundChunkKey
+    pub cells: u32
+    pub spacing: f32
+    pub stamp: u64
+    pub from_x: u32
+    pub from_z: u32
+    pub width: u32
+    pub deep: u32
+    pub heights: [f32; 1225] = [0.0; 1225]
+    pub open: [u8; 1156] = [0; 1156]
+}
+
+/// Waiting and failed fine data are never an empty chunk or a height of zero.
+pub enum GroundChunkRead { Ready(GroundChunk), Waiting, Outside, Failed }
+
+/// A source lends only fine collision chunks and reserves pins and bytes before physics allocates.
+pub trait PagedGround {
+    /// Geometry, last follow frame and available collision room. This never starts I/O.
+    fn ground_info(g: Self) -> PagedGroundInfo;
+    /// Atomically replaces this source's collision pins and byte reservation. False keeps the old ones.
+    /// Requests leave through the author's existing `follow` in update, never through this call.
+    fn pin_ground(mut g: Self, chunks: [GroundChunkKey], bytes: u64) -> bool;
+    /// A fine chunk with its own immutable halo. A resident ancestor cannot answer Ready.
+    fn ground_chunk(g: Self, key: GroundChunkKey) -> GroundChunkRead;
 }
 ```
 

@@ -38,6 +38,27 @@ available paths. Halving the declared batch room deliberately makes those real a
 exceed it. The table, staging and atlas terms are also compared with the renderer's real layout.
 No graphics-device state enters source selection or collision admission.
 
+### Fine collision source contract
+
+The source now implements `sack.PagedGround`: geometry and available room, atomic chunk pins,
+and a fine chunk loan. A loan has its 32-cell interior and one-cell halo in fixed arrays, so it
+allocates nothing and needs no neighbouring fine page. A root or other ancestor never answers
+`Ready`; waiting, failed and outside data remain distinct. Pins precede optional visual rings,
+and an impossible union of body pins and player centres keeps the previous selection.
+Collision bytes count in drawing admission even when the presentation content stamp is unchanged.
+
+The opaque source snapshot shape is version 4. Versions 2 and 3 are refused by name before their
+different layouts are read; current pins restore with exact bounded capacity. The four source
+tests pass, and deliberately allowing an ancestor or skipping the byte limit makes the intended
+tests fail. The shared fixed-array loan passes its no-allocation layout test. Worlds has 99 passing
+tests after the corrected old-shape case, and ground has 47.
+
+For the existing 32-cell mesh builder, nine interior/edge and flat/rough/holed cases keep retained
+mesh capacities plus 16 KiB below 480 KiB. All bytes ever allocated during each build, plus
+64 bytes per allocation, stay below 7 MiB; this also bounds the builder's peak. A 121-chunk cache
+and this builder allowance total 63.719 MiB before the remaining bookkeeping. The solver adapter,
+complete-group holds and finished walking proof are not yet claimed by this foundation.
+
 ## Follow-up to the read-only drawing piece
 
 The source now has 384 slots and saved shape version 3. Older stream shapes are refused before their
