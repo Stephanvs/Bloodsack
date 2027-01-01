@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 174
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 175
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -857,6 +857,9 @@ pub struct PageView {
 /// Refuses a paged view whose detail radius could make planning grow with the full finest world.
 /// Paged views allow at most eight patch widths at full detail. Ordinary Terrain keeps its existing choices.
 pub fn Detail.check_pages(d: Detail, build: assets.GroundBuild) fails { assets.BadGround }
+
+/// The global mesh without choosing supplying pages. A renderer with an uploaded root samples it through its page table.
+pub fn ground_patches(build: assets.GroundBuild, eye: math.Vec3, height: f32, d: Detail = Detail {}) -> Vec<Patch> fails { assets.BadGround }
 
 /// Plans the same global patch mesh as ordinary terrain. `height` is ground under the viewer in local metres.
 /// Missing data changes only its area's supplying page. The drawing sampler blends ancestor contributions at shared global points.

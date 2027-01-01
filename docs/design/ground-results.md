@@ -232,7 +232,9 @@ Terrain keeps four view selections and reuses each across its surface and four n
 Patches share an instance buffer by mesh size; distant raw-page casters use four shared caches.
 A stable selection retains a conservative union of visible patches, so a small turn adds newly
 visible patches without uploading everything already included. Rasterization clips this superset.
-A changed selection or placement resets it.
+A changed selection or placement resets it. Once the root is uploaded, drawing asks for the
+global mesh directly; it does not choose and discard a CPU supplier for every patch when the
+shader will resolve the same page table.
 
 Each cache owns three upload slots. A CPU submission receipt says when a list was actually
 submitted, independently of its backend handle; only then may a completion marker release that
@@ -252,7 +254,9 @@ run. These cover near, far and eye-height views, three lighting conditions, and 
 surfaces. A separate native regression compares complete decorated paged pictures with the same
 forced fallback on both backends. Cross-backend equality is a separate check.
 
-The current host meter warms 400 successfully completed `lens_film` pictures, then samples 240.
+The current host meter allows 400 settling pictures, warms 400 successfully completed
+`lens_film` pictures, then samples 240. A synthetic W input begins the walk at the first sample;
+recorded positions must cross the fine-page boundary.
 Native replaces the standard `tone` pass, so a counter watching `tone` never sees completion.
 Hidden real-time runs use ordinary loading and explicitly disable sound. Earlier unpaced runs
 bypassed inventory preparation and are not accepted as final still or walking costs. Final
