@@ -1500,15 +1500,54 @@ never stand in for fine collision. Ordinary `Terrain` keeps its read-only `stand
 Call after authored moves and before car queries. A custom `step_for` or `begin_step_for` passes
 the same seconds as a third argument to `stand_on_pages`.
 
+<!-- program: wide_land -->
 ```blood
-// update
-w.land.follow(mut cx, w.transform, [player_place])
-// fixed_update, after steering bodies or movers
-w.phys.stand_on_pages(mut w.land, w.transform)
-phys3.step(mut w.phys, mut w.transform, mut cx)
-// the normal drawing callback
-ground.show(w.land, w.transform)
+namespace guide.wide_land
+
+@derive(sack.World)
+pub struct Wide {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub land: sack.Store<worlds.GroundStream> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+    pub player: Option<sack.Id> = .None
+}
+
+impl sack.Game for Wide {
+    fn start(mut _cx: sack.Ctx) -> Wide {
+        let w = Wide {}
+        let land = w.ids.spawn()
+        w.transform.add(land, sack.Transform3 {})
+        w.land.add(land, worlds.GroundStream.open("maps/land.ground-index"))
+        let player = w.ids.spawn()
+        w.transform.add(player, sack.Transform3.at(math.Vec3.new(64.0, 20.0, 64.0)))
+        w.phys.body.add(player, phys3.Body {})
+        w.phys.collider.add(player, phys3.Collider { shape: phys3.Shape.box(math.Vec3.ONE) })
+        w.player = .Some(player)
+        w
+    }
+    fn update(mut w: Wide, mut cx: sack.Ctx) {
+        // Once in every update, with the places of all players: what is near them is read first.
+        let places: Vec<math.Vec3> = []
+        if w.player is .Some(e) && w.transform.get(e) is .Some(t) { places.push(t.pos) }
+        w.land.follow(mut cx, w.transform, places)
+    }
+    fn fixed_update(mut w: Wide, mut cx: sack.Ctx) {
+        // After bodies and movers are steered, and before the step.
+        w.phys.stand_on_pages(mut w.land, w.transform)
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+    }
+}
+
+test "a body waits at its place while the ground below it is not there yet" {
+    let t = sack.headless<Wide>()
+    t.step(60)
+    let .Some(player) = t.world.player else { assert false; return }
+    assert t.world.transform.get(player) is .Some(at) && at.pos == math.Vec3.new(64.0, 20.0, 64.0)
+}
 ```
+
+Draw the land with `ground.show(w.land, w.transform)` beside the other layers of `main`.
 
 Collision builds at most two fine chunks per source per call and reuses bounded local mesh slots.
 Its source pins, meshes, metadata, one builder and checkpoint scratch share the source limit.
