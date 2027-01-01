@@ -1537,9 +1537,26 @@ never stand in for fine collision. Ordinary `Terrain` keeps its read-only `stand
 Call after authored moves and before car queries. A custom `step_for` or `begin_step_for` passes
 the same seconds as a third argument to `stand_on_pages`.
 
+This complete game walks over a file-backed source. Build its immutable pages once with
+`sack terrain --function guide.wide_land.page --pages 8 --out assets/hills`, then run its `main`.
+W or the up arrow moves along the camera's `+Z`; A and D move sideways. Replace the small
+source formula with a height picture or another page function for your game.
+
 <!-- program: wide_land -->
 ```blood
 namespace guide.wide_land
+
+/// Global coordinates match on both sides of every page border.
+pub fn height(x: f32, z: f32) -> f32 {
+    12.0 * std.f32.sin(x / 80.0) + 8.0 * std.f32.sin(z / 65.0)
+}
+
+/// The offline builder calls this for fine pages, then derives and checks their parents.
+pub fn page(plan: assets.GroundBuild, key: assets.GroundKey) -> assets.GroundPage fails { assets.BadGround } {
+    assets.GroundPage.generate(plan, key) { x, z =>
+        assets.GroundValue { height: height(x.to_f32() * plan.spacing, z.to_f32() * plan.spacing), weights: 255 }
+    }?
+}
 
 @derive(sack.World)
 pub struct Wide {
@@ -1552,39 +1569,82 @@ pub struct Wide {
 
 impl sack.Game for Wide {
     fn start(mut _cx: sack.Ctx) -> Wide {
-        let w = Wide {}
-        let land = w.ids.spawn()
+        let w = Wide {}; let land = w.ids.spawn(); let player = w.ids.spawn()
         w.transform.add(land, sack.Transform3 {})
-        w.land.add(land, worlds.GroundStream.open("maps/land.ground-index"))
-        let player = w.ids.spawn()
-        w.transform.add(player, sack.Transform3.at(math.Vec3.new(64.0, 20.0, 64.0)))
-        w.phys.body.add(player, phys3.Body {})
-        w.phys.collider.add(player, phys3.Collider { shape: phys3.Shape.box(math.Vec3.ONE) })
+        w.land.add(land, worlds.GroundStream.open("hills/land.ground-index"))
+        w.transform.add(player, sack.Transform3.at(math.Vec3.new(64.0, height(64.0, 64.0) + 0.91, 64.0)))
+        w.phys.mover.add(player, phys3.Mover {})
         w.player = .Some(player)
         w
     }
     fn update(mut w: Wide, mut cx: sack.Ctx) {
-        // Once in every update, with the places of all players: what is near them is read first.
         let places: Vec<math.Vec3> = []
         if w.player is .Some(e) && w.transform.get(e) is .Some(t) { places.push(t.pos) }
         w.land.follow(mut cx, w.transform, places)
     }
     fn fixed_update(mut w: Wide, mut cx: sack.Ctx) {
-        // After bodies and movers are steered, and before the step.
+        let way = cx.input.move_dir()
+        if w.player is .Some(e) {
+            w.phys.mover.edit(e) { mut m => m.velocity = math.Vec3.new(way.x * 8.0, -3.0, way.y * 8.0) }
+        }
         w.phys.stand_on_pages(mut w.land, w.transform)
         phys3.step(mut w.phys, mut w.transform, mut cx)
     }
+    fn draw(w: Wide, mut cx: sack.Ctx) {
+        if w.player is .Some(e) && w.transform.get(e) is .Some(t) {
+            cx.scene.look(t.pos.add(math.Vec3.new(0.0, 0.75, -1.0)), t.pos.add(math.Vec3.new(0.0, 2.0, 40.0)))
+        }
+        cx.scene.sun(math.Vec3.new(-0.5, -0.75, -0.3))
+    }
 }
 
-test "a body waits at its place while the ground below it is not there yet" {
-    let t = sack.headless<Wide>()
-    t.step(60)
-    let .Some(player) = t.world.player else { assert false; return }
-    assert t.world.transform.get(player) is .Some(at) && at.pos == math.Vec3.new(64.0, 20.0, 64.0)
+test "unread ground holds the player without losing the wish to move" {
+    let t = sack.headless<Wide>(); t.hold(.W); t.step(60)
+    let .Some(e) = t.world.player else { assert false; return }
+    assert t.world.phys.waiting_on_pages(e)
+    assert t.world.transform.get(e) is .Some(at) && at.pos.z == 64.0
+}
+
+test "the player crosses a fine page border on real supplied height bytes" {
+    let build = assets.GroundBuild { pages: 2 }; let index = assets.GroundIndex.new(build)?
+    let files: Map<str, Vec<u8>> = Map.new()
+    for level in 0..build.levels()? { for z in 0..build.pages >> level { for x in 0..build.pages >> level {
+        let key = assets.GroundKey { level, x: x.to_i32(), z: z.to_i32() }
+        let p = page(build, key)?; index.add(p)?
+        let entry = index.entry(key) ?? { assert false; return }
+        files.insert("hills/${entry.path()}", p.bytes().to_vec())
+    } } }
+    files.insert("hills/land.ground-index", index.bytes()?)
+    let t = sack.headless<Wide>(files: move files); t.step(180)
+    let .Some(e) = t.world.player else { assert false; return }
+    assert !t.world.phys.waiting_on_pages(e)
+    t.hold(.W); t.step(600)
+    let at = t.world.transform.get(e) ?? { assert false; return }
+    assert at.pos.z > 128.0 && at.pos.y > height(at.pos.x, at.pos.z) + 0.7
+    assert t.world.phys.mover.get(e) is .Some(m) && m.grounded
 }
 ```
 
-Draw the land with `ground.show(w.land, w.transform)` beside the other layers of `main`.
+The window lends the same land to `ground.Show` each picture:
+
+<!-- window: wide_land -->
+```blood
+pub fn main() -> u8 needs { platform.Computer } {
+    let how = platform.DesktopOptions { assets: "assets" }
+    try {
+        provide { platform.Native, ground.Show, platform.Desktop(how), std.sys.Threads.Live } {
+            sack.run_with<Wide> { w => ground.show(w.land, w.transform) }?
+        }
+        0
+    } catch { _ => 1 }
+}
+```
+
+Add `assets`, `worlds`, `ground` and `phys3` to the game's packages, beside `sack` and
+`platform`. The hooks still read no files themselves. For a car, add `phys3.Car.four(half: ...)`
+beside its dynamic body and collider, set throttle and steering, and keep the same follow and step
+calls. After each step, `w.phys.waiting_on_pages(e)` distinguishes a terrain-file hold from a wall
+or a resting body.
 
 Collision builds at most two fine chunks per source per call and reuses bounded local mesh slots.
 Its source pins, meshes, metadata, one builder and checkpoint scratch share the source limit.
@@ -1625,8 +1685,9 @@ feet; if complete rings exceed the slots, shadow pages go first and distant play
 evenly. Reduce `prefetch` for complete smaller rings. An old saved stream shape is refused by name
 after a cache-layout change.
 
-Paged drawing and file loading are ready. Collision and the walking proof are the next piece:
-use ordinary `Terrain` when a game needs solid ground today.
+The 16-km rough-landscape proof walks at 8 m/s and drives a real car at 30 m/s, including a
+two-second, 8-MiB/s file host. Missing required fine data still holds safely; these are measured
+routes and delivery limits, not a promise for arbitrary speed, disk stalls or terrain.
 [The paging record](design/world-pages.md) has the pictures and measured limits.
 
 ### A body that floats

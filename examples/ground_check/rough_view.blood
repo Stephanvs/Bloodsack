@@ -1,0 +1,131 @@
+/// A hidden, silent real-clock host. Pictures and complete drawing-thread costs never affect the game.
+namespace ground_check.rough_view
+
+@derive(std.Json)
+struct Row {
+    frame: u64, tick: u64, step: u64, x: f32, y: f32, z: f32
+    held: u64, source_bytes: u64, admitted_bytes: u64
+    cycles: u64, wall_ns: u64, misses: u64
+}
+struct Meter {
+    wanted: u64 = 450
+    frame: u64 = 0
+    began: u64 = 0
+    clock: u64 = 0
+    row: Row = Row { frame: 0, tick: 0, step: 0, x: 0.0, y: 0.0, z: 0.0, held: 0, source_bytes: 0, admitted_bytes: 0, cycles: 0, wall_ns: 0, misses: 0 }
+    rows: Vec<Row> = []
+    drawn: bool = false
+    processor_began: u64 = 0
+    processor_end: u64 = 0
+    cycles_began: u64 = 0
+    cycles_end: u64 = 0
+}
+@derive(std.Json)
+struct Cost { processor_ns: u64, processor_cycles: u64, rows: Vec<Row> }
+service Costs {
+    fn begin()
+    fn observe(at: math.Vec3, counts: ground_check.rough_walk.Counts)
+    fn drawn(misses: u64)
+    fn end(tick: u64)
+    fn done() -> bool
+    fn limit(frames: u64)
+    fn result() -> Cost
+}
+fn end_meter(move held: std.sync.Shared<std.sync.Mutex<Meter>>) { std.sync.Shared.release_mutex(move held) }
+layer Measuring: Costs needs { ground_check.landscape_time.ThreadTimes } {
+    let held: std.sync.Shared<std.sync.Mutex<Meter>> = std.sync.Shared.new_mutex(Meter {});
+    defer end_meter(move held);
+    fn begin() {
+        std.sync.Shared.with_mutex(held) { mut x =>
+            x.drawn = false; x.began = ground_check.landscape_time.processor_cycles(); x.clock = std.perf.now_ns()
+            if x.frame == 300 && x.processor_began == 0 { x.processor_began = ground_check.landscape_time.processor_ns(); x.cycles_began = x.began }
+        }
+    }
+    fn observe(at: math.Vec3, counts: ground_check.rough_walk.Counts) {
+        std.sync.Shared.with_mutex(held) { mut x =>
+            x.row = Row { frame: x.frame, tick: 0, step: counts.steps, x: at.x, y: at.y, z: at.z, held: counts.startup_holds + counts.later_holds
+                source_bytes: counts.source_bytes, admitted_bytes: counts.admitted_bytes, cycles: 0, wall_ns: 0, misses: 0 }
+        }
+    }
+    fn drawn(misses: u64) { std.sync.Shared.with_mutex(held) { mut x => x.drawn = true; x.row.misses = misses } }
+    fn end(tick: u64) {
+        let cycles = ground_check.landscape_time.processor_cycles(); let now = std.perf.now_ns()
+        std.sync.Shared.with_mutex(held) { mut x =>
+            if x.drawn {
+                x.row.tick = tick; x.row.cycles = cycles - x.began; x.row.wall_ns = now - x.clock
+                x.rows.push(x.row.clone()); x.frame += 1
+                if x.frame > 300 { x.processor_end = ground_check.landscape_time.processor_ns(); x.cycles_end = cycles }
+            }
+        }
+    }
+    fn result() -> Cost { std.sync.Shared.with_mutex(held) { mut x => Cost { processor_ns: x.processor_end - x.processor_began, processor_cycles: x.cycles_end - x.cycles_began, rows: x.rows.clone() } } }
+    fn done() -> bool { std.sync.Shared.with_mutex(held) { mut x => x.frame >= x.wanted } }
+    fn limit(frames: u64) { std.sync.Shared.with_mutex(held) { mut x => x.wanted = frames } }
+}
+layer Timed: sack.Host needs { sack.Host, Costs } {
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } { Costs.begin(); let input = sack.Host.next_frame(window)?; if Costs.done() { input.ends = true }; input }
+    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; if !out.last { Costs.end(out.tick) } }
+    ..
+}
+layer Drawn: render.Passes needs { render.Passes, Costs } {
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        render.Passes.run(mut g, mut c, mut f)?
+        if f.name == "lens_film" { Costs.drawn(g.pipeline_misses()) }
+    }
+    ..
+}
+
+fn missing_index(folder: str) needs { std.sys.Fs } fails { assets.BadGround, std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$folder/valley/rough.ground-index")?
+    let index = assets.GroundIndex.read(bytes)?
+    let key = assets.GroundKey { x: 64, z: 58 }
+    let at = 64 + (key.z.to_u64() * index.build.pages.to_u64() + key.x.to_u64()) * 32 + 24
+    let sum = std.bytes.load_u64_le(bytes, at) ^ 0x8000000000000000
+    for n in 0..8u64 { bytes[at + n] = ((sum >> (n * 8).to_u32()) & 255).to_u8() }
+    let check = std.hash.xxh64(bytes.view_of()[64..], 0)
+    for n in 0..8u64 { bytes[24 + n] = ((check >> (n * 8).to_u32()) & 255).to_u8() }
+    let _ = assets.GroundIndex.read(bytes)?
+    std.sys.Fs.write_atomic("$folder/valley/rough-missing.ground-index", bytes)?
+}
+
+/// SITE FOLDER PREFIX [FRAMES] [capture|cost]. Sites: valley, ridge, above, sun, missing, walk, car.
+/// Always hidden and silent; use the card scheduler when measuring its drawing costs.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.len() < 3 { std.sys.Stdio.eprintln("rough-view SITE FOLDER PREFIX [FRAMES]"); return 2 }
+    let site: u32 = match args[0] { "valley" => 0, "ridge" => 1, "above" => 2, "sun" => 3, "missing" => 4, "walk" => 5, "car" => 6, _ => { return 2 } }
+    let plan = ground_check.rough_walk.Plan { site, moving: site >= 5, car: site == 6, speed: if site == 6 { 30.0 } else { 8.0 }, from_z: 7000.0 }
+    let frames = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 450 } else if site >= 5 { 850 } else { 450 }
+    let prefix = args[2].clone()
+    let capture = args.len() <= 4 || args[4] != "cost"
+    try {
+        std.sys.Fs.write_atomic("${args[1]}/rough-plan.json", std.bytes.of_str(std.json.encode(plan)))?
+        if site == 4 { missing_index(args[1])? }
+        let how = platform.DesktopOptions { assets: args[1].clone(), frames: 6000, hidden: true, silent: true, real_time: true
+            png: "$prefix.png", png_every: if site >= 5 && capture { 1.0 } else { 0.0 }, dump: "$prefix-world.json", record: "$prefix.recording"
+            gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true, report: true }
+        let cost = provide { ground_check.landscape_time.ThreadTimes, Measuring, platform.Native, vulkan.Backend, std.sys.Threads.Live } {
+            Costs.limit(frames)
+            provide { ground_check.landscape_time.SameSpace, air.Outdoors(air.Options { tier: .Low }), ground.Show, Drawn, platform.Desktop(how), Timed } {
+                sack.run_with<ground_check.rough_walk.Walk> { w =>
+                    let counts = w.counts
+                    let drawing = worlds.GroundDrawingMemory.of(assets.GroundBuild { pages: 128 }) ?? { return }
+                    sack.read(w.land) { _, source =>
+                        counts.source_bytes = std.num.max(counts.source_bytes, source.memory().total)
+                        counts.admitted_bytes = std.num.max(counts.admitted_bytes, source.memory().total + drawing.total + source.collision_bound())
+                    }
+                    Costs.observe(ground_check.rough_walk.position(w), counts)
+                    ground.show(w.land, w.transform, ground_check.rough_walk.style())
+                }?
+            }
+            Costs.result()
+        }
+        std.sys.Fs.write_atomic("$prefix-cost.json", std.bytes.of_str(std.json.encode(cost)))?
+        0
+    } catch {
+        platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }
+        sack.HostError { why } => { std.sys.Stdio.eprintln(why); 1 }
+        assets.BadGround { at, why } => { std.sys.Stdio.eprintln("$at: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("rough-view file read or write failed"); 1 }
+    }
+}

@@ -96,7 +96,14 @@ def programs(tmp, files):
 def windows(tmp, files, mains):
     """The programs with their `main` compile."""
     folder = f"{tmp}/windows"
-    workspace(folder, {name: files[name] + "\n" + main for name, main in mains.items()}, WINDOW, sorted({*with_deps("platform"), *with_deps("phys3")}))
+    programs = {name: files[name] + "\n" + main for name, main in mains.items()}
+    named = {n for text in programs.values() for n in re.findall(r"\b([a-z]\w*)\.\w", text) if os.path.isfile(f"{ROOT}/engine/{n}/package.blood")}
+    extra = "".join(f'        Dep {{ name: "{n}" }}\n' for n in sorted(named - {"sack", "platform", "phys3"}))
+    manifest = WINDOW.replace('        Dep { name: "phys3" }\n', '        Dep { name: "phys3" }\n' + extra)
+    namespace = re.search(r"^namespace (\S+)", next(iter(programs.values())), re.M).group(1)
+    manifest = manifest.replace('entry: "guide.yard.main"', f'entry: "{namespace}.main"')
+    engine = sorted({d for n in named | {"sack", "platform", "phys3"} for d in with_deps(n)})
+    workspace(folder, programs, manifest, engine)
     code, out = blood(folder, "check")
     if code != 0:
         return [f"a program with its main does not pass blood check:\n{out[:3000]}"]

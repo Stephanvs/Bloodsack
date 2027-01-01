@@ -1,5 +1,71 @@
 # The sixteen kilometre landscape
 
+## Rough source and a physical walk
+
+The bounded rough revision adds nine ridged octaves, branching cuts and ledges to the mountain
+sides, while keeping the main valley walkable. Its finest samples are one metre apart. The four
+materials use noisy height and slope transitions. The base index and all immutable page files
+remain intact. `ground_check.rough_bake.main` takes `VALLEY_FOLDER LEVEL FIRST COUNT`: finish
+levels 0 through 7 in order, splitting each into bounded batches. Their rectangle sizes are
+3,360, 960, 272, 90, 36, 16, 4 and 1 pages. Only after every entry is complete does it publish
+`rough.ground-index`; the progress file is `building-rough-index`.
+
+`python examples/ground_source_check/rough_textures.py assets` writes the twelve periodic PNGs
+under `assets/rough`: colour, normal and height for grass, rock, scree and snow. It needs only
+Python's standard library and reads no input pictures.
+
+Build `ground_check.rough_run.main` for the CPU-only proof, then run:
+
+```sh
+rough-run assets walk 8 fast results/walk-fast 512 15872 150000
+rough-run assets walk 8 slow results/walk-slow 512 15872 150000
+rough-run assets car 30 fast results/car-fast 512 15872 45000
+rough-run assets car 30 slow results/car-slow 512 15872 45000
+```
+
+Slow delivery has two-second latency, serial transfer at 8 MiB/s and reversed request batches.
+The game's four outstanding terrain requests stay unchanged. Counts use the actual completed-step
+`waiting_on_pages` status, rather than guessing from movement. The car is a normal `phys3.Car`
+component driven by `phys3.step`. The host records every arrival, releases file bodies after use,
+and checks complete physics bytes and the world dump against both replay and checkpoint continuation.
+The original world and the two playback worlds live in separate scopes. The trace keeps frame
+metadata and an early checkpoint; it does not archive hundreds of megabytes of source bytes.
+
+Build `ground_check.rough_view.main` for pictures through the real desktop host:
+
+```sh
+rough-view valley assets pictures/valley 450
+rough-view ridge assets pictures/ridge 450
+rough-view above assets pictures/above 450
+rough-view sun assets pictures/sun 450
+rough-view missing assets pictures/missing 450
+rough-view walk assets pictures/walk 900 capture
+rough-view car assets pictures/car 600 capture
+rough-view walk assets results/walk-cost 900 cost
+```
+
+These runs are always hidden, silent and finite. They provide `air.Outdoors` at Low quality and
+wait for actual scene pictures before stopping. The missing view names a nonexistent checksum for
+fine page `(64,58)` in its own `rough-missing.ground-index`; it never changes the valid index.
+Moving captures save one full-size PNG each game second. The JSON rows pair recorded ticks and
+actual solver positions with drawing-thread cycles and wall time. Use `cost` for measurements:
+it omits periodic PNG readback/encoding, and the meter excludes final picture writing and shutdown.
+After 300 warm-up pictures, calibrate per-frame cycles with the same run's continuous drawing-thread
+processor time and cycle interval. Repeat complete runs under the shared graphics-card scheduler.
+
+The admission number is the source's capacity accounting plus the complete conservative drawing
+and collision reservations, bounded by 384 MiB. It is not process memory: frame targets, material
+images, ordinary game state and the proof host's trace metadata have separate costs. The CPU host
+reserves drawing room without allocating a graphics device. Native pictures use that actual renderer.
+Rough distant casters can exceed the existing one-texel shadow bound and name it in `problems`;
+the recorded walk proves collision and residency, not a new shadow quality guarantee.
+
+The copyable `wide_land` program in [the guide](../../docs/guide.md) includes its own page function,
+player controls, the three follow/stand/draw calls and a native entry, with tests for absent and
+supplied fine data.
+
+## Original smooth source
+
 `ground_source_check.landscape_page` supplies a 16,384 by 16,384 metre world from a formula.
 It has three mountain masses, a winding valley, a plain and a depressed lake bed, with grass,
 earth, rock and sand weights. No external height data or pictures are used.

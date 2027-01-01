@@ -1,0 +1,101 @@
+/// Reuses the smooth fixture's immutable pages outside a bounded rough revision.
+namespace ground_check.rough_bake
+
+fn rough_span(level: u32) -> (u32, u32, u32, u32) {
+    let (ax, az, bx, bz): (u32, u32, u32, u32) = (40, 36, 95, 95)
+    let side: u32 = 128
+    for _ in 0..level {
+        side /= 2
+        // A parent's 4-by-4 child neighbourhood reaches one child beyond its core on either side.
+        ax = (ax - std.num.min(ax, 1)) / 2; az = (az - std.num.min(az, 1)) / 2
+        bx = std.num.min((bx + 1) / 2, side - 1); bz = std.num.min((bz + 1) / 2, side - 1)
+    }
+    (ax, az, bx, bz)
+}
+
+fn rough_seed(base: Vec<u8>) -> Vec<u8> fails { assets.BadGround } {
+    let index = assets.GroundIndex.read(base)?
+    if index.build != (assets.GroundBuild { pages: 128, spacing: 1.0 }) { fail assets.BadGround { at: "rough revision", why: "the bounded revision needs the original 128-page, one-metre landscape" } }
+    let raw = base.clone()
+    for level in 0..8u32 {
+        let (ax, az, bx, bz) = rough_span(level)
+        for z in az..=bz { for x in ax..=bx {
+            let at = 64 + ground_check.landscape_bake.address(index.build, assets.GroundKey { level, x: x.to_i32(), z: z.to_i32() }) * 32
+            for k in 12..32u64 { raw[at + k] = 0 }
+        } }
+    }
+    let check = std.hash.xxh64(raw.view_of()[64..], 0)
+    for n in 0..8u64 { raw[24 + n] = ((check >> (n * 8).to_u32()) & 255).to_u8() }
+    let _ = assets.GroundIndex.read(raw)?
+    raw
+}
+
+fn rough_batch(folder: str, level: u32, first: u64, count: u64) -> str needs { std.sys.Fs } fails { assets.BadGround, std.sys.IoError } {
+    if level >= 8 { fail assets.BadGround { at: "rough revision", why: "level must be from 0 through 7" } }
+    let manifest = "$folder/building-rough-index"
+    let raw = if std.sys.Fs.exists(manifest)? { std.sys.Fs.read(manifest)? } else { rough_seed(std.sys.Fs.read("$folder/land.ground-index")?)? }
+    let index = assets.GroundIndex.read(raw)?
+    if index.build != (assets.GroundBuild { pages: 128, spacing: 1.0 }) { fail assets.BadGround { at: manifest, why: "this manifest belongs to another source" } }
+    let (ax, az, bx, bz) = rough_span(level)
+    let width = (bx - ax + 1).to_u64(); let total = width * (bz - az + 1).to_u64()
+    let last = std.num.min(total, first + count)
+    let made: u64 = 0
+    for n in first..last {
+        let key = assets.GroundKey { level, x: ax.to_i32() + (n % width).to_i32(), z: az.to_i32() + (n / width).to_i32() }
+        let known = index.entry(key) ?? { fail assets.BadGround { at: key.path(), why: "the revision key is absent" } }
+        if known.sum != 0 { continue }
+        // Batches stay within one level. Every child's committed metadata therefore predates this read.
+        let page = if level == 0 { ground_source_check.rough_page(index.build, key)? } else { ground_check.landscape_bake.parent(folder, index, key)? }
+        let entry = assets.GroundEntry { key, low: page.low, high: page.high, error: page.error, sum: page.checksum() }
+        let path = "$folder/${entry.path()}"
+        let bytes = page.bytes()
+        if std.sys.Fs.exists(path)? {
+            let old = std.sys.Fs.read(path)?
+            if old.view_of() != bytes { fail assets.BadGround { at: path, why: "an immutable file of this name already has different bytes" } }
+        } else {
+            std.sys.Fs.make_dir_all("$folder/$level")?
+            std.sys.Fs.write_atomic(path, bytes)?
+        }
+        let packed = ground_check.landscape_bake.entry_bytes(page); let at = 64 + ground_check.landscape_bake.address(index.build, key) * 32
+        for k in 0..32u64 { raw[at + k] = packed[k] }
+        made += 1
+    }
+    let check = std.hash.xxh64(raw.view_of()[64..], 0)
+    for n in 0..8u64 { raw[24 + n] = ((check >> (n * 8).to_u32()) & 255).to_u8() }
+    let checked = assets.GroundIndex.read(raw)?
+    std.sys.Fs.write_atomic(manifest, raw.view_of())?
+    let complete = true
+    for e in checked.entries() { if e.sum == 0 { complete = false; break } }
+    if complete { std.sys.Fs.write_atomic("$folder/rough.ground-index", raw.view_of())? }
+    "rough level $level, pages $first..$last of $total: $made written; complete=$complete\n"
+}
+
+/// Revises at most COUNT pages of one LEVEL, leaving the base index and every immutable page intact.
+/// FOLDER is the existing valley source; finish levels in order. FIRST is local to that level's rectangle.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.len() < 4 { std.sys.Stdio.eprintln("rough_bake FOLDER LEVEL FIRST COUNT"); return 2 }
+    let level = std.num.parse_u32(args[1]) ?? 8
+    let first = std.num.parse_u64(args[2]) ?? 0; let count = std.num.parse_u64(args[3]) ?? 8
+    try { std.sys.Stdio.write_out(rough_batch(args[0], level, first, count)?)?; 0 }
+    catch {
+        assets.BadGround { at, why } => { std.sys.Stdio.eprintln("rough build: $at: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("rough build: file write or read failed"); 1 }
+    }
+}
+
+test "the bounded rough revision includes every parent whose child neighbourhood changes" {
+    let total: u64 = 0
+    for level in 0..8u32 {
+        let (ax, az, bx, bz) = rough_span(level)
+        total += (bx - ax + 1).to_u64() * (bz - az + 1).to_u64()
+        if level == 0 { continue }
+        let (cx, cz, dx, dz) = rough_span(level - 1)
+        let side = 128u32 >> level
+        for z in 0..side { for x in 0..side {
+            let changes = (x * 2 + 2 >= cx && x * 2 <= dx + 1) && (z * 2 + 2 >= cz && z * 2 <= dz + 1)
+            if changes { assert x >= ax && x <= bx && z >= az && z <= bz }
+        } }
+    }
+    assert total == 4739 && total * assets.GROUND_PAGE_BYTES < 1000 * 1000 * 1000
+}

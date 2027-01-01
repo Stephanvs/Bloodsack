@@ -1,0 +1,196 @@
+/// A CPU-only file host: deterministic latency, a byte-rate limit and reversed request batches.
+/// No window, graphics device, voice or sound device is opened.
+namespace ground_check.rough_run
+
+struct Pending { ready: u64 = 0, order: u64 = 0, file: Option<sack.File> = .None }
+
+@derive(std.Json)
+struct Hold { frame: u64, steps: u64, x: f32, z: f32 }
+
+@derive(std.Json)
+struct Report {
+    plan: ground_check.rough_walk.Plan
+    counts: ground_check.rough_walk.Counts
+    frames: u64
+    holds: Vec<Hold>
+    files: u64
+    unique_file_bytes: u64
+    peak_pending_bytes: u64
+    recording_text_bytes: u64
+    latency_ns: u64
+    bytes_per_second: u64
+    reordered: u64
+    checkpoint_bytes: u64
+    replay_exact: bool
+    restored_exact: bool
+    processor_ns: u64
+    processor_cycles: u64
+    worst_frame_cycles: u64
+    worst_after_start_cycles: u64
+    worst_after_600_moving_cycles: u64
+    worst_frame_wall_ns: u64
+    last_x: f32, last_y: f32, last_z: f32
+    digest: str
+}
+
+fn read(folder: str, want: sack.FileWant, plan: ground_check.rough_walk.Plan) -> sack.File needs { std.sys.Fs } {
+    let bytes = if want.path == "rough-plan.json" { std.bytes.of_str(std.json.encode(plan)) } else {
+        let bound = if want.max_bytes > 0 { want.max_bytes } else { 2 * 1024 * 1024 }
+        let data = std.sys.Fs.read_regular_bounded("$folder/${want.path}", bound) catch { _ => {
+            return sack.File { path: want.path.clone(), why: "the local proof could not read this bounded source file" }
+        } }
+        data.into_vec()
+    }
+    sack.answer_to(want, sack.File { path: want.path.clone(), bytes: move bytes, baked: want.baked.clone() })
+}
+
+struct Trace {
+    report: Report
+    tape: str
+    checkpoint: Vec<u8>
+    checkpoint_after: u64
+    final_space: Vec<u8>
+    final_dump: str
+}
+
+fn record(folder: str, plan: ground_check.rough_walk.Plan, slow: bool, max_frames: u64, prefix: str) -> Trace
+    needs { std.sys.Fs, ground_check.landscape_time.ThreadTimes }
+    fails { std.sys.IoError, sack.BadSnapshot, sack.BadRecording } {
+    let t = sack.headless<ground_check.rough_walk.Walk>()
+    let writer = sack.RecordingWriter.new(); let tape = writer.begin(sack.Boot {})
+    let received: Map<str, u64> = Map.new()
+    let queue: Vec<Pending> = []
+    let latency: u64 = if slow { 2000000000 } else { 0 }
+    let rate: u64 = if slow { 8 * 1024 * 1024 } else { 0 }
+    let wire_free: u64 = 0; let requests: u64 = 0; let last_delivered: u64 = 0; let reordered: u64 = 0
+    let unique_bytes: u64 = 0; let frames: u64 = 0; let peak_pending: u64 = 0
+    let holds: Vec<Hold> = []; let prior_holds: u64 = 0; let last_hold_frame: u64 = 0
+    let checkpoint: Vec<u8> = []; let checkpoint_after: u64 = 0
+    let worst: u64 = 0; let worst_after: u64 = 0; let worst_moving: u64 = 0; let worst_wall: u64 = 0
+    let began = ground_check.landscape_time.processor_ns(); let began_cycles = ground_check.landscape_time.processor_cycles()
+    for frame in 0..max_frames {
+        let clock = std.perf.now_ns(); let cycles = ground_check.landscape_time.processor_cycles()
+        let input = sack.FrameIn {}
+        let now = frame * sack.TICK_NS
+        // The lowest ready time wins, independently of request order or slot reuse.
+        loop {
+            let first: Option<u64> = .None
+            for n in 0..queue.len() { if queue[n].file.is_some() && queue[n].ready <= now && (first.is_none() || queue[n].ready < queue[first ?? 0].ready) { first = .Some(n) } }
+            let .Some(n) = first else { break }
+            if queue[n].order < last_delivered { reordered += 1 }
+            last_delivered = queue[n].order
+            if std.mem.replace(mut queue[n].file, .None) is .Some(file) { input.files.push(move file) }
+        }
+        writer.add(input, mut tape)
+        let out = sack.advance(mut t.world, mut t.cx, input)
+        // Slow mode issues each simultaneous batch in reverse order, with exactly the same bytes.
+        for offset in 0..out.wants.len() {
+            let n = if slow { out.wants.len() - offset - 1 } else { offset }
+            let want = out.wants[n]
+            let file = read(folder, want, plan)
+            if !received.contains(want.path) && !file.bytes.is_empty() { unique_bytes += file.bytes.len(); received.insert(want.path.clone(), file.bytes.len()) }
+            let transfer = if rate > 0 { (file.bytes.len() * 1000000000 + rate - 1) / rate } else { 0 }
+            let ready = std.num.max(now + latency, wire_free) + transfer
+            wire_free = ready
+            let order = requests + n; let free: Option<u64> = .None
+            for k in 0..queue.len() { if queue[k].file.is_none() { free = .Some(k); break } }
+            let pending = Pending { ready: std.num.max(ready, now + sack.TICK_NS), order, file: .Some(move file) }
+            if free is .Some(k) { queue[k] = move pending } else { queue.push(move pending) }
+        }
+        requests += out.wants.len()
+        let pending_bytes: u64 = 0
+        for pending in queue { if pending.file is .Some(file) { pending_bytes += file.bytes.len() } }
+        peak_pending = std.num.max(peak_pending, pending_bytes)
+        if t.world.counts.later_holds > prior_holds {
+            let at = ground_check.rough_walk.position(t.world)
+            if !holds.is_empty() && last_hold_frame + 1 == frame { holds[holds.len() - 1].steps += 1 }
+            else { holds.push(Hold { frame, steps: 1, x: at.x, z: at.z }) }
+            last_hold_frame = frame
+            prior_holds = t.world.counts.later_holds
+        }
+        frames = frame + 1
+        let spent = ground_check.landscape_time.processor_cycles() - cycles
+        worst = std.num.max(worst, spent)
+        if t.world.counts.started { worst_after = std.num.max(worst_after, spent) }
+        if t.world.counts.speed_steps > 600 { worst_moving = std.num.max(worst_moving, spent) }
+        worst_wall = std.num.max(worst_wall, std.perf.now_ns() - clock)
+        // This is a conservative presentation reservation even though this CPU host draws nothing.
+        assert t.world.counts.admitted_bytes <= 384 * 1024 * 1024
+        if checkpoint.is_empty() && t.world.counts.started {
+            checkpoint = sack.snapshot(t.world, t.cx)?
+            checkpoint_after = frames
+        }
+        if t.world.counts.done { break }
+    }
+    let elapsed = ground_check.landscape_time.processor_ns() - began
+    let elapsed_cycles = ground_check.landscape_time.processor_cycles() - began_cycles
+    writer.flush(mut tape)
+    let final_space = t.world.phys.space.to_bytes()
+    let final_dump = t.dump()
+    let at = ground_check.rough_walk.position(t.world)
+    let report = Report {
+        plan, counts: t.world.counts, frames, holds: move holds, files: requests, unique_file_bytes: unique_bytes, peak_pending_bytes: peak_pending, recording_text_bytes: tape.len(), latency_ns: latency, bytes_per_second: rate, reordered
+        checkpoint_bytes: checkpoint.len(), replay_exact: false, restored_exact: false, processor_ns: elapsed, processor_cycles: elapsed_cycles
+        worst_frame_cycles: worst, worst_after_start_cycles: worst_after, worst_after_600_moving_cycles: worst_moving, worst_frame_wall_ns: worst_wall
+        last_x: at.x, last_y: at.y, last_z: at.z, digest: "${t.world.phys.space.digest()}"
+    }
+    Trace { report: move report, tape: move tape, checkpoint: move checkpoint, checkpoint_after, final_space: move final_space, final_dump: move final_dump }
+}
+
+// Only one replay world and one frame's file bodies live here, independent of route length.
+fn play(trace: Trace, recording: sack.Recording, folder: str, checkpoint: bool) -> bool
+    needs { std.sys.Fs } fails { sack.BadSnapshot, sack.BadRecording } {
+    recording.check_opening(0)?
+    let t = sack.headless<ground_check.rough_walk.Walk>(seed: recording.seed, saves: recording.saves.clone())
+    let from = if checkpoint { trace.checkpoint_after } else { 0 }
+    if checkpoint { sack.restore(mut t.world, mut t.cx, trace.checkpoint)? }
+    recording.check_movement(t.cx.input)?
+    for n in from..recording.frames.len() {
+        let files: Map<str, Vec<u8>> = Map.new()
+        for want in recording.files_needed(.Some(n)) {
+            let file = read(folder, want, trace.report.plan)
+            if file.ok() { files.insert(want.path.clone(), file.bytes.clone()) }
+        }
+        let input = recording.frame_with(n, files)?
+        let _ = sack.advance(mut t.world, mut t.cx, input)
+        recording.check_movement(t.cx.input, t.cx.time.frame)?
+    }
+    t.world.phys.space.to_bytes() == trace.final_space && t.dump() == trace.final_dump
+}
+
+fn measure(folder: str, plan: ground_check.rough_walk.Plan, slow: bool, max_frames: u64, prefix: str) -> Report
+    needs { std.sys.Fs, ground_check.landscape_time.ThreadTimes }
+    fails { std.sys.IoError, sack.BadSnapshot, sack.BadRecording } {
+    // The original world is released by record before either playback world is made.
+    let trace = record(folder, plan, slow, max_frames, prefix)?
+    std.sys.Fs.write_atomic("$prefix.recording", std.bytes.of_str(trace.tape))?
+    let recording = sack.Recording.parse(trace.tape)?
+    let replay_exact = play(trace, recording, folder, false)?
+    let restored_exact = !trace.checkpoint.is_empty() && play(trace, recording, folder, true)?
+    let report = Report { replay_exact, restored_exact, ..trace.report.clone() }
+    std.sys.Fs.write_atomic("$prefix.json", std.bytes.of_str(std.json.encode(report)))?
+    assert replay_exact && restored_exact
+    report
+}
+
+/// Runs a recorded walk without a window: FOLDER walk|car SPEED fast|slow PREFIX [FROM_Z TO_Z MAX_FRAMES].
+/// Slow means two-second latency and 8 MiB/s, with reversed batches. Every answer is recorded.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.len() < 5 { std.sys.Stdio.eprintln("rough-run FOLDER walk|car SPEED fast|slow PREFIX [FROM_Z TO_Z MAX_FRAMES]"); return 2 }
+    let plan = ground_check.rough_walk.Plan {
+        car: args[1] == "car", speed: (std.num.parse_f64(args[2]) ?? 8.0).to_f32()
+        from_z: if args.len() > 5 { (std.num.parse_f64(args[5]) ?? 512.0).to_f32() } else { 512.0 }
+        to_z: if args.len() > 6 { (std.num.parse_f64(args[6]) ?? 15872.0).to_f32() } else { 15872.0 }
+    }
+    let max_frames = if args.len() > 7 { std.num.parse_u64(args[7]) ?? 150000 } else { 150000 }
+    try {
+        let report = provide { ground_check.landscape_time.ThreadTimes } { measure(args[0], plan, args[3] == "slow", max_frames, args[4])? }
+        std.sys.Stdio.write_out(std.json.encode(report))?; std.sys.Stdio.write_out("\n")?
+        0
+    } catch {
+        sack.BadSnapshot { at, why } => { std.sys.Stdio.eprintln("checkpoint $at: $why"); 1 }
+        sack.BadRecording { line, why } => { std.sys.Stdio.eprintln("recording $line: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("rough-run could not read or write its fixture files"); 1 }
+    }
+}
