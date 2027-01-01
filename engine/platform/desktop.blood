@@ -136,6 +136,8 @@ const MOST_AT_ONCE: u64 = 1 << 30
 /// A cue that waits for its sound to load.
 priv struct Waiting { cue: sack.Cue, frame: u64 }
 
+priv struct Startup { began_ns: u64 = 0, first_ns: u64 = 0, worst_ns: u64 = 0, frames: u64 = 0, last_picture_ns: u64 = 0, gap_ns: u64 = 0 }
+
 /// Everything open while the game runs.
 priv linear struct Session {
     platform: Platform
@@ -157,6 +159,10 @@ priv linear struct Session {
     surface: Option<gpu.Surface>
     canvas: gpu.Texture
     renderer: render.Renderer
+    pipelines: PipelineLoading = PipelineLoading {}
+    picture_ready: bool = false
+    changing_space: bool = false
+    startup: Startup = Startup {}
     devices: Devices
     /// The images and models that the game has named so far.
     images: Vec<str>
@@ -282,6 +288,7 @@ priv fn open_session(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
 }
 
 priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Session>> needs { Plain, std.sys.Fs, std.sys.Threads } fails { Error, gpu.Error } {
+    let began_ns = gpu.Driver.now_ns()
     if how.watch && is_exact(how) { fail Error { what: "watch the asset folder", why: "a run without a window and one that is played back must end the same every time. Take `watch` away, or run in a window" } }
     let sounds = !how.hidden || how.real_time
     // Direct3D 12 tells of mistakes only on a card that nobody opened before it was asked to.
@@ -322,10 +329,11 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
     let reader = open_reader(assets, "sack files", is_exact(how))
     let model_reader = open_reader(assets, "sack models", is_exact(how))
     let level_reader = open_reader(assets, "sack levels", is_exact(how))
+    let pipelines = PipelineLoading.open(g, is_exact(how))
     let pretend: Option<Pretend> = if speaker is .None && how.real_time { .Some(Pretend { began: last_ns }) } else { .None }
     std.sync.Shared.new_mutex(Session {
         platform: move p, early: move early, window: move window, gpu: move g, speaker: move speaker, pretend, reader: move reader, model_reader: move model_reader, level_reader: move level_reader, bare: [], refining: false, how: how.clone()
-        surface, canvas, renderer: move renderer, devices: Devices.new()
+        surface, canvas, renderer: move renderer, pipelines: move pipelines, startup: Startup { began_ns }, devices: Devices.new()
         images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], watch: Lookout { on: how.watch }, voices: [], feeder, heard_as: sack.HeardAs.new(), reading_voice: ReadingVoice {}, files: [], pads: [], turn: Turn {}, saves, saves_path
         script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
         pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], costs: profile.Profile.new(), costs_shown: true, views_shown: true, shots: if how.png == "" { Shots {} } else { Shots.each(how.png_every) }, frame: 0, first: 1, awaits: sack.Awaits.Nobody, awaited: sack.Awaited.new(), losses: [], shown: true, told: [], said
@@ -335,13 +343,14 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
 
 priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs { Plain } {
     std.sync.Shared.release_mutex_with(move held) { move s =>
-        let Session { platform, early, window, gpu, surface, speaker, reader, model_reader, level_reader, renderer, reading_voice, caption_room, .. } = move s
+        let Session { platform, early, window, gpu, surface, speaker, reader, model_reader, level_reader, renderer, pipelines, reading_voice, caption_room, .. } = move s
         // The thread finishes what it has to write before it stops.
         close_caption_room(move caption_room, mut gpu)
         close_reading_voice(move reading_voice)
         close_reader(move reader)
         close_reader(move model_reader)
         close_reader(move level_reader)
+        pipelines.close()
         renderer.close(gpu)
         match move speaker {
             .Some(open) => open.close()
@@ -429,7 +438,12 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
     unpack(mut s)?
     out.files = std.mem.take(mut s.files)
     // A run that must repeat exactly has everything at once.
-    if !is_exact(s.how) { out.picture = .Some(s.awaited.answer { path => s.renderer.is_coming(path) }) }
+    if !is_exact(s.how) {
+        let arriving = s.awaited.answer { path => s.renderer.is_coming(path) }
+        arriving.named += s.pipelines.ready_total
+        arriving.there += s.pipelines.ready_total - s.pipelines.ready.len()
+        out.picture = .Some(arriving)
+    }
     if s.script is .Some(r) && !s.how.apart {
         // The recording decides everything but the player's wish to stop. The game that is shown does not hear of that.
         let ends = seen.closed || s.frame + 1 >= r.frames.len()
@@ -671,7 +685,7 @@ priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.
     } else { try draw_picture(mut s, out.scene) }
     ReadingVoice.hear(mut s.reading_voice, out.spoken, s.renderer.take_reading(), sack.Listening { on: reads && s.renderer.language == s.reading_voice.language, dt: s.frame_ns.to_f32() / 1e9, game_speaks: out.speech.any({ x => x.abs() > 0.001 }), away: !s.window_now.focused }, out.scene.wishes.pace)
     sound(mut s, out)
-    if drawn is .Err(e) {
+    if drawn is .Err(e) && e.why != gpu.PIPELINE_WAIT {
         if !s.gpu.lost() { fail e.clone() }
         // After the last frame nobody needs another card.
         if !out.last || !s.how.goes_on() { recover(mut s, e)? }
@@ -703,7 +717,8 @@ priv fn show(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.
 }
 
 /// Draws the scene and shows it in the window.
-priv fn draw_picture(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs } fails { gpu.Error } {
+priv fn draw_picture(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs, std.sys.Threads } fails { gpu.Error } {
+    prepare_pictures(mut s, scene.has_space(), scene.wishes)?
     let (width, height) = s.window.pixels()
     if width > 0 && height > 0 && (width != s.canvas.width || height != s.canvas.height) {
         s.gpu.release_texture(s.canvas)
@@ -711,17 +726,49 @@ priv fn draw_picture(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.F
     }
     let c = s.gpu.commands()?
     let drawn = try draw_with_captions(mut s, scene, mut c)
+    let loading = drawn is .Err(e) && e.why == gpu.PIPELINE_WAIT && !s.picture_ready
+    let loaded = try { if loading { s.renderer.loading(mut s.gpu, mut c, s.canvas)? } }
     if s.how.report { s.works.push(s.platform.now_ns() - s.given_ns) }
     // A failed effect leaves a partial offscreen frame. Keep the last complete window picture.
-    if drawn.is_ok() && s.surface is .Some(window) {
+    if (drawn.is_ok() || (loading && loaded.is_ok())) && s.surface is .Some(window) {
         let screen = c.next_picture(window)
         s.shown = screen is .Some(_)
         if screen is .Some(to) { c.blit(s.canvas, to) }
     }
     c.submit()?
+    loaded?
+    if s.how.report {
+        let now = s.platform.now_ns()
+        if s.startup.first_ns == 0 && drawn.is_ok() { s.startup.first_ns = now - s.startup.began_ns }
+        if s.given_ns - s.startup.began_ns <= 10_000_000_000 {
+            s.startup.worst_ns = std.num.max(s.startup.worst_ns, now - s.given_ns)
+            s.startup.frames += 1
+            if drawn.is_ok() && s.startup.last_picture_ns != 0 { s.startup.gap_ns = std.num.max(s.startup.gap_ns, now - s.startup.last_picture_ns) }
+        }
+        if drawn.is_ok() { s.startup.last_picture_ns = now }
+    }
+    if drawn.is_ok() { s.picture_ready = true }
     // The first picture is on its way, so whoever draws has a device of its own.
     s.early.let_go()
     if drawn is .Err(e) { fail e.clone() }
+}
+
+priv fn prepare_pictures(mut s: Session, space: bool, wishes: sack.Wishes) needs { Plain, std.sys.Threads } fails { gpu.Error } {
+    // Screenshots, CI and exact replays gain nothing from moving hitches out of visible play.
+    if is_exact(s.how) { return }
+    if s.pipelines.space < 0 || (space && s.pipelines.space == 0) {
+        if s.pipelines.space >= 0 {
+            std.mem.replace(mut s.pipelines, PipelineLoading {}).close()
+            s.changing_space = true
+        }
+        let inventory = s.renderer.preparation(space, wishes)
+        s.renderer.scheduled(space)
+        s.pipelines.start(mut s.gpu, inventory, is_exact(s.how))?
+    }
+    s.pipelines.poll(mut s.gpu)?
+    if s.pipelines.first.is_empty() { s.changing_space = false }
+    s.gpu.defer_pipelines((!s.picture_ready || s.changing_space) && s.pipelines.pending())
+    s.gpu.count_pipeline_misses(s.picture_ready && !s.changing_space)
 }
 
 priv fn say_all(mut s: Session) needs { std.sys.Stdio } { for line in move std.mem.take(mut s.said) { std.sys.Stdio.eprintln("sack: $line") } }
@@ -737,6 +784,7 @@ priv fn finish(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, st
     if s.how.profile != "" { write_file(s.how.profile, std.bytes.of_str(s.costs.text()))? }
     if s.how.report {
         let line = report_line(pace_of(s.times, s.works, s.picture_ns), s.feeder.report(), if s.speaker is .Some(open) { open.driver() } else if s.pretend is .Some(_) { "pretend" } else { "none" })
+        line.push("startup_first_ms=${short(s.startup.first_ns.to_f64() / 1e6)} startup_worst_ms=${short(s.startup.worst_ns.to_f64() / 1e6)} startup_gap_ms=${short(s.startup.gap_ns.to_f64() / 1e6)} startup_frames=${s.startup.frames} pipelines_left=${s.pipelines.total - s.pipelines.complete} pipeline_misses=${s.gpu.pipeline_misses()}\n")
         std.sys.Stdio.write_out(line) catch { _ => {} }
     }
     if s.how.png != "" {

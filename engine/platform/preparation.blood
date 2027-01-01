@@ -1,0 +1,165 @@
+/// Only immutable pipeline plans cross a worker boundary. Every result returns to the drawing thread.
+namespace platform
+
+priv linear enum PipelineReply { Built(gpu.BuiltPipeline), Unused(gpu.PipelinePlan) }
+priv linear struct PipelineWork {
+    plans: std.sync.Channel<gpu.PipelinePlan>
+    answers: std.sync.Sink<PipelineReply>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    started: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+linear struct PipelineLoading {
+    requests: Option<std.sync.Sink<gpu.PipelinePlan>> = .None
+    worker: Option<std.sys.Thread<Vec<PipelineReply>>> = .None
+    answers: Option<std.sync.Channel<PipelineReply>> = .None
+    stop: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None
+    started: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+    waiting: Vec<gpu.PipelineJob> = []
+    space: i32 = -1
+    total: u64 = 0
+    complete: u64 = 0
+    ready: Vec<gpu.PipelineJob> = []
+    first: Vec<gpu.PipelineJob> = []
+    ready_total: u64 = 0
+}
+
+priv fn discard_pipeline(move x: PipelineReply) needs { gpu.PipelinePlanning } {
+    match move x { .Built(b) => b.close(), .Unused(p) => p.close() }
+}
+priv fn discard_plans(move plans: Vec<gpu.PipelinePlan>) needs { gpu.PipelinePlanning } {
+    plans.drain_with { move p => p.close() }
+}
+priv fn discard_work(move w: PipelineWork) needs { gpu.PipelinePlanning } {
+    let PipelineWork { plans, answers, stop, started } = move w
+    std.sync.Channel.close_drain(move plans) { move p => p.close() }
+    std.sync.Sink.release(move answers)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move started)
+}
+
+// No Driver or renderer is captured: the compiler service and its FFI subset are stateless and shareable.
+priv fn make_pipelines(move work: PipelineWork) -> Vec<PipelineReply> needs { gpu.PipelineCompiler } {
+    let PipelineWork { plans, answers, stop, started } = move work
+    let missed: Vec<PipelineReply> = Vec.new_linear()
+    while move (try plans.recv()) is .Ok(p) {
+        let answer = move (if stop.with({ x => x.load(std.sync.Ordering.Acquire) }) { PipelineReply.Unused(move p) } else {
+            let _ = started.with { x => x.fetch_add(1, std.sync.Ordering.Release) }
+            PipelineReply.Built(p.compile())
+        })
+        match move answers.send(move answer) {
+            .Ok(_) => {}
+            .Err(std.sync.SendError.Full { item }) | .Err(std.sync.SendError.Closed { item }) => missed.push_linear(move item)
+        }
+    }
+    std.sync.Channel.close_drain(move plans) { move p => missed.push_linear(.Unused(move p)) }
+    std.sync.Sink.release(move answers)
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move started)
+    move missed
+}
+
+priv fn start_pipeline_worker(move work: PipelineWork) -> Result<std.sys.Thread<Vec<PipelineReply>>, std.sys.Thread.SpawnError<PipelineWork>> needs { gpu.PipelineCompiler, std.sys.Threads } {
+    std.sys.Thread.spawn(move work, std.sys.Thread.Options { name: .Some("sack pipelines") }) { move w => make_pipelines(move w) }
+}
+
+// Start before the Host layer exists, as with the early device and file readers. Later frames only send plans.
+fn PipelineLoading.open(g: gpu.Gpu, at_once: bool) -> PipelineLoading needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, std.sys.Threads } {
+    if at_once || !g.caps().background_pipelines { return PipelineLoading {} }
+    let requests: std.sync.Channel<gpu.PipelinePlan> = std.sync.Channel.new(0)
+    let answers: std.sync.Channel<PipelineReply> = std.sync.Channel.new(0)
+    let stop = std.sync.Shared.new_atomic(false)
+    let started = std.sync.Shared.new_atomic(0u64)
+    let send = requests.sink()
+    let work = PipelineWork { plans: move requests, answers: answers.sink(), stop: stop.share(), started: started.share() }
+    let made = start_pipeline_worker(move work)
+    match move made {
+        .Ok(t) => PipelineLoading { requests: .Some(move send), answers: .Some(move answers), stop: .Some(move stop), started: .Some(move started), worker: .Some(move t) }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            discard_work(move arg)
+            std.sync.Sink.release(move send)
+            std.sync.Channel.close_drain(move answers) { move x => discard_pipeline(move x) }
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_atomic(move started)
+            PipelineLoading {}
+        }
+    }
+}
+
+fn PipelineLoading.start(mut l: PipelineLoading, mut g: gpu.Gpu, p: render.Preparation, at_once: bool) needs { gpu.Driver, gpu.PipelinePlanning } fails { gpu.Error } {
+    assert l.space < 0
+    l.space = if p.space { 1 } else { 0 }
+    let jobs = p.jobs(g)
+    l.total = jobs.len()
+    l.complete = 0
+    l.ready = p.jobs_through(g, .Later)
+    l.first = p.jobs_through(g, .First)
+    l.ready_total = l.ready.len()
+    if at_once || l.requests is .None { l.waiting = move jobs; return }
+    let plans: Vec<gpu.PipelinePlan> = Vec.new_linear()
+    for job in jobs {
+        if move g.plan_pipeline(job) is .Some(plan) { plans.push_linear(move plan) } else { l.complete += 1 }
+    }
+    let broken: bool = false
+    plans.drain_with { move plan =>
+        if l.requests is .Some(to) {
+            match move to.send(move plan) {
+                .Ok(_) => {}
+                .Err(std.sync.SendError.Full { item }) | .Err(std.sync.SendError.Closed { item }) => { item.close(); broken = true }
+            }
+        } else { plan.close(); broken = true }
+    }
+    if broken { fail gpu.Error { what: "prepare pipelines", why: "the pipeline worker's queue is closed" } }
+}
+
+fn PipelineLoading.pending(l: PipelineLoading) -> bool { l.complete < l.total }
+
+fn PipelineLoading.refresh(mut l: PipelineLoading, g: gpu.Gpu) {
+    l.ready.retain { job => !job.is_ready(g) }
+    l.first.retain { job => !job.is_ready(g) }
+}
+
+fn PipelineLoading.started(l: PipelineLoading) -> u64 { if l.started is .Some(s) { s.with { x => x.load(std.sync.Ordering.Acquire) } } else { 0 } }
+
+fn PipelineLoading.accept(mut l: PipelineLoading, mut g: gpu.Gpu, move x: PipelineReply) needs { gpu.Driver, gpu.PipelinePlanning } fails { gpu.Error } {
+    l.complete += 1
+    match move x { .Built(b) => g.accept(move b)?, .Unused(p) => p.close() }
+}
+
+fn PipelineLoading.poll(mut l: PipelineLoading, mut g: gpu.Gpu) needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
+    loop {
+        let answer = move (if l.answers is .Some(q) { q.try_recv() } else { break })
+        match move answer { .Ok(result) => l.accept(mut g, move result)?, .Err(_) => break }
+    }
+    if l.worker is .Some(t) && std.sys.Thread.is_finished(t) {
+        let missed = move (if move std.mem.take(mut l.worker) is .Some(t) { std.sys.Thread.join(move t) } else { Vec.new_linear<PipelineReply>() })
+        let error: Option<gpu.Error> = .None
+        missed.drain_with { move x => l.accept(mut g, move x) catch { e => error = .Some(e.clone()) } }
+        if error is .Some(e) { fail e.clone() }
+    }
+    l.complete += render.prepare_turn(mut l.waiting, mut g)?
+    l.refresh(g)
+}
+
+fn PipelineLoading.finish(mut l: PipelineLoading, mut g: gpu.Gpu) needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
+    if move std.mem.take(mut l.requests) is .Some(to) { std.sync.Sink.close(to); std.sync.Sink.release(move to) }
+    if move std.mem.take(mut l.worker) is .Some(t) {
+        let missed = std.sys.Thread.join(move t)
+        let error: Option<gpu.Error> = .None
+        missed.drain_with { move x => l.accept(mut g, move x) catch { e => error = .Some(e.clone()) } }
+        if error is .Some(e) { fail e.clone() }
+    }
+    while l.pending() { l.poll(mut g)? }
+}
+
+/// Stops unstarted requests, joins the current call, then releases every unpublished handle and C input on its owner thread.
+fn PipelineLoading.close(move l: PipelineLoading) needs { gpu.PipelinePlanning } {
+    let PipelineLoading { requests, worker, answers, stop, started, .. } = move l
+    if stop is .Some(s) { s.with { x => x.store(true, std.sync.Ordering.Release) } }
+    if move requests is .Some(to) { std.sync.Sink.close(to); std.sync.Sink.release(move to) }
+    if move worker is .Some(t) { std.sys.Thread.join(move t).drain_with { move x => discard_pipeline(move x) } }
+    if move answers is .Some(q) { std.sync.Channel.close_drain(move q) { move x => discard_pipeline(move x) } }
+    if move stop is .Some(s) { std.sync.Shared.release_atomic(move s) }
+    if move started is .Some(s) { std.sync.Shared.release_atomic(move s) }
+}

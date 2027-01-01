@@ -17,7 +17,8 @@
 /// | `overlay` | `.Overlay` | 2D things and text, on `picture`, in the light of `flat light` when a layer made it |
 namespace render
 
-pub layer Standard: Passes needs { Passes, gpu.Driver } {
+pub layer Standard: Passes, Prepares needs { Passes, Prepares, gpu.Driver } {
+    fn prepare(mut p: Preparation) { prepare_standard(mut p); Prepares.prepare(mut p) }
     fn list(mut plan: Plan) {
         if plan.space {
             plan.pass("energy", at: .Prepare, by: .Compute, key: 1, once: true, makes: [Make { name: "energy", size: .Fixed { width: 32, height: 32 } }])
@@ -165,7 +166,7 @@ priv fn above(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dri
 
 /// The depth in the maps has nothing added to it. `shadow.slangh` knows the plane of what it shades, so
 /// surfaces do not shade themselves without it either.
-priv fn shadow_spec(bends: bool, cut: bool, format: gpu.Format = .Depth32) -> gpu.GraphicsSpec {
+fn shadow_spec(bends: bool, cut: bool, format: gpu.Format = .Depth32) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
         vertex: if bends { bent_shadow_vs() } else { rigid_shadow_vs() }, fragment: if cut { cut_shadow_fs() } else { gpu.depth_fs() }
         slots: slots_of(bends), depth: .Some(gpu.DepthTest { format, pass: .LessEqual })
@@ -175,7 +176,7 @@ priv fn shadow_spec(bends: bool, cut: bool, format: gpu.Format = .Depth32) -> gp
 /// The formats of `hdr`, `ambient`, `surface`, `albedo` and `motion`.
 const SURFACES: [gpu.Format; 5] = [.Rgba16Float, .Rgba16Float, .Rgba16Float, .Rgba8, .Rg16Float]
 
-priv fn solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool) -> gpu.GraphicsSpec {
+fn solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
         vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: if cut { cut_fs() } else { solid_fs() }
         slots: slots_of(bends), outputs: [gpu.Output { format: x } for x in SURFACES], depth: .Some(gpu.DepthTest { pass: .GreaterEqual })
@@ -189,7 +190,7 @@ const SEE_THROUGH: u64 = 6
 
 /// A pipeline for see-through models. Those that fade cover what is behind them. Glass first multiplies it by what it lets
 /// through, with `veil_fs`, and then adds its own light.
-priv fn glass_spec(kind: u64, blend: gpu.Blend, move light: gpu.Shader) -> gpu.GraphicsSpec {
+fn glass_spec(kind: u64, blend: gpu.Blend, move light: gpu.Shader) -> gpu.GraphicsSpec {
     let (bends, side) = (kind & 1 != 0, kind % SEE_THROUGH / 2)
     gpu.GraphicsSpec {
         vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: move light
@@ -278,14 +279,10 @@ priv fn edges(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dri
     for i in 0..f.solid_kinds() {
         let (bends, cut, two, mirrored) = (i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0)
         kinds.push(f.pipeline(mut g, "edges $i, $samples") { =>
-            let x = solid_spec(bends, cut, two, mirrored)
-            x.fragment = if cut { whole_cut_fs() } else { whole_fs() }
-            x.outputs = [gpu.Output { format: .Rgba16Float }]
-            x.samples = samples
-            x
+            edges_spec(bends, cut, two, mirrored, samples)
         }?)
     }
-    let sky = f.pipeline(mut g, "edges, sky, $samples") { => gpu.GraphicsSpec { vertex: cover_vs(), fragment: sky_fs(), outputs: [gpu.Output { format: .Rgba16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false }), samples } }?
+    let sky = f.pipeline(mut g, "edges, sky, $samples") { => edge_sky_spec(samples) }?
     c.fragment_uniform(1, f.shadow_numbers())
     let p = c.render([gpu.ColorTarget { texture: many, clear: .Some([0.0, 0.0, 0.0, 0.0]), resolve: .Some(f.texture("hdr")) }], .Some(gpu.DepthTarget { texture: deep, clear: .Some(0.0) }))
     f.draw_solid(mut c, mut p, kinds, light)
@@ -334,10 +331,8 @@ pub fn ThroughRange.contains(r: ThroughRange, distance: f32) -> bool { distance 
 pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: ThroughRange = ThroughRange {}) needs { gpu.Driver } fails { gpu.Error } {
     let light = light_textures(mut f)
     let depth = f.sampled("depth")
-    let blended: Vec<gpu.Output> = [gpu.Output { format: .Rgba16Float, blend: .Premultiplied }]
-    let behind: Option<gpu.DepthTest> = .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
     if range.puffs && f.cards.puff_count() > 0 {
-        let x = f.pipeline(mut g, "puffs") { => gpu.GraphicsSpec { vertex: puff_vs(), fragment: puff_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }], outputs: blended.clone() } }?
+        let x = f.pipeline(mut g, "puffs") { => puff_spec() }?
         let (around, reach) = if f.world.far_fog is .Some(x) { (x.around.scale(f.view.exposure), x.reach) } else { (math.Vec3.ZERO, 0.0f32) }
         c.fragment_uniform(1, [around.x, around.y, around.z, reach])
         let p = f.render(mut c, ["hdr"], "")
@@ -366,16 +361,16 @@ pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: T
         shine.push(f.veil())
         for i in 0..kinds.len() { veils.push(if i % SEE_THROUGH < 2 { .None } else { .Some(f.pipeline(mut g, "veil $i") { => glass_spec(i, .Multiply, veil_fs()) }?) }) }
     }
-    let card = f.pipeline(mut g, "cards") { => gpu.GraphicsSpec { vertex: card_vs(), fragment: card_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }], outputs: blended.clone(), depth: behind } }?
-    let band = f.pipeline(mut g, "bands") { => gpu.GraphicsSpec { vertex: band_vs(), fragment: card_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4] }], outputs: blended.clone(), depth: behind } }?
+    let card = f.pipeline(mut g, "cards") { => card_spec(false, 0) }?
+    let band = f.pipeline(mut g, "bands") { => card_spec(true, 0) }?
     let (card_filters, band_filters): (Vec<gpu.Pipeline>, Vec<gpu.Pipeline>) = ([], [])
     for (name, blend) in [("leaves", gpu.Blend.Multiply), ("sends", gpu.Blend.Premultiplied)] {
         let one = name == "leaves"
         if f.cards.runs.any({ r => r.filters }) {
-            card_filters.push(f.pipeline(mut g, "cards, $name") { => gpu.GraphicsSpec { vertex: card_vs(), fragment: if one { card_leaves_fs() } else { card_sends_fs() }, slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }], outputs: [gpu.Output { format: .Rgba16Float, blend }], depth: behind } }?)
+            card_filters.push(f.pipeline(mut g, "cards, $name") { => card_spec(false, if one { 1 } else { 2 }) }?)
         }
         if f.cards.band_runs.any({ r => r.filters }) {
-            band_filters.push(f.pipeline(mut g, "bands, $name") { => gpu.GraphicsSpec { vertex: band_vs(), fragment: if one { card_leaves_fs() } else { card_sends_fs() }, slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4] }], outputs: [gpu.Output { format: .Rgba16Float, blend }], depth: behind } }?)
+            band_filters.push(f.pipeline(mut g, "bands, $name") { => card_spec(true, if one { 1 } else { 2 }) }?)
         }
     }
     c.fragment_uniform(1, f.shadow_numbers())
@@ -434,7 +429,8 @@ priv fn Frame.surface_pipeline(mut f: Frame, mut g: gpu.Gpu) -> gpu.Pipeline nee
 }
 
 /// The flat passes shared by render.Engine and render.Flat2.
-pub layer Pictures: Passes needs { Passes, gpu.Driver } {
+pub layer Pictures: Passes, Prepares needs { Passes, Prepares, gpu.Driver } {
+    fn prepare(mut p: Preparation) { prepare_flat(mut p); Prepares.prepare(mut p) }
     fn list(mut plan: Plan) {
         if !plan.space { plan.pass("clear", at: .Tone, writes: ["picture"]) }
         plan.pass("overlay", at: .Overlay, reads: if plan.has(FLAT_LIGHT) { [FLAT_LIGHT] } else { [] }, writes: ["picture"], once: true)
@@ -454,9 +450,10 @@ pub layer Pictures: Passes needs { Passes, gpu.Driver } {
 }
 
 /// The engine's flat passes, with a named refusal for a scene that asks for 3D.
-pub bundle Flat2 = { ScopedState, NoMore, Pictures, OnlyFlat }
+pub bundle Flat2 = { ScopedState, NoPreparation, NoMore, Pictures, OnlyFlat }
 
-layer OnlyFlat: Passes needs { Passes, gpu.Driver } {
+layer OnlyFlat: Passes, Prepares needs { Passes, Prepares, gpu.Driver } {
+    fn prepare(mut p: Preparation) { Prepares.prepare(mut p) }
     fn list(mut plan: Plan) {
         if plan.space { plan.refuse("render.Flat2 draws flat things; this scene contains a 3D sky, 3D models, cards, bands or particles. Use render.Engine for them") }
         Passes.list(mut plan)

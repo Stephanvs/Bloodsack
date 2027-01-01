@@ -1,0 +1,225 @@
+namespace platform
+
+layer SlowCompiler: gpu.PipelineCompiler needs { std.sys.Clock, gpu.PipelineCompiler } {
+    fn compile(words: [u64]) -> gpu.CompiledPipeline {
+        std.sys.Clock.sleep(std.time.millis(40))
+        gpu.PipelineCompiler.compile(words)
+    }
+}
+
+struct PlanVisits { planned: u64 = 0, finished: u64 = 0, discarded: u64 = 0 }
+service PlanAudit { fn visits() -> PlanVisits; }
+fn release_counts(move counts: std.sync.Shared<std.sync.Mutex<PlanVisits>>) { std.sync.Shared.release_mutex(move counts) }
+layer CountPlans: gpu.PipelinePlanning, PlanAudit needs { gpu.PipelinePlanning } {
+    let counts: std.sync.Shared<std.sync.Mutex<PlanVisits>> = std.sync.Shared.new_mutex(PlanVisits {});
+    defer release_counts(move counts);
+    fn visits() -> PlanVisits { counts.with_mutex { mut x => x.clone() } }
+    fn plan(device: u64, code: gpu.PipelineCode) -> Vec<u64> fails { gpu.Error } {
+        counts.with_mutex { mut x => x.planned += 1 }
+        gpu.PipelinePlanning.plan(device, code)?
+    }
+    fn finish(device: u64, code: gpu.PipelineCode, words: [u64], answer: gpu.CompiledPipeline, discard: bool) -> u64 fails { gpu.Error } {
+        counts.with_mutex { mut x => x.finished += 1; if discard { x.discarded += 1 } }
+        gpu.PipelinePlanning.finish(device, code, words, answer, discard)?
+    }
+}
+
+fn one_pipeline() -> render.Preparation {
+    let p = render.Preparation {}
+    p.draw("one", render.cover_spec(render.show_fs(), [.Rgba8Srgb]), .First)
+    p
+}
+
+fn await_pipeline(l: PipelineLoading) needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while l.started() == 0 {
+        assert std.sys.Clock.now() - begun < 2_000_000_000
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "cancelling an in-flight call joins it and returns all inputs before the device closes" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, CountPlans, SlowCompiler } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading.open(g, false)
+        errdefer l.close()
+        l.start(mut g, one_pipeline(), false)?
+        await_pipeline(l)
+        l.close()
+        let v = PlanAudit.visits()
+        assert v.planned == 1 && v.finished == 1 && v.discarded == 1
+        assert gpu.SimCounts.pipelines() == [0, 0]
+    }
+}
+
+test "a draw requesting the in-flight specification waits without compiling it again" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, CountPlans, SlowCompiler } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading.open(g, false)
+        defer l.close()
+        let spec = render.cover_spec(render.show_fs(), [.Rgba8Srgb])
+        l.start(mut g, one_pipeline(), false)?
+        await_pipeline(l)
+        g.defer_pipelines(true)
+        assert (try g.pipeline(spec)) is .Err(e) && e.why == gpu.PIPELINE_WAIT
+        assert gpu.SimCounts.pipelines() == [0, 0]
+        l.finish(mut g)?
+        let _ = g.pipeline(spec)?
+        assert gpu.SimCounts.pipelines() == [1, 0]
+        assert PlanAudit.visits().planned == 1
+    }
+}
+
+test "after its first picture a draw joins only its exactly-running request and publishes it immediately" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, CountPlans, SlowCompiler } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading.open(g, false)
+        defer l.close()
+        let spec = render.cover_spec(render.show_fs(), [.Rgba8Srgb])
+        let code = gpu.PipelineCode.Drawing(spec.clone())
+        l.start(mut g, one_pipeline(), false)?
+        let until = std.sys.Clock.now() + 2_000_000_000
+        while !g.compiling(code) { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(1)) }
+        g.count_pipeline_misses(true)
+        let first = g.pipeline(spec)?
+        assert g.has_pipeline(code) && g.pipeline_misses() == 1 && !g.compiling(code)
+        l.finish(mut g)?
+        assert g.pipeline(spec)? == first && gpu.SimCounts.pipelines() == [1, 0]
+        assert PlanAudit.visits().discarded == 1
+    }
+}
+
+layer OnePipelineTurn: gpu.Driver needs { gpu.Driver } {
+    fn now_ns() -> u64 { gpu.Driver.now_ns() * 10_000 }
+    ..
+}
+
+test "disabled modes continue after First and Later have made a loading page ready" {
+    provide { gpu.Sim, OnePipelineTurn } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading {}
+        defer l.close()
+        let p = one_pipeline()
+        p.compute("disabled", render.energy_cs(), .Last)
+        l.start(mut g, p, true)?
+        l.poll(mut g)?
+        assert l.ready_total == 1 && l.ready.is_empty() && l.first.is_empty()
+        assert l.pending() && gpu.SimCounts.pipelines() == [1, 0]
+        l.poll(mut g)?
+        assert !l.pending() && gpu.SimCounts.pipelines() == [1, 1]
+    }
+}
+
+test "an old-device result is discarded and never enters a replacement device cache" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, CountPlans, SlowCompiler } {
+        let old = gpu.simulated()
+        defer old.close()
+        let replacement = gpu.simulated()
+        defer replacement.close()
+        let l = PipelineLoading.open(old, false)
+        defer l.close()
+        l.start(mut old, one_pipeline(), false)?
+        await_pipeline(l)
+        assert (try l.finish(mut replacement)) is .Err(e) && e.why == gpu.CLOSED
+        assert PlanAudit.visits().discarded == 1
+        assert !replacement.has_pipeline(.Drawing(render.cover_spec(render.show_fs(), [.Rgba8Srgb])))
+        assert gpu.SimCounts.pipelines() == [0, 0]
+    }
+}
+
+test "losing a device during compilation discards the result before its device closes" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Memory, gpu.Losing([gpu.Loss { submits: 1 }]), gpu.Checked, gpu.ImmediatePlans, gpu.ImmediateCompiler, CountPlans, SlowCompiler } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading.open(g, false)
+        defer l.close()
+        l.start(mut g, one_pipeline(), false)?
+        await_pipeline(l)
+        let c = g.commands()?
+        let _ = try c.submit()
+        assert g.lost()
+        assert (try l.finish(mut g)) is .Err(e) && e.why == gpu.LOST
+        assert PlanAudit.visits().discarded == 1
+        assert gpu.SimCounts.pipelines() == [0, 0]
+    }
+}
+
+layer FailedPlan: gpu.PipelinePlanning needs { gpu.PipelinePlanning } {
+    fn finish(device: u64, code: gpu.PipelineCode, words: [u64], answer: gpu.CompiledPipeline, discard: bool) -> u64 fails { gpu.Error } {
+        let _ = gpu.PipelinePlanning.finish(device, code, words, answer, true)?
+        if !discard { fail gpu.Error { what: "build the test pipeline", why: "the original driver diagnostic" } }
+        0
+    }
+    ..
+}
+
+layer FailedInput: gpu.PipelinePlanning needs { gpu.PipelinePlanning } {
+    fn plan(_device: u64, _code: gpu.PipelineCode) -> Vec<u64> fails { gpu.Error } {
+        fail gpu.Error { what: "load the test shader", why: "its original shader diagnostic" }
+    }
+    ..
+}
+
+test "failed input planning is counted ready and reported only where its shader is drawn" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, FailedInput } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading.open(g, false)
+        defer l.close()
+        l.start(mut g, one_pipeline(), false)?
+        l.finish(mut g)?
+        assert !l.pending()
+        let drawn = try g.pipeline(render.cover_spec(render.show_fs(), [.Rgba8Srgb]))
+        assert drawn is .Err(e) && e.what == "load the test shader" && e.why == "its original shader diagnostic"
+        assert gpu.SimCounts.pipelines() == [0, 0]
+    }
+}
+
+test "failed preparation keeps the driver diagnostic at the later drawing call" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, FailedPlan } {
+        let g = gpu.simulated()
+        defer g.close()
+        let l = PipelineLoading.open(g, false)
+        defer l.close()
+        l.start(mut g, one_pipeline(), true)?
+        l.finish(mut g)?
+        let drawn = try g.pipeline(render.cover_spec(render.show_fs(), [.Rgba8Srgb]))
+        assert drawn is .Err(e) && e.what == "build the test pipeline" && e.why == "the original driver diagnostic"
+        assert gpu.SimCounts.pipelines() == [0, 0]
+    }
+}
+
+test "the pipeline worker publishes only on the owner and joins before device closure" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let l = PipelineLoading.open(g, false)
+        defer l.close()
+        let p = r.preparation(false)
+        l.start(mut g, p, false)?
+        l.finish(mut g)?
+        assert !l.pending()
+        let before = gpu.SimCounts.pipelines()
+        r.prepare(mut g, false)?
+        assert gpu.SimCounts.pipelines() == before
+        r.close(g)
+    }
+}
+
+test "a host can cancel pipeline work and safely close its device" {
+    provide { std.sys.Host, std.sys.Threads.Live, gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let l = PipelineLoading.open(g, false)
+        let started = try l.start(mut g, r.preparation(true), false)
+        l.close()
+        started?
+        r.close(g)
+    }
+}

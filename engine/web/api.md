@@ -14,6 +14,20 @@ functions of the package, in the namespace `web`.
 
 ```blood
 /// Answered by host.mjs. Every byte range is borrowed only until the call returns.
+///
+/// | Message kind | Meaning |
+/// |---|---|
+/// | 1 | One game frame finished |
+/// | 2 | Save entries |
+/// | 3 | Fetch a file |
+/// | 4 | Developer problem |
+/// | 5 | Play a sound file |
+/// | 6 | Inspector state snapshot |
+/// | 7 | Reserved |
+/// | 8 | Fetch image paths |
+/// | 9 | Discard a partial picture |
+/// | 10 | Window request |
+/// | 11 | Pipeline mode: one byte, 1 for preparation, 0 for drawing demand |
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
@@ -55,10 +69,10 @@ pub fn resize<G: sack.Game + sack.World + std.Storable>(id: u64, width: f32, hei
 pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked: [u8], bytes: [u8], why: [u8], look: u32) -> u32
 
 /// Advances and presents one frame. 0 is an invalid handle, 1 continues, 2 ends the game.
-pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser, gpu.Driver, Drawing }
+pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser, gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Prepares, Drawing }
 
 /// Advances a frame and lends the same menus that the game's main shows. The callback receives the world and an opaque display handle.
-pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver, Drawing }
+pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Prepares, Drawing }
 
 /// Sends the complete state to the page's inspector, outside the game's hooks.
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
@@ -77,13 +91,13 @@ pub service Drawing {
 }
 
 /// Flat preparation without built-in 3D models. Pair with render.Flat2.
-pub layer FlatDrawing: Drawing needs { gpu.Driver, render.Passes }
+pub layer FlatDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares }
 
 /// Complete geometry preparation. Pair with render.Engine.
-pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes }
+pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares }
 
 /// Draws a supplied fixture through the complete engine renderer.
-pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, Drawing, Browser }
+pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Prepares, Drawing, Browser }
 
 /// Adds raw RGBA to the renderer's existing image arrival path.
 pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { gpu.Driver, Browser }

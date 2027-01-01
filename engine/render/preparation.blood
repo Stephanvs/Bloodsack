@@ -1,0 +1,166 @@
+/// The pipelines a game's provided layers can need, before play begins.
+namespace render
+
+/// Pipeline inventories form their own chain, so a custom drawing layer written before preparation still works.
+pub service Prepares default NoPreparation {
+    /// Adds this layer's complete specifications, then hands the inventory to the provider below it.
+    fn prepare(mut p: Preparation);
+}
+
+/// The bottom inventory, for a host or game with no pipeline families to add.
+pub layer NoPreparation: Prepares { fn prepare(mut _p: Preparation) {} }
+
+/// Loading order: what the first picture needs, other features, and modes the player has switched off.
+@derive(Copy, Eq)
+pub enum LoadOrder { First, Later, Last }
+
+/// A pipeline specification with its place in loading.
+pub enum PipelineWant {
+    Drawing { name: str, spec: gpu.GraphicsSpec, order: LoadOrder }
+    Computing { name: str, shader: gpu.Shader, order: LoadOrder }
+}
+
+/// A layer adds its inventory in `Prepares.prepare`. Specifications are shared with its ordinary drawing factories.
+/// A flat game leaves `space` false, so no layer prepares 3D for it. No textures, loans or simulated frames are needed.
+pub struct Preparation {
+    pub space: bool = false
+    pub samples: Vec<u32> = []
+    pub output: gpu.Format = .Rgba8Srgb
+    /// Settings of the first picture, used only to order work. Other choices still prepare afterwards.
+    pub wishes: sack.Wishes = sack.Wishes {}
+    pub active_samples: u32 = 1
+    pub far_shadows: bool = true
+    pub wants: Vec<PipelineWant> = []
+}
+
+/// Adds a drawing specification once. Distinct names for the same complete specification still share one request.
+pub fn Preparation.draw(mut p: Preparation, name: str, spec: gpu.GraphicsSpec, order: LoadOrder) {
+    for x in p.wants { if x is .Drawing { spec: old, .. } && old == spec { return } }
+    p.wants.push(.Drawing { name: name.clone(), spec: spec.clone(), order })
+}
+
+/// Adds a compute shader once, including its code and resource layout.
+pub fn Preparation.compute(mut p: Preparation, name: str, shader: gpu.Shader, order: LoadOrder) {
+    for x in p.wants { if x is .Computing { shader: old, .. } && old == shader { return } }
+    p.wants.push(.Computing { name: name.clone(), shader: shader.clone(), order })
+}
+
+/// Builds this inventory in first-picture order into the device cache that drawing reads too.
+pub fn Preparation.make(p: Preparation, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    for order in [LoadOrder.First, .Later, .Last] { for x in p.wants { match x {
+        .Drawing { spec, order: n, .. } => if n == order { let _ = g.pipeline(spec)? }
+        .Computing { shader, order: n, .. } => if n == order { let _ = g.compute(shader)? }
+    } } }
+}
+
+/// Requests absent pipelines in first-picture order, without creating any backend inputs yet.
+pub fn Preparation.jobs(p: Preparation, g: gpu.Gpu) -> Vec<gpu.PipelineJob> {
+    p.jobs_through(g, .Last)
+}
+
+/// The same inventory up to a loading phase. Disabled choices remain outside loading-page readiness.
+pub fn Preparation.jobs_through(p: Preparation, g: gpu.Gpu, last: LoadOrder) -> Vec<gpu.PipelineJob> {
+    let jobs: Vec<gpu.PipelineJob> = []
+    for order in [LoadOrder.First, .Later, .Last] { for want in p.wants {
+        let code = match want {
+            .Drawing { spec, order: n, .. } => { if n != order { continue }; gpu.PipelineCode.Drawing(spec.clone()) }
+            .Computing { shader, order: n, .. } => { if n != order { continue }; gpu.PipelineCode.Computing(shader.clone()) }
+        }
+        if !g.has_pipeline(code) { jobs.push(g.pipeline_job(code)) }
+    }
+        if order == last { break }
+    }
+    jobs
+}
+
+/// One owner-thread loading portion, shared by desktop fallback and web. A single driver call may exceed eight milliseconds.
+pub fn prepare_turn(mut jobs: Vec<gpu.PipelineJob>, mut g: gpu.Gpu) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
+    let begun = gpu.Driver.now_ns()
+    let made: u64 = 0
+    let turns = jobs.len()
+    for _ in 0..turns {
+        let .Ok(job) = (try jobs.remove(0)) else { break }
+        let complete: bool = true
+        if !job.is_ready(g) {
+            if g.caps().background_pipelines {
+                if move g.plan_pipeline(job) is .Some(plan) { g.accept(plan.compile())? }
+            } else { complete = g.prepare_job(job) }
+        }
+        if complete { made += 1 } else { jobs.push(job.clone()) }
+        if gpu.Driver.now_ns() - begun >= 8_000_000 { break }
+    }
+    made
+}
+
+/// The common full-picture specification used by `Frame.cover` and preparation alike.
+pub fn cover_spec(fragment: gpu.Shader, formats: [gpu.Format], blend: gpu.Blend = .Opaque, behind: bool = false) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: cover_vs(), fragment: fragment.clone(), outputs: [gpu.Output { format, blend } for format in formats]
+        depth: if behind { .Some(gpu.DepthTest { pass: .GreaterEqual, write: false }) } else { .None }
+    }
+}
+
+/// The common 2D painter, including player-controlled darkening and paint variants.
+fn prepare_flat(mut p: Preparation) {
+    for (name, blend) in [("over", gpu.Blend.Premultiplied), ("multiply", .Multiply), ("screen", .Screen)] {
+        p.draw("flat $name", flat_spec(p.output, 1, blend), if name == "over" { .First } else { .Later })
+        p.draw("paint $name", paint_spec(p.output, 1, blend, false), .Later)
+    }
+    p.draw("flat lit", flat_spec(p.output, 1, .Premultiplied, true), .Later)
+    p.draw("paint lit", paint_spec(p.output, 1, .Premultiplied, true), .Later)
+}
+
+fn edges_spec(bends: bool, cut: bool, two: bool, mirrored: bool, samples: u32) -> gpu.GraphicsSpec {
+    let x = solid_spec(bends, cut, two, mirrored)
+    x.fragment = if cut { whole_cut_fs() } else { whole_fs() }
+    x.outputs = [gpu.Output { format: .Rgba16Float }]
+    x.samples = samples
+    x
+}
+
+fn edge_sky_spec(samples: u32) -> gpu.GraphicsSpec {
+    let x = cover_spec(sky_fs(), [.Rgba16Float], .Opaque, true)
+    x.samples = samples
+    x
+}
+
+fn puff_spec() -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec { vertex: puff_vs(), fragment: puff_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }], outputs: [gpu.Output { format: .Rgba16Float, blend: .Premultiplied }] }
+}
+
+fn card_spec(band: bool, way: u32) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: if band { band_vs() } else { card_vs() }
+        fragment: if way == 0 { card_fs() } else if way == 1 { card_leaves_fs() } else { card_sends_fs() }
+        slots: if band { [gpu.VertexSlot { attributes: [.F32x4, .F32x4] }] } else { [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }] }
+        outputs: [gpu.Output { format: .Rgba16Float, blend: if way == 1 { .Multiply } else { .Premultiplied } }]
+        depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
+    }
+}
+
+fn prepare_standard(mut p: Preparation) {
+    p.draw("show", cover_spec(show_fs(), [p.output]), .First)
+    p.draw("show layers", cover_spec(show_layers_fs(), [p.output]), .Later)
+    if !p.space { return }
+    p.compute("energy", energy_cs(), .First)
+    p.compute("environment", environment_cs(), .First)
+    for i in 0..4u64 {
+        p.draw("shadow $i", shadow_spec(i & 1 != 0, i & 2 != 0), .First)
+        p.draw("far shadow $i", shadow_spec(i & 1 != 0, i & 2 != 0, .Depth16), if p.far_shadows { .First } else { .Last })
+    }
+    for i in 0..16u64 {
+        p.draw("opaque $i", solid_spec(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0), if i < 8 { .First } else { .Later })
+        for n in p.samples { p.draw("edges $i, $n", edges_spec(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, n), if n == p.active_samples { .First } else { .Last }) }
+    }
+    for n in p.samples { p.draw("edges sky $n", edge_sky_spec(n), if n == p.active_samples { .First } else { .Last }) }
+    for i in 0..12u64 {
+        p.draw("glass $i", glass_spec(i, if i % 6 < 2 { .Alpha } else { .Add }, glass_fs()), .Later)
+        if i % 6 >= 2 { p.draw("veil $i", glass_spec(i, .Multiply, veil_fs()), .Later) }
+    }
+    for band in [false, true] { for way in 0..3u32 { p.draw("card $band $way", card_spec(band, way), .Later) } }
+    p.draw("puffs", puff_spec(), .Later)
+    p.draw("given", cover_spec(given_fs(), [.Rgba16Float, .Rgba16Float]), .Later)
+    p.draw("combine", cover_spec(combine_fs(), [.Rgba16Float], .Add), .First)
+    p.draw("sky", cover_spec(sky_fs(), [.Rgba16Float], .Opaque, true), .First)
+    p.draw("tone", cover_spec(tone_fs(), [p.output]), .First)
+}

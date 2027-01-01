@@ -1,0 +1,67 @@
+namespace vulkan
+
+layer DelayedCompiler: gpu.PipelineCompiler needs { gpu.PipelineCompiler, std.sys.Clock } {
+    fn compile(words: [u64]) -> gpu.CompiledPipeline {
+        std.sys.Clock.sleep(std.time.millis(40))
+        gpu.PipelineCompiler.compile(words)
+    }
+}
+
+@timeout(ms: 120000)
+test "a playing draw joins its native pipeline call and later worker publication keeps that same handle" {
+    provide { std.sys.Host, std.sys.Threads.Live, platform.Plain, vulkan.Backend, gpu.Checked, DelayedCompiler } {
+        let p = platform.start(video: true, silent: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: .NativeVulkan)?
+        defer g.close()
+        let spec = gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest {}) }
+        let code = gpu.PipelineCode.Drawing(spec.clone())
+        let job = g.pipeline_job(code)
+        let .Some(plan) = move g.plan_pipeline(job) else { assert false; return }
+        let made = move std.sys.Thread.spawn(move plan) { move plan => plan.compile() }
+        let thread = move match move made {
+            .Ok(t) => move t
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.close(); fail gpu.Error { what: "start the pipeline check", why: "the worker could not start" } }
+        }
+        let drawn = try {
+            let until = std.sys.Clock.now() + 2_000_000_000
+            while !g.compiling(code) { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(1)) }
+            g.count_pipeline_misses(true)
+            g.pipeline(spec)?
+        }
+        let built = std.sys.Thread.join(move thread)
+        g.accept(move built)?
+        let first = drawn?
+        assert g.pipeline(spec)? == first && g.pipeline_misses() == 1
+    }
+}
+
+@timeout(ms: 120000)
+test "native Vulkan compiles immutable pipeline inputs on a worker and publishes them on the owner" {
+    provide { std.sys.Threads.Live, platform.Plain, vulkan.Backend, gpu.Checked } {
+        let p = platform.start(video: true, silent: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: .NativeVulkan)?
+        defer g.close()
+        assert g.caps().background_pipelines
+        let target = g.texture(gpu.TextureSpec { width: 16, height: 16, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for code in [gpu.PipelineCode.Drawing(gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest {}) }), .Computing(render.energy_cs())] {
+            let plan = g.pipeline_job(code).plan()?
+            let made = move std.sys.Thread.spawn(move plan, std.sys.Thread.Options { name: .Some("pipeline check") }) { move plan => plan.compile() }
+            let thread = move match move made {
+                .Ok(t) => move t
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.close(); fail gpu.Error { what: "start the pipeline check", why: "the worker could not start" } }
+            }
+            let drawn = try {
+                let c = g.commands()?
+                c.render([gpu.ColorTarget { texture: target, clear: .Some([0.25, 0.5, 0.75, 1.0]) }]).end()
+                c.submit()?
+            }
+            let built = std.sys.Thread.join(move thread)
+            g.accept(move built)?
+            drawn?
+            assert g.has_pipeline(code)
+        }
+        assert g.read_texture(target)?.len() == 16 * 16 * 4
+    }
+}

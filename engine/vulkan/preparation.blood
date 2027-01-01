@@ -1,0 +1,76 @@
+/// Only vkCreate*Pipelines crosses the worker boundary. Planning and publication retain the card's ordinary mutex.
+namespace vulkan
+
+const COMPILE_GRAPHICS: u64 = TAG | 1
+const COMPILE_COMPUTE: u64 = TAG | 2
+
+// Vulkan permits concurrent pipeline creation. A non-externally-synchronised pipeline cache synchronises internally.
+// https://registry.khronos.org/vulkan/specs/latest/man/html/vkCreateGraphicsPipelines.html
+// https://registry.khronos.org/vulkan/specs/latest/man/html/VkPipelineCacheCreateFlagBits.html
+// These two calls read immutable, owned C inputs and create new objects; no queue, pool, frame or window operation is exposed here.
+pub shareable extern service CompileCalls {
+    priv fn graphics(device: u64, cache: u64, count: u32, at: Address, allocator: u64, mut out: u64) -> i32 = "vkCreateGraphicsPipelines";
+    priv fn compute(device: u64, cache: u64, count: u32, at: Address, allocator: u64, mut out: u64) -> i32 = "vkCreateComputePipelines";
+}
+
+/// A stateless compiler for this backend, over the compiler of the backend below it.
+pub layer Compiler: gpu.PipelineCompiler needs { gpu.PipelineCompiler, CompileCalls } {
+    fn compile(words: [u64]) -> gpu.CompiledPipeline {
+        if words.is_empty() || (words[0] != COMPILE_GRAPHICS && words[0] != COMPILE_COMPUTE) { return gpu.PipelineCompiler.compile(words) }
+        let out = gpu.CompiledPipeline {}
+        if words[0] == COMPILE_GRAPHICS {
+            out.result = CompileCalls.graphics(words[2], 0, 1, Address { raw: words[3] }, 0, mut out.raw)
+        } else {
+            out.result = CompileCalls.compute(words[2], 0, 1, Address { raw: words[3] }, 0, mut out.raw)
+            if out.result >= 0 && words[4] != 0 { out.result = CompileCalls.compute(words[2], 0, 1, Address { raw: words[4] }, 0, mut out.other) }
+        }
+        out
+    }
+}
+
+priv enum CompileWork { Drawing(GraphicsWork), Computing(ComputeWork) }
+
+priv fn plan_in(mut c: Card, code: gpu.PipelineCode) -> Vec<u64> needs { System, Vk } fails { gpu.Error } {
+    c.compile_serial += 1
+    let serial = c.compile_serial
+    match code {
+        .Drawing(spec) => {
+            let work = plan_graphics(mut c, spec)?
+            let at = System.put_graphics_info(room(mut work.pad, 144), work.info, size(144)).raw
+            let words = [COMPILE_GRAPHICS, serial, work.device, at, 0]
+            c.compiling.push((serial, .Drawing(move work)))
+            words
+        }
+        .Computing(shader) => {
+            let work = plan_compute(mut c, shader)?
+            let at = System.put_compute_info(room(mut work.first.pad, 96), work.first.info, size(96)).raw
+            let ray: u64 = 0
+            if std.mem.take(mut work.other) is .Some(other) {
+                ray = System.put_compute_info(room(mut other.pad, 96), other.info, size(96)).raw
+                work.other = .Some(move other)
+            }
+            let words = [COMPILE_COMPUTE, serial, work.device, at, ray]
+            c.compiling.push((serial, .Computing(move work)))
+            words
+        }
+    }
+}
+
+priv fn finish_in(mut c: Card, words: [u64], answer: gpu.CompiledPipeline, discard: bool) -> u64 needs { System, Vk } fails { gpu.Error } {
+    let .Some(i) = c.compiling.find_index({ x => x.0 == words[1] }) else { if discard { return 0 }; fail gpu.Error { what: "publish a prepared pipeline", why: gpu.CLOSED } }
+    let .Ok(taken) = (try c.compiling.remove(i)) else { fail gpu.Error { what: "publish a prepared pipeline", why: gpu.CLOSED } }
+    let (_, work) = taken
+    let (pipe, what, device) = match work {
+        .Drawing(w) => { close_graphics(w); (w.pipe, w.what.clone(), w.device) }
+        .Computing(w) => { close_compute(w); (w.pipe, w.what.clone(), w.device) }
+    }
+    if discard || answer.result < 0 || c.lost {
+        Vk.destroy_pipeline(device, answer.raw, 0)
+        Vk.destroy_pipeline(device, answer.other, 0)
+        if discard { return 0 }
+        heed(mut c, answer.result, what)?
+        alive(c, what)?
+    }
+    add_row(mut c.pipes, Pipe { raw: answer.raw, ray_raw: answer.other, ..pipe })
+}
+

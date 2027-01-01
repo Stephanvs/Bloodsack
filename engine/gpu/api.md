@@ -2,11 +2,12 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 115
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 61 types and 130
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
 |---|---|
+| `building` | Main-thread plans, a narrow stateless compiler, and publication in the device cache |
 | `checked` | Finding mistakes before the driver does, in words that say what to do |
 | `commands` | Recording work for the GPU: uploads, compute passes and render passes |
 | `device` | The GPU: the resources it owns, and the ways data gets out of it |
@@ -19,6 +20,94 @@ functions of the package, in the namespace `gpu`.
 | `staging` | Moving data to the GPU |
 | `summed` | One number for all that a program sends to the card, to prove that a change of the code changes nothing |
 | `types` | What resources and pipelines are made of |
+
+## `building.blood`: Main-thread plans, a narrow stateless compiler, and publication in the device cache
+
+```blood
+/// A pending loading job, rather than a graphics fault. A host keeps its last complete picture meanwhile.
+pub const PIPELINE_WAIT: str = "its pipeline is still being prepared"
+
+/// While a host prepares in the background, cache misses return `PIPELINE_WAIT` instead of compiling in a draw.
+pub fn Gpu.defer_pipelines(mut g: Gpu, on: bool)
+
+/// A complete immutable pipeline request, with no resources or command lists.
+pub enum PipelineCode { Drawing(GraphicsSpec), Computing(Shader) }
+
+/// What a stateless compiler returned. A backend gives these numbers meaning when it publishes on the owner thread.
+@derive(Copy)
+pub struct CompiledPipeline { pub result: i32 = 0, pub raw: u64 = 0, pub other: u64 = 0 }
+
+/// Counts cache misses after the host has shown its first picture, including waits for exactly-running jobs.
+pub fn Gpu.count_pipeline_misses(mut g: Gpu, on: bool)
+
+/// Cache misses since this device began showing completed pictures. A complete inventory keeps this at zero.
+pub fn Gpu.pipeline_misses(g: Gpu) -> u64
+
+/// Whether a worker is inside the compiler for this exact specification.
+pub fn Gpu.compiling(g: Gpu, code: PipelineCode) -> bool
+
+/// A backend without worker compilation leaves the actual creation to publication in a loading turn.
+pub layer ImmediateCompiler: PipelineCompiler { fn compile(_words: [u64]) -> CompiledPipeline { CompiledPipeline {} } }
+
+/// Main-thread planning and publication. A plan owns every C input until `finish`, including when discarded.
+pub service PipelinePlanning default ImmediatePlans {
+    fn plan(device: u64, code: PipelineCode) -> Vec<u64> fails { Error };
+    fn finish(device: u64, code: PipelineCode, words: [u64], answer: CompiledPipeline, discard: bool) -> u64 fails { Error };
+}
+
+/// The ordinary path for simulators, SDL and the web: a small number of full requests per loading turn.
+pub layer ImmediatePlans: Driver, PipelinePlanning needs { Driver }
+
+/// An immutable request for a still-open device. It owns no handle yet.
+pub struct PipelineJob {
+    // private state
+}
+
+/// A backend's immutable C inputs. Compile it, or cancel it on the owner thread before the device closes.
+pub linear struct PipelinePlan {
+    // private state
+}
+
+/// A completed plan, not yet published. Publish it or close it on the owner thread.
+pub linear struct BuiltPipeline {
+    // private state
+}
+
+/// Takes a request for the device. Preparing its C inputs stays on the owner thread.
+pub fn Gpu.pipeline_job(g: Gpu, code: PipelineCode) -> PipelineJob
+
+/// A prepared handle or a retained drawing-site diagnostic both finish a loading request.
+pub fn PipelineJob.is_ready(j: PipelineJob, g: Gpu) -> bool
+
+/// Runs a loading request through the current owner-thread driver, retaining its original error for drawing.
+/// A driver above the ordinary planner, such as a browser driver, must not be bypassed by that planner's older scope.
+/// False means an asynchronous backend is still preparing it. The next loading turn retries the same complete request.
+pub fn Gpu.prepare_job(mut g: Gpu, j: PipelineJob) -> bool needs { Driver }
+
+/// Whether this complete request is in the device cache already.
+pub fn Gpu.has_pipeline(g: Gpu, code: PipelineCode) -> bool
+
+/// Prepares all C inputs on the owner thread. The backend retains their lifetime until publication or cancellation.
+pub fn PipelineJob.plan(j: PipelineJob) -> PipelinePlan needs { PipelinePlanning } fails { Error }
+
+/// Keeps a planning failure for the draw that uses this specification, just as a compilation failure is kept.
+pub fn Gpu.plan_pipeline(mut g: Gpu, j: PipelineJob) -> Option<PipelinePlan> needs { PipelinePlanning }
+
+/// The only operation a worker performs. It borrows no Gpu, renderer, driver context or mutable cache.
+pub fn PipelinePlan.compile(move p: PipelinePlan) -> BuiltPipeline needs { PipelineCompiler }
+
+/// The same protocol in one loading turn, for callers that do not use a worker.
+pub fn PipelineJob.make(j: PipelineJob) -> BuiltPipeline needs { PipelinePlanning, PipelineCompiler } fails { Error }
+
+/// Cancels C inputs that were not compiled, on the owner thread.
+pub fn PipelinePlan.close(move p: PipelinePlan) needs { PipelinePlanning }
+
+/// Returns a compiled but unpublished handle and all its C inputs on the owner thread.
+pub fn BuiltPipeline.close(move b: BuiltPipeline) needs { PipelinePlanning }
+
+/// Publishes on the owner's thread. Old-device and duplicate results are released rather than published.
+pub fn Gpu.accept(mut g: Gpu, move b: BuiltPipeline) needs { Driver, PipelinePlanning } fails { Error }
+```
 
 ## `checked.blood`: Finding mistakes before the driver does, in words that say what to do
 
@@ -367,7 +456,8 @@ pub fn Gpu.buffer(mut g: Gpu, bytes: u32, uses: BufferUse) -> Buffer needs { Dri
 pub fn Gpu.texture(mut g: Gpu, spec: TextureSpec) -> Texture needs { Driver } fails { Error }
 pub fn Gpu.sampler(mut g: Gpu, spec: SamplerSpec = SamplerSpec {}) -> Sampler needs { Driver } fails { Error }
 
-/// Builds a pipeline for drawing. Do it while loading, because it can take milliseconds.
+/// Shares a pipeline for this complete specification on this device. The last release gives it back.
+/// Preparation and drawing use this same cache; different shader bytes, formats or fixed state never share.
 pub fn Gpu.pipeline(mut g: Gpu, spec: GraphicsSpec) -> Pipeline needs { Driver } fails { Error }
 
 /// Builds a pipeline for a compute shader.
@@ -483,6 +573,8 @@ pub struct Caps {
     pub color_bytes_per_sample: u32 = 128
     /// Whether a call may wait for the GPU. Browser main threads cannot; use readback tickets there.
     pub waits: bool = true
+    /// Pipeline jobs may compile on a worker while the same device draws. The device must stay open until the worker joins.
+    pub background_pipelines: bool = false
 
     /// Times groups of commands by the card's own clock: `Gpu.time_groups`. SDL 3.4.22 cannot.
     pub timestamps: bool = false
@@ -572,6 +664,13 @@ pub service Driver {
     fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error };
     fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error };
     fn make_compute(device: u64, shader: Shader) -> u64 fails { Error };
+    /// Registers a pipeline compiled from a plan, for validation on the owner thread.
+    fn adopt_pipeline(device: u64, id: u64, code: PipelineCode);
+    /// Publishes an already-compiled plan on its owner thread. Ordinary backends make it there instead.
+    fn finish_pipeline(device: u64, code: PipelineCode, _words: [u64], _answer: CompiledPipeline, discard: bool) -> u64 fails { Error } {
+        if discard { return 0 }
+        match code { .Drawing(spec) => Driver.make_pipeline(device, spec)?, .Computing(shader) => Driver.make_compute(device, shader)? }
+    }
     fn make_staging(device: u64, bytes: u32) -> u64 fails { Error };
     /// These two fail where `Caps.rays` is false. A ray scene is a buffer, also for `drop`.
     fn make_ray_shape(device: u64, spec: RayShapeSpec) -> u64 fails { Error };
@@ -681,7 +780,10 @@ pub layer Losing(plan: Vec<Loss>): Driver, Losses needs { Driver }
 
 ```blood
 /// The simulator: a GPU in memory, with every call checked. A test writes `provide { gpu.Sim }`.
-pub bundle Sim = { Memory, Checked }
+pub bundle Sim = { Memory, Checked, ImmediatePlans, ImmediateCompiler }
+
+/// Pipeline creation calls seen by the simulator, for tests that forbid compilation during play.
+pub service SimCounts { fn pipelines() -> [u64; 2]; }
 
 /// A new device of the simulator. Its number comes from the simulator's own clock, which counts calls and nothing else.
 pub fn simulated() -> Gpu needs { Driver }
@@ -700,7 +802,7 @@ pub fn simulated_surface(format: Format = Format.Bgra8Srgb) -> Surface
 /// `Driver` in memory. Shaders do not run: a texture reads back as zeros, and a buffer as what was
 /// uploaded or copied to it. The clock moves a microsecond each time it is read. A download is ready once
 /// another list of work was submitted, so a test can see it on its way. Use it through `Sim`.
-pub layer Memory: Driver
+pub layer Memory: Driver, SimCounts
 ```
 
 ## `rays.blood`: Rays that the card itself answers
@@ -1001,6 +1103,7 @@ pub enum Attribute { F32, F32x2, F32x3, F32x4, U32, U32x2, U32x4, U8x4, Unorm8x4
 pub fn Attribute.bytes(a: Attribute) -> u32
 
 /// One vertex buffer: its attributes in order, packed with no gaps.
+@derive(Eq)
 pub struct VertexSlot {
     pub attributes: Vec<Attribute>
     /// Steps once per instance instead of once per vertex.
@@ -1028,14 +1131,14 @@ pub enum Blend {
 }
 
 /// One colour output of a pipeline.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Output {
     pub format: Format
     pub blend: Blend = Blend.Opaque
 }
 
 /// The depth test of a pipeline.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct DepthTest {
     pub format: Format = Format.Depth32
     pub pass: Compare = Compare.Less
@@ -1055,6 +1158,7 @@ pub enum Stage { Vertex, Fragment, Compute }
 
 /// One compiled shader for every backend, with the number of resources it uses. `tools/shaders`
 /// writes functions that return these, so nobody counts bindings by hand.
+@derive(Eq)
 pub struct Shader {
     pub name: str
     pub stage: Stage
@@ -1089,6 +1193,7 @@ pub struct Shader {
 }
 
 /// Everything a draw needs apart from its resources.
+@derive(Eq)
 pub struct GraphicsSpec {
     pub vertex: Shader
     /// `depth_fs()` when the pass writes only depth.

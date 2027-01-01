@@ -82,6 +82,8 @@ pub service Camera {
     // `view` is `render.Plan.view`. Each has a shift, a pace and a sum of its own.
     fn begin(view: u64, first: bool, frame: u32, now_ns: u64, wishes: sack.Wishes) -> Shot;
     fn shot(view: u64) -> Shot;
+    /// The current look and player settings, without advancing history, metering or jitter.
+    fn loading(wishes: sack.Wishes) -> Shot;
     /// Makes this frame the first one that `set_truth` adds up.
     fn start_over(view: u64) -> Shot;
     /// What is wrong with the look or the settings of this frame.
@@ -335,7 +337,7 @@ pub fn Look.grade(l: Look, peak: f32 = 1.0) -> Grade
 pub bundle Film = { Held, Lens }
 
 /// Draws the passes of this package. It needs a `Camera`, which `Film` brings.
-pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera }
+pub layer Lens: render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver, Camera }
 ```
 
 ## `shaders.blood`: `shaders`

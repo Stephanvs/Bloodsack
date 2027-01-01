@@ -1,0 +1,124 @@
+namespace render
+
+// Deliberately has only the two operations older games wrote.
+layer OldDrawing: Passes needs { Passes, gpu.Driver } {
+    fn list(mut p: Plan) { Passes.list(mut p) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } { Passes.run(mut g, mut c, mut f)? }
+}
+
+layer OwnerDriver: gpu.Driver needs { gpu.Driver } {
+    fn caps(device: u64) -> gpu.Caps { let c = gpu.Driver.caps(device); c.background_pipelines = false; c }
+    fn make_pipeline(_device: u64, _spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } { fail gpu.Error { what: "use the owner driver", why: "the current backend answered" } }
+    ..
+}
+
+fn release_attempts(move held: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move held) }
+layer PendingDriver: gpu.Driver needs { gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64);
+    defer release_attempts(move held);
+    fn caps(device: u64) -> gpu.Caps { let c = gpu.Driver.caps(device); c.background_pipelines = false; c }
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        let count = held.with_mutex { mut n => n += 1; n }
+        if count == 1 { fail gpu.Error { what: "prepare the test pipeline", why: gpu.PIPELINE_WAIT } }
+        gpu.Driver.make_pipeline(device, spec)?
+    }
+    ..
+}
+
+test "an asynchronous owner backend stays queued until its real handle is ready" {
+    provide { gpu.Sim, PendingDriver } {
+        let g = gpu.simulated()
+        defer g.close()
+        let p = Preparation {}
+        let spec = cover_spec(show_fs(), [.Rgba8Srgb])
+        p.draw("pending", spec, .First)
+        let jobs = p.jobs(g)
+        assert prepare_turn(mut jobs, mut g)? == 0 && jobs.len() == 1
+        assert !g.has_pipeline(.Drawing(spec.clone())) && gpu.SimCounts.pipelines() == [0, 0]
+        assert prepare_turn(mut jobs, mut g)? == 1 && jobs.is_empty()
+        let _ = g.pipeline(spec)?
+        assert gpu.SimCounts.pipelines() == [1, 0]
+    }
+}
+
+test "owner-thread loading uses a newer backend above the ordinary planner" {
+    provide { gpu.Sim, OwnerDriver } {
+        let g = gpu.simulated()
+        defer g.close()
+        let p = Preparation {}
+        let spec = cover_spec(show_fs(), [.Rgba8Srgb])
+        p.draw("owner", spec, .First)
+        let jobs = p.jobs(g)
+        assert prepare_turn(mut jobs, mut g)? == 1 && jobs.is_empty()
+        let drawn = try g.pipeline(spec)
+        assert drawn is .Err(e) && e.why == "the current backend answered"
+        assert gpu.SimCounts.pipelines() == [0, 0]
+    }
+}
+
+test "an older drawing layer does not hide the engine pipeline inventory" {
+    provide { gpu.Sim, Engine, OldDrawing } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        assert r.preparation(false).wants.len() == 10
+        r.prepare(mut g, false)?
+        assert gpu.SimCounts.pipelines() == [10, 0]
+        r.close(g)
+    }
+}
+
+test "the flat inventory contains no 3D shader and drawing reuses its prepared device cache" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let p = r.preparation(false)
+        for w in p.wants { match w {
+            .Drawing { spec, .. } => assert spec.vertex.name == "flat_vs" || spec.vertex.name == "paint_vs" || spec.vertex.name == "cover_vs"
+            .Computing { .. } => assert false
+        } }
+        r.prepare(mut g, false)?
+        let before = gpu.SimCounts.pipelines()
+        let target = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for i in 0..91u64 {
+            let s = sack.Scene.new()
+            s.ui.text("Ready", at: .Center)
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, s, target)
+            c.submit()?
+            drawn?
+        }
+        assert gpu.SimCounts.pipelines() == before
+        r.close(g)
+    }
+}
+
+test "the standard inventory covers a later glass material and delayed far maps without creation in play" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let glass = sack.Model { path: "test/glass" }
+        r.add_model(mut g, glass.path, Model.box(math.Vec3.ONE, Material { cover: .Glass { clear: 0.9 } }))?
+        r.prepare(mut g, true)?
+        let before = gpu.SimCounts.pipelines()
+        let target = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for i in 0..91u64 {
+            let s = sack.Scene.new()
+            s.look(math.Vec3.new(0.0, 2.0, 5.0), math.Vec3.ZERO)
+            s.sun(math.Vec3.new(-1.0, -0.5, 0.0))
+            s.model(sack.GROUND, sack.Transform3 {})
+            if i >= 60 {
+                s.model(glass, sack.Transform3 {})
+                s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, 12.0, -180.0), scale: 24.0 }, key: 900)
+            }
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, s, target)
+            c.submit()?
+            drawn?
+        }
+        assert gpu.SimCounts.pipelines() == before
+        r.close(g)
+    }
+}

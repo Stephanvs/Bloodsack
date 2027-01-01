@@ -12,6 +12,7 @@ functions of the package, in the namespace `vulkan`.
 | `guarded` | The only place that calls Vulkan through an address |
 | `messages` | What the validation layer and the driver complained about |
 | `open` | Opening a card: the loader, an instance, the messenger, and a device with one queue |
+| `preparation` | Only vkCreate*Pipelines crosses the worker boundary |
 | `system` | What the backend needs from the system: the loader, C memory and a lock |
 | `trace` | Writes every Vulkan call that matters into a file, for `judge.py` to go through afterwards |
 
@@ -152,14 +153,14 @@ pub extern service Exports {
 
 ```blood
 /// What a game names in `main` after `platform.Native`.
-pub bundle Backend = { Libraries, Beside }
+pub bundle Backend = { Libraries, CompileCalls, Compiler, Beside }
 
 /// The C functions of the loader, of C's own library and of Windows.
 pub bundle Libraries = { System, Exports, Loaded, Guarded, RaysByAddress }
 
 /// Takes every call whose number is of this backend and hands the others to the driver below. So one
 /// program can open the card through Vulkan or through SDL, and no pass knows which.
-pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded, RayCalls }
+pub layer Beside: gpu.Driver, gpu.PipelinePlanning, platform.Cards needs { gpu.Driver, gpu.PipelinePlanning, platform.Cards, platform.Sdl, System, Vk, Guarded, RayCalls }
 ```
 
 ## `guarded.blood`: The only place that calls Vulkan through an address
@@ -253,6 +254,13 @@ pub fn is_ours(id: u64) -> bool
 /// `welcome` takes the result, which is an address. The error says why this computer cannot, so a caller
 /// can use SDL instead.
 pub fn open(messages: Messages, how: Options) -> u64 needs { System, Vk, Guarded } fails { gpu.Error }
+```
+
+## `preparation.blood`: Only vkCreate*Pipelines crosses the worker boundary
+
+```blood
+/// A stateless compiler for this backend, over the compiler of the backend below it.
+pub layer Compiler: gpu.PipelineCompiler needs { gpu.PipelineCompiler, CompileCalls }
 ```
 
 ## `system.blood`: What the backend needs from the system: the loader, C memory and a lock

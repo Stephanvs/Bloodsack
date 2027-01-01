@@ -6,6 +6,13 @@ namespace gpu
 pub linear struct Gpu {
     priv device: u64
     priv owned: Vec<(Kind, u64)>
+    priv drawings: Vec<Drawing> = []
+    priv computing: Vec<Computing> = []
+    priv failed_pipelines: Vec<FailedPipeline> = []
+    priv defer_pipelines: bool = false
+    priv preparing: Vec<PendingPipeline> = []
+    priv count_pipeline_misses: bool = false
+    priv pipeline_misses: u64 = 0
 }
 
 /// Memory on the GPU.
@@ -66,8 +73,9 @@ pub fn Surface.adopt(id: u64, format: Format) -> Surface { Surface { raw: id, fo
 
 /// Waits for the GPU to finish, releases everything it owns and closes it.
 pub fn Gpu.close(move g: Gpu) needs { Driver } {
-    let Gpu { device, owned } = move g
+    let Gpu { device, owned, preparing, .. } = move g
     if device == 0 { return }
+    for p in preparing { close_pipeline_signal(p.signal) }
     Driver.wait(device)
     for x in owned { Driver.drop(device, x.0, x.1) }
     Driver.close(device)
@@ -132,19 +140,36 @@ pub fn Gpu.sampler(mut g: Gpu, spec: SamplerSpec = SamplerSpec {}) -> Sampler ne
     Sampler { raw }
 }
 
-/// Builds a pipeline for drawing. Do it while loading, because it can take milliseconds.
+/// Shares a pipeline for this complete specification on this device. The last release gives it back.
+/// Preparation and drawing use this same cache; different shader bytes, formats or fixed state never share.
 pub fn Gpu.pipeline(mut g: Gpu, spec: GraphicsSpec) -> Pipeline needs { Driver } fails { Error } {
-    let raw = Driver.make_pipeline(g.device, spec)?
+    for i in 0..g.drawings.len() {
+        if same_drawing(g.drawings[i].spec, spec) { g.drawings[i].users += 1; return g.drawings[i].pipeline }
+    }
+    if g.pipeline_failure(PipelineCode.Drawing(spec.clone())) is .Some(e) { fail e.clone() }
+    if g.defer_pipelines { fail Error { what: "prepare ${spec.vertex.name} and ${spec.fragment.name}", why: PIPELINE_WAIT } }
+    if g.count_pipeline_misses { g.pipeline_misses += 1 }
+    let raw = if g.claim_pipeline(PipelineCode.Drawing(spec.clone()))? is .Some(raw) { raw } else { Driver.make_pipeline(g.device, spec)? }
     g.owned.push((.Pipeline, raw))
-    Pipeline { raw }
+    let pipeline = Pipeline { raw }
+    g.drawings.push(Drawing { spec: spec.clone(), pipeline })
+    pipeline
 }
 
 /// Builds a pipeline for a compute shader.
 pub fn Gpu.compute(mut g: Gpu, shader: Shader) -> ComputePipeline needs { Driver } fails { Error } {
     if shader.stage != .Compute { fail Error { what: "build a compute pipeline of ${shader.name}", why: "it is a ${shader.stage} shader" } }
-    let raw = Driver.make_compute(g.device, shader)?
+    for i in 0..g.computing.len() {
+        if g.computing[i].shader.name == shader.name && g.computing[i].shader == shader { g.computing[i].users += 1; return g.computing[i].pipeline }
+    }
+    if g.pipeline_failure(PipelineCode.Computing(shader.clone())) is .Some(e) { fail e.clone() }
+    if g.defer_pipelines { fail Error { what: "prepare ${shader.name}", why: PIPELINE_WAIT } }
+    if g.count_pipeline_misses { g.pipeline_misses += 1 }
+    let raw = if g.claim_pipeline(PipelineCode.Computing(shader.clone()))? is .Some(raw) { raw } else { Driver.make_compute(g.device, shader)? }
     g.owned.push((.Compute, raw))
-    ComputePipeline { raw, threads: shader.threads }
+    let pipeline = ComputePipeline { raw, threads: shader.threads }
+    g.computing.push(Computing { shader: shader.clone(), pipeline })
+    pipeline
 }
 
 /// Names a buffer or a texture for error messages and for a frame debugger such as RenderDoc.
@@ -167,6 +192,7 @@ pub fn Gpu.release_sampler(mut g: Gpu, x: Sampler) needs { Driver } { g.release(
 pub fn Gpu.release_pipeline(mut g: Gpu, x: Pipeline) needs { Driver } { g.release(.Pipeline, x.raw) }
 
 fn Gpu.release(mut g: Gpu, kind: Kind, id: u64) needs { Driver } {
+    if !g.unshare(kind, id) { return }
     for i in 0..g.owned.len() {
         if g.owned[i].1 == id && g.owned[i].0 == kind {
             let last = g.owned[g.owned.len() - 1]

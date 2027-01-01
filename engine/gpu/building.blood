@@ -1,0 +1,306 @@
+/// Main-thread plans, a narrow stateless compiler, and publication in the device cache.
+namespace gpu
+
+/// A pending loading job, rather than a graphics fault. A host keeps its last complete picture meanwhile.
+pub const PIPELINE_WAIT: str = "its pipeline is still being prepared"
+
+/// While a host prepares in the background, cache misses return `PIPELINE_WAIT` instead of compiling in a draw.
+pub fn Gpu.defer_pipelines(mut g: Gpu, on: bool) { g.defer_pipelines = on }
+
+/// A complete immutable pipeline request, with no resources or command lists.
+pub enum PipelineCode { Drawing(GraphicsSpec), Computing(Shader) }
+
+priv struct FailedPipeline { code: PipelineCode, error: Error }
+
+fn Gpu.pipeline_failure(g: Gpu, code: PipelineCode) -> Option<Error> {
+    for x in g.failed_pipelines { match (x.code, code) {
+        (.Drawing(a), .Drawing(b)) => if same_drawing(a, b) { return .Some(x.error.clone()) }
+        (.Computing(a), .Computing(b)) => if a.name == b.name && a == b { return .Some(x.error.clone()) }
+        _ => {}
+    } }
+    .None
+}
+
+/// What a stateless compiler returned. A backend gives these numbers meaning when it publishes on the owner thread.
+@derive(Copy)
+pub struct CompiledPipeline { pub result: i32 = 0, pub raw: u64 = 0, pub other: u64 = 0 }
+
+@derive(Copy)
+priv enum PipelineState { Queued, Running, Ready(CompiledPipeline), Superseded }
+priv linear struct PipelineSignal {
+    state: std.sync.Shared<std.sync.Mutex<PipelineState>>
+    ready: Option<std.sync.Channel<u8>>
+    to: std.sync.Sink<u8>
+    from: std.sync.Receiver<u8>
+}
+priv struct PendingPipeline { code: PipelineCode, words: Vec<u64>, signal: u64 }
+
+priv fn PipelineSignal.open() -> PipelineSignal {
+    let ready: std.sync.Channel<u8> = std.sync.Channel.new(0)
+    let to = ready.sink()
+    let from = ready.with_receiver { r => r.share() }
+    PipelineSignal { state: std.sync.Shared.new_mutex(PipelineState.Queued), ready: .Some(move ready), to: move to, from: move from }
+}
+priv fn PipelineSignal.share(s: PipelineSignal) -> PipelineSignal { PipelineSignal { state: s.state.share(), ready: .None, to: s.to.share(), from: s.from.share() } }
+priv fn PipelineSignal.close(move s: PipelineSignal) {
+    let PipelineSignal { state, ready, to, from } = move s
+    std.sync.Shared.release_mutex(move state)
+    if move ready is .Some(q) { std.sync.Channel.release(move q) }
+    std.sync.Sink.release(move to)
+    std.sync.Receiver.release(move from)
+}
+priv fn close_pipeline_signal(id: u64) {
+    if move std.hot.try_box_into_inner<PipelineSignal>(id) is .Some(signal) { signal.close() }
+}
+
+priv fn same_code(a: PipelineCode, b: PipelineCode) -> bool {
+    match (a, b) { (.Drawing(x), .Drawing(y)) => same_drawing(x, y), (.Computing(x), .Computing(y)) => x == y, _ => false }
+}
+
+/// Counts cache misses after the host has shown its first picture, including waits for exactly-running jobs.
+pub fn Gpu.count_pipeline_misses(mut g: Gpu, on: bool) { g.count_pipeline_misses = on }
+/// Cache misses since this device began showing completed pictures. A complete inventory keeps this at zero.
+pub fn Gpu.pipeline_misses(g: Gpu) -> u64 { g.pipeline_misses }
+
+/// Whether a worker is inside the compiler for this exact specification.
+pub fn Gpu.compiling(g: Gpu, code: PipelineCode) -> bool {
+    for pending in g.preparing {
+        if !same_code(pending.code, code) { continue }
+        return std.hot.try_with_box_mut<PipelineSignal, bool>(pending.signal) { mut signal => signal.state.with_mutex { mut state => state is .Running } } ?? false
+    }
+    false
+}
+
+fn Gpu.forget_pipeline_plan(mut g: Gpu, code: PipelineCode) {
+    if g.preparing.find_index({ p => same_code(p.code, code) }) is .Some(i) {
+        if (try g.preparing.remove(i)) is .Ok(p) { close_pipeline_signal(p.signal) }
+    }
+}
+
+// A playing draw never waits for a queue. Only a C call already running for this exact specification is joined.
+fn Gpu.claim_pipeline(mut g: Gpu, code: PipelineCode) -> Option<u64> needs { Driver } fails { Error } {
+    let .Some(i) = g.preparing.find_index({ p => same_code(p.code, code) }) else { return .None }
+    let .Ok(pending) = (try g.preparing.remove(i)) else { return .None }
+    let .Some(signal) = move std.hot.try_box_into_inner<PipelineSignal>(pending.signal) else { return .None }
+    defer signal.close()
+    let state = signal.state.with_mutex { mut state =>
+        let before = state.clone()
+        if before is .Queued { state = .Superseded }
+        before
+    }
+    if state is .Queued | .Superseded { return .None }
+    if state is .Running { let _ = try signal.from.recv() }
+    let ready = signal.state.with_mutex { mut s => s.clone() }
+    let .Ready(answer) = ready else { fail Error { what: "wait for a pipeline", why: "its worker returned no answer" } }
+    let raw = if pending.words.is_empty() {
+        match code { .Drawing(spec) => Driver.make_pipeline(g.device, spec)?, .Computing(shader) => Driver.make_compute(g.device, shader)? }
+    } else { Driver.finish_pipeline(g.device, code, pending.words, answer, false)? }
+    Driver.adopt_pipeline(g.device, raw, code)
+    .Some(raw)
+}
+
+/// Only immutable C inputs cross this boundary. Implementations hold no renderer, device table or cache state.
+pub shareable service PipelineCompiler default ImmediateCompiler { fn compile(words: [u64]) -> CompiledPipeline; }
+
+/// A backend without worker compilation leaves the actual creation to publication in a loading turn.
+pub layer ImmediateCompiler: PipelineCompiler { fn compile(_words: [u64]) -> CompiledPipeline { CompiledPipeline {} } }
+
+/// Main-thread planning and publication. A plan owns every C input until `finish`, including when discarded.
+pub service PipelinePlanning default ImmediatePlans {
+    fn plan(device: u64, code: PipelineCode) -> Vec<u64> fails { Error };
+    fn finish(device: u64, code: PipelineCode, words: [u64], answer: CompiledPipeline, discard: bool) -> u64 fails { Error };
+}
+
+/// The ordinary path for simulators, SDL and the web: a small number of full requests per loading turn.
+pub layer ImmediatePlans: Driver, PipelinePlanning needs { Driver } {
+    fn plan(_device: u64, _code: PipelineCode) -> Vec<u64> { [] }
+    fn finish(device: u64, code: PipelineCode, _words: [u64], _answer: CompiledPipeline, discard: bool) -> u64 fails { Error } {
+        if discard { return 0 }
+        match code { .Drawing(spec) => Driver.make_pipeline(device, spec)?, .Computing(shader) => Driver.make_compute(device, shader)? }
+    }
+    fn caps(device: u64) -> Caps { Driver.caps(device) }
+    fn supports(device: u64, format: Format, uses: TextureUse) -> bool { Driver.supports(device, format, uses) }
+    fn takes_samples(device: u64, format: Format, samples: u32) -> bool { Driver.takes_samples(device, format, samples) }
+    fn now_ns() -> u64 { Driver.now_ns() }
+    fn wait(device: u64) { Driver.wait(device) }
+    fn close(device: u64) { Driver.close(device) }
+    fn lost(device: u64) -> bool { Driver.lost(device) }
+    fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } { Driver.make_buffer(device, bytes, uses)? }
+    fn make_texture(device: u64, spec: TextureSpec) -> u64 fails { Error } { Driver.make_texture(device, spec)? }
+    fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error } { Driver.make_sampler(device, spec)? }
+    fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error } { Driver.make_pipeline(device, spec)? }
+    fn make_compute(device: u64, shader: Shader) -> u64 fails { Error } { Driver.make_compute(device, shader)? }
+    fn adopt_pipeline(device: u64, id: u64, code: PipelineCode) { Driver.adopt_pipeline(device, id, code) }
+    fn finish_pipeline(device: u64, code: PipelineCode, words: [u64], answer: CompiledPipeline, discard: bool) -> u64 fails { Error } { Driver.finish_pipeline(device, code, words, answer, discard)? }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { Error } { Driver.make_staging(device, bytes)? }
+    fn make_ray_shape(device: u64, spec: RayShapeSpec) -> u64 fails { Error } { Driver.make_ray_shape(device, spec)? }
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { Error } { Driver.make_ray_scene(device, most)? }
+    fn label(device: u64, kind: Kind, id: u64, name: str) { Driver.label(device, kind, id, name) }
+    fn drop(device: u64, kind: Kind, id: u64) { Driver.drop(device, kind, id) }
+    fn map(device: u64, staging: u64) -> u64 fails { Error } { Driver.map(device, staging)? }
+    fn put_bytes(at: u64, data: [u8]) { Driver.put_bytes(at, data) }
+    fn put_f32(at: u64, data: [f32]) { Driver.put_f32(at, data) }
+    fn put_u32(at: u64, data: [u32]) { Driver.put_u32(at, data) }
+    fn unmap(device: u64, staging: u64) { Driver.unmap(device, staging) }
+    fn read_buffer(device: u64, b: Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { Error } { Driver.read_buffer(device, b, offset, bytes)? }
+    fn read_texture(device: u64, t: Texture, mip: u32, layer: u32) -> Vec<u8> fails { Error } { Driver.read_texture(device, t, mip, layer)? }
+    fn start_read(device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading fails { Error } { Driver.start_read(device, b, offset, bytes)? }
+    fn is_read(device: u64, r: Reading) -> bool { Driver.is_read(device, r) }
+    fn finish_read(device: u64, r: Reading, bytes: u32) -> Vec<u8> fails { Error } { Driver.finish_read(device, r, bytes)? }
+    fn begin(device: u64) -> u64 fails { Error } { Driver.begin(device)? }
+    fn submit(device: u64, c: u64, wait: bool) fails { Error } { Driver.submit(device, c, wait)? }
+    fn lend_picture(c: u64, surface: u64) -> Option<Lent> fails { Error } { Driver.lend_picture(c, surface)? }
+    fn copy_in(c: u64, staging: u64, buffers: [BufferCopy], textures: [TextureCopy]) { Driver.copy_in(c, staging, buffers, textures) }
+    fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) { Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
+    fn build_rays(c: u64, x: RayShape, corners: Buffer, first: u32, bend: bool) { Driver.build_rays(c, x, corners, first, bend) }
+    fn place_rays(c: u64, scene: Buffer, things: [RayThing]) { Driver.place_rays(c, scene, things) }
+    fn make_mips(c: u64, t: Texture) { Driver.make_mips(c, t) }
+    fn blit(c: u64, from_: Texture, to: Texture) { Driver.blit(c, from_, to) }
+    fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]) { Driver.uniform_f32(c, stage, slot, data) }
+    fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) { Driver.uniform_u32(c, stage, slot, data) }
+    fn time_groups(device: u64, on: bool) { Driver.time_groups(device, on) }
+    fn group_times(device: u64) -> Vec<GroupTime> { Driver.group_times(device) }
+    fn group(c: u64, name: str) { Driver.group(c, name) }
+    fn end_group(c: u64) { Driver.end_group(c) }
+    fn begin_render(c: u64, colors: [ColorTarget], depth: Option<DepthTarget>) -> u64 { Driver.begin_render(c, colors, depth) }
+    fn bind(p: u64, x: Pipeline) { Driver.bind(p, x) }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { Driver.viewport(p, x, y, w, h) }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { Driver.scissor(p, x, y, w, h) }
+    fn bind_vertices(p: u64, xs: [Buffer]) { Driver.bind_vertices(p, xs) }
+    fn bind_indices(p: u64, b: Buffer, wide: bool) { Driver.bind_indices(p, b, wide) }
+    fn bind_textures(p: u64, stage: Stage, xs: [Sampled]) { Driver.bind_textures(p, stage, xs) }
+    fn bind_storage_textures(p: u64, stage: Stage, xs: [Texture]) { Driver.bind_storage_textures(p, stage, xs) }
+    fn bind_buffers(p: u64, stage: Stage, xs: [Buffer]) { Driver.bind_buffers(p, stage, xs) }
+    fn draw(p: u64, vertices: u32, how: Draw) { Driver.draw(p, vertices, how) }
+    fn draw_indexed(p: u64, indices: u32, how: DrawIndexed) { Driver.draw_indexed(p, indices, how) }
+    fn draw_indirect(p: u64, args: Buffer, indexed: bool, count: u32, offset: u32) { Driver.draw_indirect(p, args, indexed, count, offset) }
+    fn end_render(p: u64) { Driver.end_render(p) }
+    fn begin_compute(c: u64, textures: [TextureWrite], buffers: [Buffer]) -> u64 { Driver.begin_compute(c, textures, buffers) }
+    fn bind_compute(p: u64, x: ComputePipeline) { Driver.bind_compute(p, x) }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { Driver.dispatch(p, x, y, z) }
+    fn dispatch_indirect(p: u64, args: Buffer, offset: u32) { Driver.dispatch_indirect(p, args, offset) }
+    fn end_compute(p: u64) { Driver.end_compute(p) }
+}
+
+/// An immutable request for a still-open device. It owns no handle yet.
+pub struct PipelineJob { priv device: u64, priv code: PipelineCode }
+
+/// A backend's immutable C inputs. Compile it, or cancel it on the owner thread before the device closes.
+pub linear struct PipelinePlan { priv device: u64, priv code: PipelineCode, priv words: Vec<u64>, priv signal: PipelineSignal }
+
+/// A completed plan, not yet published. Publish it or close it on the owner thread.
+pub linear struct BuiltPipeline { priv plan: PipelinePlan, priv answer: CompiledPipeline }
+
+/// Takes a request for the device. Preparing its C inputs stays on the owner thread.
+pub fn Gpu.pipeline_job(g: Gpu, code: PipelineCode) -> PipelineJob { PipelineJob { device: g.device, code: code.clone() } }
+
+/// A prepared handle or a retained drawing-site diagnostic both finish a loading request.
+pub fn PipelineJob.is_ready(j: PipelineJob, g: Gpu) -> bool {
+    j.device == g.device && (g.has_pipeline(j.code) || g.pipeline_failure(j.code).is_some())
+}
+
+/// Runs a loading request through the current owner-thread driver, retaining its original error for drawing.
+/// A driver above the ordinary planner, such as a browser driver, must not be bypassed by that planner's older scope.
+/// False means an asynchronous backend is still preparing it. The next loading turn retries the same complete request.
+pub fn Gpu.prepare_job(mut g: Gpu, j: PipelineJob) -> bool needs { Driver } {
+    if j.device != g.device || j.is_ready(g) { return true }
+    let waiting = g.defer_pipelines
+    let counting = g.count_pipeline_misses
+    g.defer_pipelines = false
+    g.count_pipeline_misses = false
+    let made = try { match j.code { .Drawing(spec) => { let _ = g.pipeline(spec)? }, .Computing(shader) => { let _ = g.compute(shader)? } } }
+    g.defer_pipelines = waiting
+    g.count_pipeline_misses = counting
+    if made is .Err(error) {
+        if error.why == PIPELINE_WAIT { return false }
+        g.failed_pipelines.push(FailedPipeline { code: j.code.clone(), error: error.clone() })
+    }
+    true
+}
+
+/// Whether this complete request is in the device cache already.
+pub fn Gpu.has_pipeline(g: Gpu, code: PipelineCode) -> bool {
+    match code {
+        .Drawing(spec) => g.drawings.any { x => same_drawing(x.spec, spec) }
+        .Computing(shader) => g.computing.any { x => x.shader.name == shader.name && x.shader == shader }
+    }
+}
+
+/// Prepares all C inputs on the owner thread. The backend retains their lifetime until publication or cancellation.
+pub fn PipelineJob.plan(j: PipelineJob) -> PipelinePlan needs { PipelinePlanning } fails { Error } {
+    PipelinePlan { device: j.device, code: j.code.clone(), words: PipelinePlanning.plan(j.device, j.code)?, signal: PipelineSignal.open() }
+}
+
+/// Keeps a planning failure for the draw that uses this specification, just as a compilation failure is kept.
+pub fn Gpu.plan_pipeline(mut g: Gpu, j: PipelineJob) -> Option<PipelinePlan> needs { PipelinePlanning } {
+    let planned = move (try j.plan())
+    match move planned {
+        .Ok(plan) => {
+            let held = move std.hot.try_box_new(plan.signal.share())
+            match move held {
+                .Ok(signal) => { g.forget_pipeline_plan(j.code); g.preparing.push(PendingPipeline { code: j.code.clone(), words: plan.words.clone(), signal }); .Some(move plan) }
+                .Err(signal) => { signal.close(); plan.close(); g.failed_pipelines.push(FailedPipeline { code: j.code.clone(), error: Error { what: "keep a pipeline plan", why: "out of memory" } }); .None }
+            }
+        }
+        .Err(error) => { if j.device == g.device { g.failed_pipelines.push(FailedPipeline { code: j.code.clone(), error: error.clone() }) }; .None }
+    }
+}
+
+/// The only operation a worker performs. It borrows no Gpu, renderer, driver context or mutable cache.
+pub fn PipelinePlan.compile(move p: PipelinePlan) -> BuiltPipeline needs { PipelineCompiler } {
+    let run = p.signal.state.with_mutex { mut state => if state is .Queued { state = .Running; true } else { false } }
+    let answer = if run { PipelineCompiler.compile(p.words) } else { CompiledPipeline {} }
+    p.signal.state.with_mutex { mut state => state = .Ready(answer) }
+    let _ = p.signal.to.try_send(1)
+    BuiltPipeline { plan: move p, answer }
+}
+
+/// The same protocol in one loading turn, for callers that do not use a worker.
+pub fn PipelineJob.make(j: PipelineJob) -> BuiltPipeline needs { PipelinePlanning, PipelineCompiler } fails { Error } { j.plan()?.compile() }
+
+/// Cancels C inputs that were not compiled, on the owner thread.
+pub fn PipelinePlan.close(move p: PipelinePlan) needs { PipelinePlanning } {
+    let PipelinePlan { device, code, words, signal } = move p
+    defer signal.close()
+    signal.state.with_mutex { mut state => state = .Superseded }
+    let _ = try PipelinePlanning.finish(device, code, words, CompiledPipeline {}, true)
+}
+
+/// Returns a compiled but unpublished handle and all its C inputs on the owner thread.
+pub fn BuiltPipeline.close(move b: BuiltPipeline) needs { PipelinePlanning } {
+    let BuiltPipeline { plan, answer } = move b
+    let PipelinePlan { device, code, words, signal } = move plan
+    defer signal.close()
+    signal.state.with_mutex { mut state => state = .Superseded }
+    let _ = try PipelinePlanning.finish(device, code, words, answer, true)
+}
+
+/// Publishes on the owner's thread. Old-device and duplicate results are released rather than published.
+pub fn Gpu.accept(mut g: Gpu, move b: BuiltPipeline) needs { Driver, PipelinePlanning } fails { Error } {
+    let BuiltPipeline { plan, answer } = move b
+    let PipelinePlan { device, code, words, signal } = move plan
+    defer signal.close()
+    if device == g.device { g.forget_pipeline_plan(code) }
+    if device == g.device && Driver.lost(device) {
+        let _ = try PipelinePlanning.finish(device, code, words, answer, true)
+        fail Error { what: "publish a prepared pipeline", why: LOST }
+    }
+    if device != g.device || g.has_pipeline(code) {
+        let _ = try PipelinePlanning.finish(device, code, words, answer, true)
+        if device != g.device { fail Error { what: "publish a prepared pipeline", why: CLOSED } }
+        match code {
+            .Drawing(spec) => for i in 0..g.drawings.len() { if same_drawing(g.drawings[i].spec, spec) { g.drawings[i].users += 1; break } }
+            .Computing(shader) => for i in 0..g.computing.len() { if g.computing[i].shader == shader { g.computing[i].users += 1; break } }
+        }
+        return
+    }
+    // A failure is reported by the draw that asks for this specification, with the backend's original words.
+    let made = try PipelinePlanning.finish(device, code, words, answer, false)
+    if made is .Err(e) { g.failed_pipelines.push(FailedPipeline { code: code.clone(), error: e.clone() }); return }
+    let raw = made?
+    Driver.adopt_pipeline(device, raw, code)
+    match code {
+        .Drawing(spec) => { g.drawings.push(Drawing { spec: spec.clone(), pipeline: Pipeline { raw } }); g.owned.push((.Pipeline, raw)) }
+        .Computing(shader) => { g.computing.push(Computing { shader: shader.clone(), pipeline: ComputePipeline { raw, threads: shader.threads } }); g.owned.push((.Compute, raw)) }
+    }
+}

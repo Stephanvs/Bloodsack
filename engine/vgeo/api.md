@@ -75,7 +75,7 @@ pub fn Camera.to_clip(c: Camera) -> math.Mat4
 /// The finer form of a model out of a packed mesh. Material `i` of the mesh has to be part `i` of the model, and all these parts come
 /// first. `error` says how far the parts are off from the mesh, in metres. `normal_maps` says which parts have tangents; absent means all do.
 pub fn to_dense(move p: clusters.Packed, parts: u64, error: f32, distance: Option<f32> = .None, normal_maps: [bool] = []) -> render.Dense
-pub layer Clustered: render.Passes needs { render.Passes, gpu.Driver }
+pub layer Clustered: render.Passes, render.Prepares needs { render.Passes, render.Prepares, gpu.Driver }
 ```
 
 ## `geometry.blood`: The scene in GPU memory

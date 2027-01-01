@@ -2,16 +2,36 @@
 namespace vulkan
 
 /// What a game names in `main` after `platform.Native`.
-pub bundle Backend = { Libraries, Beside }
+pub bundle Backend = { Libraries, CompileCalls, Compiler, Beside }
 
 /// The C functions of the loader, of C's own library and of Windows.
 pub bundle Libraries = { System, Exports, Loaded, Guarded, RaysByAddress }
 
 /// Takes every call whose number is of this backend and hands the others to the driver below. So one
 /// program can open the card through Vulkan or through SDL, and no pass knows which.
-pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded, RayCalls } {
+pub layer Beside: gpu.Driver, gpu.PipelinePlanning, platform.Cards needs { gpu.Driver, gpu.PipelinePlanning, platform.Cards, platform.Sdl, System, Vk, Guarded, RayCalls } {
+    fn adopt_pipeline(device: u64, id: u64, code: gpu.PipelineCode) { gpu.Driver.adopt_pipeline(device, id, code) }
+    fn finish_pipeline(device: u64, code: gpu.PipelineCode, words: [u64], answer: gpu.CompiledPipeline, discard: bool) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.finish_pipeline(device, code, words, answer, discard)? }
+        std.sync.Shared.with_mutex(held) { mut s => finish_in(mut s.cards[card_of(s, device)], words, answer, discard)? }
+    }
     let held: std.sync.Shared<std.sync.Mutex<State>> = new_state();
     defer drop_state(move held);
+
+    fn plan(device: u64, code: gpu.PipelineCode) -> Vec<u64> fails { gpu.Error } {
+        if !is_ours(device) { return gpu.PipelinePlanning.plan(device, code)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            plan_in(mut s.cards[i], code)?
+        }
+    }
+    fn finish(device: u64, code: gpu.PipelineCode, words: [u64], answer: gpu.CompiledPipeline, discard: bool) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.PipelinePlanning.finish(device, code, words, answer, discard)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            finish_in(mut s.cards[i], words, answer, discard)?
+        }
+    }
 
     /// `platform.open_gpu` lets SDL draw where this fails.
     fn are_real() -> bool { platform.Cards.are_real() }
@@ -49,7 +69,7 @@ pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards,
         if !is_ours(device) { return gpu.Driver.caps(device) }
         std.sync.Shared.with_mutex(held) { mut s =>
             let i = card_of(s, device)
-            gpu.Caps { driver: platform.NATIVE_VULKAN, card: fixed_text(s.cards[i].o.name), timestamps: s.cards[i].o.clock_bits > 0 && !s.cards[i].step, rays: s.cards[i].o.rays != 0 }
+            gpu.Caps { driver: platform.NATIVE_VULKAN, card: fixed_text(s.cards[i].o.name), timestamps: s.cards[i].o.clock_bits > 0 && !s.cards[i].step, background_pipelines: true, rays: s.cards[i].o.rays != 0 }
         }
     }
     fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool {
@@ -128,16 +148,36 @@ pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards,
     }
     fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
         if !is_ours(device) { return gpu.Driver.make_pipeline(device, spec)? }
+        let w = std.sync.Shared.with_mutex(held) { mut s => plan_graphics(mut s.cards[card_of(s, device)], spec)? }
+        defer close_graphics(w)
+        let raw: u64 = 0
+        // The slow driver call holds no drawing-state mutex and reads no shared scratch memory.
+        let result = Vk.create_graphics(w.device, 0, 1, w.info, 0, mut raw)
+        errdefer Vk.destroy_pipeline(w.device, raw, 0)
         std.sync.Shared.with_mutex(held) { mut s =>
             let i = card_of(s, device)
-            make_pipeline(mut s.cards[i], spec)?
+            heed(mut s.cards[i], result, w.what)?
+            alive(s.cards[i], w.what)?
+            let p = Pipe { raw, ..w.pipe }
+            add_row(mut s.cards[i].pipes, p)
         }
     }
     fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
         if !is_ours(device) { return gpu.Driver.make_compute(device, shader)? }
+        let w = std.sync.Shared.with_mutex(held) { mut s => plan_compute(mut s.cards[card_of(s, device)], shader)? }
+        defer close_compute(w)
+        let raw: u64 = 0
+        let other: u64 = 0
+        let result = Vk.create_compute(w.device, 0, 1, w.first.info, 0, mut raw)
+        errdefer Vk.destroy_pipeline(w.device, raw, 0)
+        errdefer Vk.destroy_pipeline(w.device, other, 0)
+        if result >= 0 && w.other is .Some(ray) { result = Vk.create_compute(w.device, 0, 1, ray.info, 0, mut other) }
         std.sync.Shared.with_mutex(held) { mut s =>
             let i = card_of(s, device)
-            make_compute(mut s.cards[i], shader)?
+            heed(mut s.cards[i], result, w.what)?
+            alive(s.cards[i], w.what)?
+            let p = Pipe { raw, ray_raw: other, ..w.pipe }
+            add_row(mut s.cards[i].pipes, p)
         }
     }
     fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
@@ -558,6 +598,8 @@ priv fn end_group(mut c: Card, id: u64) needs { Vk, Guarded } {
 
 /// Destroys everything of a device. It works on a lost one too.
 priv fn close_card(mut c: Card) needs { System, Vk, Guarded, RayCalls } {
+    // A worker still reads the immutable inputs of each of these. Its owner must join and release them first.
+    assert c.compiling.is_empty()
     let d = c.o.device
     if d == 0 {
         // It was closed before.
