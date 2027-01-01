@@ -123,7 +123,11 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   await until(s=>s.basic,'landscape complete picture',{zero:true});pictures.push((await screenshot(c,entry.name+'-landscape')).picture);
   if(entry.spatial){
     const view=await c.evaluate('sack.renderer.proofUniforms');assert(view[88]<view[122]&&view[89]<view[123],'automatic scene stayed at full high-density size');
-    proofs.push({canvas:(await read()).canvas,scene:view.slice(88,90),picture:view.slice(122,124),quality:(await read()).quality});
+    const shadow=()=>c.evaluate("sack.renderer.memoryReport().largest.find(x=>x.format==='depth32float'&&x.layers===4)?.size");
+    assert.deepEqual(await shadow(),[1024,1024],'small-screen quality retained full shadow allocation');
+    await c.evaluate("sack.setQuality('native')");await advance(1,'0');assert.deepEqual(await shadow(),[2048,2048],'full resolution did not restore the authored shadow size');
+    await c.evaluate("sack.setQuality('auto')");await advance(1,'0');assert.deepEqual(await shadow(),[1024,1024]);
+    proofs.push({canvas:(await read()).canvas,scene:view.slice(88,90),picture:view.slice(122,124),quality:(await read()).quality,shadowSide:1024,fullResolutionShadowSide:2048});
   }
   // Real engine pause/resume uses its painted button, independent of the page's own menu.
   await button('Pause');await until(s=>s.front==='Pause','touch pause');
@@ -150,7 +154,11 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   await dom('#resume');await until(s=>s.basic,'continued picture',{zero:true});
   proofs.push({freezePaused:true,recoveryUnchanged:true,reloadRestored:continued.tick,audio:await c.evaluate('({state:sack.audio?.state,muted:sack.muted,gain:sack.gain?.gain.value})'),wakeLock:await c.evaluate('sack.wakeLockState||"not offered"')});
   // Let the actual unmodified game finish by missing stars; touch opens the next run.
-  await until(s=>s.front==='End','touch-only end',{batch:6});
+  if(process.argv.includes('--software')){
+    // At software-renderer frame rates each real frame can span several fixed steps.
+    for(let i=0;i<180&&(await read()).front!=='End';i++)await advance(1,'100000000');
+    assert.equal((await read()).front,'End','software touch-only end did not arrive');
+  }else await until(s=>s.front==='End','touch-only end',{batch:6});
   await advance(30);
   await button('Again');await until(s=>s.front==='Play'&&s.basic,'touch Again');
   await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',proofs,pictures};

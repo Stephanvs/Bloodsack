@@ -192,3 +192,142 @@ same address. Both retain their own bytes and scores; localStorage is unchanged.
 An oversized write is refused before a transaction and preserves the prior run.
 A served-source mutation that removes game identity fails this proof. A mutation
 that restores periodic play-time saving fails the ordinary-play assertion.
+
+
+## Delivery and frame cost
+
+The final measurements used three fresh muted Edge profiles at each CPU rate,
+390 by 844 CSS points, DPR 3, with the actual default-limit device and no
+optional features. Twenty zero-time warmups preceded 30 measured gameplay
+frames per profile: 90 samples per rate. There was no other job from this trial
+during its shared-card timing turn. OS and driver caches remain shared, and no
+quiet CPU interval was reserved. These are approximate workstation measurements.
+Queue completion is observed from the CPU, not a GPU timestamp.
+
+| Delivery | Raw / gzip / Brotli (MiB) | Wasm memory (MiB) | Retained requested GPU memory (MiB) | First complete picture, normal / 4x median (s) |
+|---|---:|---:|---:|---:|
+| 2D starter | 3.71 / 1.44 / 1.02 | 6.25 | 3.13 | 1.21 / 1.57 |
+| 3D Automatic | 4.57 / 1.67 / 1.15 | 7.38 | 148.99 | 2.09 / 2.60 |
+| 3D Full resolution | same delivery | 7.38 | 285.97 | 1.88 / 2.28 |
+
+| Delivery | Frame CPU, normal / 4x median (ms) | CPU-observed queue wait, normal / 4x (ms) | Whole submitted frame, normal / 4x (ms) |
+|---|---:|---:|---:|
+| 2D starter | 1.00 / 2.30 | 3.00 / 0.90 | 3.90 / 3.95 |
+| 3D Automatic | 1.40 / 8.00 | 4.05 / 4.00 | 5.50 / 12.10 |
+| 3D Full resolution | 1.25 / 9.20 | 3.80 / 5.75 | 5.00 / 14.95 |
+
+The 3D normal first-picture ranges were 2.087-2.115 s Automatic and
+1.829-1.980 s Full resolution; at 4x, 2.428-2.621 and 2.202-2.791 s. Whole-frame
+4x ranges were 8.3-18.0 and 9.7-22.8 ms. Overlapping ranges and driver cache
+order do not support claiming an exact frame-rate gain from these samples.
+Automatic keeps the 1170 by 2532 UI and uses a 585 by 1266 scene.
+
+The three largest costs found were:
+
+1. Full-resolution RGBA16Float targets: four of them alone request 90.41 MiB
+   in Automatic. These include the temporal reconstruction/history path.
+   Changing their encoding is an algorithm and image-quality change, not a safe
+   small repair. They remain measured, rather than being hidden in the total.
+2. The four-layer 2048-square sun-shadow map: 64 MiB. Balanced, Save power and
+   small-screen Automatic now cap its side at 1024 while retaining all cascades,
+   sampling matrices and texel sizes. This removes exactly 48 MiB: total tracked
+   Automatic GPU allocation falls from 196.99 to 148.99 MiB. Full resolution
+   restores the original size, and ordinary desktop defaults remain unchanged.
+3. The wasm transfer: 3.59 MiB for 2D and 4.46 MiB for 3D, most of each delivery.
+   The same complete 3D folder is 1.15 MiB with Brotli or 1.67 MiB with gzip.
+   Serve compressed representations with their Content-Encoding and original
+   JavaScript/wasm MIME types. No effect or model decoder was silently removed.
+
+Other cheap removals release decoded CPU model copies after their vertices and
+pixels reach the renderer, preserve the finished-path guard against refetching
+failed models, and skip touch-layout work during keyboard-only play. The model
+release regression fails when release is removed; actual animated-model/native
+pictures and device recovery still pass. The checkpoint conversion improvement
+and policy above remove the measured periodic stall.
+
+The 2D measurement source is
+`6314a141d83ee131e87ff9de33f047ddd0ed7980d6d118f6711bf59fe612b74d`;
+the final 3D shadow comparison source is
+`b7c21e194a5b074400306b5872f921d6259b6549a2f3024e8ee6f9f08a0892a4`.
+The private cost reports also keep SHA-256 hashes of game.wasm, host.mjs and
+wgpu.mjs. GPU inventory counts requested retained buffers, mips, arrays, depth
+and sample counts; it excludes borrowed canvas surfaces, transient uploads,
+driver padding and browser/compositor memory. Wasm memory is the committed
+linear-memory size, not a process RAM measurement.
+
+## A real-phone check
+
+1. Build with `sack build --web`. Put the entire delivery folder, including its
+   assets, on a static HTTPS host. Serve `.mjs` as `text/javascript` and `.wasm`
+   as `application/wasm`, preferably with gzip or Brotli. A phone opening a
+   workstation's plain HTTP LAN address does not get a secure WebGPU context.
+2. Open that HTTPS URL in current Android Chrome or iPhone Safari with WebGPU
+   support. Touch Play, move and catch stars, let a run end, then touch Again.
+   Expect only the controls used by that game; the starters have one left stick.
+3. Rotate while playing and show/hide the browser bars. Text should stay sharp,
+   Pause should remain inside the safe area, and the canvas should use that
+   whole area. Try scene-detail choices; Full resolution restores normal shadow
+   detail. In the field fixture, type with the real keyboard and an input method;
+   its caret and candidate list should remain visible. Emulation cannot certify
+   that keyboard behaviour.
+4. Switch apps or lock the screen, then return and touch Back to game. Sound
+   should stop while away and start only after that gesture. Refresh the same
+   build after a pause and expect continuation from its last checkpoint. Check
+   the save status when storage is disabled or the build changed. Try Keep screen
+   awake and verify a browser refusal is quiet.
+
+No Android/iOS device, Safari, physical keyboard, thermal behaviour, battery use
+or OS memory-pressure eviction was measured. A forced SwiftShader fallback
+adapter (`vendor: google`, `architecture: swiftshader`, fallback true) passes the
+2D flow without this machine's graphics card. The 3D software run reached its title
+then timed out dispatching Play, so full 3D software execution is unproven. Full
+repository verification remains pending CI; the real-phone checks above remain
+manual.
+
+
+## Final regressions and integration notes
+
+After rebasing onto the repaired joined branch, package checks passed sack
+461/461, pages 141/141, web 14/14, render 160/160, GUI 145/145, inspector 52/52
+and sack-tool 152/152 (one Linux-only skip). The native platform suite passed
+172/173 with an imposed offscreen driver; its one hidden presentation-surface
+case then passed 1/1 with the Windows video driver it needs. Six Linux-only
+platform cases were skipped. All three browser fixture games pass the deterministic quick gate, 3/3.
+All 70 Node web tests pass. Full hardware Edge flows pass for both starters,
+the keyboard field/storage fixture and the translated/rebound controls fixture.
+
+The new fixture manifests `web_phone_check`, `web_touch_check`,
+`web_checkpoint_check` and `web_framing_check` initially omitted `.Env`.
+`platform.Computer` already required `std.sys.Env` at both the trial's original
+20bf51df base and 8aaa8c72; it reads process arguments and settings. This was a
+fixture omission, not a new update requirement. `sack new` already generates
+`.Env` in the game's own capabilities. The four fixtures now declare it too.
+
+The portrait replay regression fails when its fit_window writer line is
+removed. Served-source controls fail when thumb ownership, canvas density,
+page pause, checkpoint restore, ordinary-play checkpoint policy, game storage
+identity or virtual-touch consumption is broken. The shadow-allocation and
+CPU-model-release tests also fail when their protections are removed. After
+model release the animated native-reference comparison passes at frames 12,
+24 and 36, with 62, 34 and 77 of 1,316,640 pixels over 6/255, inside the existing
+tolerance; device recovery preserves the live dump. Scientific comparisons
+exclude browser menu chrome and explicitly keep their fixed camera projection.
+
+The starter's intentional background correction uses its horizon colour below
+the horizon, removing the dark band in the portrait board view. Other desktop
+render fixtures keep their original projections and shader programs.
+
+
+The required `python tools/core/prove.py SACK inspector in_3d` gate passes:
+the inspector copy, inspector/live-effect tests, generated 3D game checking,
+profiling, repeated pictures and the missing-system diagnostic all work.
+`sack check --quick` on the field, touch-controls and checkpoint fixtures passes
+all three deterministic games, with every system reached. The field fixture's
+missing deterministic test was added when this gate correctly named it.
+
+
+The final silent SDL Direct3D12 camera control also passes: 16:9, wider and
+explicit fixed-square routing remains unchanged, and all seven saved native
+camera PNGs are byte-identical across the shadow-budget addition. The actual
+3D phone flow verifies Automatic uses 1024-square shadow arrays, Full resolution
+restores 2048, and Automatic restores 1024 again without changing canvas density.
