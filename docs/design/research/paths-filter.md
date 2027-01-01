@@ -1,8 +1,24 @@
 # Reconstructing moving paths
 
-Status: experimental, off by default. Do not enable this as the game's normal path-traced mode yet. It removes much of the
-grain in diffuse rooms and keeps a checkered surface sharp, but dynamic light and many small lights still expose bias.
-The timing and complete evidence table are recorded separately after the final measured build.
+Status: experimental, off by default. The ceiling grid and cool street ball are improved, and mean light is within one
+percent of the frozen truth in the tested rooms and three percent in the street. Moving-light clouds remain visible after
+the last adaptive sampling attempt. Keep the experiment joined and available for research, without recommending it as a
+settled game-quality mode. Sharp mirrors stay grainy, glass is limited, and changing light can leave a short ghost tail.
+
+Final private textures use 68.43 MB at 1280 by 720, versus 195.61 MB before compression. Under shared load, three runs of
+24 moving frames give roughly 4.56 ms for Cornell and 14.88 ms for the 1000-light street. These GPU timestamp measurements
+are not accepted quiet performance results; a general 16 ms guarantee is unproven.
+
+| Final compact sequence, twelve4096-spp moments | Mean light over truth | Relative RGB L1 |
+|---|---:|---:|
+| Camera | 0.99749 | 0.07055 |
+| Moving light | 1.00562 | 0.11497 |
+| Moving object | 0.99487 | 0.05833 |
+| Textured camera path | 0.99150 | 0.03389 |
+| Street | 0.99062 | 0.14979 |
+
+Earlier versions and their measurements remain below. The final compact-storage manifest records source and picture hashes,
+precision controls, stage means and repeated rough timings.
 
 ```blood
 paths.Tracer.set_player(paths.Player { tracing: .Always, filter: true })
@@ -22,7 +38,8 @@ This is original code based on published ideas, with no vendor implementation co
   [DOI 10.1145/3233301](https://doi.org/10.1145/3233301). Sparse same-random transport probes are inspired by this work;
   this implementation does not implement its full path replay or reconnection method.
 
-The moving estimator traces one independently seeded path per pixel and frame, using the existing transport function.
+The moving estimator traces one independently seeded path per pixel and frame, adding a second where previous validated
+history is short or transport probes react. It uses the existing transport function.
 Primary emission is removed, and reflected radiance is divided by the material's response under unit lighting, including
 its dielectric coat. The filter works on that signal; current response and emission are reapplied afterward. This leaves
 the surface's colour texture outside the blur. Unlike the accumulating Still estimator, this estimator does not redistribute
@@ -40,19 +57,30 @@ objects have virtual motion that the surface's motion does not describe. Glass r
 it is drawn afterward, and light does not refract through it.
 
 Local luminance moments bootstrap variance. Neighbourhood clipping and sparse transport changes shorten history, including
-when light comes out of black. Four 5 by 5 a-trous levels use strides 1, 2, 4 and 8. Normal, identity, roughness and distance
+when light comes out of black. Six conservative a-trous levels use strides 1, 2, 4, 8, 1 and 1. The first is 9 by 9 around short histories
+and otherwise 5 by 5; later levels are 5 by 5. Normal, identity, roughness and distance
 from the local surface plane stop edges. Comparing raw neighbouring depths was wrong on oblique walls and produced streaks;
 the native oblique-plane check now exercises that case. Variance on both sides supports sparse bright samples. Only the
 first spatial level feeds the next frame, to avoid accumulating the widest blur.
 
 ## Lifetime and loading
 
-The five programs are in `render.Preparation` as Later only when filtered Always is selected; otherwise they are Last.
-The strict deferred-pipeline test prepares the inventory first, then creates no additional pipeline while moving or changing
-a lamp. The option allocates 13 full-resolution RGBA32F textures and one RGBA32F texture at one eighth of each dimension:
-about 208.25 extra bytes per pixel, or 191.9 MB at 1280 by 720, plus the old path resources. No allocation happens in Still.
-Switching it off releases the filter textures. A partial allocation failure releases what succeeded, reports once, and
-uses the original unfiltered paths. Switching the option off and on retries after memory is made available.
+The six reconstruction programs join `render.Preparation` as Later only when filtered Always is selected; otherwise they
+are Last. The optional stage meter joins Later only for explicit inspection. The strict deferred-pipeline test prepares the
+inventory first, then creates no additional pipeline while moving or changing a lamp.
+
+Normal filtered drawing allocates nine full-size RGBA16F textures, one full-size R16F degree texture, and an RGBA32F probe
+texture at one eighth of each dimension. This is about 74.25 private bytes per pixel, or 68.43 MB at 720p. The previous
+full-float version including degrees used 212.25 bytes per pixel, or 195.61 MB. Previous raw storage is reused as spatial
+scratch after probe replay. The unused preceding base difference texture holds primary emission; it is borrowed, not owned
+or released by the filter. Current material response is recomputed from existing renderer maps.
+
+The old photo-path resources still exist separately: about 40 bytes per pixel plus coarse buffers, or roughly 37 MB at 720p.
+Thus total private path resources are roughly 105 MB, before shared ray geometry and the renderer's own maps. Explicit
+`inspect_stages(true)` adds a full-size RGBA32F response copy and a nine-stage reduction buffer; those are not normal drawing
+or timing costs. No filter allocation happens in Still. Switching it off releases the filter textures. A partial allocation
+failure releases what succeeded, reports once, and uses the original unfiltered paths. Switching the option off and on
+retries after memory is made available.
 
 ## Reproduction
 
@@ -205,8 +233,7 @@ A globally wider change band was rejected because it delayed moving lights. More
 | Moving light | 0.99909 | 0.13532 | 0.13082 |
 
 The lamp-off tail is unchanged within 0.00006 nits at the checked moments. Moving-light pictures use moments 17, 35 and 53;
-moment 59 is black because the lamp has left the sealed room. The moving back wall still has soft clouds; one further
-adaptive sampling attempt is pending. Sharp reflections and glass remain limitations, and the filter stays opt-in.
+moment 59 is black because the lamp has left the sealed room. The moving back wall still had soft clouds; that prompted the last adaptive attempt recorded below. Sharp reflections and glass remain limitations, and the filter stays opt-in.
 
 [paths-filter-detail.json](paths-filter-detail.json) records the measurements and deliberate failing variants. Reproduce
 controls with `python examples/paths_check/motion_detail.py --binary BINARY --kind ceiling|ball --out FOLDER`.
@@ -243,3 +270,53 @@ light can produce clouds and a short ghost tail. Memory work follows without ano
 kernel reaches a fourth neighbour on a young history, narrows on an old one, and conserves the sum. A frozen adaptive scene
 keeps all 82 central ball pixels at 25 samples. Deliberately disabling the wide kernel or replaying only the first of a saved
 two-path sample fails those controls (`motion_faults.py --adaptive-only`).
+
+
+## Compact storage and final handover
+
+The filter's private allocation is now 74.25 bytes per pixel, about 35 percent of the preceding full-float version. An actual
+allocation counter checks all eleven textures by their private resource label, separately from temporary renderer uploads.
+At 160 by 90 it counts 1,069,440 bytes including padded probes; the exact 720p allocation is 68,428,800 bytes.
+
+RGB radiance, variance and luminance moments are stored as `log2(1 + value)` in half textures, then decoded before all
+filter arithmetic. Depth history uses the same logarithmic range; the spatial plane test retains the original full-precision
+depth map. Normals and roughness retain their renderer precision. History counts through 25 are representable exactly.
+Surface identities and the one/two-path flag use exact finite normal-half bit patterns, including the maximum 8192 ray
+instances. They are never rounded as numerical half integers. The check also guards the ray-instance limit against growth.
+
+Native half storage rounded downward, and the nominal half-pack instruction did too. A deliberately tested float-bit
+nearest-even conversion now precedes storage. The actual half-target round trips give relative RGB errors of 0.000166 at
+0.0001, zero at 1, and 0.001873 at 100,000,000. Variance 10^16 returns with relative error 0.003750. The controls allow 0.6
+percent for RGB and 1.2 percent for large variance. Storing linear HDR, rounding identities numerically, skipping explicit
+rounding, and restoring full-float allocations must each fail their corresponding control.
+
+Against the same full-float adaptive frames, relative RGB L1 differences are 0.000488 for camera, 0.000420 for moving light,
+and 0.001368 for street. All twelve-moment energy targets still hold; the main table above uses these compact pictures.
+The spatial operator is conservative before storage quantization. Its native sum control now allows the measured half
+precision bound; no gain correction is applied.
+
+The 720p rough medians of three run medians are:
+
+| Scene | Sampling | Probes | Reconstruction | All paths | Whole frame |
+|---|---:|---:|---:|---:|---:|
+| Cornell | 1.311 ms | 0.315 ms | 2.797 ms | 4.450 ms | 4.556 ms |
+| 1000-light street | 3.866 ms | 0.532 ms | 4.733 ms | 9.252 ms | 14.879 ms |
+
+Each run contains 24 moving frames after complete hardware-ray readiness and 16 warmup frames. Cornell/street order was
+ABBAAB, under shared load, through the card-turn runner. Inspection and readback are disabled. The street's run medians range
+from 14.863 to 15.217 ms. Quiet accepted timing and a general 16 ms claim remain unproven.
+
+The final lamp-off sequence reaches an error below five percent of lit-room energy two frames after the event. In the
+six-frame dim halves of the flicker test, error does not settle within five percent of the dim target. Bright halves return
+within five percent after one frame. These are aggregate energy bounds, not a per-pixel ghost-free claim. The six consecutive
+moving-wall frames still show clouds, so the final recommendation is to retain this as an opt-in experiment, off by default.
+No further quality attempt is planned for this piece.
+
+[paths-filter-compact.json](paths-filter-compact.json) contains final stage sums, hashes, byte accounting, precision checks,
+intentional failures and rough timing data. Reproduce storage faults with `motion_faults.py --compact-only`.
+
+
+Final targeted validation passed 65 paths/fixture tests (56 executed, nine cached), ten generated WebGPU package tests,
+18 native shader controls and all four compact-storage failing variants. Seven Still native shader payloads are unchanged.
+The quality captures and native controls use Vulkan hardware rays; WebGPU catalog tests do not establish browser moving-path
+rendering. Full CI verification and accepted quiet performance remain pending.

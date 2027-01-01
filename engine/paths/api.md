@@ -92,7 +92,7 @@ pub struct Progress {
 }
 
 /// The latest moving sample, for diagnostic captures after submission and before the next frame. The textures belong to
-/// `device`. Its exposed radiance is `signal * response + emission`; none of these three textures has been filtered.
+/// `device`. Signal and emission RGB store `log2(1 + light)`; response is linear. Available with `inspect_stages(true)`.
 @derive(Copy)
 pub struct Inspection {
     pub device: u64
@@ -103,7 +103,7 @@ pub struct Inspection {
     /// per group are RGB radiance sums and pixel count. Each stage has `stage_groups` consecutive groups.
     pub means: Option<gpu.Buffer> = .None
     pub stage_groups: u32 = 0
-    /// Retained moments, history length and surface identity for a diagnostic readback.
+    /// Retained moments are log-encoded in xy, history length is z, and w is the finite half identity code.
     pub statistics: gpu.Texture
     /// Sparse transport differences and their surface guide for a diagnostic readback.
     pub gradients: gpu.Texture
@@ -113,9 +113,9 @@ pub struct Inspection {
 pub service Tracer {
     fn set_player(player: Player);
     fn progress() -> Progress;
-    /// The latest unfiltered moving sample, or none when this renderer has no filtered moving picture.
+    /// The latest unfiltered moving sample, available while `inspect_stages(true)` is enabled.
     fn inspect() -> Option<Inspection>;
-    /// Records stage means for diagnostic captures. Off by default; enabling it adds GPU work and a readback buffer.
+    /// Records stage means and raw inspection maps. Off by default; enabling it adds GPU work, a texture and a readback buffer.
     fn inspect_stages(on: bool);
 }
 

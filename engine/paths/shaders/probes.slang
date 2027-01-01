@@ -6,7 +6,7 @@
 #include "moving.slangh"
 COMPUTE_SAMPLED(Sampler2D, previous_light, 7);
 COMPUTE_SAMPLED(Sampler2D, moving_motion, 8);
-COMPUTE_SAMPLED(Sampler2D, previous_paint, 9);
+COMPUTE_SAMPLED(Sampler2D, previous_stats, 9);
 COMPUTE_SAMPLED(Sampler2D, previous_geometry, 10);
 struct Probe { float2 previous_jitter; uint valid; uint current_sample; };
 COMPUTE_UNIFORM(Probe, probe, 2);
@@ -32,9 +32,9 @@ void probes_cs(uint3 id : SV_DispatchThreadID)
         float3 response, emission;
         uint identity;
         float3 now = moving_sample(pixel, old_pixel.x + old_pixel.y * mine.width, mine.index * 2, response, emission, identity);
-        float4 old_paint = previous_paint.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0);
-        float4 old_light = previous_light.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0);
-        if (old_light.a > 1.5) {
+        float4 old_stats = unpack_stats(previous_stats.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0));
+        float4 old_light = unpack_raw(previous_light.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0));
+        if (raw_count(old_light.a) == 2) {
             float3 extra_response, extra_emission;
             uint extra_identity;
             float3 extra = moving_sample(pixel, old_pixel.x + old_pixel.y * mine.width, mine.index * 2 + 1, extra_response, extra_emission, extra_identity);
@@ -48,7 +48,7 @@ void probes_cs(uint3 id : SV_DispatchThreadID)
         float2 old_uv = (old_pixel + 0.5) * frame.size.zw;
         float3 old_normal = unfold(previous_geometry.SampleLevel(old_uv, 0).xy);
         float allowance = min(0.10, 2 * sqrt(max(1 - dot(unfold(g.xy), old_normal), 0)));
-        reactive = identity != 0 && identity == uint(old_paint.a) ? saturate((difference - 0.01 - allowance) / 0.06) : 1;
+        reactive = identity != 0 && identity == uint(old_stats.w) ? saturate((difference - 0.01 - allowance) / 0.06) : 1;
     }
     gradients[pixel / 8] = float4(reactive, g.xy, min(far, 1e7));
 }

@@ -7,12 +7,10 @@ struct MovingKit {
     width: u32
     height: u32
     raw: [gpu.Texture; 2]
-    paint: [gpu.Texture; 2]
     geometry: [gpu.Texture; 2]
     stats: [gpu.Texture; 2]
     history: [gpu.Texture; 2]
-    work: [gpu.Texture; 2]
-    glow: gpu.Texture
+    work: gpu.Texture
     gradients: gpu.Texture
     degrees: gpu.Texture
 }
@@ -29,6 +27,7 @@ struct Moving {
     pub note: str = ""
     lamps: LampTreeMemory = LampTreeMemory {}
     pub meter: StageMeter = StageMeter {}
+    pub glow: Option<gpu.Texture> = .None
 }
 
 /// A transform or a lamp may change locally; replacing the scene's identities invalidates every history tap.
@@ -47,17 +46,20 @@ fn Moving.drop(mut m: Moving, mut g: gpu.Gpu) needs { gpu.Driver } {
     if m.kit is .Some(k) && k.device == g.id() { for t in k.textures() { g.release_texture(t) } }
     m.kit = .None
     m.valid = false
+    m.glow = .None
 }
 
 fn Moving.inspect(m: Moving) -> Option<Inspection> {
     let .Some(k) = m.kit else { return .None }
     if !m.valid { return .None }
+    let .Some(response) = m.meter.response else { return .None }
+    let .Some(glow) = m.glow else { return .None }
     let last = (m.turn + 1) % 2
-    .Some(Inspection { device: k.device, signal: k.raw[last], response: k.paint[last], emission: k.glow, means: m.meter.buffer, stage_groups: m.meter.groups, statistics: k.stats[last], gradients: k.gradients })
+    .Some(Inspection { device: k.device, signal: k.raw[last], response, emission: glow, means: m.meter.buffer, stage_groups: m.meter.groups, statistics: k.stats[last], gradients: k.gradients })
 }
 
 priv fn MovingKit.textures(k: MovingKit) -> Vec<gpu.Texture> {
-    [k.raw[0], k.raw[1], k.paint[0], k.paint[1], k.geometry[0], k.geometry[1], k.stats[0], k.stats[1], k.history[0], k.history[1], k.work[0], k.work[1], k.glow, k.gradients, k.degrees]
+    [k.raw[0], k.raw[1], k.geometry[0], k.geometry[1], k.stats[0], k.stats[1], k.history[0], k.history[1], k.work, k.gradients, k.degrees]
 }
 
 fn Moving.make(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> bool needs { gpu.Driver } fails { gpu.Error } {
@@ -89,9 +91,9 @@ priv fn MovingMaking.texture(mut m: MovingMaking, mut g: gpu.Gpu, width: u32, he
 priv fn MovingMaking.moving(mut made: MovingMaking, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> MovingKit needs { gpu.Driver } fails { gpu.Error } {
     let (width, height) = (f.view.width, f.view.height)
     let t: Vec<gpu.Texture> = []
-    for _ in 0..13u32 { t.push(made.texture(mut g, width, height, .Rgba32Float)?) }
+    for _ in 0..9u32 { t.push(made.texture(mut g, width, height, .Rgba16Float)?) }
     let gradients = made.texture(mut g, (width + 7) / 8, (height + 7) / 8, .Rgba32Float)?
-    let degrees = made.texture(mut g, width, height, .R32Float)?
+    let degrees = made.texture(mut g, width, height, .R16Float)?
     for texture in made.textures { c.render([gpu.ColorTarget { texture, clear: .Some([0.0; 4]) }]).end() }
     let _ = f.compute_pipeline(mut g, "paths moving") { => moving_cs() }?
     let _ = f.compute_pipeline(mut g, "paths probes") { => probes_cs() }?
@@ -99,15 +101,16 @@ priv fn MovingMaking.moving(mut made: MovingMaking, mut g: gpu.Gpu, mut c: gpu.C
     let _ = f.compute_pipeline(mut g, "paths spatial") { => spatial_cs() }?
     let _ = f.compute_pipeline(mut g, "paths spatial weights") { => spatial_weights_cs() }?
     let _ = f.compute_pipeline(mut g, "paths compose") { => compose_cs() }?
-    MovingKit { device: g.id(), width, height, raw: [t[0], t[1]], paint: [t[2], t[3]], geometry: [t[4], t[5]], stats: [t[6], t[7]], history: [t[8], t[9]], work: [t[10], t[11]], glow: t[12], gradients, degrees }
+    MovingKit { device: g.id(), width, height, raw: [t[0], t[1]], geometry: [t[2], t[3]], stats: [t[4], t[5]], history: [t[6], t[7]], work: t[8], gradients, degrees }
 }
 
 priv fn sampled(t: gpu.Texture, f: render.Frame) -> gpu.Sampled { gpu.Sampled { texture: t, sampler: f.sharp } }
 priv fn writes(xs: [gpu.Texture]) -> Vec<gpu.TextureWrite> { [gpu.TextureWrite { texture: t } for t in xs] }
 
-fn Moving.trace(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, room: rays.Room, bounces: u32) needs { gpu.Driver } fails { gpu.Error } {
+fn Moving.trace(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, room: rays.Room, bounces: u32, glow: gpu.Texture) needs { gpu.Driver } fails { gpu.Error } {
     let .Some(k) = m.kit else { return }
     let (now, last) = (m.turn % 2, (m.turn + 1) % 2)
+    m.glow = .Some(glow)
     let lamps = m.lamps.prepare(mut g, mut c, f.world.light_words, f.world.light_count)?
     m.meter.prepare(mut g, k.width, k.height)?
     let seen = [f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy"), f.sampled("environment")]
@@ -115,7 +118,7 @@ fn Moving.trace(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     let x = f.compute_pipeline(mut g, "paths moving") { => moving_cs() }?
     c.group("paths sample")
     c.compute_uniform(2, [m.jitter.x.to_bits(), m.jitter.y.to_bits(), if m.valid { 1 } else { 0 }, 0])
-    let p = c.compute(writes([k.raw[now], k.paint[now], k.glow]), [room.lost])
+    let p = c.compute(writes([k.raw[now], glow]), [room.lost])
     p.bind(x)
     p.textures([textures[0], textures[1], textures[2], textures[3], textures[4], textures[5], textures[6], sampled(k.stats[last], f), f.whole("motion"), sampled(k.geometry[last], f), sampled(k.gradients, f)])
     p.buffers([room.scene, room.corners, room.facts, f.world.lights, lamps])
@@ -127,13 +130,13 @@ fn Moving.trace(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     }
     p.end()
     c.end_group()
-    m.meter.sample(mut g, mut c, mut f, k.raw[now], k.paint[now], k.glow, 0)?
+    m.meter.sample(mut g, mut c, mut f, k.raw[now], glow, 0)?
     let x = f.compute_pipeline(mut g, "paths probes") { => probes_cs() }?
     c.group("paths probes")
     c.compute_uniform(2, [m.jitter.x.to_bits(), m.jitter.y.to_bits(), if m.valid { 1 } else { 0 }, m.sequence])
     let p = c.compute(writes([k.gradients]), [room.lost])
     p.bind(x)
-    p.textures([textures[0], textures[1], textures[2], textures[3], textures[4], textures[5], textures[6], sampled(k.raw[last], f), f.whole("motion"), sampled(k.paint[last], f), sampled(k.geometry[last], f)])
+    p.textures([textures[0], textures[1], textures[2], textures[3], textures[4], textures[5], textures[6], sampled(k.raw[last], f), f.whole("motion"), sampled(k.stats[last], f), sampled(k.geometry[last], f)])
     p.buffers([room.scene, room.corners, room.facts, f.world.lights, lamps])
     for t in rays.tiles(k.width, k.height, 4, rays.MOST_STEPS) {
         let words = t.words()
@@ -149,39 +152,40 @@ fn Moving.compare(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: ren
     let .Some(k) = m.kit else { return }
     let (now, last) = (m.turn % 2, (m.turn + 1) % 2)
     let (across, down) = ((k.width + 7) / 8, (k.height + 7) / 8)
+    let .Some(glow) = m.glow else { return }
     c.group("paths reconstruction")
     if m.meter.on {
         m.temporal(mut g, mut c, mut f, k, now, last, 0)?
-        m.meter.sample(mut g, mut c, mut f, k.work[0], k.paint[now], k.glow, 1)?
+        m.meter.sample(mut g, mut c, mut f, k.work, glow, 1)?
     }
     m.temporal(mut g, mut c, mut f, k, now, last, 1)?
-    m.meter.sample(mut g, mut c, mut f, k.work[0], k.paint[now], k.glow, 2)?
+    m.meter.sample(mut g, mut c, mut f, k.work, glow, 2)?
     let x = f.compute_pipeline(mut g, "paths spatial") { => spatial_cs() }?
     let weights = f.compute_pipeline(mut g, "paths spatial weights") { => spatial_weights_cs() }?
-    let source = k.work[0]
+    let source = k.work
     // The first spatial level feeds the next frame, never the widest blurred result.
     // Fine finishing levels mix the parity classes left by the wide dyadic steps.
     for i in 0..6u32 {
-        let dest = if i == 0 { k.history[now] } else { k.work[i.to_u64() % 2] }
+        let dest = if i == 0 { k.history[now] } else if i % 2 == 1 { k.raw[last] } else { k.work }
         c.compute_uniform(1, [0, 0, if i == 0 { 1 } else { 0 }, if i < 4 { 1u32 << i } else { 1 }])
         let w = c.compute(writes([k.degrees]), [])
         w.bind(weights)
         // The shared shader interface retains the unused degree sampler. Bind a read-only source there, never its target.
-        w.textures([sampled(source, f), sampled(k.geometry[now], f), sampled(k.paint[now], f), sampled(source, f), sampled(k.stats[now], f)])
+        w.textures([sampled(source, f), sampled(k.geometry[now], f), sampled(k.stats[now], f), sampled(source, f), f.whole("depth")])
         w.dispatch(across, down)
         w.end()
         let p = c.compute(writes([dest]), [])
         p.bind(x)
-        p.textures([sampled(source, f), sampled(k.geometry[now], f), sampled(k.paint[now], f), sampled(k.degrees, f), sampled(k.stats[now], f)])
+        p.textures([sampled(source, f), sampled(k.geometry[now], f), sampled(k.stats[now], f), sampled(k.degrees, f), f.whole("depth")])
         p.dispatch(across, down)
         p.end()
-        m.meter.sample(mut g, mut c, mut f, dest, k.paint[now], k.glow, 3 + i)?
+        m.meter.sample(mut g, mut c, mut f, dest, glow, 3 + i)?
         source = dest
     }
     let x = f.compute_pipeline(mut g, "paths compose") { => compose_cs() }?
     let p = c.compute(writes([over]), [])
     p.bind(x)
-    p.textures([sampled(source, f), sampled(k.paint[now], f), sampled(k.glow, f), f.whole("hdr")])
+    p.textures([sampled(source, f), f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy"), sampled(glow, f), f.whole("hdr")])
     p.dispatch(across, down)
     p.end()
     m.turn += 1
@@ -195,9 +199,9 @@ fn Moving.compare(mut m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: ren
 priv fn Moving.temporal(m: Moving, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, k: MovingKit, now: u64, last: u64, clip: u32) needs { gpu.Driver } fails { gpu.Error } {
     c.compute_uniform(1, [m.jitter.x.to_bits(), m.jitter.y.to_bits(), if m.valid { 1 } else { 0 }, clip])
     let x = f.compute_pipeline(mut g, "paths temporal") { => temporal_cs() }?
-    let p = c.compute(writes([k.work[0], k.stats[now], k.geometry[now]]), [])
+    let p = c.compute(writes([k.work, k.stats[now], k.geometry[now]]), [])
     p.bind(x)
-    p.textures([sampled(k.raw[now], f), sampled(k.paint[now], f), f.whole("depth"), f.whole("surface"), f.whole("motion"), sampled(k.geometry[last], f), sampled(k.stats[last], f), sampled(k.history[last], f), sampled(k.gradients, f)])
+    p.textures([sampled(k.raw[now], f), f.whole("albedo"), f.whole("depth"), f.whole("surface"), f.whole("motion"), sampled(k.geometry[last], f), sampled(k.stats[last], f), sampled(k.history[last], f), sampled(k.gradients, f), f.sampled("energy")])
     p.dispatch((k.width + 7) / 8, (k.height + 7) / 8)
     p.end()
 }

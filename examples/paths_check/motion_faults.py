@@ -46,6 +46,7 @@ def main():
     p.add_argument('--clip-only', action='store_true')
     p.add_argument('--detail-only', action='store_true')
     p.add_argument('--adaptive-only', action='store_true')
+    p.add_argument('--compact-only', action='store_true')
     args = p.parse_args()
     results = []
     tests = [
@@ -59,7 +60,7 @@ def main():
          'if a[i * n + at] != b[i * n + at] { return false }',
          'if a[i * n + at] != b[i * n + at] {}', 'topology does'),
     ]
-    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only or args.clip_only or args.detail_only or args.adaptive_only else tests):
+    for label, name, before, after, test in ([] if any((args.native_only, args.spatial_only, args.lamp_only, args.clip_only, args.detail_only, args.adaptive_only, args.compact_only)) else tests):
         with changed({name: [(before, after)]}):
             code, output = run(['blood', 'test', 'engine/paths', '-k', test])
             caught = code != 0 and 'assert failed' in output and 'refused=0' in output
@@ -94,7 +95,7 @@ def main():
         variants = [
             ('raw depth on a slope', [(plane, 'float wz = exp(-abs(other_geom.z - geom.z) / max(0.005, geom.z * 0.005 * moving.step * length(float2(offset))));')], ('oblique plane',)),
             ('missing spatial edges', [(plane, 'float wz = 1;'),
-              ('paint.SampleLevel(at, 0).a != identity || ', '')], ('surface edge', 'depth edge')),
+              ('unpack_word(statistics.SampleLevel(at, 0).a) != uint(identity) || ', '')], ('surface edge', 'depth edge')),
             ('asymmetric spatial normalization', [('w / max(degree, other_degree)', 'w / degree')], ('spatial energy',)),
         ]
         for label, edits, failed_cases in variants:
@@ -174,7 +175,7 @@ def main():
             ('young history stays narrow', 'engine/paths/shaders/spatial.slang',
              'bool wide = moving.valid != 0 &&', 'bool wide = false &&', 'sanity'),
             ('replay forgets the second path', 'engine/paths/shaders/probes.slang',
-             'if (old_light.a > 1.5)', 'if (false)', 'frozen'),
+             'if (raw_count(old_light.a) == 2)', 'if (false)', 'frozen'),
         ]
         for label, name, before, after, kind in variants:
             with changed({name: [(before, after)]}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
@@ -196,6 +197,44 @@ def main():
                 print(f'{"PASS" if caught else "FAIL"} caught {label}', flush=True)
                 if not caught:
                     raise RuntimeError(output[-2500:] if result is None else str(result))
+    if args.compact_only:
+        with changed({'engine/paths/moving.blood': [
+                ('for _ in 0..9u32 { t.push(made.texture(mut g, width, height, .Rgba16Float)?) }',
+                 'for _ in 0..9u32 { t.push(made.texture(mut g, width, height, .Rgba32Float)?) }')]}):
+            code, output = run(['blood', 'test', 'engine/paths', '-k', 'compact moving resources'])
+            caught = code != 0 and 'assert failed' in output and 'refused=0' in output
+            results.append({'fault': 'inflate private half textures to full floats', 'caught': caught})
+            if not caught:
+                raise RuntimeError(output[-2500:])
+            print('PASS caught inflated private textures', flush=True)
+        name = 'engine/paths/shaders/compact.slangh'
+        original = (ROOT / name).read_bytes().decode()
+        start = original.index('float nearest_half(float value)')
+        finish = original.index('}', start) + 1
+        variants = [
+            ('store linear HDR in half',
+             'float4 pack_signal(float4 value) { return nearest_half(log2(1 + max(value, 0))); }',
+             'float4 pack_signal(float4 value) { return value; }', 'finite half HDR and variance'),
+            ('round half identities numerically',
+             'float pack_word(uint word) { return f16tof32(word + 0x400); }',
+             'float pack_word(uint word) { return float(word); }', 'largest identity'),
+            ('truncate half logarithms', original[start:finish],
+             'float nearest_half(float value) { return value; }', 'finite half HDR and variance'),
+        ]
+        for label, before, after, failed in variants:
+            with changed({name: [(before, after)]}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+                binary = ROOT / '.scratch/paths-filter/fault-compact.exe'
+                for command in (['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths'],
+                                ['blood', 'build', 'paths_check.sanity.main', '-o', str(binary)]):
+                    code, output = run(command)
+                    if code:
+                        raise RuntimeError(output[-2500:])
+                code, output = run([str(binary)])
+                caught = code != 0 and f'FAIL {failed}' in output
+                results.append({'fault': label, 'caught': caught})
+                print(f'{"PASS" if caught else "FAIL"} caught {label}', flush=True)
+                if not caught:
+                    raise RuntimeError(output[-2500:])
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({'checks': results, 'restored': True}, indent=2) + '\n')
 

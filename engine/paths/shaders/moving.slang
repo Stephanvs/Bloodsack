@@ -1,5 +1,5 @@
 // One independently seeded path per pixel. Surface colour and primary emission are not filtered.
-#define RAYS_LOST 3
+#define RAYS_LOST 2
 #define RAYS_BUFFERS 11
 #define PATH_LAMPS 14
 #include "moving.slangh"
@@ -10,8 +10,7 @@ COMPUTE_SAMPLED(Sampler2D, previous_gradients, 10);
 struct Choice { float2 previous_jitter; uint valid; uint spare; };
 COMPUTE_UNIFORM(Choice, choice, 2);
 COMPUTE_WRITE(RWTexture2D<float4>, moving_light, 0);
-COMPUTE_WRITE(RWTexture2D<float4>, moving_paint, 1);
-COMPUTE_WRITE(RWTexture2D<float4>, moving_glow, 2);
+COMPUTE_WRITE(RWTexture2D<float4>, moving_glow, 1);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -24,7 +23,7 @@ void moving_cs(uint3 id : SV_DispatchThreadID)
     float3 value = moving_sample(pixel, pixel.x + pixel.y * mine.width, mine.index * 2, response, emission, identity);
     float2 uv = (pixel + 0.5) * frame.size.zw;
     float2 then = uv + moving_motion.SampleLevel(uv, 0).xy + choice.previous_jitter - frame.lens.zw;
-    float4 stats = previous_stats.SampleLevel(then, 0), geom = previous_geometry.SampleLevel(then, 0);
+    float4 stats = unpack_stats(previous_stats.SampleLevel(then, 0)), geom = unpack_geometry(previous_geometry.SampleLevel(then, 0));
     float4 g = surface.SampleLevel(uv, 0);
     float d = depth.SampleLevel(uv, 0).r;
     float expected = d > 0 ? abs(mul(frame.to_clip_last, float4(world_at(frame, uv, d), 1)).w) : 1e7;
@@ -41,7 +40,6 @@ void moving_cs(uint3 id : SV_DispatchThreadID)
         value = (value + extra) * 0.5;
         count = 2;
     }
-    moving_light[pixel] = float4(value, count);
-    moving_paint[pixel] = float4(response, identity);
-    moving_glow[pixel] = float4(emission, 0);
+    moving_light[pixel] = float4(pack_light(value), pack_word(identity | ((count - 1) << 14)));
+    moving_glow[pixel] = float4(pack_light(emission), 0);
 }
