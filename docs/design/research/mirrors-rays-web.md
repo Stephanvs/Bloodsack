@@ -25,6 +25,8 @@ The warm ray range is real: one visit was fast and two were near five seconds. A
 
 The cold `mirror_scene_cs` asynchronous pipeline alone takes about 22 seconds. The host now waits ten idle seconds after the last observed pending compilation before reporting an incomplete picture, giving the next player turn time to consume completed jobs. It still names a genuine idle wait.
 
+[A later feasibility experiment](mirrors-rays-background.md) starts with Screen while the scene pair prepares. It passes the 100 ms running-frame stop gate and a first-frame history check; shipping integration awaits the shared optional-pipeline API. The table above measures the original loading-page behaviour.
+
 ## Actual execution and recovery
 
 The fixture places both coloured emissive sources behind the camera. A metal mirror in front sees them only through scene rays. A 120 x 70 pixel mirror region counts pixels whose brighter red/blue channel exceeds 100 and differs from the other by more than 50.
