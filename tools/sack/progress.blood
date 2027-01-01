@@ -10,20 +10,21 @@ struct Progress {
 }
 
 fn Progress.line(mut p: Progress, elapsed: u64, finished: bool, result: str = "") -> str {
-    if elapsed < PROGRESS_NS || (!finished && elapsed / PROGRESS_NS <= p.reported) { return "" }
+    if p.step.is_empty() || elapsed < PROGRESS_NS || (!finished && elapsed / PROGRESS_NS <= p.reported) { return "" }
     p.reported = elapsed / PROGRESS_NS
     let seconds = elapsed / 1_000_000_000
-    "sack: ${if finished { "finished" } else { "running" }} ${p.step}: ${seconds}s elapsed$result (log: $PROGRESS_LOG)"
+    if finished { "sack: finished ${p.step}, $seconds s$result (log: $PROGRESS_LOG)" }
+    else { "sack: ${p.step}, $seconds s so far${if p.step.starts_with("building") { " (the first time takes minutes)" } else { "" }} (log: $PROGRESS_LOG)" }
 }
 
-fn progress_line(line: str) needs { std.sys.Fs, std.sys.Stdio } {
+fn progress_line(line: str, command: str = "") needs { std.sys.Fs, std.sys.Stdio } {
     if line.is_empty() { return }
     std.sys.Stdio.eprintln(line)
     let saved = try {
         std.sys.Fs.make_dir_all("build")?
         let fd = std.sys.Fs.open(PROGRESS_LOG, .Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${if command.is_empty() { "" } else { "command: $command\n" }}$line\n"))?
     }
     if saved is .Err(e) { std.sys.Stdio.eprintln("sack: cannot append $PROGRESS_LOG (${e.kind}); progress continues here") }
 }
@@ -38,33 +39,62 @@ fn progress_step(c: std.sys.Command) -> str {
     std.text.join(words, " ")
 }
 
+fn compiler_step(words: Vec<str>) -> str {
+    let verb = if words.is_empty() { "" } else if words[0] == "--json" && words.len() > 1 { words[1].clone() } else { words[0].clone() }
+    match verb {
+        "build" => "building your game"
+        "check" => "checking your code"
+        "test" => "checking and running your tests"
+        _ => "reading compiler information"
+    }
+}
+
+/// A program's own lifetime has no build progress messages.
 priv fn start(c: std.sys.Command) -> std.sys.Output needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop } {
+    start_step(c, "")?
+}
+
+priv fn start_step(c: std.sys.Command, label: str) -> std.sys.Output needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Stop } {
     // Test layers remain authoritative; native spawning is sealed by Blood.
     if !std.sys.allows_native_spawn() {
         return std.sys.Process.run_status(c) catch { e => fail cannot("start ${c.program}", e) }
     }
-    let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
-        stdin: .Null, stdout: c.stdout.clone(), stderr: c.stderr.clone(),
-        ..std.sys.SpawnOptions.piped()
-    }) catch { e => fail Stop { code: MISSING, why: "`${c.program}` does not start (${e.kind}). Install Blood from https://blood-lang.org" } }
-    let progress = Progress { step: progress_step(c) }
-    let began = std.perf.now_ns()
-    loop {
-        // wait_within drains BOTH captured pipes, including while the child runs.
-        let elapsed = std.perf.now_ns() - began
-        let until = PROGRESS_NS - elapsed % PROGRESS_NS
-        match try child.wait_within(until) {
-            .Err(e) => {
+    provide { std.sys.Signals.Live } {
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail cannot("watch for interruption", e) }
+        defer signals.close() catch { _ => {} }
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
+            stdin: .Null, stdout: c.stdout.clone(), stderr: c.stderr.clone(),
+            ..std.sys.SpawnOptions.piped()
+        }) catch { e => fail Stop { code: MISSING, why: "`${c.program}` does not start (${e.kind}). Install Blood from https://blood-lang.org" } }
+        let progress = Progress { step: label.clone() }
+        let command = "${progress_step(c)}${if c.cwd.is_empty() { "" } else { " (in ${c.cwd})" }}"
+        let began = std.perf.now_ns()
+        loop {
+            // wait_within drains BOTH captured pipes, including while the child runs.
+            let elapsed = std.perf.now_ns() - began
+            let until = std.num.min(PROGRESS_NS - elapsed % PROGRESS_NS, 100_000_000)
+            let interrupted = std.sys.Signals.try_recv(signals) catch { e => {
                 child.abort()
-                progress_line(progress.line(std.perf.now_ns() - began, true, ", stopped: ${e.kind}"))
-                fail cannot("wait for ${c.program}", e)
+                fail cannot("read an interruption", e)
+            } }
+            if interrupted is .Some(_) {
+                child.abort()
+                progress_line(progress.line(std.perf.now_ns() - began, true, ", interrupted"), command)
+                return std.sys.Output { status: .Code { code: 130 }, stdout: "", stderr: "" }
             }
-            .Ok(.Some(_)) => break
-            .Ok(.None) => progress_line(progress.line(std.perf.now_ns() - began, false))
+            match try child.wait_within(until) {
+                .Err(e) => {
+                    child.abort()
+                    progress_line(progress.line(std.perf.now_ns() - began, true, ", stopped: ${e.kind}"), command)
+                    fail cannot("wait for ${c.program}", e)
+                }
+                .Ok(.Some(_)) => break
+                .Ok(.None) => progress_line(progress.line(std.perf.now_ns() - began, false), command)
+            }
         }
+        let out = child.close() catch { e => fail cannot("read the result of ${c.program}", e) }
+        let result = match out.status { .Code { code } => ", exit $code", _ => ", interrupted" }
+        progress_line(progress.line(std.perf.now_ns() - began, true, result), command)
+        out
     }
-    let out = child.close() catch { e => fail cannot("read the result of ${c.program}", e) }
-    let result = match out.status { .Code { code } => ", exit $code", _ => ", interrupted" }
-    progress_line(progress.line(std.perf.now_ns() - began, true, result))
-    out
 }

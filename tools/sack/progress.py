@@ -9,16 +9,38 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 CHILD = r'''
 namespace progress_child
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.contains("--json") {
         std.sys.Stdio.write_out("{\"ok\":true,\"name\":\"progress_game\",\"source\":{\"kind\":\"workspace\",\"path\":\"game\"}}")?
         return 0
+    }
+    if !args.is_empty() && args[0] == "build" {
+        if std.sys.Env.var("PROGRESS_BUILD_WAIT") is .Some(_) {
+            std.sys.Stdio.write_out("PID:${std.sys.Process.pid()}\n")?
+            std.sys.Clock.sleep(std.time.millis(10300))
+        }
+        for i in 0..args.len() {
+            if args[i] == "-o" && i + 1 < args.len() {
+                std.sys.Fs.make_dir_all(std.path.parent(args[i + 1]) ?? ".")?
+                let _ = std.sys.Fs.copy_file_with(std.sys.Process.self_path()?, args[i + 1], std.sys.CopyOptions {})?
+            }
+        }
+        return 0
+    }
+    if args.contains("--fake-long") {
+        std.sys.Stdio.write_out("GAME_STARTED\n")?
+        std.sys.Stdio.write_out("PID:${std.sys.Process.pid()}\n")?
+        std.sys.Stdio.write_out("ARGS:${std.json.encode(args)}\n")?
+        std.sys.Stdio.write_out("CWD:${std.sys.Fs.resolve(".")?}\n")?
+        std.sys.Clock.sleep(std.time.millis(10300))
+        return 2
     }
     let out = std.bytes.Bytes.new()
     out.push_str("OUT:")
@@ -45,13 +67,68 @@ def run(program, compiler, root, command, slow):
     )
 
 
+def interrupt_game(program, compiler, root, building=False):
+    """Send Ctrl+C to a private hidden console, without desktop input."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    env = {**os.environ, "BLOOD": str(compiler)}
+    if building:
+        env["PROGRESS_BUILD_WAIT"] = "1"
+    game = subprocess.Popen([program, "run", "--offscreen", "--fake-long"], cwd=root,
+                            env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                            startupinfo=startup)
+    pid = None
+    child = None
+    try:
+        while True:
+            line = game.stdout.readline()
+            assert line, "game ended before the interrupt test"
+            if line.startswith("PID:"):
+                pid = int(line[4:])
+                child = k.OpenProcess(0x100001, False, pid)
+                break
+        k.FreeConsole()
+        assert k.AttachConsole(game.pid), ctypes.WinError(ctypes.get_last_error())
+        try:
+            assert k.SetConsoleCtrlHandler(None, True)
+            assert k.GenerateConsoleCtrlEvent(0, 0), ctypes.WinError(ctypes.get_last_error())
+            time.sleep(0.2)
+        finally:
+            k.FreeConsole()
+            k.SetConsoleCtrlHandler(None, False)
+        game.wait(timeout=5)
+        if child:
+            assert k.WaitForSingleObject(child, 0) == 0, "Ctrl+C left the child running"
+    finally:
+        if child:
+            if k.WaitForSingleObject(child, 0) != 0:
+                k.TerminateProcess(child, 99)
+                k.WaitForSingleObject(child, 5000)
+            k.CloseHandle(child)
+        if game.poll() is None:
+            game.kill()
+            game.wait(timeout=5)
+
+
 def main():
     program = str(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(prefix="sack-progress-") as folder:
         root = Path(folder)
         driver = root / "driver"
         driver.mkdir()
-        (driver / "package.blood").write_text('Package { name: "progress_child", caps: [.Stdio, .Env, .Clock] }', encoding="utf-8")
+        (driver / "package.blood").write_text('Package { name: "progress_child", caps: [.Fs, .Stdio, .Env, .Clock, .Process] }', encoding="utf-8")
         (driver / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["."] }', encoding="utf-8")
         child = driver / "child.blood"
         child.write_text(CHILD, encoding="utf-8")
@@ -62,22 +139,38 @@ def main():
         log = root / "build/sack-progress.log"
         quick = run(program, compiler, root, "test", False)
         assert quick.returncode == 0, quick.stderr[-1000:]
-        assert "sack: running" not in quick.stderr and not log.exists(), "quick commands must stay quiet"
-        for command in ("test", "check"):
+        assert "so far" not in quick.stderr and not log.exists(), "quick commands must stay quiet"
+        for command in (() if "--game-only" in sys.argv else ("test", "check")):
             before = log.read_text(encoding="utf-8") if log.exists() else ""
             slow = run(program, compiler, root, command, True)
             assert slow.returncode == 1, slow.stderr[-1000:]
             assert "OUT:" + "x" * 131072 in slow.stdout, "stdout was lost or deadlocked"
             combined = slow.stdout + slow.stderr
             assert "ERR:" + "y" * 131072 in combined, "stderr was lost or deadlocked"
-            assert "sack: running" in slow.stderr and "10s elapsed" in slow.stderr, "long command was silent"
+            assert "10 s so far" in slow.stderr, "long command was silent"
             assert "sack: finished" in slow.stderr, "long command has no final status"
             assert log.exists(), "long command has no persistent log"
             saved = log.read_text(encoding="utf-8")
             assert saved.startswith(before), "a later step replaced the log"
-            assert "sack: running" in saved[len(before):] and "sack: finished" in saved[len(before):]
-            assert "sack: running" not in slow.stdout, "progress polluted captured stdout"
-        print("progress: quick commands quiet; inherited and captured pipes drained; failures and append log preserved")
+            assert "so far" in saved[len(before):] and "sack: finished" in saved[len(before):]
+            assert "s so far" not in slow.stdout, "progress polluted captured stdout"
+        # A long game must not create build progress after its quick build.
+        playing = root / "playing"
+        (playing / "game").mkdir(parents=True)
+        (playing / "game/package.blood").write_text('Package { name: "progress_game" }', encoding="utf-8")
+        (playing / "engine/platform/vendor/sdl3/bin").mkdir(parents=True)
+        (playing / "engine/platform/vendor/sdl3/bin/SDL3.dll").write_bytes(b"mock")
+        game = subprocess.run([program, "run", "--offscreen", "--fake-long", "--saves", "path with spaces.json"], cwd=playing,
+                              env={**os.environ, "BLOOD": str(compiler)}, capture_output=True, text=True, timeout=35)
+        assert game.returncode == 2, game.stderr
+        assert "GAME_STARTED" in game.stdout and '"path with spaces.json"' in game.stdout, game.stdout
+        assert f"CWD:{playing}" in game.stdout, game.stdout
+        assert not (playing / "build/sack-progress.log").exists(), "sack reported progress while the game was playing"
+        assert "so far" not in game.stderr and "sack: finished" not in game.stderr, game.stderr
+        assert "sack: starting your game" in game.stdout, game.stdout
+        interrupt_game(program, compiler, playing)
+        interrupt_game(program, compiler, playing, building=True)
+        print("progress: quick commands quiet; both pipes drained; failures and append log preserved; long game quiet; arguments, cwd, exit 2 and build/game Ctrl+C intact")
 
 
 if __name__ == "__main__":

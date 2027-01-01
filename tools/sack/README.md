@@ -41,7 +41,7 @@ sack: 2 things to correct
 - Each `sack.Image`, `sack.Sound` and `sack.Model` that the source names must be in the asset folder. No test finds a missing one, because a test without files has no asset folder.
 - `--quick` runs only the tests that play the game. They prove that two runs are equal, so they cannot be left out. `sack check FOLDER` checks another package of the workspace.
 
-On a small game it takes about a second when little has changed. A first native build can take minutes while the compiler builds the engine and drawing programs. Long commands report their name and elapsed time every ten seconds on stderr and append those lines to `build/sack-progress.log`; short commands stay quiet. A final line gives the exit status. Compiler output keeps its original destination.
+On a small game it takes about a second when little has changed. A first native build can take minutes while the compiler builds the engine and drawing programs. Long builds, checks and tests report the task and elapsed time every ten seconds on stderr. `build/sack-progress.log` keeps those lines and the exact commands; short steps stay quiet. A final line gives the exit status. Compiler output keeps its original destination. `sack run` builds first, announces the launch once, and stays quiet while you play; the same holds for the inspector, watcher, profiler and picture commands.
 
 ## What does it look like?
 
