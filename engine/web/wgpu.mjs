@@ -37,6 +37,7 @@ export class WebGPUHost {
     const device = await adapter.requestDevice(request);
     const host = new WebGPUHost();
     Object.assign(host, { canvas, adapter, device, memory, baseline, deviceRequest:request, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
+    host.deviceReport={splitSolid:device.limits.maxColorAttachmentBytesPerSample<36,filmTarget:device.features.has('rg11b10ufloat-renderable')?'rg11b10ufloat':'rgba16float'};
     host.context = canvas.getContext('webgpu'); const format = 'rgba8unorm'; host.format = `${format}-srgb`;
     host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
     device.addEventListener('uncapturederror', e => host.fail(e.error.message));

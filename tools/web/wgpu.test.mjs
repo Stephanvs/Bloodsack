@@ -219,7 +219,7 @@ test('device creation enables supported colour and storage attachment budgets', 
     Object.defineProperty(globalThis, 'GPUTextureUsage', { configurable: true, value: { RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2, COPY_SRC: 4 } });
     for (const [storage, colour] of [[4,32],[8,128],[16,256]]) {
       let requested;
-      const device = { addEventListener() {}, lost: new Promise(() => {}) };
+      const device = { limits:{maxColorAttachmentBytesPerSample:Math.min(128,colour)},features:new Set(),addEventListener() {}, lost: new Promise(() => {}) };
       const adapter = { features: new Set(), limits: { maxStorageTexturesPerShaderStage: storage, maxColorAttachmentBytesPerSample: colour }, async requestDevice(options) { requested = options; return device; } };
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu: { async requestAdapter() { return adapter; } } } });
       await WebGPUHost.open({ getContext() { return { configure() {} }; } }, () => null);

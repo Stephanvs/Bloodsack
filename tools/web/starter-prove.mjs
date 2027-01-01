@@ -50,11 +50,11 @@ try {
    }
    const errors=await cdp.evaluate('({problems:sack.problems,gpu:sack.renderer.errors,failed:sack.failed})');
    if(budget32){
-    assert(errors.problems.every(p=>p.includes('separate surface and light passes')),JSON.stringify(errors));
+    assert.deepEqual(errors.problems,[]);
     assert.deepEqual(errors.gpu,[]);assert.equal(errors.failed,false);
     if(frame===19){
-     const complete=await cdp.evaluate('({basic:sack.renderer.lastSubmittedFrame?.basic,picture:sack.renderer.firstGamePictureMs,problems:sack.problems})');
-     assert(complete.basic&&complete.picture&&complete.problems.some(p=>p.includes('separate surface and light passes')),JSON.stringify(complete));
+     const complete=await cdp.evaluate('({basic:sack.renderer.lastSubmittedFrame?.basic,picture:sack.renderer.firstGamePictureMs,report:sack.renderer.deviceReport})');
+     assert(complete.basic&&complete.picture&&complete.report.splitSolid,JSON.stringify(complete));
      console.log('PASS 32-byte device draws the complete 3D picture with split solid passes');
     }
     continue;

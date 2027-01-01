@@ -33,11 +33,11 @@ needs validation. The retained browser layer table is in
 | Layer | Requirement and default-device consequence |
 |---|---|
 | `render.Flat2` | One RGBA colour output; up to 9 sampled images for ordinary sprites/text. Within the core limits. |
-| `render.Engine` | Standard solid pass has HDR + ambient + surface RGBA16Float, RGBA8 albedo and RG16Float motion: **36 attachment bytes/sample**, beyond the default **32** ([cost rules](https://www.w3.org/TR/webgpu/#texture-format-caps)). Needs a split pass or another explicit fallback. Built-in shaders use up to 10 samplers, 2 storage buffers and 1 writable texture. |
+| `render.Engine` | Standard solid pass has HDR + ambient + surface RGBA16Float, RGBA8 albedo and RG16Float motion: **36 attachment bytes/sample**, beyond the default **32** ([cost rules](https://www.w3.org/TR/webgpu/#texture-format-caps)). The repaired core path splits surface and light into 20- and 16-byte passes. Built-in shaders use up to 10 samplers, 2 storage buffers and 1 writable texture. |
 | `screen.Screen` and captions | RGBA8/colour output, up to 9 sampled textures, 2 uniforms, no storage writes. Core path; glyph/text resolution must remain sharp when scene resolution is reduced. |
-| `light2.Lamps` | Up to 3 sampled textures, 3 read and 1 writable buffer, 1 writable texture; RG32Float way tables are loaded numerically. Validate without float32 filtering. |
-| `light.Dynamic` | Up to 15 samplers, 7 read buffers and **6 writable textures** in its families. The existing limit check selects basic light at **4**, naming bounced light and soft lamp shadows as omitted. Preparation must respect that choice too. |
-| `lens.Film` | Up to 7 samplers, 2 writable textures, 2 read and 1 writable buffer. Its `before` pass renders RG11B10Float, which needs the optional format feature. Needs a core-format substitute or a named reduced path. |
+| `light2.Lamps` | Up to 3 sampled textures, 3 read and 1 writable buffer, 1 writable texture; RG32Float way tables now use sampler-free loads and pass without float32 filtering. |
+| `light.Dynamic` | Up to 15 samplers, 7 read buffers and **6 writable textures** in its families. At **4**, planning and preparation select basic light, naming bounced light and soft lamp shadows as omitted once. |
+| `lens.Film` | Up to 7 samplers, 2 writable textures, 2 read and 1 writable buffer. Its `before` pass normally renders RG11B10Float, which needs the optional format feature. It now substitutes core RGBA16Float without losing an effect. |
 | `ground.Show` | Up to 12 samplers; surface/albedo/glow/motion cost **28 bytes/sample**. Fits the default, but ordinary models drawn beside it still meet the solid-pass problem. Image material decoding and numeric formats also need the restricted proof. |
 | Generated `_glazes.Ready` | 10 sampled images, 2 uniforms, 8 vertex attributes, one colour output. Refused optional programs already draw plain sprites and report once. |
 
