@@ -343,6 +343,8 @@ pub struct World {
     priv sorted: Vec<(u32, u32)> = []
     /// What each camera of the last frame showed.
     priv chosen: Vec<Chosen> = []
+    priv spare_chosen: Vec<Chosen> = []
+    priv packing: Packing = Packing {}
     /// See `Renderer.whole`.
     whole: bool = false
     /// See `World.mirrored_last`.
@@ -595,7 +597,8 @@ pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sa
     w.drawn.clear()
     w.shown.clear()
     w.glass.clear()
-    let last = std.mem.take(mut w.chosen)
+    let last = std.mem.replace(mut w.chosen, std.mem.take(mut w.spare_chosen))
+    let chosen: u64 = 0
     w.dense_for -= std.num.min(w.dense_for, 1)
     let shape_error = w.shape_error()
     w.dense_load = 0
@@ -604,12 +607,19 @@ pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sa
         v.lights = std.num.min(w.light_count, MOST_ASKED).to_u32()
         if v.sun is .Some(sun) { v.shadows = Shadows.fit(v, sun, w.nearest_to(sun)) }
         v.look = w.looks.len().to_u32()
-        let before: Vec<u32> = []
-        if v.steady { for x in mut last { if x.view == v.number { before = std.mem.take(mut x.steps) } } }
-        let now: Vec<u32> = Vec.filled(w.count, UNSEEN)
-        for l in v.looks() { w.choose(l, v, before, mut now) }
-        w.chosen.push(Chosen { view: v.number, steps: move now })
+        let prior: Option<u64> = .None
+        if v.steady { for i in 0..last.len() { if last[i].view == v.number { prior = .Some(i); break } } }
+        let before: [u32] = if prior is .Some(i) { last[i].steps.view_of() } else { [] }
+        if chosen == w.chosen.len() { w.chosen.push(Chosen { view: v.number, steps: [] }) }
+        let now = std.mem.take(mut w.chosen[chosen].steps)
+        fit(mut now, w.count)
+        now.items.fill(UNSEEN)
+        v.for_looks { l => w.choose(l, v, before, mut now) }
+        w.chosen[chosen] = Chosen { view: v.number, steps: move now }
+        chosen += 1
     }
+    w.chosen.truncate(chosen)
+    w.spare_chosen = move last
     w.look_far(mut g, views)
     w.send(mut g, mut c)?
 }
@@ -632,6 +642,7 @@ fn World.nothing_lent(mut w: World) {
 
 /// Fills in the instances, those of one model side by side.
 fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
+    let p = std.mem.take(mut w.packing)
     w.last_words = std.mem.replace(mut w.words, std.mem.take(mut w.last_words))
     w.last_keys = std.mem.replace(mut w.keys, std.mem.take(mut w.last_keys))
     w.last_firsts = std.mem.replace(mut w.firsts, std.mem.take(mut w.last_firsts))
@@ -640,33 +651,34 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
     w.awaited = ""
 
     // The scene numbers its models by first use, and the renderer by when they were added.
-    let ids: Vec<u64> = []
-    let lost: Vec<bool> = []
+    p.ids.clear()
+    p.lost.clear()
     for m in scene.models {
         if w.names.lookup(m.path) is .Some(i) {
-            ids.push(i)
-            lost.push(false)
+            p.ids.push(i)
+            p.lost.push(false)
         } else if w.coming.contains(m.path) {
             if w.awaited.is_empty() { w.awaited = m.path.clone() }
-            ids.push(0)
-            lost.push(false)
+            p.ids.push(0)
+            p.lost.push(false)
         } else {
             w.missing.push(m.path.clone())
-            ids.push(MISSING)
-            lost.push(true)
+            p.ids.push(MISSING)
+            p.lost.push(true)
         }
     }
     let n = scene.draws3.len()
     w.count = n
-    let which = w.versions(scene, ids)
+    w.versions(scene, p.ids, mut p.which, mut p.odd, mut p.held, mut p.shown)
     w.last_starts = std.mem.replace(mut w.starts, std.mem.take(mut w.last_starts))
     w.mirrored = 0
     w.hiding = false
     w.starts.clear()
     for _ in 0..w.models.len() + 1 { w.starts.push(0) }
-    for id in which { w.starts[id + 1] += 1 }
+    for id in p.which { w.starts[id + 1] += 1 }
     for i in 0..w.models.len() { w.starts[i + 1] += w.starts[i] }
-    let next = w.starts.clone()
+    p.next.clear()
+    for x in w.starts { p.next.push(x) }
 
     fit(mut w.words, n * INSTANCE_WORDS)
     fit64(mut w.keys, n)
@@ -679,22 +691,24 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
     w.rows.clear()
     for r in scene.joints { for x in [r.x, r.y, r.z, r.w] { w.rows.push(x) } }
     // Where the rows at rest of a model are, when something shows it so, and the slots whose last pose has a place.
-    let rests: Vec<Option<u32>> = Vec.filled(w.models.len(), .None)
-    let had: Vec<(u64, u32)> = []
+    p.rests.clear()
+    for _ in 0..w.models.len() { p.rests.push(.None) }
+    p.had.clear()
 
     fit(mut w.pasts, n)
     // One search for each model, for its copies without a key.
-    let searches: Vec<Search> = []
-    for i in 0..w.models.len() { searches.push(if steady && i + 1 < w.last_starts.len() { Search.new(w.last_starts[i], w.last_starts[i + 1]) } else { Search.new(0, 0) }) }
+    p.searches.clear()
+    for i in 0..w.models.len() { p.searches.push(if steady && i + 1 < w.last_starts.len() { Search.new(w.last_starts[i], w.last_starts[i + 1]) } else { Search.new(0, 0) }) }
     fit(mut w.named, w.models.len())
-    for i in 0..w.models.len() { if searches[i].is_empty() { w.named[i] = 0 } }
+    for i in 0..w.models.len() { if p.searches[i].is_empty() { w.named[i] = 0 } }
 
-    let far_back: Option<Map<u64, u64>> = .None
+    let far_back_ready = false
+    p.far_back.clear()
     for nth in 0..n {
         let d = scene.draws3[nth]
-        let id = which[nth]
-        let slot = next[id]
-        next[id] += 1
+        let id = p.which[nth]
+        let slot = p.next[id]
+        p.next[id] += 1
         let m = w.models[id]
         let at = slot * INSTANCE_WORDS
         let rows = rows_of(d.pos, d.rotation, d.stretch.scale(d.scale))
@@ -705,15 +719,14 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
         let z = rows[8] * m.middle.x + rows[9] * m.middle.y + rows[10] * m.middle.z + rows[11]
         // Last frame it was most likely in the same slot.
         let before: Option<u64> = .None
-        if d.key == 0 { before = searches[id].next(w.last_words, w.last_keys, m.middle, math.Vec3.new(x, y, z)) }
+        if d.key == 0 { before = p.searches[id].next(w.last_words, w.last_keys, m.middle, math.Vec3.new(x, y, z)) }
         if d.key != 0 && steady {
             if slot < w.last_keys.len() && w.last_keys[slot] == d.key { before = .Some(slot) } else {
-                if far_back is .None {
-                    let all: Map<u64, u64> = Map.new()
-                    for i in 0..w.last_keys.len() { if w.last_keys[i] != 0 { let _ = all.put(w.last_keys[i], i) } }
-                    far_back = .Some(move all)
+                if !far_back_ready {
+                    for i in 0..w.last_keys.len() { if w.last_keys[i] != 0 { let _ = p.far_back.put(w.last_keys[i], i) } }
+                    far_back_ready = true
                 }
-                if far_back is .Some(all) && all.lookup(d.key) is .Some(i) { before = .Some(i) }
+                if p.far_back.lookup(d.key) is .Some(i) { before = .Some(i) }
             }
         }
         // The highest bit sets the numbers of copies without a key apart from the keys of a game.
@@ -751,17 +764,17 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
                 let from_ = (old.to_u64() - REST * 3) * 4
                 for k in from_..from_ + m.joint_rows * 4 { w.rows.push(w.last_rows[k]) }
             } else if m.rest_rows > 0 {
-                if rests[id].is_none() {
-                    rests[id] = .Some((REST * 3 + w.rows.len() / 4).to_u32())
+                if p.rests[id].is_none() {
+                    p.rests[id] = .Some((REST * 3 + w.rows.len() / 4).to_u32())
                     for k in m.rest * 4..(m.rest + m.rest_rows) * 4 { w.rows.push(w.rests[k]) }
                 }
-                first = rests[id] ?? 0
+                first = p.rests[id] ?? 0
                 still = true
             }
         }
         out[32] = first
         out[33] = first
-        if first != 0 && old != 0 { had.push((slot, old)) }
+        if first != 0 && old != 0 { p.had.push((slot, old)) }
         // Each axis along which the size is below 0 turns its corners around once more.
         let size = d.stretch.scale(d.scale)
         let mirrored = ((size.x < 0.0) != (size.y < 0.0)) != (size.z < 0.0)
@@ -777,7 +790,7 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
         out[38] = w.tones.light(d.color.b).to_bits()
         out[39] = d.color.a.to_bits()
         // A model that nobody added is a pink box, so it is seen to be missing.
-        if lost[d.model.to_u64()] {
+        if p.lost[d.model.to_u64()] {
             out[36] = 1.0f32.to_bits()
             out[37] = 0
             out[38] = 1.0f32.to_bits()
@@ -786,7 +799,8 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
         w.firsts[slot] = first
     }
     // Last frame's rows stand behind all of this frame's.
-    for x in had { w.words[x.0 * INSTANCE_WORDS + 33] = (w.rows.len() / 4).to_u32() + x.1 }
+    for x in p.had { w.words[x.0 * INSTANCE_WORDS + 33] = (w.rows.len() / 4).to_u32() + x.1 }
+    w.packing = move p
 }
 
 /// Whether the pose of a drawn thing is for the joints of this model.
@@ -799,10 +813,11 @@ const TOLD_AFTER: u32 = 240
 
 /// Which model each drawn thing shows. After a file has changed that is the version before, for whoever still has a pose
 /// for its joints. `World.leaving` gets the models whose version before nobody shows any more.
-priv fn World.versions(mut w: World, scene: sack.Scene, ids: [u64]) -> Vec<u64> {
-    let out: Vec<u64> = Vec.with_capacity(scene.draws3.len())
-    let odd: Vec<u64> = []
-    let (held, shown): (Vec<u64>, Vec<u64>) = ([], [])
+priv fn World.versions(mut w: World, scene: sack.Scene, ids: [u64], mut out: Vec<u64>, mut odd: Vec<u64>, mut held: Vec<u64>, mut shown: Vec<u64>) {
+    out.clear()
+    odd.clear()
+    held.clear()
+    shown.clear()
     for d in scene.draws3 {
         let id = ids[d.model.to_u64()]
         out.push(id)
@@ -823,8 +838,8 @@ priv fn World.versions(mut w: World, scene: sack.Scene, ids: [u64]) -> Vec<u64> 
     }
     for id in 0..w.models.len() { if w.models[id].waits > 0 && !odd.contains(id) { w.models[id].waits = 0 } }
     for id in odd { w.models[id].waits = std.num.min(w.models[id].waits, TOLD_AFTER) + 1 }
-    w.leaving = [id for id in shown if !held.contains(id) && w.models[id].older.is_some()]
-    out
+    w.leaving.clear()
+    for id in shown { if !held.contains(id) && w.models[id].older.is_some() { w.leaving.push(id) } }
 }
 
 /// The top three rows of the matrix that turns, scales along the model's own axes, and moves.
@@ -1063,6 +1078,6 @@ priv fn World.send(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gp
     w.staging.u32s(g, w.visible, 0, w.shown)
     w.staging.f32s(g, w.joints, head.to_u32(), w.rows)
     w.staging.f32s(g, w.joints, (head + rows).to_u32(), w.last_rows)
-    w.staging.u32s(g, w.lights, 0, if w.light_words.is_empty() { Vec.filled<u32>(16, 0) } else { w.light_words.clone() })
+    if w.light_words.is_empty() { w.staging.u32s(g, w.lights, 0, [0; 16]) } else { w.staging.u32s(g, w.lights, 0, w.light_words) }
     w.staging.flush(g, mut c)
 }
