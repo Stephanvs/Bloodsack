@@ -108,3 +108,19 @@ filtered order for six existing scenes. Every model must be ready for hardware r
 measured moving frames. GPU timestamps separately name path sampling, sparse probes, reconstruction, total paths and the
 whole frame. Captures, readbacks, shader preparation and CPU reference work are excluded. Performance remains pending until
 these rounds have been accepted.
+
+## Frozen geometry and shutter check
+
+The first exploratory street sequence did not explicitly wait for all ray models. Its early moments are not accepted as a
+quality baseline. The capture fixture now warms with unfiltered paths until the complete hardware ray scene is ready,
+then restarts the chosen estimator and cuts history before its first moving frame.
+
+At street moment 59, a no-jitter moving frame and its 4096-sample frozen Still truth have byte-identical depth (230400 bytes),
+surface normals/roughness (460800 bytes), albedo (230400 bytes), and camera/instance proof (14677 bytes). Both have zero ray
+models behind. Hashes are in [paths-filter-geometry.json](paths-filter-geometry.json). `platform.Plain` includes no lens film,
+so neither picture has motion blur. Ordinary captures integrate subpixel jitter for antialiasing only; the existing Still
+bright-sample redistribution may spread rare light over its 8 by 8 block, independently of geometry.
+
+Reproduce the geometry check with `motion camera street raw FOLDER 320 180 72 59 proof` and
+`motion camera street truth FOLDER 320 180 4096 59 proof`. Compare their `59-depth.bin`, `59-surface.bin`,
+`59-albedo.bin` and `59-geometry.json`. The `proof` argument disables jitter in both.
