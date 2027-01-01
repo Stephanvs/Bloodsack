@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {resolve,join,extname,sep} from 'node:path';
-import {withEdge,decodePNG} from './edge.mjs';
+import {withEdge,decodePNG,pictureReady} from './edge.mjs';
 const [delivery,baselines]=process.argv.slice(2);
 assert(delivery && baselines,'usage: node tools/web/page-prove.mjs DELIVERY NATIVE_FOLDER [--omit-resize]');
 const root=resolve(delivery),native=resolve(baselines),runs=JSON.parse(readFileSync(join(native,'replay.json'),'utf8'));
@@ -21,7 +21,7 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const url=`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1`,results=[];
 async function ready(cdp){await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#message-text')?.textContent)):setTimeout(check,20);check()})`);}
 async function key(cdp,button,down){const code=button.length===1?`Key${button}`:button,key=button.length===1?button.toLowerCase():button;await cdp.call('Input.dispatchKeyEvent',{type:down?'keyDown':'keyUp',code,key,...(down && button==='Enter'?{text:'\r'}:{}),windowsVirtualKeyCode:{Enter:13,Escape:27,Tab:9}[button]||key.toUpperCase().charCodeAt(0)});}
-async function picture(cdp,name){await cdp.evaluate('sack.stopped?Promise.resolve():sack.settled().then(()=>sack.renderer.device.queue.onSubmittedWorkDone())');await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');const bytes=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');writeFileSync(join(root,`${name}-edge.png`),bytes);return decodePNG(bytes);}
+async function picture(cdp,name){if(!await cdp.evaluate('sack.stopped'))await pictureReady(cdp);await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');const bytes=Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');writeFileSync(join(root,`${name}-edge.png`),bytes);return decodePNG(bytes);}
 try{
  for(const run of runs)await withEdge(async cdp=>{
   // Headless Edge denies even a plain button's fullscreen request by default. This fresh test profile alone grants it.

@@ -59,6 +59,28 @@ export class CDP {
   }
 }
 
+// Functional proofs wait for already-started compilation and redraw the cached scene, without a game step.
+export async function pictureReady(cdp) {
+  const timeout=cdp.timeoutMs;cdp.timeoutMs=Math.max(timeout||15000,35000);
+  try{return await cdp.evaluate(`(async()=>{
+    await sack.settled();sack.inspect();const before=sack.snapshotText,frames=sack.frames,deadline=Date.now()+30000;let redraws=0;
+    while(!sack.renderer.lastSubmittedFrame?.basic){
+      const renderer=sack.renderer;
+      const started=[...(renderer.pipelineCache?.values()||[])].filter(ticket=>ticket.state==='pending').map(ticket=>ticket.finished);
+      if(started.length)await Promise.race([Promise.all(started),new Promise((_,reject)=>setTimeout(()=>reject(Error('started picture compilation timed out')),Math.max(1,deadline-Date.now())))]);
+      if(!sack.exports.sack_web_redraw(sack.id))throw Error('the cached game picture could not be redrawn');
+      redraws++;await sack.renderer.flush();
+      if(sack.renderer.errors.length||sack.problems.length)throw Error(JSON.stringify({gpu:sack.renderer.errors,problems:sack.problems}));
+      if(Date.now()>deadline)throw Error('complete game picture timeout');
+      if(!sack.renderer.lastSubmittedFrame?.basic)await new Promise(requestAnimationFrame);
+    }
+    await sack.renderer.flush();await sack.renderer.device.queue.onSubmittedWorkDone();await sack.renderer.presented;
+    sack.inspect();if(sack.frames!==frames||sack.snapshotText!==before)throw Error('redrawing a pending picture advanced the game');
+    if(!(sack.renderer.firstGamePictureMs>0))throw Error('a loading picture is not a game picture');
+    return {redraws,firstPictureMs:sack.renderer.firstPictureMs,firstGamePictureMs:sack.renderer.firstGamePictureMs};
+  })()`);}finally{cdp.timeoutMs=timeout;}
+}
+
 // Decode Chrome's RGB/RGBA PNG, so a clear canvas cannot pass as a first picture.
 export function decodePNG(png) {
   let at = 8, w, h, channels, parts = [];

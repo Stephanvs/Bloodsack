@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join, extname, sep } from 'node:path';
-import { withEdge, decodePNG } from './edge.mjs';
+import { withEdge, decodePNG, pictureReady } from './edge.mjs';
 
 const [delivery, baselines] = process.argv.slice(2);
 assert(delivery && baselines, 'usage: node tools/web/lamps-prove.mjs DELIVERY NATIVE_FOLDER [--omit-bounce] [--tiles] [--omit-late-sheet]');
@@ -50,6 +50,7 @@ try {
       }
       await cdp.evaluate('sack.step();sack.settled()');
       const check=checks.find(c=>c.frame===i+1);if(!check)continue;
+      await pictureReady(cdp);
       assert.deepEqual(await cdp.evaluate('sack.inspect()'),JSON.parse(check.state),`${check.name}: full native state differs`);
       await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
       await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');

@@ -1,5 +1,5 @@
 // Reserve the card. Compare 200 displayed canvas-capture frames per mode and hardware-time the RGBA copy.
-import assert from 'node:assert/strict';import {createServer} from 'node:http';import {readFileSync,writeFileSync} from 'node:fs';import {resolve,extname,sep} from 'node:path';import {withEdge} from './edge.mjs';
+import assert from 'node:assert/strict';import {createServer} from 'node:http';import {readFileSync,writeFileSync} from 'node:fs';import {resolve,extname,sep} from 'node:path';import {withEdge,pictureReady} from './edge.mjs';
 const root=resolve(process.argv[2]||'build/web/web_window_check');
 const server=createServer((q,s)=>{try{const p=resolve(root,new URL(q.url,'http://localhost').pathname.slice(1)||'index.html');if(!p.startsWith(root+sep)){s.writeHead(403).end();return;}const b=readFileSync(p);s.writeHead(200,{'Content-Type':{'.mjs':'text/javascript','.wasm':'application/wasm','.html':'text/html','.json':'application/json'}[extname(p)]||'application/octet-stream','Cache-Control':'no-store'}).end(b);}catch{s.writeHead(404).end();}});await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const url=`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1`,runs=[];
@@ -7,9 +7,11 @@ try{
  for(let sample=0;sample<3;sample++)await withEdge(async c=>{
   await c.call('Emulation.setDeviceMetricsOverride',{width:1920,height:1080,deviceScaleFactor:1,mobile:false});await c.call('Page.navigate',{url});
   await c.evaluate('new Promise((r,j)=>{const end=Date.now()+14000;const f=()=>window.sack?.ready?r():Date.now()>end?j(Error("load")):setTimeout(f,20);f()})');
+  await c.evaluate('sack.step();sack.settled()');await pictureReady(c);
   const result=await c.evaluate(`(async()=>{
    if(!globalThis.MediaStreamTrackProcessor)throw Error('MediaStreamTrackProcessor is unavailable');
    for(let i=0;i<10;i++){sack.step();await sack.settled();}await sack.renderer.device.queue.onSubmittedWorkDone();
+   if(!sack.renderer.lastSubmittedFrame?.basic)throw Error('presentation warmup did not draw the game');
    const stream=sack.canvas.captureStream(0),track=stream.getVideoTracks()[0],reader=new MediaStreamTrackProcessor({track}).readable.getReader();
    const take=async()=>{const result=await Promise.race([reader.read(),new Promise((_,j)=>setTimeout(()=>j(Error('canvas capture timeout')),3000))]);if(!result.value)throw Error('canvas capture ended');result.value.close();};
    track.requestFrame();sack.step();await take();await sack.settled();
@@ -17,7 +19,7 @@ try{
     sack.renderer.forceValidation=always;sack.renderer.steadyDirect=direct;
     const values=[];const guarded=sack.renderer.guardedFrames,ordinary=sack.renderer.ordinaryFrames;
     for(let i=0;i<200;i++){
-     await new Promise(requestAnimationFrame);track.requestFrame();const start=performance.now();sack.step();await take();values.push(performance.now()-start);await sack.settled();
+     await new Promise(requestAnimationFrame);track.requestFrame();const start=performance.now();sack.step();if(!sack.renderer.lastSubmittedFrame?.basic)throw Error('a measured frame drew loading instead of the game');await take();values.push(performance.now()-start);await sack.settled();
     }
     const sorted=[...values].sort((a,b)=>a-b),sum=values.reduce((a,b)=>a+b,0);
     return {mode:always?'validate-every-frame':direct?'ordinary-direct':'ordinary-same-submit-copy',frames:values.length,meanMs:sum/values.length,medianMs:sorted[100],p95Ms:sorted[189],minMs:sorted[0],maxMs:sorted[199],guarded:sack.renderer.guardedFrames-guarded,ordinary:sack.renderer.ordinaryFrames-ordinary};

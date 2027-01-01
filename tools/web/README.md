@@ -210,6 +210,18 @@ optional ordinary-copy path shares the draw's encoder and submit.
 the shared renderer to report a successful game draw and GPU completion; it is
 kept separate so a loading clear cannot count as a completed game picture.
 
+Functional manual replays use `pictureReady` from `edge.mjs` before comparing
+game pixels. It waits for compilation that already started, then redraws the
+same cached scene until the successful-game marker is present. It checks the
+raw state dump and game-frame count before and after; neither may change.
+`prove.mjs` reports loading and actual game completion separately. The Node
+contract tests delay compilation and deliberately advance the game during a
+redraw; the latter must be refused. A Loading marker cannot satisfy readiness.
+These are functional manual timings, not production-loop startup or physical
+display latency. Lamps, menus and page captures use the same readiness helper.
+The presentation probe readies a real game picture before warmup, and rejects
+Loading in every timed frame; it adds no readiness wait inside those timings.
+
 ## Captions and accessible reading proof
 
 ```
@@ -312,7 +324,7 @@ The inspector's separate regression routes a composition to its open field
 and otherwise to the game; forwarding that panel preview deliberately fails.
 
 ```
-node --test tools/web/host.test.mjs
+node --test tools/web/host.test.mjs tools/web/rumble.test.mjs tools/web/picture.test.mjs
 blood test engine/web
 node tools/web/prove.mjs build/web/swarm native.txt 3
 ```

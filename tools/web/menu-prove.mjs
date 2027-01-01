@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join, extname, sep } from 'node:path';
-import { withEdge, decodePNG } from './edge.mjs';
+import { withEdge, decodePNG, pictureReady } from './edge.mjs';
 
 const [delivery, baselines] = process.argv.slice(2);
 assert(delivery && baselines, 'usage: node tools/web/menu-prove.mjs DELIVERY NATIVE_MENU_PROOF [--omit-menu]');
@@ -54,6 +54,7 @@ try {
       await cdp.evaluate('(async()=>{sack.step();await Promise.all(arriving.splice(0));await sack.settled()})()');
       const check=run.checks.find(c=>c.frame===frame+1);
       if (!check) continue;
+      await pictureReady(cdp);
       const state=await cdp.evaluate('sack.inspect()'); assert.deepEqual(state,JSON.parse(check.state),`${check.name}: browser state differs from native`);
       await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
       await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
@@ -67,7 +68,7 @@ try {
       assert.equal(mismatched,0,`${check.name}: ${mismatched} pixels differ by more than 6, max ${maxDelta}`);
     }
     assert.deepEqual(await cdp.evaluate('sack.problems'),[]); assert.deepEqual(await cdp.evaluate('sack.renderer.errors'),[]);assert.deepEqual(cdp.errors,[]);
-    deliveries.push({ run:run.name, startupBytes, ...await cdp.evaluate('({wasmBytes:sack.wasmBytes,firstPictureMs:sack.renderer.firstPictureMs})') });
+    deliveries.push({ run:run.name, startupBytes, ...await cdp.evaluate('({wasmBytes:sack.wasmBytes,firstPictureMs:sack.renderer.firstPictureMs,firstGamePictureMs:sack.renderer.firstGamePictureMs})') });
     await cdp.evaluate('sack.close()');
   });
   assert.equal(results.length,6);

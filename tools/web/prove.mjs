@@ -6,11 +6,11 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join, extname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { CDP, decodePNG } from './edge.mjs';
+import { CDP, decodePNG, pictureReady } from './edge.mjs';
 
 const [delivery, state, sampleArg = '3'] = process.argv.slice(2);
 assert(delivery && state, 'usage: node tools/web/prove.mjs DELIVERY NATIVE_STATE [SAMPLES=3]');
-const root = resolve(delivery), expected = JSON.parse(readFileSync(state, 'utf8').split('\n')[0]);
+const root = resolve(delivery), expectedText = readFileSync(state, 'utf8').split('\n')[0].trim(), expected = JSON.parse(expectedText);
 const samples = Number(sampleArg); assert(Number.isInteger(samples) && samples > 0 && samples <= 10);
 const graphicsProof = process.argv.includes('--gpu');
 const picturesAt = process.argv.indexOf('--pictures');
@@ -62,7 +62,7 @@ try {
       await key('keyDown', 'KeyD', 'd');
       await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 700, y: 360, button: 'left', clickCount: 1 });
       await cdp.evaluate('sack.step();sack.settled()');
-      await cdp.evaluate('sack.renderer.firstPicture');
+      const first=await pictureReady(cdp);
       await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
       const png = Buffer.from((await cdp.call('Page.captureScreenshot', { format: 'png' })).data, 'base64');
       const color = pixel(png, 640, 360);
@@ -80,6 +80,7 @@ try {
         await cdp.evaluate('sack.step();sack.settled()');
       }
       const snapshot = await cdp.evaluate('sack.inspect()'); assert.deepEqual(snapshot, expected, 'browser replay differs from native state');
+      assert.equal(await cdp.evaluate('sack.snapshotText=== '+JSON.stringify(expectedText)),true,'raw browser replay differs from native state, including full integer identities');
       assert.equal(await cdp.evaluate('sack.audio.state'), 'running', 'first key did not start Web Audio');
       await cdp.evaluate("sack.playFile({path:'proof.wav',volume:1,pan:0,pitch:1})");
       assert(await cdp.evaluate("sack.sounds.get('proof.wav').then(b=>b.length>0)"),'file sound did not decode');
@@ -90,7 +91,8 @@ try {
       await cdp.evaluate("sack.save([{key:'web-proof',text:'7'}]); sack.fetchFile({path:'proof.txt',baked:'',look:false})");
       assert(await cdp.evaluate("sack.files.some(x=>x.path==='proof.txt' && new TextDecoder().decode(x.bytes)==='fetch works\\n')"), 'fetch result did not arrive');
       assert(await cdp.evaluate("JSON.parse(localStorage.getItem(sack.storageKey)).some(x=>x.key==='web-proof'&&x.text==='7')"), 'save did not persist');
-      const measured = await cdp.evaluate('({firstPictureMs:sack.renderer.firstPictureMs,frames:sack.frames,inputCount:sack.inputCount,problems:sack.problems,gpuErrors:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
+      const measured = await cdp.evaluate('({firstPictureMs:sack.renderer.firstPictureMs,firstGamePictureMs:sack.renderer.firstGamePictureMs,frames:sack.frames,inputCount:sack.inputCount,problems:sack.problems,gpuErrors:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
+      measured.firstFrameRedraws=first.redraws;
       assert(measured.wasmBytes <= 1700000, `Swarm wasm exceeds the 1.7 MB size guard: ${measured.wasmBytes}`);
       if (process.argv.includes('--frame-times')) measured.frameTimes = await cdp.evaluate('(()=>{const stats=a=>{const sorted=a.slice(1).filter(Number.isFinite).sort((a,b)=>a-b);return{samples:sorted.length,meanMs:sorted.reduce((a,b)=>a+b,0)/sorted.length,medianMs:sorted[Math.floor(sorted.length/2)],p95Ms:sorted[Math.floor(sorted.length*.95)]}};return{cpu:stats(frameTimes),completion:stats(frameLatency),shaders:[...sack.renderer.objects.values()].filter(o=>o.kind===4).map(o=>o.entry)}})()');
       assert.deepEqual(measured.problems, []); assert.deepEqual(measured.gpuErrors, []); assert.deepEqual(cdp.errors, []);
@@ -124,6 +126,6 @@ try {
       try { rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
     }
   }
-  writeFileSync(join(root, 'proof.json'), JSON.stringify({ method: 'Fresh headless Edge profile per sample; no HTTP cache; first submitted GPU picture measured from navigation; 180 recorded frames through real keyboard/mouse events', results }, null, 2));
+  writeFileSync(join(root, 'proof.json'), JSON.stringify({ method: 'Fresh headless Edge profile per sample; no HTTP cache; loading and actual game GPU-picture completion measured separately from navigation. Manual first frame waits for started compilation and redraws its unchanged cached scene, with no game step; 180 recorded frames through real keyboard/mouse events. This is a functional manual replay, not production-loop startup or physical display latency.', results }, null, 2));
   console.log(JSON.stringify({ status: 'PASS', results }, null, 2));
 } finally { await new Promise(r => server.close(r)); }
