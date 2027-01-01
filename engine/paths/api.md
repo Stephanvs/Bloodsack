@@ -99,10 +99,14 @@ pub struct Inspection {
     pub signal: gpu.Texture
     pub response: gpu.Texture
     pub emission: gpu.Texture
-    /// Optional per-group sums for raw, temporal before clipping, clipped, and spatial strides 1, 2, 4 and 8. Four floats
+    /// Optional per-group sums for raw, temporal before clipping, clipped, and spatial strides 1, 2, 4, 8, 1 and 1. Four floats
     /// per group are RGB radiance sums and pixel count. Each stage has `stage_groups` consecutive groups.
     pub means: Option<gpu.Buffer> = .None
     pub stage_groups: u32 = 0
+    /// Retained moments, history length and surface identity for a diagnostic readback.
+    pub statistics: gpu.Texture
+    /// Sparse transport differences and their surface guide for a diagnostic readback.
+    pub gradients: gpu.Texture
 }
 
 /// The path tracer. `Traced` answers.

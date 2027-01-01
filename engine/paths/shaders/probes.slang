@@ -1,12 +1,13 @@
 // Sparse transport gradients: trace last frame's random path in the current scene.
 // This is an approximate same-sample gradient at the reprojected surface, inspired by A-SVGF.
 #define RAYS_LOST 1
-#define RAYS_BUFFERS 10
-#define PATH_LAMPS 13
+#define RAYS_BUFFERS 11
+#define PATH_LAMPS 14
 #include "moving.slangh"
 COMPUTE_SAMPLED(Sampler2D, previous_light, 7);
 COMPUTE_SAMPLED(Sampler2D, moving_motion, 8);
 COMPUTE_SAMPLED(Sampler2D, previous_paint, 9);
+COMPUTE_SAMPLED(Sampler2D, previous_geometry, 10);
 struct Probe { float2 previous_jitter; uint valid; uint current_sample; };
 COMPUTE_UNIFORM(Probe, probe, 2);
 COMPUTE_WRITE(RWTexture2D<float4>, gradients, 0);
@@ -34,8 +35,13 @@ void probes_cs(uint3 id : SV_DispatchThreadID)
         float4 old_paint = previous_paint.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0);
         float3 before = previous_light.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0).rgb * (frame.expose.x / max(frame.expose.y, 1e-9));
         float a = luminance(now), b = luminance(before);
+        // Replay lands on a nearby point of a curve. Allow its angular displacement, up to ten percent; flat surfaces
+        // retain the sensitive change test. An abrupt lamp change still exceeds this allowance.
         float difference = abs(a - b) / max(max(a, b), 0.01);
-        reactive = identity != 0 && identity == uint(old_paint.a) ? saturate((difference - 0.01) / 0.06) : 1;
+        float2 old_uv = (old_pixel + 0.5) * frame.size.zw;
+        float3 old_normal = unfold(previous_geometry.SampleLevel(old_uv, 0).xy);
+        float allowance = min(0.10, 2 * sqrt(max(1 - dot(unfold(g.xy), old_normal), 0)));
+        reactive = identity != 0 && identity == uint(old_paint.a) ? saturate((difference - 0.01 - allowance) / 0.06) : 1;
     }
     gradients[pixel / 8] = float4(reactive, g.xy, min(far, 1e7));
 }

@@ -44,6 +44,7 @@ def main():
     p.add_argument('--spatial-only', action='store_true')
     p.add_argument('--lamp-only', action='store_true')
     p.add_argument('--clip-only', action='store_true')
+    p.add_argument('--detail-only', action='store_true')
     args = p.parse_args()
     results = []
     tests = [
@@ -57,7 +58,7 @@ def main():
          'if a[i * n + at] != b[i * n + at] { return false }',
          'if a[i * n + at] != b[i * n + at] {}', 'topology does'),
     ]
-    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only or args.clip_only else tests):
+    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only or args.clip_only or args.detail_only else tests):
         with changed({name: [(before, after)]}):
             code, output = run(['blood', 'test', 'engine/paths', '-k', test])
             caught = code != 0 and 'assert failed' in output and 'refused=0' in output
@@ -143,6 +144,29 @@ def main():
             if not caught:
                 raise RuntimeError(output[-2500:])
         print('PASS caught clipping without a changed-light probe', flush=True)
+    if args.detail_only:
+        import motion_detail
+        binary = ROOT / '.scratch/paths-filter/fault-detail.exe'
+        variants = [
+            ('missing fine finish', 'ceiling', 'engine/paths/moving.blood',
+             'for i in 0..6u32 {', 'for i in 0..4u32 {', False),
+            ('curved replay without allowance', 'ball', 'engine/paths/shaders/probes.slang',
+             'difference - 0.01 - allowance', 'difference - 0.01', True),
+        ]
+        for label, kind, name, before, after, shader in variants:
+            with changed({name: [(before, after)]}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+                commands = [['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths']] if shader else []
+                commands += [['blood', 'build', 'paths_check.main', '-o', str(binary)]]
+                for command in commands:
+                    code, output = run(command)
+                    if code:
+                        raise RuntimeError(output[-2500:])
+                result = motion_detail.control(binary, kind, ROOT / '.scratch/paths-filter/detail-fault' / kind)
+                caught = not result['pass']
+                results.append({'fault': label, 'caught': caught, 'measurement': result})
+                print(f'{"PASS" if caught else "FAIL"} caught {label}', flush=True)
+                if not caught:
+                    raise RuntimeError(str(result))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({'checks': results, 'restored': True}, indent=2) + '\n')
 

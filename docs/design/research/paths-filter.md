@@ -181,3 +181,35 @@ fails it. Removing probe gating fails a separate quiet-dark-sample control. Iden
 oblique planes and surface/depth edges still have accepted controls and deliberate failing variants. These results establish
 mean behavior, not an artifact-free picture: the ceiling still has fine grid residue, and the street ball is too cool.
 The next visual check uses six consecutive frames, rather than hiding that residue in a still.
+
+
+## Ceiling grid and curved replay
+
+Two fine stride-1 exchanges now follow strides 1, 2, 4 and 8. The first level alone still feeds history. In the ceiling crop
+(top-left 104,8; 80 by 20 pixels), the mean four-neighbour high-frequency residual across frames 54 to 59 falls from 1.129
+nits to 0.189 nits. The two-pixel parity residual falls from 0.247 to 0.026 nits. These screen-space measures identify the
+fine grid, not a motion-compensated flicker score. Six consecutive nearest-neighbour enlargements show that the visible grid
+is much reduced, rather than choosing a favourable still. The exchanges remain conservative.
+
+The street ball has roughness 0.9 and a 24-frame diffuse cap. Its actual history was only 1.23 samples at the median:
+nearest-pixel replay on a curve interpreted differences of a few percent as changed lighting. A frozen no-jitter control
+keeps 25 samples and is warm, as is the mean of 120 independent frozen raw samples. The moving estimator was not imposing
+grey. The probe now allows up to ten percent for angular displacement between replayed normals. Flat surfaces retain their
+sensitive change test. The ball's median history rises to 3.74 and B/G falls from 0.659 to 0.621, toward the truth's 0.571.
+A globally wider change band was rejected because it delayed moving lights. More restrictive normal mixing did not help.
+
+| Twelve-moment sequence | Mean light over truth | Relative RGB L1 before | Relative RGB L1 after |
+|---|---:|---:|---:|
+| Camera | 0.99745 | 0.07523 | 0.07475 |
+| Street | 0.98462 | 0.16027 | 0.15829 |
+| Moving light | 0.99909 | 0.13532 | 0.13082 |
+
+The lamp-off tail is unchanged within 0.00006 nits at the checked moments. Moving-light pictures use moments 17, 35 and 53;
+moment 59 is black because the lamp has left the sealed room. The moving back wall still has soft clouds; one further
+adaptive sampling attempt is pending. Sharp reflections and glass remain limitations, and the filter stays opt-in.
+
+[paths-filter-detail.json](paths-filter-detail.json) records the measurements and deliberate failing variants. Reproduce
+controls with `python examples/paths_check/motion_detail.py --binary BINARY --kind ceiling|ball --out FOLDER`.
+`motion_faults.py --detail-only` removes the fine finishing levels and the curved replay allowance in turn, and catches both
+through actual rendered pictures. `motion ... 120 59 proof hold` freezes the moving estimator at moment 59 without changing
+its independent random sequence. Diagnostic `stages` captures include actual history lengths and sparse transport probes.
