@@ -1,5 +1,12 @@
 # WebGPU fit and native experiment
 
+The [browser startup investigation](webgpu-startup.md) records three cold/warm
+pairs, all 49 first-frame pipeline requests, and three parallel async batches.
+Cold first pictures take 16.1 to 18.2 seconds in the frozen starter; the same
+49 pipelines compile asynchronously together in 2.36 to 2.75 seconds, without
+a shader change. The latter is a compilation experiment, not yet a first-picture
+result from the integrated host.
+
 Base: ef1ed50cd1a7b4887757f1ad8031dcdeaac70bffb2dff39d791804300e699cc1.
 Swarm and the solid 3D gallery have been drawn and compared on Windows and Linux.
 The latest shader audit below uses base a367b344b6096978ae5a87689588d476b09e769afcc39cb03a4bcd094ec388d0; earlier tables record the earlier experiment stages.

@@ -208,3 +208,27 @@ the delivery. `--budget-32` instead checks the named refusal when a device allow
 only 32 colour attachment bytes per sample; this 3D renderer needs 36. A card
 that supports a larger budget is requested automatically by the normal host.
 Startup timings require the shared card turn, as with `prove.mjs` above.
+
+For startup investigation, `startup-profile.mjs` observes three fresh Edge
+profiles, each followed by a warm navigation in the same profile. The server
+uses identity responses with a one-hour HTTP cache. It records wasm resources
+and instantiation, adapter/device creation, shader sizes and duplicate bodies,
+pipeline calls, compilation completion and the first completed surface submit.
+It uses the existing manual first-frame path; confirm the picture separately.
+
+```
+node tools/web/startup-profile.mjs DELIVERY startup.json 3
+node tools/web/pipeline-profile.mjs capture DELIVERY requests.json
+node tools/web/pipeline-profile.mjs isolated requests.json isolated.json
+node tools/web/pipeline-profile.mjs concurrent requests.json concurrent.json
+```
+
+Pipeline capture replaces compilation with descriptor recording and suppresses
+submission. It is an inventory probe, not a rendering proof. `isolated` then
+compiles each captured request in a fresh profile; `concurrent` starts them all
+together in one fresh profile. Both use the async WebGPU methods and wait for
+actual pipeline completion, without drawing. Split large request lists into
+separate files for short card turns. Keep their optional `index` fields when
+repeating a subset. Timing commands need the card scheduler. The
+[startup report](../../docs/design/webgpu-startup.md) records the first results
+and the cache and sampling limits.
