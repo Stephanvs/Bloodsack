@@ -110,9 +110,9 @@ fn write_png(path: str, pixels: Vec<u8>, width: u32, height: u32) needs { std.sy
     std.sys.Fs.write(path, bytes) catch { _ => fail gpu.Error { what: "write $path", why: "file write failed" } }
 }
 
-fn run(mode: str, prefix: str) -> str needs { platform.Plain, gpu.Driver, render.Passes, ground.Shelf, std.sys.Fs } fails { gpu.Error, platform.Error } {
+fn run(mode: str, prefix: str, backend: platform.Backend) -> str needs { platform.Plain, gpu.Driver, render.Passes, ground.Shelf, std.sys.Fs } fails { gpu.Error, platform.Error } {
     let p = platform.start(video: true)?; defer platform.stop(move p)
-    let g = platform.open_gpu(p, backend: .NativeVulkan)?; defer g.close()
+    let g = platform.open_gpu(p, backend: backend)?; defer g.close()
     let r = render.Renderer.open(mut g)?
     let out = ""
     let result = try {
@@ -138,7 +138,12 @@ fn run(mode: str, prefix: str) -> str needs { platform.Plain, gpu.Driver, render
                 let title = "${if view == 0 { "near" } else if view == 1 { "far" } else { "eye" }}-${if light == 0 { "noon" } else if light == 1 { "evening" } else { "lamp" }}-${if layered { "layers" } else { "plain" }}"
                 if mode == "pictures" {
                     let pixels: Vec<u8> = []
-                    for _ in 0..6 { ground.show(terrain, transform, how); pixels = r.snapshot(mut g, s, 1920, 1080)? }
+                    for frame in 0..6u64 {
+                        // Both runs use the same changing placement. It consumes all upload slots
+                        // when Busy holds their completion, then compares the same final picture.
+                        transform.add(e, sack.Transform3.at(math.Vec3.new((5 - frame).to_f32() * 0.1, 0.0, 0.0)))
+                        ground.show(terrain, transform, how); pixels = r.snapshot(mut g, s, 1920, 1080)?
+                    }
                     write_png("$prefix-$title.png", pixels, 1920, 1080)?
                     out.push("picture $prefix-$title.png\n")
                 } else {
@@ -162,10 +167,45 @@ fn run(mode: str, prefix: str) -> str needs { platform.Plain, gpu.Driver, render
     out
 }
 
-/// Writes 1080p hill comparisons, asset PNGs, or five-round native Vulkan timings, without a window or sound.
+service FallbackProof { fn block(r: gpu.Reading); fn blocked(r: gpu.Reading) -> bool; fn sent(); fn count() -> u64; }
+struct ProofState { held: Vec<u64> = [], inline: u64 = 0 }
+fn close_proof(move state: std.sync.Shared<std.sync.Mutex<ProofState>>) { std.sync.Shared.release_mutex(move state) }
+layer Proof: FallbackProof {
+    let state: std.sync.Shared<std.sync.Mutex<ProofState>> = std.sync.Shared.new_mutex(ProofState {});
+    defer close_proof(move state);
+    fn block(r: gpu.Reading) { std.sync.Shared.with_mutex(state) { mut x => x.held.push(r.memory) } }
+    fn blocked(r: gpu.Reading) -> bool { std.sync.Shared.with_mutex(state) { mut x => x.held.contains(r.memory) } }
+    fn sent() { std.sync.Shared.with_mutex(state) { mut x => x.inline += 1 } }
+    fn count() -> u64 { std.sync.Shared.with_mutex(state) { mut x => x.inline } }
+}
+layer Busy: gpu.Driver needs { gpu.Driver, FallbackProof } {
+    fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        let answer = gpu.Driver.start_read(device, b, offset, bytes)?
+        if bytes == 4 && b.bytes % 48 == 0 { FallbackProof.block(answer) }; answer
+    }
+    fn is_read(device: u64, r: gpu.Reading) -> bool { if FallbackProof.blocked(r) { false } else { gpu.Driver.is_read(device, r) } }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        if stage == .Vertex && slot == 1 && data.len() == 852 { FallbackProof.sent() }
+        gpu.Driver.uniform_f32(c, stage, slot, data)
+    }
+    ..
+}
+
+/// Writes hill comparisons or five-round timings without a window or sound.
+/// Arguments: pictures|time|assets PREFIX [vulkan|direct3d12] [busy]. Busy holds only instance-upload completions.
 pub fn main() -> u8 needs { platform.Computer } {
     let args = std.os.args(); let mode = if args.is_empty() { "pictures" } else { args[0].clone() }
     let prefix = if args.len() > 1 { args[1].clone() } else { ".scratch/ground-material" }
-    try { provide { platform.Plain, vulkan.Backend, gpu.Checked, ground.Show } { std.sys.Stdio.write_out(run(mode, prefix)?)? }; 0 }
+    let backend: platform.Backend = if args.len() > 2 && args[2] == "direct3d12" { .Direct3d12 } else { .NativeVulkan }
+    let busy = args.len() > 3 && args[3] == "busy"
+    try {
+        provide { platform.Plain, vulkan.Backend, gpu.Checked, Proof } {
+            if busy {
+                provide { Busy, ground.Show } { std.sys.Stdio.write_out(run(mode, prefix, backend)?)? }
+                if FallbackProof.count() == 0 { std.sys.Stdio.eprintln("the busy-upload comparison did not draw uniform instance groups"); return 1 }
+                std.sys.Stdio.write_out("uniform_groups=${FallbackProof.count()}\n")?
+            } else { provide { ground.Show } { std.sys.Stdio.write_out(run(mode, prefix, backend)?)? } }
+        }; 0
+    }
     catch { gpu.Error { what, why } | platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, _ => { std.sys.Stdio.eprintln("material pictures failed"); 1 } }
 }

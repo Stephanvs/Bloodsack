@@ -73,11 +73,19 @@ fn patch_capacity(size: u32, spacing: f32, detail: worlds.Detail) -> u64 {
     std.num.min(full, 4 * ring * ring * levels)
 }
 fn page_patch_capacity(build: assets.GroundBuild) -> u64 { patch_capacity(build.pages * 128, build.spacing, worlds.Detail { patch: 8, near: build.spacing * 64.0 }) }
+fn inline_batch_room(capacity: u64) -> u64 {
+    // Eight mesh sizes can each leave a short group. Uniform slots are aligned to 256 bytes.
+    ((capacity + 63) / 64 + 7) * 3584
+}
 fn page_batch_room(build: assets.GroundBuild) -> u64 {
     let near = page_patch_capacity(build); let far = (build.pages * build.pages).to_u64()
     // Twenty view/map caches and four shared far layers. Each owns exact CPU records,
     // one GPU buffer and three fenced staging allocations. Plans allow twice Vec's live length.
-    (20 * near + 4 * far) * 48 * 5 + 4 * near * 80 + 20 * near + 64 * 1024
+    let uniform = 20 * inline_batch_room(near) + 4 * inline_batch_room(far)
+    // The host keeps at most three pictures outstanding. Round each whole uniform stream
+    // to the backend's one-MiB chunks; the CPU's temporary block fits the metadata allowance.
+    let in_flight = 3 * ((uniform + 1024 * 1024 - 1) / (1024 * 1024) * 1024 * 1024)
+    (20 * near + 4 * far) * 48 * 5 + 4 * near * 80 + 20 * near + 64 * 1024 + in_flight
 }
 
 struct PatchUpload { staging: gpu.Staging, fence: gpu.Readback, state: u32 = 0, ticket: u64 = 0, receipt: Option<gpu.Submission> = .None }
@@ -96,15 +104,29 @@ struct PatchBatch {
     issued: u64 = 0
 }
 @derive(Copy)
-struct PatchDraw { buffer: gpu.Buffer, counts: [u32; 8], firsts: [u32; 8] }
+struct PatchDraw { buffer: gpu.Buffer, counts: [u32; 8], firsts: [u32; 8], entry: u64 = 0, inline: bool = false }
 struct PatchBatches { entries: Vec<PatchBatch> = [], fallbacks: u64 = 0 }
 fn patch_group(cells: u32) -> u64 { (31 - cells.leading_zeros()).to_u64() }
-fn PatchBatch.draw(b: PatchBatch) -> Option<PatchDraw> { if b.buffer is .Some(buffer) { .Some(PatchDraw { buffer, counts: b.counts, firsts: b.firsts }) } else { .None } }
-fn PatchDraw.send(d: PatchDraw, mut c: gpu.Commands, mut pass: gpu.RenderPass, header: [f32]) needs { gpu.Driver } {
-    let nums = header.to_vec()
+fn PatchBatch.draw(b: PatchBatch, entry: u64, inline: bool = false) -> Option<PatchDraw> { if b.buffer is .Some(buffer) { .Some(PatchDraw { buffer, counts: b.counts, firsts: b.firsts, entry, inline }) } else { .None } }
+fn inline_records(mut nums: [f32], records: [f32], first: u32, count: u32) {
+    for n in 0..count.to_u64() * 12 { nums[84 + n] = records[first.to_u64() * 12 + n] }
+}
+fn PatchDraw.send(d: PatchDraw, mut c: gpu.Commands, mut pass: gpu.RenderPass, header: [f32], records: [f32]) needs { gpu.Driver } {
+    // Ground is 84 floats. The fixed 64-record block is 3,408 bytes, below every backend's 4 KiB slot limit.
+    let nums: Vec<f32> = if d.inline { Vec.filled(84 + 64 * 12, 0.0) } else { header.to_vec() }
+    if d.inline { for n in 0..header.len() { nums[n] = header[n] }; nums[30] = 0.0 }
     for n in 0..8u32 { if d.counts[n.to_u64()] != 0 {
-        nums[30] = d.firsts[n.to_u64()].to_f32(); c.vertex_uniform(1, nums)
-        pass.draw((1u32 << n) * (1u32 << n) * 6, instances: d.counts[n.to_u64()])
+        if d.inline {
+            let done: u32 = 0
+            while done < d.counts[n.to_u64()] {
+                let count = std.num.min(d.counts[n.to_u64()] - done, 64)
+                inline_records(mut nums, records, d.firsts[n.to_u64()] + done, count); c.vertex_uniform(1, nums)
+                pass.draw((1u32 << n) * (1u32 << n) * 6, instances: count); done += count
+            }
+        } else {
+            nums[30] = d.firsts[n.to_u64()].to_f32(); c.vertex_uniform(1, nums)
+            pass.draw((1u32 << n) * (1u32 << n) * 6, instances: d.counts[n.to_u64()])
+        }
     } }
 }
 fn PatchBatch.close(mut b: PatchBatch, mut g: gpu.Gpu) needs { gpu.Driver } {
@@ -193,9 +215,10 @@ fn PatchBatches.prepare(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Co
     let result = try {
         let planes = render.Planes.of(clip)
         let same = batch.valid && batch.serial == plan.serial
-        if same { for n in 0..plan.patches.len() { if batch.included[n] == 0 && planes.touch(plan.spheres[n].centre, plan.spheres[n].radius) { same = false; break } } }
-        if same { batch.draw() }
-        else if batch.free(mut g, capacity)? is .Some(free) {
+        if same && batch.clip != clip { for n in 0..plan.patches.len() { if batch.included[n] == 0 && planes.touch(plan.spheres[n].centre, plan.spheres[n].radius) { same = false; break } } }
+        if same { batch.clip = clip; batch.draw(slot) }
+        else {
+            let free = batch.free(mut g, capacity)?
             if !batch.valid || batch.serial != plan.serial { for value in mut batch.included { value = 0 } }
             batch.counts = [0; 8]
             for n in 0..plan.patches.len() {
@@ -210,8 +233,9 @@ fn PatchBatches.prepare(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Co
                 let p = plan.patches[n]; let group = patch_group(p.cells)
                 patch_record(mut batch.words, next[group].to_u64(), p, size); next[group] += 1
             }
-            batch.upload(g, mut c, free, count, plan.serial, clip)?; batch.draw()
-        } else { batches.fallbacks += 1; let missing: Option<PatchDraw> = .None; missing }
+            if free is .Some(free) { batch.upload(g, mut c, free, count, plan.serial, clip)?; batch.draw(slot) }
+            else { batches.fallbacks += 1; batch.valid = false; batch.draw(slot, true) }
+        }
     }
     batches.entries[slot] = move batch; result?
 }
@@ -221,13 +245,13 @@ fn PatchBatches.prepare_far(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gp
     let result = try {
         // Raw slot records are rebuilt only when the renderer has cleared this exact far map.
         let build = (land.source.index() ?? { fail gpu.Error { what: "batch ground casters", why: "the ground index is missing" } }).build
-        if batch.free(mut g, (build.pages * build.pages).to_u64())? is .Some(free) {
-            let patches = land.caster_patches(clip); batch.counts = [0; 8]
-            for (p, _, _) in patches { batch.counts[patch_group(p.cells)] += 1 }
-            let count = batch.starts(); let next = batch.firsts
-            for (p, raw, edges) in patches { let group = patch_group(p.cells); patch_record(mut batch.words, next[group].to_u64(), p, build.pages * 128, raw, edges); next[group] += 1 }
-            batch.upload(g, mut c, free, count, land.owner_mark, clip)?; batch.draw()
-        } else { batches.fallbacks += 1; let missing: Option<PatchDraw> = .None; missing }
+        let free = batch.free(mut g, (build.pages * build.pages).to_u64())?
+        let patches = land.caster_patches(clip); batch.counts = [0; 8]
+        for (p, _, _) in patches { batch.counts[patch_group(p.cells)] += 1 }
+        let count = batch.starts(); let next = batch.firsts
+        for (p, raw, edges) in patches { let group = patch_group(p.cells); patch_record(mut batch.words, next[group].to_u64(), p, build.pages * 128, raw, edges); next[group] += 1 }
+        if free is .Some(free) { batch.upload(g, mut c, free, count, land.owner_mark, clip)?; batch.draw(slot) }
+        else { batches.fallbacks += 1; batch.valid = false; batch.draw(slot, true) }
     }
     batches.entries[slot] = move batch; result?
 }

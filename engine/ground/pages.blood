@@ -317,7 +317,7 @@ fn Picture.page_surface(s: Picture, mut c: gpu.Commands, f: render.Frame, mut pa
         let .Some(pipeline) = material.pipeline else { continue }; pass.bind(pipeline)
         let layered = !land.style.layers.is_empty(); if layered { pass.textures(material.pictures) }
         let .Some(buffer) = land.buffer else { continue }; let .Some(table) = land.table else { continue }
-        if material.batch is .Some(batch) { pass.vertex_buffers([buffer, table, batch.buffer]) } else { pass.vertex_buffers([buffer, table]) }
+        if material.batch is .Some(batch) && !batch.inline { pass.vertex_buffers([buffer, table, batch.buffer]) } else { pass.vertex_buffers([buffer, table]) }
         if layered { pass.buffers([buffer, table]) } else { pass.buffers([table]) }
         let field = page_field(land, s.exact); c.vertex_uniform(3, field); c.fragment_uniform(2, field)
         let eye = land.at.to_local(f.view.eye)
@@ -325,20 +325,14 @@ fn Picture.page_surface(s: Picture, mut c: gpu.Commands, f: render.Frame, mut pa
         if material.batch is .Some(batch) {
             let nums = page_numbers(land, worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 0.0, morph_to: 1.0 }, eye, land.style, height)
             if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = material.available[k * 3 + map] } } }
-            c.fragment_uniform(1, nums); batch.send(mut c, mut pass, nums); continue
-        }
-        for patch in land.patches(eye, land.style.detail, height) {
-            if !page_visible(land, patch, f.view.to_clip) { continue }
-            let nums = page_numbers(land, patch, eye, land.style, height)
-            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = material.available[k * 3 + map] } } }
-            c.vertex_uniform(1, nums); c.fragment_uniform(1, nums); pass.draw(patch.cells * patch.cells * 6)
+            c.fragment_uniform(1, nums); batch.send(mut c, mut pass, nums, land.batches.entries[batch.entry].words); continue
         }
     }
 }
 
 fn Picture.page_shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
     if !s.pages.any({ land => land.active && land.ready() }) { return }
-    let pipeline = f.pipeline(mut g, if far { "ground pages far" } else { "ground pages shadow" }) { => page_shadow_spec(far) }?
+    let inline = f.pipeline(mut g, if far { "ground page inline instances far" } else { "ground page inline instances shadow" }) { => page_shadow_spec(far, true, true) }?
     let instanced = f.pipeline(mut g, if far { "ground page instances far" } else { "ground page instances shadow" }) { => page_shadow_spec(far, true) }?
     for look in f.world.looks {
         let other = look.canvas is .Own(_)
@@ -348,37 +342,23 @@ fn Picture.page_shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut
         let batches: Vec<Option<PatchDraw>> = []
         for land in mut s.pages { batches.push(if land.active { land.prepare_batch(mut g, mut c, f.view, look.to_clip, if far { 5 + look.layer } else { 1 + look.layer }, far)? } else { .None }) }
         let texture = if look.canvas is .Own(t) { t } else { f.texture("shadow") }
-        let pass = c.render([], .Some(gpu.DepthTarget { texture, clear: .None, keep: true, layer: look.layer.to_u8() })); pass.bind(pipeline); c.vertex_uniform(2, gpu.matrix(look.to_clip))
+        let pass = c.render([], .Some(gpu.DepthTarget { texture, clear: .None, keep: true, layer: look.layer.to_u8() })); c.vertex_uniform(2, gpu.matrix(look.to_clip))
         for n in 0..s.pages.len() {
             let land = s.pages[n]
-            if !land.active { continue }
+            if !land.active || !land.ready() { continue }
             let .Some(buffer) = land.buffer else { continue }; let .Some(table) = land.table else { continue }
             c.vertex_uniform(3, page_field(land, s.exact, far))
             let eye = land.at.to_local(f.view.eye)
             if batches[n] is .Some(batch) {
-                pass.bind(instanced); pass.vertex_buffers([buffer, table, batch.buffer])
+                pass.bind(if batch.inline { inline } else { instanced })
+                if batch.inline { pass.vertex_buffers([buffer, table]) } else { pass.vertex_buffers([buffer, table, batch.buffer]) }
                 let nums = page_numbers(land, worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 0.0, morph_to: 1.0 }, eye, land.style, if far { 0.0 } else { land.eye_height(eye) })
-                batch.send(mut c, mut pass, nums); continue
-            }
-            pass.bind(pipeline); pass.vertex_buffers([buffer, table])
-            if far {
-                for (patch, slot, edges) in land.caster_patches(look.to_clip) {
-                    let field = page_field(land, true); field[7] = -slot.to_f32(); c.vertex_uniform(3, field)
-                    let nums = page_numbers(land, patch, eye, land.style, 0.0)
-                    nums[26] = edges[0].to_f32(); nums[27] = edges[1].to_f32(); nums[35] = edges[2].to_f32(); nums[43] = edges[3].to_f32()
-                    c.vertex_uniform(1, nums); pass.draw(patch.cells * patch.cells * 6)
-                }
-                continue
-            }
-            let height = land.eye_height(eye)
-            for patch in land.patches(eye, land.style.detail, height) {
-                if !page_visible(land, patch, look.to_clip) { continue }
-                c.vertex_uniform(1, page_numbers(land, patch, eye, land.style, height)); pass.draw(patch.cells * patch.cells * 6)
+                batch.send(mut c, mut pass, nums, land.batches.entries[batch.entry].words); continue
             }
         }
         pass.end()
     }
 }
 
-fn page_surface_spec(layered: bool = false, instances: bool = false) -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: if instances { ground_page_instances_vs() } else { ground_pages_vs() }, fragment: if layered { ground_pages_layer_fs() } else { ground_pages_fs() }, outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back } }
-fn page_shadow_spec(far: bool = false, instances: bool = false) -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: if instances { ground_page_instances_shadow_vs() } else { ground_pages_shadow_vs() }, fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: if far { .Depth16 } else { .Depth32 }, pass: .LessEqual, write: true }), cull: .Back } }
+fn page_surface_spec(layered: bool = false, instances: bool = false, inline: bool = false) -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: if inline { ground_page_inline_instances_vs() } else if instances { ground_page_instances_vs() } else { ground_pages_vs() }, fragment: if layered { ground_pages_layer_fs() } else { ground_pages_fs() }, outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back } }
+fn page_shadow_spec(far: bool = false, instances: bool = false, inline: bool = false) -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: if inline { ground_page_inline_instances_shadow_vs() } else if instances { ground_page_instances_shadow_vs() } else { ground_pages_shadow_vs() }, fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: if far { .Depth16 } else { .Depth32 }, pass: .LessEqual, write: true }), cull: .Back } }

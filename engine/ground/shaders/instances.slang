@@ -1,21 +1,30 @@
 #include "ground.slang"
 
+#ifndef GROUND_INLINE_PATCHES
 VERTEX_STORAGE(StructuredBuffer<float4>, patches, 1);
+#endif
+float4 instance_values(uint at)
+{
+#ifdef GROUND_INLINE_PATCHES
+    return inline_ground.patches[at];
+#else
+    return patches[at];
+#endif
+}
 
 Ground instance_ground(uint which)
 {
     // SV_InstanceID is relative to the draw on every backend. The common block owns the record base.
     which += uint(ground.patch.z);
     Ground choice = ground;
-    choice.patch = patches[which * 3];
-    float4 extra = patches[which * 3 + 1];
+    choice.patch = instance_values(which * 3);
+    float4 extra = instance_values(which * 3 + 1);
     choice.morph.xy = extra.xy;
-    choice.grid.zw = patches[which * 3 + 2].xy;
+    choice.grid.zw = instance_values(which * 3 + 2).xy;
     return choice;
 }
 
-[shader("vertex")]
-Seen ground_instances_vs(uint id : SV_VertexID, uint which : SV_InstanceID)
+Seen instance_seen(uint id, uint which)
 {
     Ground choice = instance_ground(which);
     bool open; float2 uv;
@@ -30,10 +39,14 @@ Seen ground_instances_vs(uint id : SV_VertexID, uint which : SV_InstanceID)
     return o;
 }
 
-[shader("vertex")]
-float4 ground_instances_shadow_vs(uint id : SV_VertexID, uint which : SV_InstanceID) : SV_Position
+float4 instance_shadow(uint id, uint which)
 {
     bool open; float2 uv;
     float3 local = point_with(id, instance_ground(which), open, uv);
     return open ? float4(0, 0, 0, 1) : mul(shadow_clip, float4(move(ground.now, local), 1));
 }
+
+[shader("vertex")]
+Seen ground_instances_vs(uint id : SV_VertexID, uint which : SV_InstanceID) { return instance_seen(id, which); }
+[shader("vertex")]
+float4 ground_instances_shadow_vs(uint id : SV_VertexID, uint which : SV_InstanceID) : SV_Position { return instance_shadow(id, which); }

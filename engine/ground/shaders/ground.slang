@@ -1,7 +1,13 @@
 #include "ground.slangh"
 
 VERTEX_FRAME;
+#ifdef GROUND_INLINE_PATCHES
+struct InlineGround { Ground value; float4 patches[192]; };
+VERTEX_UNIFORM(InlineGround, inline_ground, 1);
+#define ground inline_ground.value
+#else
 VERTEX_UNIFORM(Ground, ground, 1);
+#endif
 VERTEX_UNIFORM(float4x4, shadow_clip, 2);
 VERTEX_STORAGE(StructuredBuffer<float>, heights, 0);
 FRAGMENT_STORAGE(StructuredBuffer<float>, history, 0);

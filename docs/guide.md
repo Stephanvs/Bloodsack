@@ -1333,7 +1333,7 @@ both be shown in one picture, each with its own style.
 
 Both kinds draw patches as instances, grouped by mesh size. Selection is shared by the surface
 and four near maps of each view. Cached records and three fenced upload slots stay within the
-paged source's limit. A busy upload ring keeps the ordinary patch draws for that picture without
+paged source's limit. A busy upload ring sends groups of at most 64 patches through uniforms for that picture without
 waiting. Recorded file answers enter the source at most one per update, so simultaneous arrivals
 spread their validation and drawing copies over successive updates.
 

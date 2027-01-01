@@ -224,3 +224,35 @@ with one Linux-only skip, and the game fixture one. The browser layer audit incl
 The terrain inventory regression prepares only First, refuses on-demand pipelines and draws both
 plain and layered terrain. Leaving shared surface lighting in Later fails both its terrain and
 renderer regressions; removing ground's preparation declaration fails the layer audit.
+
+
+## Instance submission and its busy-ring path
+
+Terrain keeps four view selections and reuses each across its surface and four near maps.
+Patches share an instance buffer by mesh size; distant raw-page casters use four shared caches.
+A stable selection retains a conservative union of visible patches, so a small turn adds newly
+visible patches without uploading everything already included. Rasterization clips this superset.
+A changed selection or placement resets it.
+
+Each cache owns three upload slots. A CPU submission receipt says when a list was actually
+submitted, independently of its backend handle; only then may a completion marker release that
+slot. SDL reuses handles, so comparing command numbers cannot prove completion. When all slots
+are busy, current CPU records still draw in uniform groups of 64 patches. The 3,408-byte block
+fits native Vulkan's 4 KiB slot limit. There is no per-patch fallback loop, wait or extra staging
+allocation. Both families share their vertex rules and belong to the loading inventory. Paged
+admission includes three uniform lifetimes, rounded to one-MiB backend chunks, as well as storage,
+staging and retained CPU data.
+
+The silent offscreen material proof accepts `pictures PREFIX vulkan busy` or
+`pictures PREFIX direct3d12 busy`. Both comparison runs change placement identically; the busy
+layer withholds only instance-buffer completion answers. Eighteen normal and eighteen forced-busy
+1920-by-1080 pictures compare byte for byte on each backend, with 620 uniform-group draws per busy
+run. These cover near, far and eye-height views, three lighting conditions, and plain and layered
+surfaces. A separate native regression compares complete decorated paged pictures with the same
+forced fallback on both backends. Cross-backend equality is a separate check.
+
+The current host meter warms 400 successfully completed `lens_film` pictures, then samples 240.
+Native replaces the standard `tone` pass, so a counter watching `tone` never sees completion.
+Hidden real-time runs use ordinary loading and explicitly disable sound. Earlier unpaced runs
+bypassed inventory preparation and are not accepted as final still or walking costs. Final
+loading-aware cost and page-crossing results remain pending.
