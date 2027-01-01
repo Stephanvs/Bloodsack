@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 237
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 239
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -906,6 +906,10 @@ pub fn Model.ball_of(radius: f32 = 0.5, rows: u32 = 24, material: Material = Mat
 ```blood
 pub layer Standard: Passes needs { Passes, gpu.Driver }
 
+/// Adds the renderer's models to the sun's maps, for a surface layer that returns them after a GPU refusal.
+/// Its pass writes `shadow` and clears any maps that it needs to replace before calling this.
+pub fn Frame.draw_shadows(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error }
+
 /// The pipelines for see-through models under the light of this shader, for `GlassLight`.
 pub fn Frame.glass_pipelines(mut f: Frame, mut g: gpu.Gpu, name: str, light: () -> gpu.Shader) -> Vec<gpu.Pipeline> needs { gpu.Driver } fails { gpu.Error }
 
@@ -947,7 +951,7 @@ pub enum At {
     /// Tables, simulation and culling, before anything is drawn.
     Prepare
     /// Solid things that a pass of your own draws, such as virtual geometry. Make `depth`, `surface`,
-    /// `albedo`, `glow` and `motion` here, before you hand `list` on. The engine then lights them and
+    /// `albedo`, `glow` and `motion` here. The engine then lights them and
     /// draws its own models over the same depth.
     Surface
     /// Depth as the lights see it. Write `shadow` to add things that cast one.
@@ -998,6 +1002,9 @@ pub enum By { Draw, Compute, Both }
 @derive(Eq)
 pub struct Make {
     pub name: str
+    /// Makes this only when no earlier pass does. Otherwise writes the matching texture. Among such
+    /// declarations at the same place, the pass name decides who makes it. Ordinary duplicate makers remain errors.
+    pub or_write: bool = false
     pub format: gpu.Format = .Rgba16Float
     pub size: Size = .Full
     pub shape: gpu.Shape = .Flat
@@ -1161,6 +1168,8 @@ pub struct Plan {
     /// Another layer works out all light of this picture by itself. Passes that only light the scene stay away then:
     /// `engine/light`, and the mirror images of `engine/lens`. Such a layer sets it before it hands `list` on.
     pub lit: bool = false
+    /// Another pass applies direct sunlight and lamps. The engine's solid passes leave that light out.
+    pub direct_light: bool = false
     /// A lighting layer needs the small closed bodies around point lamps. Basic light keeps no closure geometry.
     pub lamp_bodies: bool = false
     /// Draws the edges of the engine's own models with this many samples: 1, 2, 4 or 8.
@@ -1187,6 +1196,10 @@ pub struct Plan {
     /// Bounds of static solids drawn by layers, also when the camera cannot see them.
     pub shadow_casters: Vec<ShadowCaster> = []
     pub passes: Vec<Pass> = []
+    /// Replacements wait until all layers have listed, so either layer may be inside the other.
+    replacements: Vec<(str, Pass)> = []
+    /// A default listed later must respect an earlier layer's explicit removal.
+    omitted: Vec<str> = []
     /// See `note`.
     notes: Vec<str> = []
     // private state
@@ -1216,6 +1229,11 @@ pub fn Plan.pass(mut p: Plan, name: str, move how: PassSpec = PassSpec {})
 /// Takes a pass out, for a layer that does its work another way.
 pub fn Plan.drop(mut p: Plan, name: str)
 
+/// Replaces a pass after every layer has listed, wherever its layer stands. If `old` is absent, adds nothing.
+/// Give the replacement its own name so its layer alone draws it. Two replacements for one pass are an error.
+/// An absent source is noted once in `Renderer.problems`.
+pub fn Plan.replace(mut p: Plan, old: str, name: str, move how: PassSpec)
+
 /// Whether some pass makes this.
 pub fn Plan.has(p: Plan, name: str) -> bool
 
@@ -1240,6 +1258,8 @@ pub struct Need {
 pub struct Order {
     pub passes: Vec<Pass>
     pub needs: Vec<Need>
+    /// Optional replacements whose source pass was absent. The renderer reports each line once.
+    pub notes: Vec<str> = []
 }
 
 /// Puts the passes in order and checks that each one finds what it reads. The message names the pass

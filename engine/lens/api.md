@@ -373,7 +373,7 @@ pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera }
 ## `scene_rays.blood`: The optional adapter from Film to the scene shared by ray queries
 
 ```blood
-/// Fills what screen reflections cannot see with the shared ray scene. Provide after `rays.Tracing` and `lens.Film`.
+/// Fills what screen reflections cannot see with the shared ray scene. Provide with `rays.Tracing` and `lens.Film`.
 /// Off, Screen, Low and devices with four storage textures join no ray scene. Without this adapter Film stays screen-only.
 pub layer SceneReflections: render.Passes needs { render.Passes, rays.Rays, Camera, gpu.Driver }
 ```

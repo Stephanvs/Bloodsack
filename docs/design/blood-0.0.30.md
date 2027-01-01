@@ -11,10 +11,19 @@ Clang 18 or Apple Clang 17.
 
 A game owns the engine that `sack new` copied into it. Updating this repository
 does not update that game's copy. Back up or commit the game, update its compiler
-pin, then run `blood pkg update` with 0.0.30. There are no engine API migrations
-in this change. The numeric changes below preserve the existing solver results. `sack new` already inherits the engine workspace pin; it has no
+pin, then run `blood pkg update` with 0.0.30. Games keep their provide lists;
+custom frame-layer replacements use `Plan.replace` as described below.
+The numeric changes below preserve the existing solver results. `sack new` already inherits the engine workspace pin; it has no
 separate compiler version to change. Its tests retain their deliberately different
 `9.8.7` pin so they continue to prove inheritance.
+
+Frame layers also used to rely on bundle member order, which neither installed
+guide promised. The renderer now completes shared surfaces and queued
+replacements after every layer has listed. A game's provide list stays the
+same. A custom layer that catches another layer's pass name in `run` should
+use `Plan.replace` and draw its own name instead. The [small reproductions and
+native comparisons](research/bundle-order.md) retain both compiler outputs,
+any-order regressions and the controls for small cross-release picture changes.
 
 The mechanical patterns are:
 

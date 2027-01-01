@@ -2298,6 +2298,8 @@ Add the pass in `list`, draw the names it owns in `run`, and hand the others dow
 
 Forwarding loading preserves the menu below the layer without consuming its loan or advancing frame history. Keep one downward frame service: the old separate `render.Prepares` and `render.Loading` services multiplied the compiler's work with every layer. [Migration examples](changes.md) show how to update an older pass.
 
+A bundle's written member order does not order layers that provide the same service. Give every pass a name of its own. To replace another layer's pass, use `plan.replace("tone", "my tone", at: .Tone, reads: ["hdr"], writes: ["picture"])` in `list`, and draw `"my tone"` in `run`. The renderer applies replacements after every layer has listed, wherever their layers stand. Two replacements for the same pass stop the frame and name both; an absent source adds no pass and is noted once in `Renderer.problems`. Draw only your own pass names in `run` and forward the rest. [The ordering evidence](design/research/bundle-order.md) has the small compiler reproductions.
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.

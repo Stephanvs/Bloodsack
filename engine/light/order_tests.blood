@@ -1,0 +1,49 @@
+namespace light
+
+priv struct DirectProbe { group: str = "", unlit: bool = false, draws: u64 = 0 }
+priv fn end_direct_probe(move h: std.sync.Shared<std.sync.Mutex<DirectProbe>>) { std.sync.Shared.release_mutex(move h) }
+priv layer CheckDirect(held: std.sync.Shared<std.sync.Mutex<DirectProbe>>): gpu.Driver needs { gpu.Driver } {
+    fn group(c: u64, name: str) { held.with_mutex { mut h => h.group = name.clone() }; gpu.Driver.group(c, name) }
+    fn end_group(c: u64) { held.with_mutex { mut h => h.group = "" }; gpu.Driver.end_group(c) }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        if stage == .Fragment && slot == 0 && data.len() >= 128 { held.with_mutex { mut h => h.unlit = data[99] == 0.0 && data[120] == 0.0 } }
+        gpu.Driver.uniform_f32(c, stage, slot, data)
+    }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) {
+        held.with_mutex { mut h => if h.group == "opaque" { assert h.unlit; h.draws += 1 } }
+        gpu.Driver.draw_indexed(p, indices, how)
+    }
+    ..
+}
+
+priv fn ordered_direct(held: std.sync.Shared<std.sync.Mutex<DirectProbe>>) -> Vec<render.Pass> needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let p = render.Plan.new()
+    render.Passes.list(mut p)
+    assert p.direct_light
+    let o = p.order()?
+    // Independent preparation and the sun's and lamps' separate shadow maps may be scheduled in either order.
+    let before = o.passes.filter { p => p.at == .Prepare || p.at == .Shadow }
+    before.sort_by { a, b => if a.at == b.at { a.name.cmp(b.name) } else { a.at.rank().cmp(b.at.rank()) } }
+    for pass in o.passes { if pass.at != .Prepare && pass.at != .Shadow { before.push(pass.clone()) } }
+    let g = gpu.simulated(); defer g.close()
+    let r = render.Renderer.open(mut g)?; defer r.close(g)
+    let t = target(mut g)?
+    let s = row({ _ => true }, false)
+    s.sun(math.Vec3.new(-0.4, -1.0, -0.5))
+    let prior = held.with_mutex { mut h => h.draws }
+    show(mut r, mut g, s, t)?
+    assert held.with_mutex({ mut h => h.draws }) > prior && r.problems().is_empty()
+    before
+}
+
+test "Dynamic supplies direct light in either layer order with a bundled or explicit engine" {
+    let held = std.sync.Shared.new_mutex(DirectProbe {})
+    defer end_direct_probe(move held)
+    provide { gpu.Sim } {
+        let a = provide { CheckDirect(held), render.Engine, Dynamic(Options {}) } { ordered_direct(held)? }
+        let b = provide { CheckDirect(held), render.ScopedState, render.NoMore, render.Pictures, Dynamic(Options {}), render.Standard } { ordered_direct(held)? }
+        let c = provide { CheckDirect(held), Dynamic(Options {}), render.Engine } { ordered_direct(held)? }
+        let d = provide { CheckDirect(held), render.ScopedState, render.NoMore, render.Pictures, render.Standard, Dynamic(Options {}) } { ordered_direct(held)? }
+        assert a == b && a == c && a == d
+    }
+}

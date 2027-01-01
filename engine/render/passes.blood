@@ -18,43 +18,28 @@
 namespace render
 
 pub layer Standard: Passes needs { Passes, gpu.Driver } {
-    fn prepare(mut p: Preparation) { prepare_standard(mut p); Passes.prepare(mut p) }
+    fn prepare(mut p: Preparation) { Passes.prepare(mut p); prepare_standard(mut p) }
     fn list(mut plan: Plan) {
-        if plan.space {
-            plan.pass("energy", at: .Prepare, by: .Compute, key: 1, once: true, makes: [Make { name: "energy", size: .Fixed { width: 32, height: 32 } }])
-            plan.pass("environment", at: .Prepare, by: .Compute, key: plan.sky_key, once: true, makes: [Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
-            plan.pass("shadow", at: .Shadow, makes: [Make { name: "shadow", format: .Depth32, size: .Fixed { width: plan.map_side, height: plan.map_side }, shape: .Array, layers: PARTS.to_u32() }])
-            plan.pass(FAR_PASS, at: .Shadow, once: true)
-            if plan.from_above { plan.pass("above", at: .Shadow, makes: [Make { name: "above", format: .Depth32, size: .Fixed { width: ABOVE_SIDE, height: ABOVE_SIDE } }]) }
-            if plan.has("depth") {
-                plan.pass("given", at: .Opaque, reads: ["shadow", "environment", "energy", "depth", "surface", "albedo", "glow"], makes: [Make { name: "hdr" }, Make { name: "ambient" }])
-                plan.pass("opaque", at: .Opaque, reads: ["shadow", "environment", "energy"], writes: ["hdr", "ambient", "surface", "albedo", "motion", "depth"])
-            } else {
-                plan.pass("opaque", at: .Opaque, reads: ["shadow", "environment", "energy"], makes: [
-                    Make { name: "hdr" }, Make { name: "ambient" }, Make { name: "surface" }
-                    Make { name: "albedo", format: .Rgba8 }, Make { name: "motion", format: .Rg16Float }, Make { name: "depth", format: .Depth32 }
-                ])
-            }
-            if plan.limits.color_bytes_per_sample < 36 {
-                let surface: Vec<str> = ["surface", "albedo", "motion", "depth"]
-                let original = plan.passes.find_index({ p => p.name == "opaque" }) ?? 0
-                let made = plan.passes[original].makes.clone()
-                plan.passes[original].makes.retain { m => !surface.contains(m.name) }
-                plan.passes[original].writes.retain { name => !surface.contains(name) }
-                plan.passes[original].writes.push("depth")
-                plan.pass("opaque surfaces", at: .Opaque, reads: ["shadow", "environment", "energy"], makes: made.filter { m => surface.contains(m.name) }, writes: surface.filter { name => !made.any({ m => m.name == name }) })
-                // This pass must update depth before lighting the same geometry.
-                let pass = plan.passes.pop() ?? plan.passes[original].clone()
-                let light = plan.passes[original].clone()
-                plan.passes[original] = pass
-                plan.passes.push(light)
-            }
-            plan.pass("combine", at: .Combine, reads: ["ambient"], writes: ["hdr"])
-            plan.pass("sky", at: .Combine, writes: ["hdr", "depth"])
-            plan.pass("through", at: .Through, reads: ["shadow", "environment", "energy", "depth"], writes: ["hdr"])
-            plan.pass("tone", at: .Tone, reads: ["hdr"], writes: ["picture"])
-        }
         Passes.list(mut plan)
+        if plan.space {
+            plan.standard_pass("energy", at: .Prepare, by: .Compute, key: 1, once: true, makes: [Make { name: "energy", size: .Fixed { width: 32, height: 32 } }])
+            plan.standard_pass("environment", at: .Prepare, by: .Compute, key: plan.sky_key, once: true, makes: [Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
+            plan.standard_pass("shadow", at: .Shadow, makes: [Make { name: "shadow", format: .Depth32, size: .Fixed { width: plan.map_side, height: plan.map_side }, shape: .Array, layers: PARTS.to_u32() }])
+            plan.standard_pass(FAR_PASS, at: .Shadow, once: true)
+            if plan.from_above { plan.standard_pass("above", at: .Shadow, makes: [Make { name: "above", format: .Depth32, size: .Fixed { width: ABOVE_SIDE, height: ABOVE_SIDE } }]) }
+            // These remain droppable by name. Their ownership is settled after every layer's list.
+            plan.standard_given = !plan.omitted.contains("given")
+            plan.standard_solid = !plan.omitted.contains("opaque")
+            plan.standard_pass("given", at: .Opaque, reads: ["shadow", "environment", "energy", "depth", "surface", "albedo", "glow"])
+            plan.standard_pass("opaque", at: .Opaque, reads: ["shadow", "environment", "energy"], makes: [
+                Make { name: "hdr" }, Make { name: "ambient" }, Make { name: "surface", or_write: true }
+                Make { name: "albedo", format: .Rgba8, or_write: true }, Make { name: "motion", format: .Rg16Float, or_write: true }, Make { name: "depth", format: .Depth32, or_write: true }
+            ])
+            plan.standard_pass("combine", at: .Combine, reads: ["ambient"], writes: ["hdr"])
+            plan.standard_pass("sky", at: .Combine, writes: ["hdr", "depth"])
+            plan.standard_pass("through", at: .Through, reads: ["shadow", "environment", "energy", "depth"], writes: ["hdr"])
+            plan.standard_pass("tone", at: .Tone, reads: ["hdr"], writes: ["picture"])
+        }
     }
 
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } {
@@ -64,6 +49,7 @@ pub layer Standard: Passes needs { Passes, gpu.Driver } {
             "shadow" => shadow(mut g, mut c, mut f)?
             "far shadows" => far_shadows(mut g, mut c, mut f)?
             "above" => above(mut g, mut c, mut f)?
+            "given" | "opaque" if f.direct_light => without_direct(mut g, mut c, mut f)?
             "given" => given(mut g, mut c, mut f)?
             "opaque" | "opaque surfaces" => opaque(mut g, mut c, mut f)?
             "combine" => f.cover(mut g, mut c, blend: .Add) { combine_fs() }?
@@ -75,6 +61,51 @@ pub layer Standard: Passes needs { Passes, gpu.Driver } {
         }
     }
     ..
+}
+
+/// Completes the engine's provisional passes using the whole plan, never the order of its layers.
+fn finish_standard(plan: Plan, listed: Vec<Pass>) -> Vec<Pass> {
+    let supplied = listed.any { p => p.at == .Surface && p.makes.any({ m => m.name == "depth" }) }
+    let out: Vec<Pass> = []
+    for x in listed {
+        let pass = x.clone()
+        if plan.standard_given && pass.name == "given" {
+            if !supplied { continue }
+            pass.makes.push(Make { name: "hdr" })
+            pass.makes.push(Make { name: "ambient" })
+        } else if plan.standard_solid && pass.name == "opaque" {
+            if supplied {
+                pass.makes.retain { m => m.name != "hdr" && m.name != "ambient" }
+                pass.writes.push("hdr")
+                pass.writes.push("ambient")
+            }
+            if plan.limits.color_bytes_per_sample < 36 {
+                let surface: Vec<str> = ["surface", "albedo", "motion", "depth"]
+                let made = pass.makes.clone()
+                let written = pass.writes.clone()
+                pass.makes.retain { m => !surface.contains(m.name) }
+                pass.writes.retain { name => !surface.contains(name) }
+                pass.writes.push("depth")
+                if !plan.omitted.contains("opaque surfaces") { out.push(Pass { name: "opaque surfaces", at: .Opaque, reads: pass.reads.clone(), makes: made.filter { m => surface.contains(m.name) }, writes: written.filter { name => surface.contains(name) } }) }
+            }
+        }
+        out.push(move pass)
+    }
+    out
+}
+
+/// A separate pass lights these surfaces. Draw their material and emission without counting direct light twice.
+priv fn without_direct(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let real = f.view
+    f.view.sun = .None
+    f.view.lights = 0
+    c.fragment_uniform(0, f.view.numbers())
+    let done = try {
+        if f.name == "given" { given(mut g, mut c, mut f)? } else { opaque(mut g, mut c, mut f)? }
+    }
+    f.view = real
+    c.fragment_uniform(0, f.view.numbers())
+    done?
 }
 
 priv fn Frame.fill(mut f: Frame, mut c: gpu.Commands) needs { gpu.Driver } {
@@ -159,6 +190,10 @@ priv fn shadow(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dr
     // The cut-out shader kept its own numbers in slot 0. The frame's go back.
     c.fragment_uniform(0, f.view.numbers())
 }
+
+/// Adds the renderer's models to the sun's maps, for a surface layer that returns them after a GPU refusal.
+/// Its pass writes `shadow` and clears any maps that it needs to replace before calling this.
+pub fn Frame.draw_shadows(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } { shadow(mut g, mut c, mut f)? }
 
 /// Draws only this frame's share, once for all views. The first share clears the layers, and later shares add depth.
 priv fn far_shadows(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
@@ -496,9 +531,11 @@ priv fn Frame.surface_pipeline(mut f: Frame, mut g: gpu.Gpu) -> gpu.Pipeline nee
 pub layer Pictures: Passes needs { Passes, gpu.Driver } {
     fn prepare(mut p: Preparation) { prepare_flat(mut p); Passes.prepare(mut p) }
     fn list(mut plan: Plan) {
-        if !plan.space { plan.pass("clear", at: .Tone, writes: ["picture"]) }
+        let clear = !plan.space
+        if clear { plan.pass("clear", at: .Tone, writes: ["picture"]) }
         plan.pass("overlay", at: .Overlay, reads: if plan.has(FLAT_LIGHT) { [FLAT_LIGHT] } else { [] }, writes: ["picture"], once: true)
         Passes.list(mut plan)
+        if clear && plan.space { plan.drop("clear") }
         // A host can place a lighting layer below this one. Its light is known only after it has listed its passes.
         if plan.has(FLAT_LIGHT) {
             for x in mut plan.passes { if x.name == "overlay" && !x.reads.contains(FLAT_LIGHT) { x.reads.push(FLAT_LIGHT.clone()) } }

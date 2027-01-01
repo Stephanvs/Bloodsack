@@ -1,0 +1,168 @@
+namespace render
+
+priv layer SuppliedSurfaces: Passes needs { Passes } {
+    fn list(mut p: Plan) {
+        p.pass("supplied", at: .Surface, makes: [Make { name: "depth", format: .Depth32 }, Make { name: "surface" }, Make { name: "albedo", format: .Rgba8 }, Make { name: "motion", format: .Rg16Float }, Make { name: "glow" }])
+        Passes.list(mut p)
+    }
+    ..
+}
+
+priv bundle SuppliedBundle = { Engine, SuppliedSurfaces }
+priv bundle ReverseSuppliedBundle = { SuppliedSurfaces, Engine }
+
+priv layer OwnTone: Passes needs { Passes } {
+    fn list(mut p: Plan) {
+        Passes.list(mut p)
+        p.drop("tone")
+        p.pass("own tone", at: .Tone, reads: ["hdr"], writes: ["picture"])
+    }
+    ..
+}
+
+test "a dropped default stays absent when Standard lists after the layer that removed it" {
+    provide { gpu.Sim } {
+        let a = provide { Engine, OwnTone } { let p = Plan {}; Passes.list(mut p); p.order()? }
+        let b = provide { ScopedState, NoMore, Pictures, OwnTone, Standard } { let p = Plan {}; Passes.list(mut p); p.order()? }
+        for o in [a, b] {
+            assert [x.name.clone() for x in o.passes if x.at == .Tone] == ["own tone"]
+        }
+    }
+}
+
+priv fn completed_surfaces(budget: u32) -> Vec<Pass> needs { Passes } fails { gpu.Error } {
+    let p = Plan {}
+    Passes.list(mut p)
+    // The limit, like the rest of the plan, may be set after Standard has listed.
+    p.limits.color_bytes_per_sample = budget
+    let order = p.order()?
+    assert order.passes.any { p => p.name == "given" && p.makes.any({ m => m.name == "hdr" }) }
+    assert order.needs.filter({ n => n.make.name == "depth" }).len() == 1
+    order.passes
+}
+
+test "the engine completes supplied surfaces in either layer order and in either bundle order" {
+    provide { gpu.Sim } {
+        for budget in [128u32, 32] {
+            let a = provide { Engine, SuppliedSurfaces } { completed_surfaces(budget)? }
+            let b = provide { ScopedState, NoMore, Pictures, SuppliedSurfaces, Standard } { completed_surfaces(budget)? }
+            let c = provide { SuppliedBundle } { completed_surfaces(budget)? }
+            let d = provide { ReverseSuppliedBundle } { completed_surfaces(budget)? }
+            assert a == b && a == c && a == d
+            assert a.any({ p => p.name == "opaque surfaces" }) == (budget < 36)
+        }
+    }
+}
+
+test "completion does not bring back a dropped engine pass" {
+    provide { gpu.Sim, Engine, SuppliedSurfaces } {
+        let p = Plan {}
+        Passes.list(mut p)
+        p.drop("opaque")
+        assert !p.order()?.passes.any { x => x.name == "opaque" || x.name == "opaque surfaces" }
+        p.drop("given")
+        p.pass("own light", at: .Opaque, makes: [Make { name: "hdr" }, Make { name: "ambient" }])
+        assert !p.order()?.passes.any { x => x.name == "given" }
+    }
+}
+
+test "without supplied surfaces the engine owns them and omits the provisional lighting pass" {
+    provide { gpu.Sim, Engine } {
+        let p = Plan {}
+        Passes.list(mut p)
+        let o = p.order()?
+        assert !o.passes.any { x => x.name == "given" }
+        assert o.passes.any { x => x.name == "opaque" && x.makes.len() == 6 }
+    }
+}
+
+priv fn cooperative(reverse: bool, ordinary: bool = false) -> Order fails { gpu.Error } {
+    let p = Plan {}
+    for name in if reverse { ["z", "a"] } else { ["a", "z"] } {
+        p.pass(name, at: .Surface, makes: [Make { name: "shared", or_write: !ordinary || name == "a" }])
+    }
+    p.order()?
+}
+
+test "cooperative makers choose one owner by pass name and prefer an explicit maker at the same place" {
+    for ordinary in [false, true] {
+        let a = cooperative(false, ordinary)?
+        let b = cooperative(true, ordinary)?
+        assert a.passes == b.passes && a.needs == b.needs
+        assert a.passes[0].name == if ordinary { "z" } else { "a" }
+        assert a.passes[1].writes == ["shared"]
+    }
+}
+
+test "cooperative textures require matching specifications and cannot hide ordinary duplicate makers" {
+    let p = Plan {}
+    p.pass("a", at: .Surface, makes: [Make { name: "shared" }])
+    p.pass("b", at: .Surface, makes: [Make { name: "shared", or_write: true, format: .R8 }])
+    assert (try p.order()).err() is .Some(e) && e.why.contains("their texture specifications differ")
+    p.pass("c", at: .Surface, makes: [Make { name: "shared" }])
+    p.passes[1].makes[0].format = .Rgba16Float
+    assert (try p.order()).err() is .Some(e) && e.why.contains("both make `shared`")
+}
+
+test "queued replacement follows the source position in either listing order" {
+    let expected: Vec<Pass> = []
+    for before in [true, false] {
+        let p = Plan {}
+        if before { p.replace("source", "mine", at: .Lens, writes: ["hdr"]) }
+        p.pass("solid", at: .Opaque, makes: [Make { name: "hdr" }])
+        p.pass("source", at: .Lens, writes: ["hdr"])
+        p.pass("after", at: .Lens, writes: ["hdr"])
+        if !before { p.replace("source", "mine", at: .Lens, writes: ["hdr"]) }
+        let o = p.order()?
+        assert [x.name.clone() for x in o.passes] == ["solid", "mine", "after"]
+        assert o.notes.is_empty()
+        if before { expected = o.passes.clone() } else { assert o.passes == expected }
+    }
+}
+
+test "competing replacements name both layers even when their source is absent" {
+    let p = Plan {}
+    p.replace("source", "first layer", .{})
+    p.replace("source", "other layer", .{})
+    assert (try p.order()).err() is .Some(e) && e.why == "passes `first layer` and `other layer` both replace `source`. Keep one replacement, or give each its own source pass"
+}
+
+test "a replacement cannot keep a foreign pass name" {
+    let p = Plan {}
+    p.pass("source")
+    p.replace("source", "source", .{})
+    assert (try p.order()).err() is .Some(e) && e.why.contains("needs a name of its own")
+}
+
+test "an absent replacement draws nothing and is reported once across repeated frames" {
+    provide { gpu.Sim, Engine } {
+        let p = Plan {}
+        p.replace("absent", "optional", at: .Lens, reads: ["also absent"])
+        let o = p.order()?
+        assert o.passes.is_empty() && o.notes.len() == 1 && o.notes[0].contains("`optional` replaces `absent`")
+        let g = gpu.simulated(); defer g.close()
+        let r = Renderer.open(mut g)?; defer r.close(g)
+        for _ in 0..3 { for note in p.order()?.notes { r.frame.world.note_line(note) } }
+        assert r.problems() == o.notes
+    }
+}
+
+test "dropping a replacement or its source cancels the queued replacement" {
+    for name in ["source", "mine"] {
+        let p = Plan {}
+        p.pass("source", at: .Lens)
+        p.replace("source", "mine", at: .Lens)
+        p.drop(name)
+        let o = p.order()?
+        assert !o.passes.any({ x => x.name == "mine" }) && o.notes.is_empty()
+    }
+}
+
+test "replacement buffers use the finished size and do not inherit source buffer limits" {
+    let p = Plan { width: 641, height: 361, scale: 2.0 }
+    p.pass("source", at: .Prepare)
+    p.replace("source", "mine", at: .Prepare, makes: [Make { name: "records", size: .Half, per_pixel: 32 }])
+    let (w, h) = drawn_size(p)
+    p.size_buffers(w, h)
+    assert p.order()?.needs[0].make.bytes == 641 * 361 * 32
+}
