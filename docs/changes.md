@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **The guide has a complete car game.** It imports body components without advancing time, creates the car before the first tick, and retains its changing wheel state while driving. The same source is tested for creation order, acceleration, pushing a crate and exact snapshot continuation. [Driving a car](guide.md#driving-a-car).
+
 - **Caption plates fit their words; round touch labels stay on one line.** One centred plate follows the longest visible caption line plus padding, growing only as far as the text needs. Round action names first reduce their letter size, then use initials if the full name still cannot fit. The full label remains available as the element's title.
 
 - **Sound captions use a temporary plate by default.** Desktop and browser keep the full-sized game picture and show a dark plate only while words remain. It clears the safe area, visible phone controls and the pages' buttons, including at twice text size. Landscape touch actions use a row between the sticks. **Reserve a caption band** retains the permanent band below a fitted complete picture; `sack.Wishes.caption_band` makes the same choice without pages. Older saved settings default to plates.

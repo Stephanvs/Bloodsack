@@ -1209,6 +1209,130 @@ Offer `lens.Camera.set_player(lens.Player { reflections: .ScreenAndRays })` from
 It adds roughly 0.15 ms at 720p or 0.30 to 0.44 ms at 1440p in two small desktop scenes, plus the shared ray scene's memory; Low quality and small devices use the screen alone.
 It pays on smooth floors, metal and water that should reflect something behind the camera. [Pictures, measurements and limits](design/research/mirrors-rays.md).
 
+<!-- car recipe -->
+### Driving a car
+
+A `phys3.Car` controls a body and keeps changing wheel data: suspension drop, road contact, slip and accumulated rotation. Keep the whole car in the world. The body components must first enter `Part.space`: after spawning them, `phys3.step_for(..., 0.0)` imports them without advancing time. `body_of` then returns the chassis's `BodyId`, so the car can exist before its first tick.
+
+In each fixed step, own the car, set its controls, call `space.drive` and put it back, then call `phys3.step` once with the same time. `std.mem.take(mut w.car)` leaves `None` in the option and gives the game an owned value to change. A plain `if w.car is .Some(car)` borrows that payload; use it for reading, as in `draw`. Do not rebuild `Car.four` each tick: that discards its wheel state.
+
+This complete game uses only built-in models. It accelerates with W or the right trigger, reverses with S or the left trigger, steers with A/D or the left stick, and brakes with Space or the bottom gamepad button. Its actions can use the same rebinding UI as other games. The tests check creation order, retained wheels, pushing a crate and continuing from a snapshot. In this repository `blood run guide.car.main` opens it. In a project from `sack new --3d`, add `phys3` and use this world in the project's `main`.
+
+<!-- file: examples/phys3_check/guide_car.blood -->
+```blood
+/// A complete car game: W/S drive, A/D or the left stick steer, and Space brakes.
+namespace guide.car
+
+const FORWARD: sack.Action = sack.Action { name: "Accelerate", buttons: [.W, .PadR2] }
+const REVERSE: sack.Action = sack.Action { name: "Reverse", buttons: [.S, .PadL2] }
+const LEFT: sack.Action = sack.Action { name: "Steer left", buttons: [.A] }
+const RIGHT: sack.Action = sack.Action { name: "Steer right", buttons: [.D] }
+const BRAKE: sack.Action = sack.Action { name: "Brake", buttons: [.Space, .PadSouth] }
+
+/// Physics owns the bodies; the game keeps one car's controls and changing wheel state.
+@derive(sack.World)
+pub struct Driving {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+    pub chassis: Option<sack.Id> = .None
+    pub crate: Option<sack.Id> = .None
+    pub car: Option<phys3.Car> = .None
+}
+
+fn box(mut w: Driving, pos: math.Vec3, sides: math.Vec3, body: phys3.Body, density: f32, colour: sack.Color) -> sack.Id {
+    let e = w.ids.spawn()
+    w.transform.add(e, sack.Transform3.at(pos))
+    w.mesh.add(e, sack.Mesh { model: sack.BOX, stretch: sides, color: colour })
+    w.phys.body.add(e, body)
+    w.phys.collider.add(e, phys3.Collider { shape: phys3.Shape.box(sides), density })
+    e
+}
+
+impl sack.Game for Driving {
+    fn start(mut cx: sack.Ctx) -> Driving {
+        let w = Driving {}
+        let _ = box(mut w, math.Vec3.new(0.0, -0.5, 0.0), math.Vec3.new(200.0, 1.0, 200.0), phys3.Body.fixed(), 100.0, sack.Color.GRAY)
+        let chassis = box(mut w, math.Vec3.new(0.0, 1.0, -8.0), math.Vec3.new(1.8, 0.6, 4.0), phys3.Body {}, 280.0, sack.Color.ORANGE)
+        w.chassis = .Some(chassis)
+        let crate = box(mut w, math.Vec3.new(0.0, 0.4, 8.0), math.Vec3.splat(0.8), phys3.Body {}, 100.0, sack.Color.GREEN)
+        w.crate = .Some(crate)
+        // A component is not a BodyId yet. Import the stores without advancing the simulation.
+        phys3.step_for(mut w.phys, mut w.transform, mut cx, 0.0)
+        if w.phys.body_of(chassis) is .Some(body) {
+            w.car = .Some(phys3.Car.four(body, math.Vec3.new(0.8, 0.1, 1.3)))
+        }
+        w
+    }
+    fn fixed_update(mut w: Driving, mut cx: sack.Ctx) {
+        // Own the Option payload, retain the changed wheels, and put the whole car back.
+        if std.mem.take(mut w.car) is .Some(car) {
+            car.throttle = (if FORWARD.held(cx.input) { 1.0 } else { 0.0 }) - (if REVERSE.held(cx.input) { 1.0 } else { 0.0 })
+            car.steer = std.num.clamp((if RIGHT.held(cx.input) { 1.0 } else { 0.0 }) - (if LEFT.held(cx.input) { 1.0 } else { 0.0 }) + cx.input.stick(.Left).x, -1.0, 1.0)
+            car.brake = if BRAKE.held(cx.input) { 1.0 } else { 0.0 }
+            w.phys.space.drive(mut car, cx.time.dt)
+            w.car = .Some(move car)
+        }
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+    }
+    fn draw(w: Driving, mut cx: sack.Ctx) {
+        sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
+        let .Some(entity) = w.chassis else { return }
+        let .Some(t) = w.transform.get(entity) else { return }
+        if w.car is .Some(car) {
+            let lock = car.steer * car.feel.steering / (1.0 + car.speed.abs() / 20.0)
+            for wheel in car.wheels {
+                let at = t.to_world(wheel.pos.sub(math.Vec3.Y.scale(wheel.drop)))
+                let turn = math.Quat.from_rotation_y(if wheel.steers { -lock } else { 0.0 }).mul(math.Quat.from_rotation_x(wheel.turned))
+                cx.scene.model(sack.BALL, sack.Transform3 { pos: at, rotation: t.rotation.mul(turn) }, stretch: math.Vec3.new(0.28, wheel.radius * 2.0, wheel.radius * 2.0), color: sack.Color.BLACK)
+            }
+        }
+        cx.scene.look(t.pos.add(math.Vec3.new(0.0, 4.0, -9.0)), t.pos.add(math.Vec3.new(0.0, 0.5, 3.0)))
+        cx.scene.sun(math.Vec3.new(-0.5, -1.0, -0.3))
+    }
+}
+
+/// Opens the car game with the ordinary native host.
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native } { platform.play<Driving>("A car") }
+}
+
+test "guide car bodies exist before the first tick without moving them" {
+    let t = sack.headless<Driving>()
+    let .Some(car) = t.world.car else { assert false; return }
+    let .Some(chassis) = t.world.chassis else { assert false; return }
+    assert t.world.phys.body_of(chassis) == .Some(car.body) && t.world.phys.space.has(car.body)
+    assert t.world.phys.space.pose(car.body).pos == math.Vec3.new(0.0, 1.0, -8.0)
+    assert t.cx.time.tick == 0 && t.problem_text() == ""
+}
+
+test "the guide car keeps its wheel state while accelerating and pushing a crate" {
+    let t = sack.headless<Driving>(); t.step(120)
+    t.hold(.W); t.step(120)
+    let .Some(before) = t.world.car else { assert false; return }
+    let turned = before.wheels[0].turned
+    assert before.speed > 5.0 && before.wheels.all { wheel => wheel.ground.is_some() }
+    t.step(120)
+    let .Some(after) = t.world.car else { assert false; return }
+    assert after.wheels[0].turned > turned + 10.0
+    let .Some(crate) = t.world.crate else { assert false; return }
+    assert t.world.transform.get(crate) is .Some(at) && at.pos.z > 8.5
+    assert t.problem_text() == ""
+}
+
+test "the complete guide car continues from a snapshot with the same retained wheels" {
+    let t = sack.headless<Driving>(); t.step(120); t.hold(.W); t.step(90)
+    let back = sack.headless<Driving>()
+    sack.restore(mut back.world, mut back.cx, sack.snapshot(t.world, t.cx)?)?
+    // A resumed live run releases held inputs. Supply the same controls to both continuations.
+    back.hold(.W)
+    for _ in 0..60 { t.step(1); back.step(1); assert t.dump() == back.dump() }
+    assert t.problem_text() == "" && back.problem_text() == ""
+}
+```
+<!-- end car recipe -->
+
 ### Picking up a crate
 
 Keep a `phys3.Hold` in the world and call `hand.update(mut w.phys, target, cx.time)` before `phys3.step`. `target` is a world point for the hand. `pick_nearest` searches the bodies already seen by physics; hand it the game's component store and a test for which things may be carried. `drop` leaves the body's gravity and momentum intact; `throw` adds an impulse. A blocked hand lets go after half a second, and `released()` returns its reason once. Reach, force, allowed gap and wait are settings on the hand. `phys2.Hold` has the same calls with `Vec2`.
