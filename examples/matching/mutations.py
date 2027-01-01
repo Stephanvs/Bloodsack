@@ -20,6 +20,9 @@ FAULTS = {
     "crowd": ("lane: entity.index() % 6", "lane: 0", "a crowd spreads"),
     "asset": (" ^ s.sources", "", "the saved motion set notices"),
     "inertia": ("fade: m.fade", "fade: 0.0", "contacts path and continuity"),
+    "save": ("sack.restore(mut back, mut cx, bytes)?", "sack.restore(mut back, mut cx, bytes)?\n    back.matcher.edit(e) { mut m => m.tick = 0 }", "a matcher and inertial animator continue"),
+    "cadence": ("System_for_follow(mut w, mut cx)", "System_for_follow(mut w, mut cx)\n        sack.each(mut w.matcher) { _, mut m => m.fade = cx.time.frame.to_f32() / 100.0 }", "render cadence does not affect"),
+    "root-frame": ("turn(p.travel.rotation.conjugate(), p.pace.ahead)", "p.pace.ahead", "wanted velocity"),
 }
 
 
@@ -27,10 +30,10 @@ def main():
     if len(sys.argv) == 1:
         print(" ".join(FAULTS))
         return
-    path = ROOT / SOURCE
     logs = ROOT / ".scratch/matching-mutations"
     logs.mkdir(parents=True, exist_ok=True)
     for name in sys.argv[1:]:
+        path = ROOT / (TESTS if name == "save" else "examples/matching/matching.blood" if name == "cadence" else SOURCE)
         old, new, test = FAULTS[name]
         original = path.read_bytes()
         text = original.decode("utf-8")
@@ -38,7 +41,7 @@ def main():
         broken = text.replace(old, new).encode("utf-8")
         try:
             path.write_bytes(broken)
-            target = "examples/matching" if name == "inertia" else TESTS
+            target = "examples/matching" if name in ("inertia", "cadence") else TESTS
             result = subprocess.run(["blood", "test", target, "-k", test, "--show-output"], cwd=ROOT, text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             (logs / f"{name}.txt").write_text(result.stdout, encoding="utf-8")
         finally:
