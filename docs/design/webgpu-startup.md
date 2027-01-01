@@ -154,3 +154,69 @@ Four deliberate faults are caught: missing basic fallback, missing lighting
 cut, premature readiness and active lighting assigned to First. This is a
 simulation proof of scheduling and history; the integrated browser still needs
 new repeated loading, basic-picture and full-light timestamps and picture checks.
+
+## Ordinary player loop, before recovery integration
+
+These runs use the same fresh starter with the real requestAnimationFrame loop,
+muted Edge at 480 by 270, and a shared card turn. CPU geometry is kept while
+basic lighting draws. A successful draw-and-submit message distinguishes a game
+picture from loading; the actual direct-light draw identifies full Dynamic.
+Times below are GPU completion relative to navigation. Compositor cadence is
+recorded separately with CDP screencast frames; it is not a physical display
+measurement. Each fresh profile has one cold visit and a same-profile warm
+visit immediately after closing at full light plus one second.
+
+### All preparation phases started together
+
+| Profile | Cache | Loading, ms | First game, ms | Full light, ms | Basic to full compositor gap, ms |
+|---:|---|---:|---:|---:|---:|
+| 1 | cold | 1203.0 | 3806.7 | 5617.6 | 16.8 |
+| 1 | warm | 470.2 | 2445.8 | 2445.8 | no separate basic picture |
+| 2 | cold | 1247.4 | 3493.8 | 5381.7 | 33.3 |
+| 2 | warm | 615.0 | 2353.7 | 2353.7 | no separate basic picture |
+| 3 | cold | 1096.8 | 3499.5 | 5372.4 | 16.8 |
+| 3 | warm | 485.5 | 2244.0 | 2244.0 | no separate basic picture |
+
+### First, then Later; Last after two seconds of game pictures
+
+| Profile | Cache | Loading, ms | First game, ms | Full light, ms | Basic to full compositor gap, ms |
+|---:|---|---:|---:|---:|---:|
+| 1 | cold | 1036.3 | 2810.7 | 5458.1 | 233.3 |
+| 1 | warm | 2949.1 | 4693.7 | 7121.8 | 250.0 |
+| 2 | cold | 1051.5 | 2870.4 | 5693.4 | 199.9 |
+| 2 | warm | 2261.2 | 4001.9 | 6672.1 | 216.6 |
+| 3 | cold | 1206.9 | 3400.4 | 6395.1 | 250.0 |
+| 3 | warm | 2409.8 | 4236.6 | 7138.7 | 233.3 |
+
+The initial phase gate reduces the median cold game time from 3499.5 to
+2870.4 ms, but its Last work overlaps the full-light change, with compositor
+gaps of about 200 to 250 ms. Immediate warm reloads are worse too: loading
+itself takes 2.3 to 2.95 seconds. The trace shows most of that delay before the
+new adapter request, while the preceding page had optional compilation pending.
+This is a pending-work reload case, not evidence that the actual adapter call
+itself takes those seconds. Both datasets remain part of the evidence.
+
+The next scheduling change must keep optional Last work modest and separated
+from full-light startup, and the renderer must request only solid variants that
+its visible pieces use. Until the resulting measurements and picture proof are
+in, the startup targets remain unproven.
+
+
+### Modest optional work
+
+The next implementation keeps the existing inventory and processes only its
+front unfinished Last request. First and Later can still compile in parallel.
+Last begins after two seconds of successful active-ready game pictures; one
+request must finish before another starts, followed by at least one second of
+quiet play. A frame taking more than 33 ms or a gap over 100 ms restarts the
+quiet interval. Hidden or closed pages create no prepared modules or pipelines.
+Unused opaque and multisample solid kinds move to Last. The normal drawing
+passes request only visible kinds and retain the rest of the picture while a
+new kind prepares. First-scene hints read loaded mesh metadata, including a
+custom mesh under a built-in path; unknown arrivals keep a conservative set.
+
+The five scheduling controls reject an early Last start, a missing quiet gap,
+parallel optional requests, a missing resume pause and hidden-page compilation.
+The four solid controls reject eager invisible kinds, a propagated wait that
+loses the frame, a missing safe two-sided substitute and wrong loaded-mesh hints.
+The resulting ordinary-loop timings are still pending.

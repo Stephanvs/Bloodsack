@@ -232,3 +232,10 @@ separate files for short card turns. Keep their optional `index` fields when
 repeating a subset. Timing commands need the card scheduler. The
 [startup report](../../docs/design/webgpu-startup.md) records the first results
 and the cache and sampling limits.
+
+`node tools/web/startup-live.mjs DELIVERY REPORT.json 3` measures the ordinary
+player loop instead of the manual first frame. It records loading, the first
+successful submitted game picture, actual Dynamic draws and separate compositor
+cadence through one second after full light. A warm visit immediately follows
+closing that page, so unfinished optional compilation is included in that reload
+case. Basic-to-full gaps are reported only when a separate basic picture existed.

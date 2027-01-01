@@ -1252,6 +1252,8 @@ pub struct Preparation {
     pub flat_bounce: bool = false
     /// Generated sprite programs used by the first scene. Other catalog programs prepare last.
     pub glazes: Vec<u64> = []
+    /// Solid kinds needed by the first scene. A caller without scene hints conservatively prepares the usual eight.
+    pub solid_first: Vec<u64> = [0,1,2,3,4,5,6,7]
     pub wants: Vec<PipelineWant> = []
 }
 
@@ -1394,7 +1396,7 @@ pub fn Renderer.draw_views(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands,
 /// The union for the provided layers. It does not consume loans or change a frame, and flat pictures ask for no 3D.
 pub fn Renderer.preparation(r: Renderer, space: bool, wishes: sack.Wishes = sack.Wishes {}) -> Preparation needs { Prepares }
 
-/// Orders the inventory for what the first scene announces, leaving unused flat lighting behind loading.
+/// Orders the inventory for the first scene, using loaded solid pieces and leaving unused flat lighting behind loading.
 pub fn Renderer.preparation_for(r: Renderer, scene: sack.Scene) -> Preparation needs { Prepares }
 
 /// Prepares the provided layers in the device cache before drawing. Hosts schedule this inventory while loading; a tool can call this before its own drawing loop.
