@@ -25,15 +25,16 @@ float4 cell_weights(int2 cell, float4 rules)
     int n = int(material.grid.x);
     cell = clamp(cell, 0, n - 1);
     uint word = asuint(painted[asuint(material.layers.y) + cell.y * n + cell.x]);
-    float4 weights = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24);
+    float4 weights = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255;
     weights *= float4(1, material.layers.x > 1 ? 1 : 0, material.layers.x > 2 ? 1 : 0, material.layers.x > 3 ? 1 : 0);
     float sum = dot(weights, 1);
-    return sum > 0 ? weights / sum : rules;
+    return weights / max(sum, 1) + rules * (1 - min(sum, 1));
 }
 float4 weights_at(Seen i)
 {
     float slope = acos(clamp(i.grid.w, -1, 1)) * (180 / PI);
-    float4 rules = automatic(i.grid.z, slope);
+    float2 metres = i.grid.xy * material.grid.y / 32;
+    float4 rules = automatic(i.grid.z + (broad_noise(metres) - 0.5) * 2, slope + (broad_noise(metres + float2(17, 31)) - 0.5) * 6);
     float2 at = i.grid.xy - 0.5;
     int2 cell = int2(floor(at)); float2 f = frac(at);
     return lerp(lerp(cell_weights(cell, rules), cell_weights(cell + int2(1, 0), rules), f.x),
@@ -46,45 +47,87 @@ float3 data_value(float3 value, float kind)
     if (kind != 1) return value;
     return lerp(value * 12.92, 1.055 * pow(max(value, 0), 1 / 2.4) - 0.055, step(0.0031308, value));
 }
-float2 rotated(float2 uv) { return float2(0.8 * uv.x - 0.6 * uv.y, 0.6 * uv.x + 0.8 * uv.y) * 0.37; }
+float hash_cell(float2 cell) { return frac(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453); }
+float broad_noise(float2 at)
+{
+    float2 cell = floor(at), f = frac(at); f = f * f * (3 - 2 * f);
+    return lerp(lerp(hash_cell(cell), hash_cell(cell + float2(1, 0)), f.x),
+                lerp(hash_cell(cell + float2(0, 1)), hash_cell(cell + 1), f.x), f.y);
+}
 float2 tile_offset(float2 cell)
 {
     return frac(sin(float2(dot(cell, float2(127.1, 311.7)), dot(cell, float2(269.5, 183.3)))) * 43758.5453) * 17;
 }
-// Neighbouring four-tile regions share their edge samples. Smooth weights keep seams out while
-// changing the picture offsets, so distant ground does not reveal a repeated grid of landmarks.
-float4 scatter(Sampler2D picture, float2 uv, float2 dx, float2 dy)
+float2 spin(float2 value, uint turn)
 {
-    float2 at = uv * 0.25, cell = floor(at), f = frac(at);
-    f = f * f * (3 - 2 * f);
-    float4 a = picture.SampleGrad(uv + tile_offset(cell), dx, dy);
-    float4 b = picture.SampleGrad(uv + tile_offset(cell + float2(1, 0)), dx, dy);
-    float4 c = picture.SampleGrad(uv + tile_offset(cell + float2(0, 1)), dx, dy);
-    float4 d = picture.SampleGrad(uv + tile_offset(cell + 1), dx, dy);
-    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+    if (turn == 1) return float2(-value.y, value.x);
+    if (turn == 2) return -value;
+    if (turn == 3) return float2(value.y, -value.x);
+    return value;
 }
-float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy)
+float3 scale_levels(float2 dx, float2 dy)
 {
-    float4 a = scatter(picture, uv, dx, dy);
-    float4 b = scatter(picture, rotated(uv) + float2(0.31, 0.73), rotated(dx), rotated(dy));
-    float mix = 0.45 + 0.15 * sin(dot(uv, float2(0.41, 0.37)));
-    return lerp(a, b, mix);
+    float footprint = sqrt(max(max(dot(dx, dx), dot(dy, dy)), 1e-16));
+    float level = max(log2(200 * footprint), 0);
+    float whole = floor(level), scale = exp2(whole);
+    return float3(scale, scale * 2, level - whole);
+}
+// Turn adjacent offset choices as well as shifting them, so small marks cannot form aligned rows.
+// Normal variations turn in their tangent frame; the map's mean remains its base.
+float4 scatter(Sampler2D picture, float2 uv, float2 dx, float2 dy, bool normals = false)
+{
+    float choice = broad_noise(uv * 0.2) * 8, cell = floor(choice), f = frac(choice);
+    f = f * f * (3 - 2 * f);
+    uint turn_a = uint(hash_cell(float2(cell, 37)) * 4), turn_b = uint(hash_cell(float2(cell + 1, 37)) * 4);
+    float4 a = picture.SampleGrad(spin(uv, turn_a) + tile_offset(float2(cell, 17)), spin(dx, turn_a), spin(dy, turn_a));
+    float4 b = picture.SampleGrad(spin(uv, turn_b) + tile_offset(float2(cell + 1, 17)), spin(dx, turn_b), spin(dy, turn_b));
+    float4 mean = picture.SampleLevel(float2(0.5, 0.5), 16);
+    if (normals) {
+        a.xy = mean.xy + spin(a.xy - mean.xy, turn_a);
+        b.xy = mean.xy + spin(b.xy - mean.xy, turn_b);
+    }
+    return saturate(mean + (lerp(a, b, f) - mean) / sqrt(f * f + (1 - f) * (1 - f)));
+}
+// Two adjacent powers share their endpoint sample at every level boundary. Colour stays a
+// picture at all distances. Normal and height relief weaken with the selected physical size.
+float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy, bool relief = false)
+{
+    float3 levels = scale_levels(dx, dy);
+    float4 mean = picture.SampleLevel(float2(0.5, 0.5), 16);
+    float4 a = scatter(picture, uv / levels.x, dx / levels.x, dy / levels.x);
+    if (relief) a = mean + (a - mean) / levels.x;
+    if (levels.z == 0) return a;
+    float4 b = scatter(picture, uv / levels.y, dx / levels.y, dy / levels.y);
+    if (relief) b = mean + (b - mean) / levels.y;
+    float t = levels.z;
+    return saturate(mean + (lerp(a, b, t) - mean) / sqrt(t * t + (1 - t) * (1 - t)));
+}
+float3 scaled_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float kind, float scale)
+{
+    float3 n = data_value(scatter(picture, uv / scale, dx / scale, dy / scale, true).rgb, kind) * 2 - 1;
+    return normalize(float3(n.xy / scale, n.z));
 }
 float3 paired_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float kind)
 {
-    float3 a = data_value(scatter(picture, uv, dx, dy).rgb, kind) * 2 - 1;
-    float3 b = data_value(scatter(picture, rotated(uv) + float2(0.31, 0.73), rotated(dx), rotated(dy)).rgb, kind) * 2 - 1;
-    // The second picture's tangent frame was turned, so turn its normal back before blending.
-    b.xy = float2(0.8 * b.x + 0.6 * b.y, -0.6 * b.x + 0.8 * b.y);
-    return normalize(lerp(a, b, 0.45 + 0.15 * sin(dot(uv, float2(0.41, 0.37)))));
+    float3 levels = scale_levels(dx, dy);
+    float3 a = scaled_normal(picture, uv, dx, dy, kind, levels.x);
+    if (levels.z == 0) return a;
+    float3 b = scaled_normal(picture, uv, dx, dy, kind, levels.y);
+    return normalize(lerp(a, b, levels.z));
 }
+
 void sample_layer(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
                   float2 uv, float2 dx, float2 dy, out float3 rgb, out float3 n, out float h)
 {
     float4 tint = material.tint[k * 2], maps = material.tint[k * 2 + 1];
     rgb = tint.rgb * (maps.y > 0 ? pair(color, uv, dx, dy).rgb : float3(1, 1, 1));
     n = maps.z > 0 ? paired_normal(normal, uv, dx, dy, maps.z) : float3(0, 0, 1);
-    h = maps.w > 0 ? data_value(pair(height, uv, dx, dy).rgb, maps.w).r : luminance(rgb);
+    if (maps.w > 0) h = data_value(pair(height, uv, dx, dy, true).rgb, maps.w).r;
+    else {
+        float3 levels = scale_levels(dx, dy);
+        float3 mean = tint.rgb * (maps.y > 0 ? color.SampleLevel(float2(0.5, 0.5), 16).rgb : float3(1, 1, 1));
+        h = luminance(mean) + (luminance(rgb) - luminance(mean)) * lerp(1 / levels.x, 1 / levels.y, levels.z);
+    }
 }
 
 [shader("fragment")]
@@ -110,8 +153,9 @@ Out ground_layer_fs(Seen i)
     for (uint k = 0; k < 4; k++) if (weights[k] > 0) top = max(top, scores[k]);
     weights *= max(0, scores - top + material.layers.z);
     weights /= max(dot(weights, 1), 1e-8);
-    float3 rgb = 0, mapped = 0; float roughness = 0;
-    for (uint k = 0; k < 4; k++) { rgb += colors[k] * weights[k]; mapped += normals[k] * weights[k]; roughness += material.tint[k * 2].w * weights[k]; }
+    float3 rgb = 0, mapped = 0; float roughness = 0, textured = 0;
+    for (uint k = 0; k < 4; k++) { rgb += colors[k] * weights[k]; mapped += normals[k] * weights[k]; roughness += material.tint[k * 2].w * weights[k]; textured += (material.tint[k * 2 + 1].y > 0 ? 1 : 0) * weights[k]; }
+    rgb *= lerp(1, 0.8 + 0.2 * broad_noise(at / 40), textured);
     float3 n = normalize(i.normal);
     float3 tangent = normalize(float3(material.now[0].x, material.now[1].x, material.now[2].x));
     tangent = normalize(tangent - n * dot(tangent, n));

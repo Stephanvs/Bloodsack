@@ -166,24 +166,26 @@ pub fn Terrain.slope(t: Terrain, x: f32, z: f32) -> f32 { slope_of(t.normal(x, z
 
 priv fn slope_of(n: math.Vec3) -> f32 { std.f32.acos(std.num.clamp(n.y, -1.0, 1.0)) * 57.29578 }
 
-/// How much of each material lies at a place. The weights add up to 1. With painted ground, the paint covers the
-/// rules. Without materials the list is empty.
+/// How much of each material lies at a place. The weights add up to 1. Painted coverage blends with
+/// automatic placement. Without materials the list is empty.
 pub fn Terrain.weights(t: Terrain, x: f32, z: f32) -> Vec<f32> {
     if t.materials.is_empty() { return [] }
     let i = std.num.clamp((x / t.spacing).to_i32(), 0, t.size.to_i32() - 1)
     let j = std.num.clamp((z / t.spacing).to_i32(), 0, t.size.to_i32() - 1)
-    let painted = t.paint[j.to_u64() * t.size.to_u64() + i.to_u64()].to_u64()
-    if painted > 0 && painted <= t.materials.len() { return [ if k + 1 == painted { 1.0 } else { 0.0 } for k in 0..t.materials.len() ] }
-    let mix = t.painted(i, j)
-    let sum = mix.x + mix.y + mix.z + mix.w
-    if sum > 0.0 {
-        let four = [mix.x, mix.y, mix.z, mix.w]
-        let out: Vec<f32> = [if k < 4 { four[k] } else { 0.0 } for k in 0..t.materials.len()]
-        let total: f32 = 0.0
-        for w in out { total += w }
-        if total > 0.0 { for w in mut out { w /= total }; return out }
+    let k = j.to_u64() * t.size.to_u64() + i.to_u64()
+    let out = material_weights(t.materials, smooth_height(t, x / t.spacing, z / t.spacing), t.slope(x, z))
+    let painted = t.paint[k].to_u64()
+    if painted > 0 && painted <= t.materials.len() {
+        let coverage = if t.mixes.is_empty() { 1.0 } else { (t.mixes[k] & 255).to_f32() / 255.0 }
+        for w in mut out { w *= 1.0 - coverage }; out[painted - 1] += coverage
+        return out
     }
-    material_weights(t.materials, smooth_height(t, x / t.spacing, z / t.spacing), t.slope(x, z))
+    let mix = t.painted(i, j)
+    let four = [mix.x, mix.y, mix.z, mix.w]
+    let total: f32 = 0.0
+    for k in 0..std.num.min(t.materials.len(), 4) { total += four[k] }
+    for k in 0..out.len() { out[k] = out[k] * (1.0 - std.num.min(total, 1.0)) + if k < 4 { four[k] / std.num.max(total, 1.0) } else { 0.0 } }
+    out
 }
 
 /// The weights of `materials` for ground at a height, with a slope in degrees.
@@ -352,46 +354,84 @@ pub fn Terrain.dig_hole(mut t: Terrain, x: f32, z: f32, radius: f32, open: bool 
     touch(mut t, changed.0, changed.1, changed.2, changed.3)
 }
 
-/// Paints a material over the rules, by its place in `materials`. `.None` gives the ground back to the rules.
-pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>) {
-    let paint = std.mem.take(mut t.paint)
-    let changed = mark_cells(t, mut paint, x, z, radius, if material is .Some(m) { (std.num.min(m, 254) + 1).to_u8() } else { 0 })
-    t.paint = move paint
-    if !t.mixes.is_empty() { let mixes = std.mem.take(mut t.mixes); mark_cells(t, mut mixes, x, z, radius, 0); t.mixes = move mixes }
-    touch(mut t, changed.0, changed.1, changed.2, changed.3)
-    touch_paint(mut t, changed)
+/// Paints a material with a soft circular brush. Weight falls to zero at the rim; repeated strokes
+/// build up by `strength`, from zero to one. `.None` softly returns the cells to their automatic rules.
+pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>, strength: f32 = 1.0) {
+    if material is .Some(m) && m < 4 {
+        let w = math.Vec4.new(if m == 0 { 1.0 } else { 0.0 }, if m == 1 { 1.0 } else { 0.0 }, if m == 2 { 1.0 } else { 0.0 }, if m == 3 { 1.0 } else { 0.0 })
+        paint_brush(mut t, x, z, radius, w, strength, .None)
+    } else { paint_brush(mut t, x, z, radius, math.Vec4.ZERO, strength, material) }
 }
 
-/// Paints a mix of the first four materials per cell. Negative or non-finite weights count as zero;
-/// the rest are normalised and stored to eight-bit precision. All zero returns cells to automatic rules.
-pub fn Terrain.paint_weights(mut t: Terrain, x: f32, z: f32, radius: f32, weights: math.Vec4) {
+/// Paints a mix of the first four materials with a soft brush. Positive finite weights are
+/// normalised; coverage falls to the rim and builds up over repeated `strength` strokes.
+/// Stored to eight-bit precision. All-zero weights softly restore automatic placement.
+pub fn Terrain.paint_weights(mut t: Terrain, x: f32, z: f32, radius: f32, weights: math.Vec4, strength: f32 = 1.0) {
+    if !(strength > 0.0 && strength.is_finite() && radius > 0.0 && radius.is_finite()) { return }
     let values = [weights.x, weights.y, weights.z, weights.w]
     let largest: f32 = 0.0
     for w in values { if w > largest && w.is_finite() { largest = w } }
+    let clean = [0.0f32, 0.0, 0.0, 0.0]
     let sum: f32 = 0.0
-    if largest > 0.0 { for w in values { if w > 0.0 && w.is_finite() { sum += w / largest } } }
-    let packed: u32 = 0
-    if sum > 0.0 { for k in 0..4 { let w = values[k]; if w > 0.0 && w.is_finite() { packed |= std.f32.round((w / largest) / sum * 255.0).to_u32() << (k * 8).to_u32() } } }
-    if t.mixes.is_empty() && packed != 0 { t.mixes = Vec.filled(t.size.to_u64() * t.size.to_u64(), 0) }
-    let paint = std.mem.take(mut t.paint)
-    let changed = mark_cells(t, mut paint, x, z, radius, 0)
-    t.paint = move paint
-    if !t.mixes.is_empty() { let mixes = std.mem.take(mut t.mixes); mark_cells(t, mut mixes, x, z, radius, packed); t.mixes = move mixes }
-    touch(mut t, changed.0, changed.1, changed.2, changed.3)
-    touch_paint(mut t, changed)
+    for k in 0..4 { let w = values[k]; let v = if w > 0.0 && w.is_finite() { w / largest } else { 0.0 }; clean[k] = v; sum += v }
+    let target = if sum > 0.0 { math.Vec4.new(clean[0], clean[1], clean[2], clean[3]).scale(1.0 / sum) } else { math.Vec4.ZERO }
+    paint_brush(mut t, x, z, radius, target, strength, .None)
+}
+
+fn mix_word(w: math.Vec4) -> u32 {
+    let bytes = [std.f32.round(w.x * 255.0).to_u32(), std.f32.round(w.y * 255.0).to_u32(), std.f32.round(w.z * 255.0).to_u32(), std.f32.round(w.w * 255.0).to_u32()]
+    let total = bytes[0] + bytes[1] + bytes[2] + bytes[3]
+    if total > 255 {
+        let largest: u64 = 0
+        for k in 1..4 { if bytes[k] > bytes[largest] { largest = k } }
+        bytes[largest] -= std.num.min(total - 255, bytes[largest])
+    }
+    bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24
+}
+
+fn paint_brush(mut t: Terrain, x: f32, z: f32, radius: f32, target: math.Vec4, strength: f32, single: Option<u32>) {
+    if !(radius > 0.0 && radius.is_finite() && strength > 0.0 && strength.is_finite()) { return }
+    if target == math.Vec4.ZERO && single.is_none() && t.mixes.is_empty() { return }
+    let n = t.size.to_i32()
+    let i0 = std.num.clamp(floor_i32((x - radius) / t.spacing), 0, n - 1)
+    let i1 = std.num.clamp(floor_i32((x + radius) / t.spacing), 0, n - 1)
+    let j0 = std.num.clamp(floor_i32((z - radius) / t.spacing), 0, n - 1)
+    let j1 = std.num.clamp(floor_i32((z + radius) / t.spacing), 0, n - 1)
+    if t.mixes.is_empty() { t.mixes = Vec.filled(t.size.to_u64() * t.size.to_u64(), 0) }
+    for j in j0..j1 + 1 { for i in i0..i1 + 1 {
+        let dx = (i.to_f32() + 0.5) * t.spacing - x
+        let dz = (j.to_f32() + 0.5) * t.spacing - z
+        let distance = (dx * dx + dz * dz) / (radius * radius)
+        if distance >= 1.0 { continue }
+        let alpha = (1.0 - distance) * (1.0 - distance) * std.num.min(strength, 1.0)
+        let k = (j * n + i).to_u64()
+        if single is .Some(m) {
+            let id = (std.num.min(m, 254) + 1).to_u8()
+            let old = if t.paint[k] == id { (t.mixes[k] & 255).to_f32() / 255.0 } else { 0.0 }
+            t.paint[k] = id; t.mixes[k] = std.f32.round((old * (1.0 - alpha) + alpha) * 255.0).to_u32()
+        } else if t.paint[k] > 4 && target == math.Vec4.ZERO {
+            t.mixes[k] = std.f32.round((t.mixes[k] & 255).to_f32() * (1.0 - alpha)).to_u32()
+            if t.mixes[k] == 0 { t.paint[k] = 0 }
+        } else {
+            let old = t.painted(i, j)
+            t.mixes[k] = mix_word(old.scale(1.0 - alpha).add(target.scale(alpha)))
+            t.paint[k] = 0
+        }
+    } }
+    touch_paint(mut t, (i0, j0, i1, j1))
 }
 
 /// Painted weights of the first four materials in a cell. Zero means automatic placement.
-/// Existing single-material paint is returned as a weight of one in that material.
+/// The sum is painted coverage; the rest belongs to automatic placement.
 pub fn Terrain.painted(t: Terrain, i: i32, j: i32) -> math.Vec4 {
     let k = (std.num.clamp(j, 0, t.size.to_i32() - 1).to_u64() * t.size.to_u64() + std.num.clamp(i, 0, t.size.to_i32() - 1).to_u64())
     let p = t.paint[k]
-    if p > 0 && p <= 4 { return math.Vec4.new(if p == 1 { 1.0 } else { 0.0 }, if p == 2 { 1.0 } else { 0.0 }, if p == 3 { 1.0 } else { 0.0 }, if p == 4 { 1.0 } else { 0.0 }) }
+    if p > 0 && p <= 4 { let coverage = if t.mixes.is_empty() { 1.0 } else { (t.mixes[k] & 255).to_f32() / 255.0 }; return math.Vec4.new(if p == 1 { 1.0 } else { 0.0 }, if p == 2 { 1.0 } else { 0.0 }, if p == 3 { 1.0 } else { 0.0 }, if p == 4 { 1.0 } else { 0.0 }).scale(coverage) }
+    if p > 4 { return math.Vec4.ZERO }
     if t.mixes.is_empty() { return math.Vec4.ZERO }
     let word = t.mixes[k]
     let out = math.Vec4.new((word & 255).to_f32(), ((word >> 8) & 255).to_f32(), ((word >> 16) & 255).to_f32(), (word >> 24).to_f32())
-    let sum = out.x + out.y + out.z + out.w
-    if sum > 0.0 { out.scale(1.0 / sum) } else { math.Vec4.ZERO }
+    out.scale(1.0 / 255.0)
 }
 
 priv fn mark_cells<T: std.Copy>(t: Terrain, mut marks: Vec<T>, x: f32, z: f32, radius: f32, value: T) -> (i32, i32, i32, i32) {
@@ -481,7 +521,7 @@ fn paint_mark(t: Terrain, a: i32, b: i32) -> u64 {
 fn touch_paint(mut t: Terrain, changed: (i32, i32, i32, i32)) {
     let tiles = t.size.to_i32() / 32
     for z in std.num.max((changed.1 - 2) / 32, 0)..std.num.min((changed.3 + 1) / 32, tiles - 1) + 1 {
-        for x in std.num.max((changed.0 - 2) / 32, 0)..std.num.min((changed.2 + 1) / 32, tiles - 1) + 1 { t.colors[(z * tiles + x).to_u64()] = paint_mark(t, x, z) }
+        for x in std.num.max((changed.0 - 2) / 32, 0)..std.num.min((changed.2 + 1) / 32, tiles - 1) + 1 { let k = (z * tiles + x).to_u64(); t.colors[k] = paint_mark(t, x, z); t.versions[k] += 1 }
     }
 }
 
