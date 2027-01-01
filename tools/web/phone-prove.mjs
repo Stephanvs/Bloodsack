@@ -11,7 +11,7 @@ const [caseFile,output]=process.argv.slice(2);assert(caseFile&&output,'need CASE
 const onlyAt=process.argv.indexOf('--only'),only=onlyAt<0?'':process.argv[onlyAt+1],breakMotion=process.argv.includes('--break-motion'),omitModels=process.argv.includes('--omit-model-files'),brokenModel=process.argv.includes('--broken-model');
 const cases=JSON.parse(readFileSync(caseFile,'utf8')).filter(c=>!only||c.name===only),rows=[];
 const modelsOnly=process.argv.includes('--models-only');
-const fault=process.argv.find(a=>['--break-thumbs','--break-checkpoint','--break-page-pause','--break-density'].includes(a)),servedFaults=new Set();
+const fault=process.argv.find(a=>['--break-thumbs','--break-checkpoint','--break-page-pause','--break-density','--break-checkpoint-policy','--break-storage-identity','--break-control-consumption'].includes(a)),servedFaults=new Set();
 assert(cases.length,'no cases');mkdirSync(output,{recursive:true});
 let root,mutateMotion=false,coreFilm=false;
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.png':'image/png'};
@@ -27,8 +27,14 @@ const server=createServer((request,response)=>{
         '--break-thumbs':["if([...this.owners.values()].some(t=>t.side===side))return false;","if(false)return false;"],
         '--break-checkpoint':['if(resume)this.restoreRun();','if(false)this.restoreRun();'],
         '--break-page-pause':['if(this.pagePaused||globalThis.document?.hidden)return true;','if(false)return true;'],
-        '--break-density':['scale=globalThis.devicePixelRatio || 1','scale=1']
-      },[from,to]=faults[fault],source=bytes.toString();assert(source.includes(from),'phone failure control lost its seam');bytes=Buffer.from(source.replace(from,to));servedFaults.add(fault);
+        '--break-density':['scale=globalThis.devicePixelRatio || 1','scale=1'],
+        '--break-checkpoint-policy':['else if(this.checkpointWanted){','else if(this.checkpointWanted||performance.now()-(this.lastCheckpoint||0)>5000){'],
+        '--break-storage-identity':['JSON.stringify([path,name])','JSON.stringify([path])'],
+        '--break-control-consumption':[["if(!control)this.send({kind:'touchstart'","if(true)this.send({kind:'touchstart'"],["if(!this.touches.get(e.pointerId).control){","if(true){"]]
+      };
+      let source=bytes.toString();const pairs=Array.isArray(faults[fault][0])?faults[fault]:[faults[fault]];
+      for(const [from,to] of pairs){assert(source.includes(from),'phone failure control lost its seam');source=source.replace(from,to);}
+      bytes=Buffer.from(source);servedFaults.add(fault);
     }
     if(name==='/wgpu.mjs'){
       const source=bytes.toString(),seam='if (op === 1) { const b =';

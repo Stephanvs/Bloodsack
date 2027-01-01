@@ -109,14 +109,16 @@ Title, Play, movement, a third finger, cancellation, portrait-to-landscape
 rotation, Pause, Go on, End and Again. No game state was edited to reach a page
 or an ending. A mouse event hides thumb prompts; another touch restores them.
 The 3D basket moved from x=0 to 1.2833334; the 2D basket to 2.8416672. Both stop
-exactly after cancellation. Independent left/right ownership also has a
-behavioral failure control and regression tests.
+exactly after cancellation. Each starter offers only its used left movement stick. A separate two-stick game
+proves independent ownership, translated action buttons, rebinding and author opt-out.
+Host control touches are consumed instead of also becoming pointer/UI touches.
 
 This run used 390 by 844 and 844 by 390 CSS points, DPR 3, and Edge's native
 `setSafeAreaInsetsOverride`. Insets were top 32/bottom 24 upright and
-left 32/right 24/bottom 16 sideways. The page menu has its own touch header,
-so it cannot cover the engine's Pause button. In landscape the 3D scene drew
-1182 by 477 pixels and the sharp UI/canvas 2364 by 954. Automatic selects a
+left 32/right 24/bottom 16 sideways. The canvas uses the entire safe area. During play the game shows its own Pause;
+the page menu appears on title and paused pages. Games without pages get a round
+menu sign inside the safe area. In landscape the 3D scene drew 1182 by 561 pixels
+and the sharp UI/canvas 2364 by 1122. Automatic selects a
 smaller temporal scene and adapts toward 60 frames/second; the page menu also
 offers full, balanced and power-saving scene detail. This is a choice policy,
 not a claim that a phone reaches 60 frames/second.
@@ -152,3 +154,41 @@ secondary cameras keep their authored projection.
 Reports and full-size PNGs are kept under the trial's private scratch folder.
 No physical phone, Safari, memory-pressure eviction, screen lock duration or
 mobile GPU performance was measured. Full verification remains pending CI.
+
+
+## Checkpoint stalls and storage
+
+The old path was measured in three fresh muted Edge profiles for each game and
+CPU rate, nine checkpoints per profile (27 samples per cell). Rates are ordinary
+and CDP 4x slowdown. Measurements used the shared graphics-card timing turn with
+no other jobs from this trial. The one-MiB fixture holds 1,048,576 bytes of game
+text; its actual snapshot was 1,053,828 bytes. CPU time includes the wasm writer,
+JavaScript conversion and synchronous storage call. These are workstation and
+emulation measurements, not phone timings.
+
+| Game | Old CPU median, normal / 4x (ms) | Raw IndexedDB CPU median, normal / 4x (ms) |
+|---|---:|---:|
+| 2D starter | 0.7 / 4.1 | 0.3 / 1.7 |
+| 3D starter | 0.6 / 6.0 | 0.3 / 1.5 |
+| One-MiB world | 58.4 / 257.1 | 1.5 / 6.5 |
+
+Old 4x ranges were 1.8-32.4, 2.8-20.3 and 176.4-455.8 ms respectively.
+Raw 4x ranges were 1.2-19.4, 0.9-22.9 and 5.4-19.4 ms, including first-call
+compilation. Raw storage completion medians, including asynchronous disk work,
+were 2.2, 1.9 and 7.0 ms at 4x. Raw bytes also avoid decoding a binary snapshot
+as UTF-8 before dispatching its message. Because even the repaired path can
+exceed 3 ms, ordinary play has no periodic checkpoint. Hidden-page, pause and
+explicit game-save events request one after the frame releases its session.
+
+Runs and saved entries each have a 2 MiB allowance, in a distinct IndexedDB
+database for each game name and address. The text bound counts UTF-16 storage;
+run bytes stay binary. Former localStorage data is removed only after its game
+has successfully migrated. Scene-detail preferences alone remain small localStorage
+values. Browser origin-wide eviction and storage refusal are still possible.
+
+The actual browser proof fills 2,400,000 localStorage characters, then writes
+and reloads distinct two-MiB raw runs and different scores for two games at the
+same address. Both retain their own bytes and scores; localStorage is unchanged.
+An oversized write is refused before a transaction and preserves the prior run.
+A served-source mutation that removes game identity fails this proof. A mutation
+that restores periodic play-time saving fails the ordinary-play assertion.

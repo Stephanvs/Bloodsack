@@ -127,6 +127,45 @@ export function readRun(text,build){
   return Uint8Array.from(binary,c=>c.charCodeAt(0));
 }
 
+// Each game has its own database and a four-MiB data allowance. Runs are raw bytes, never base64.
+// IndexedDB uses the browser's larger origin pool rather than consuming another game's localStorage space.
+export class GameStore {
+  constructor(path,name,factory=globalThis.indexedDB){this.name='bloodsack:'+JSON.stringify([path,name]);this.factory=factory;}
+  async open(){
+    if(this.db)return this.db;
+    this.opening ||= new Promise((resolve,reject)=>{
+      if(!this.factory){reject(Error('Browser game storage is unavailable.'));return;}
+      const request=this.factory.open(this.name,1);
+      request.onupgradeneeded=()=>request.result.createObjectStore('game');
+      request.onerror=()=>reject(request.error||Error('Browser game storage could not open.'));
+      request.onblocked=()=>reject(Error('Another tab is upgrading this game’s storage. Close that tab and retry.'));
+      request.onsuccess=()=>{this.db=request.result;this.db.onversionchange=()=>{this.db.close();this.db=null;};resolve(this.db);};
+    });
+    return this.opening;
+  }
+  async read(){
+    const db=await this.open();
+    return new Promise((resolve,reject)=>{
+      const tx=db.transaction('game','readonly'),store=tx.objectStore('game'),saves=store.get('saves'),run=store.get('run');
+      tx.oncomplete=()=>resolve({entries:saves.result,run:run.result});
+      tx.onabort=()=>reject(tx.error||Error('Browser game storage could not be read.'));
+    });
+  }
+  write(entries,run){
+    // Validate before a transaction: a refusal leaves both prior records intact.
+    if(entries!==undefined&&JSON.stringify(entries).length*2>2*1024*1024)throw Error('This game’s saved entries exceed its 2 MiB allowance.');
+    if(run&&(!(run.bytes instanceof Uint8Array)||run.bytes.length>2*1024*1024))throw Error('The current run exceeds its 2 MiB allowance.');
+    if(!this.db)throw Error('Browser game storage is unavailable.');
+    return new Promise((resolve,reject)=>{
+      const tx=this.db.transaction('game','readwrite'),store=tx.objectStore('game');
+      if(entries!==undefined)store.put(entries,'saves');
+      if(run!==undefined){if(run===null)store.delete('run');else store.put(run,'run');}
+      tx.oncomplete=()=>resolve(true);tx.onabort=()=>reject(tx.error||Error('The browser refused this game’s save.'));
+    });
+  }
+  close(){this.db?.close();}
+}
+
 export class Host {
   constructor(canvas, { name = 'game', renderer = null, muted = false, baseline = false, storage, onEnd, onError, onWindow, onStatus, onRead, onPause, onSave } = {}) {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.baseline = baseline; this.storage = storage;
@@ -140,6 +179,7 @@ export class Host {
     Object.assign(this,{onEnd,onError,onWindow,onStatus,onRead,onPause,onSave});
     this.generation=0;this.recoveries=[];this.losses=[];
     this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
+    this.gameStore=new GameStore(location.pathname,name);
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
     catch (e) { this.problem(`could not read saves: ${e.message}`); }
     try {const choice=this.storage?.getItem(this.storageKey+':picture');if(['native','balanced','fast'].includes(choice))this.quality=choice;}catch{}
@@ -159,7 +199,7 @@ export class Host {
     const gpu=Object.fromEntries(Object.keys(this.gpuImports).map(name=>[name,(...args)=>this.gpuImports[name](...args)]));
     return { env: {
       sack_web_message: (kind, p, n) => {
-        const text = this.text(p, n);
+        const text = kind===18||kind===7?'':this.text(p, n);
         if (kind === 1) this.frames++;
         else if (kind === 2) this.save(JSON.parse(text));
         else if (kind === 3) void this.fetchFile(JSON.parse(text));
@@ -215,6 +255,7 @@ export class Host {
     if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
     const bytes = await response.arrayBuffer(); this.wasmBytes = bytes.byteLength;
     this.build=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
+    await this.readStorage();
     const { instance } = await WebAssembly.instantiate(bytes, this.imports());
     this.exports = instance.exports; this.exports.__wasm_call_ctors?.();
     this.id = this.withBytes([JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))], (p, n) => this.exports.sack_web_open(seed, p, n, this.renderer.format === 'bgra8unorm-srgb' ? 5 : 3));
@@ -303,39 +344,56 @@ export class Host {
   }
   save(entries) {
     for (const { key, text } of entries) this.saved.set(key, text);
-    try { this.storage?.setItem(this.storageKey, JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))); }
-    catch (e) { this.problem(`could not write saves: ${e.message}`); }
+    try { this.persistence=this.gameStore.write([...this.saved].map(([key,text])=>({key,text}))).catch(e=>{this.saveStatus(`The game’s save could not be stored: ${e.message}`);return false;}); }
+    catch(e){this.saveStatus(`The game’s save could not be stored: ${e.message}`);}
+    this.checkpointWanted=true;
+  }
+  async readStorage(){
+    try{
+      const data=await this.gameStore.read();
+      if(data.entries)this.saved=new Map(data.entries.map(({key,text})=>[key,text]));
+      this.savedRun=data.run;
+      // Import this game's former localStorage records once; never remove another game's records.
+      const legacy=this.storage?.getItem(this.storageKey+':run');
+      if(!data.run&&legacy){try{this.savedRun={version:1,build:this.build,bytes:readRun(legacy,this.build)};}catch(error){this.saveStatus(error.message);}}
+      if(legacy||!data.entries&&this.saved.size){
+        await this.gameStore.write([...this.saved].map(([key,text])=>({key,text})),this.savedRun);
+        this.storage?.removeItem?.(this.storageKey);this.storage?.removeItem?.(this.storageKey+':run');
+      }
+    }catch(error){this.saveStatus(`Browser game storage could not be read: ${error.message}`);}
   }
   saveStatus(words){this.lastSaveStatus=words;this.onSave?.(words);}
   storeRun(bytes){
     try{
-      if(!this.storage)throw Error('Browser storage is unavailable.');
-      this.storage.setItem(this.storageKey+':run',runFile(this.build,bytes));this.runSaved=true;
-      this.saveStatus('Run saved on this browser.');
+      this.runBytes=bytes.length;
+      const run={version:1,build:this.build,bytes:bytes.slice()};
+      this.persistence=this.gameStore.write(undefined,run).then(()=>{
+        this.savedRun=run;this.runSaved=true;this.saveStatus('Run saved on this browser.');return true;
+      }).catch(error=>{this.saveStatus(`The current run could not be saved: ${error.message}`);return false;});
     }catch(error){this.saveStatus(`The current run could not be saved: ${error.message}`);}
   }
   checkpoint(){
     if(this.stopped||this.failed||!this.id||!this.exports.sack_web_checkpoint)return false;
-    this.runSaved=false;this.exports.sack_web_checkpoint(this.id);this.lastCheckpoint=performance.now();return this.runSaved;
+    this.runSaved=false;this.persistence=null;this.exports.sack_web_checkpoint(this.id);this.lastCheckpoint=performance.now();return this.persistence||Promise.resolve(false);
   }
   restoreRun(){
     if(!this.exports.sack_web_continue)return;
     try{
-      const text=this.storage?.getItem(this.storageKey+':run');if(!text)return;
-      const bytes=readRun(text,this.build);
+      const run=this.savedRun;if(!run)return;
+      if(run.version!==1||run.build!==this.build)throw Error('This game was updated; its old run cannot continue. Saved scores are still kept.');
+      const bytes=run.bytes;if(!(bytes instanceof Uint8Array)||bytes.length>2*1024*1024)throw Error('The saved run is damaged or too large.');
       if(this.withBytes([bytes],(p,n)=>this.exports.sack_web_continue(this.id,p,n))){
         this.restored=true;this.pagePaused=true;this.send({kind:'blur'});this.saveStatus('Your saved run is ready. Continue when you are ready.');
       }
     }catch(error){this.saveStatus(`The saved run could not continue: ${error.message}`);}
   }
   exportSaves() {return saveFile(this.name,[...this.saved].map(([key,text])=>({key,text})));}
-  importSaves(text) {
+  async importSaves(text) {
     const entries=readSaveFile(text,this.name);
-    if(!this.storage)throw Error('Browser storage is unavailable. You can still export saves.');
-    try{this.storage.setItem(this.storageKey,JSON.stringify(entries));}
+    try{await this.gameStore.write(entries,null);}
     catch{throw Error('The browser could not store this save file. The current save is unchanged.');}
     this.saved=new Map(entries.map(({key,text})=>[key,text]));
-    this.storage.removeItem?.(this.storageKey+':run');
+    this.savedRun=null;
   }
   async fetchFile(want, model=false) {
     const generation=this.generation;
@@ -408,6 +466,7 @@ export class Host {
     this.thumbElements.forEach((node,i)=>{const t=layout[i];node.hidden=!shown;node.style.width=node.style.height=`${t.radius*2}px`;node.style.left=`${r.left-p.left+t.x-t.radius}px`;node.style.top=`${r.top-p.top+t.y-t.radius}px`;});
   }
   followWindow(want) {
+    if(this.windowRequest?.playing&&!want.playing)this.checkpointWanted=true;
     this.windowRequest=want;
     if(want.title)document.title=want.title;
     this.canvas.style.cursor=want.cursor==='shown'?'default':'none';
@@ -434,6 +493,7 @@ export class Host {
     this.onWindow?.(this);
   }
   pauseForPage() {
+    this.checkpoint?.();
     this.stopRumbles();
     this.textInput?.cancel();
     this.keys.clear();this.touches.clear();this.send({kind:'blur'});this.pagePaused=true;
@@ -443,7 +503,7 @@ export class Host {
   suspendPage(){
     if(this.stopped||this.suspended)return;
     this.suspended=true;
-    this.checkpoint();this.pauseForPage();this.resetTime=true;
+    this.pauseForPage();this.resetTime=true;
   }
   continuePage(){
     this.suspended=false;this.pagePaused=false;this.resetTime=true;this.send({kind:'focus'});this.paintThumbs();void this.wake();
@@ -652,7 +712,7 @@ export class Host {
       if (!code) throw Error('game handle is invalid');
       const renderer=this.renderer;this.work=renderer.flush().catch(e=>this.beginRecovery(e.message));
       if (code === 2) {this.inspect();this.close();this.onEnd?.();}
-      else if(this.lastInput==='touch'&&this.windowRequest?.playing&&performance.now()-(this.lastCheckpoint||0)>5000)this.checkpoint();
+      else if(this.checkpointWanted){this.checkpointWanted=false;this.checkpoint();}
       return code === 1;
     } catch (e) { this.failed = true; this.close(); throw e; }
   }
@@ -671,6 +731,7 @@ export class Host {
     this.stopRumbles();
     this.stopped = true; cancelAnimationFrame(this.animation); this.abort.abort();
     this.silence?.();void this.syncWakeLock?.();
+    this.gameStore?.close();
     if(document.pointerLockElement===this.canvas)document.exitPointerLock();
     if(document.fullscreenElement===(this.canvas.parentElement || this.canvas))void document.exitFullscreen().catch(()=>{});
     if (!this.failed && this.id) this.exports.sack_web_close(this.id);

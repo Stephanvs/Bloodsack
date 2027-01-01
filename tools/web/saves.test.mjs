@@ -16,11 +16,10 @@ test('an import refuses malformed versions entries and repeated keys before chan
   assert.throws(()=>saveFile('game',Array.from({length:4097},(_,i)=>({key:String(i),text:''}))),/4,096/);
 });
 
-test('import replaces this game atomically and leaves its current save intact when storage refuses',()=>{
+test('import replaces this game atomically and leaves its current save intact when storage refuses',async()=>{
   const h=Object.create(Host.prototype);h.name='game';h.storageKey='test';h.saved=new Map([['old','7']]);let stored;
-  h.storage={setItem:(key,text)=>{assert.equal(key,'test');stored=text;}};
-  h.importSaves(saveFile('game',entries));assert.deepEqual([...h.saved],entries.map(({key,text})=>[key,text]));assert.deepEqual(JSON.parse(stored),entries);
+  h.gameStore={write:async(value,run)=>{assert.equal(run,null);stored=value;}};
+  await h.importSaves(saveFile('game',entries));assert.deepEqual([...h.saved],entries.map(({key,text})=>[key,text]));assert.deepEqual(stored,entries);
   assert.deepEqual(readSaveFile(h.exportSaves(),'game'),entries);
-  h.storage.setItem=()=>{throw Error('quota');};assert.throws(()=>h.importSaves(saveFile('game',[])),/unchanged/);assert.equal(h.saved.size,3);
-  h.storage=null;assert.throws(()=>h.importSaves(saveFile('game',[])),/unavailable/);assert.equal(h.saved.size,3);
+  h.gameStore.write=async()=>{throw Error('quota');};await assert.rejects(h.importSaves(saveFile('game',[])),/unchanged/);assert.equal(h.saved.size,3);
 });

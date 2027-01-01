@@ -18,7 +18,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 - **A recording preserves narrow-window picking.** Changes to `FrameIn.fit_window` are written and replayed; older recordings retain their authored projection.
 
-- **A browser run can continue after the tab is reloaded.** Touch play checkpoints through the shared engine snapshot writer about every five seconds and when put away. Returning pauses for a continuation gesture, restores sound afterwards, and can request an optional screen wake lock. A changed build, damaged run or unavailable storage gets a save status. Game menu appears on title and paused pages when the game supplies its own Pause.
+- **A browser run can continue after the tab is reloaded.** The browser checkpoints through the shared engine snapshot writer on pause, hidden-page and game-save events. Raw runs and saved entries each have a 2 MiB allowance in a separate IndexedDB database per game and address; periodic in-play snapshots are removed. Former localStorage saves migrate after a successful database write. Returning pauses for a continuation gesture, restores sound afterwards, and can request an optional screen wake lock. A changed build, damaged run or unavailable storage gets a save status. Game menu appears on title and paused pages when the game supplies its own Pause.
 
 - **Long builds, checks and tests show their progress.** Every ten seconds `sack` reports the task and elapsed time on stderr. `build/sack-progress.log` keeps those lines and the exact commands, with a final status when the task ends. Steps under ten seconds stay quiet. `sack run` builds first and announces the launch once, then stays quiet while you play. Captured compiler answers keep their original stdout.
 

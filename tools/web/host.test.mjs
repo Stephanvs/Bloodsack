@@ -87,13 +87,14 @@ test('pad axes use up-positive game coordinates and held buttons have only edges
   fake.queue = []; Host.prototype.pollPads.call(fake, [pad]); assert.equal(fake.queue.length, 0);
   Host.prototype.pollPads.call(fake, []); assert.deepEqual(fake.queue, [{ kind: 'padremoved', pad: 2 }]);
 });
-test('storage writes merge with earlier keys and report refusal', () => {
+test('storage writes merge with earlier keys and report refusal', async () => {
   let written;
-  const fake = { saved: new Map([['best', '9']]), storageKey: 'test', storage: { setItem: (_, value) => written = value } };
+  const fake = { saved: new Map([['best', '9']]), gameStore: { write: async value => {written=value;} },saveStatus:text=>written=text };
   Host.prototype.save.call(fake, [{ key: 'name', text: 'Ada' }]);
-  assert.deepEqual(JSON.parse(written), [{ key: 'best', text: '9' }, { key: 'name', text: 'Ada' }]);
-  fake.storage.setItem = () => { throw Error('full'); }; fake.problem = text => written = text;
-  Host.prototype.save.call(fake, []); assert.match(written, /full/);
+  await fake.persistence;assert.deepEqual(written, [{ key: 'best', text: '9' }, { key: 'name', text: 'Ada' }]);
+  fake.gameStore.write = async () => { throw Error('full'); };
+  Host.prototype.save.call(fake, []);await fake.persistence;assert.match(written, /full/);
+  assert.equal(fake.checkpointWanted,true,'game save must request a checkpoint after the frame releases its session');
 });
 
 test('resize reports points and density while the render target uses real pixels', () => {

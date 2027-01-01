@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {proveStorage} from './phone-storage.mjs';
 
 export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   const proofs=[],pictures=[];
@@ -61,6 +62,8 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
     await touch('touchStart',[left,right]);await advance();
     await touch('touchMove',[{...left,x:left.x+40},{...right,x:right.x-40}]);await advance(5);
     await touch('touchCancel',[]);state=await advance(2);assert(state.world.resources.used.walk>0&&state.world.resources.used.aim<0);
+    assert.equal(state.world.resources.used.custom,false,'host thumb activated the GUI beneath it');
+    assert.equal(state.world.resources.used.extra_touches,0,'host control forwarded an extra touch to the game');
     async function action(input){
       note('action '+input);
       const p=await c.evaluate(`(()=>{const n=sack.thumbElements.find(n=>n.textContent===${JSON.stringify(input)});if(!n)throw Error('missing touch action '+JSON.stringify({labels:sack.thumbElements.map(n=>n.textContent),request:sack.windowRequest}));const r=n.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);await tap(p.x,p.y);
@@ -84,6 +87,7 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
     const caret=await c.evaluate('(()=>{const r=sack.textInput.element.getBoundingClientRect();return {bottom:r.bottom,top:r.top,viewport:visualViewport.height,focused:document.activeElement===sack.textInput.element}})()');
     assert(caret.focused&&caret.top>=0&&caret.bottom<=caret.viewport,'field is covered by the keyboard-sized viewport');
     pictures.push((await screenshot(c,entry.name+'-keyboard')).picture);proofs.push({keyboardBridge:caret,text:'Ada',physicalKeyboard:'unproven; emulated viewport contraction'});
+    proofs.push({storage:await proveStorage(c)});
     await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',proofs,pictures};
   }
   await button('Play');state=await until(s=>s.front==='Play'&&s.basic,'touch Play');
@@ -104,6 +108,8 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   assert.equal(await c.evaluate("getComputedStyle(sack.canvas).touchAction"),'none');
   assert.equal(await c.evaluate("getComputedStyle(document.body).overscrollBehavior"),'none');
   assert.equal(await c.evaluate("getSelection().toString()"),'');
+  await c.evaluate('sack.lastCheckpoint=-100000');await advance(2,'0');
+  assert.equal(await c.evaluate('sack.lastCheckpoint'),-100000,'checkpoint interrupted ordinary play without a save event');
   pictures.push((await screenshot(c,entry.name+'-portrait')).picture);proofs.push({touchMovedFrom:before,touchMovedTo:stopped,multitouchOwners:1,unusedRightArea:true,cancelReleased:true});
   await c.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:200,y:200});assert(await c.evaluate('sack.lastInput!=="touch"&&sack.thumbElements.every(e=>e.hidden)'),'mouse left touch controls visible');
   await tap(r.x+r.width/2,r.y+40);assert(await c.evaluate('sack.lastInput==="touch"'),'touch did not restore prompts');
@@ -115,7 +121,9 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
     proofs.push({canvas:(await read()).canvas,scene:view.slice(88,90),picture:view.slice(122,124),quality:(await read()).quality});
   }
   // Real engine pause/resume uses its painted button, independent of the page's own menu.
-  await button('Pause');await until(s=>s.front==='Pause','touch pause');await button('Go on');await until(s=>s.front==='Play','touch resume');
+  await button('Pause');await until(s=>s.front==='Pause','touch pause');
+  assert(await c.evaluate('sack.persistence'),'engine pause did not save its run');
+  await button('Go on');await until(s=>s.front==='Play','touch resume');
   state=await read();assert(await c.evaluate('sack.checkpoint()'),'run checkpoint failed: '+state.saved);const saved={tick:state.tick,entities:state.world.entities,score:state.world.resources.score};
   note('freeze');
   await c.call('Page.setWebLifecycleState',{state:'frozen'});await new Promise(r=>setTimeout(r,100));await c.call('Page.setWebLifecycleState',{state:'active'});await c.call('Page.bringToFront');await c.call('Emulation.setFocusEmulationEnabled',{enabled:true});
