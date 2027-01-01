@@ -23,20 +23,22 @@ priv linear struct Display {
     card: gpu.Gpu
     renderer: render.Renderer
     surface: gpu.Surface
+    band: u64 = 0
 }
 
-fn display_open(format: u32) -> u64 needs { wgpu.Host, gpu.Driver, Drawing } fails { gpu.Error } {
+fn display_open(format: u32) -> u64 needs { CaptionPainter, wgpu.Host, gpu.Driver, Drawing } fails { gpu.Error } {
     if format != 3 { fail gpu.Error { what: "open the browser renderer", why: "the shared renderer needs an rgba8unorm-srgb canvas view" } }
     let g = wgpu.open()?
     let made = try {
         let surface = wgpu.canvas(g, .Rgba8Srgb)?
         let renderer = Drawing.open(mut g)?
-        (renderer, surface)
+        let band = CaptionPainter.open()?
+        (renderer, surface, band)
     }
     match made {
         .Err(e) => { g.close()
             fail e }
-        .Ok((renderer, surface)) => match std.hot.try_box_new(Display { card: move g, renderer, surface }) {
+        .Ok((renderer, surface, band)) => match std.hot.try_box_new(Display { card: move g, renderer, surface, band }) {
             .Ok(id) => id
             .Err(p) => { display_release(move p)
                 fail gpu.Error { what: "keep the browser renderer", why: "out of memory" } }
@@ -44,26 +46,41 @@ fn display_open(format: u32) -> u64 needs { wgpu.Host, gpu.Driver, Drawing } fai
     }
 }
 
-fn display_release(move p: Display) needs { gpu.Driver } {
-    let Display { card, renderer, .. } = move p
+fn display_release(move p: Display) needs { CaptionPainter, gpu.Driver } {
+    let Display { card, renderer, band, .. } = move p
+    CaptionPainter.close(band, mut card)
     renderer.close(card)
     card.close()
 }
-fn display_put(id: u64, move p: Display) needs { gpu.Driver } {
+fn display_put(id: u64, move p: Display) needs { CaptionPainter, gpu.Driver } {
     match std.hot.try_box_put(id, move p) { .None => {}, .Some(left) => display_release(move left) }
 }
-fn display_close(id: u64) needs { gpu.Driver } {
+fn display_close(id: u64) needs { CaptionPainter, gpu.Driver } {
     match std.hot.try_box_into_inner<Display>(id) { .None => {}, .Some(p) => display_release(move p) }
 }
 
-fn display_draw(id: u64, scene: sack.Scene) needs { gpu.Driver, Drawing, Browser } fails { gpu.Error } {
+priv struct Drawn { reading: sack.OnScreen = sack.OnScreen {}, words: Vec<(str, str)> = [], language: str = "en" }
+
+fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Captions.new(), density: f32 = 1.0, reads: bool = false, previous_words: [(str, str)] = [], previous_language: str = "") -> Drawn needs { CaptionPainter, gpu.Driver, Drawing, Browser } fails { gpu.Error } {
     let .Some(p) = std.hot.try_box_take<Display>(id) else { fail gpu.Error { what: "draw the browser frame", why: "the renderer is closed" } }
     let drawn=false
+    let words: Vec<(str, str)> = []
     let done = try {
         let c = p.card.commands()?
         if c.next_picture(p.surface) is .Some(target) {
             p.renderer.time = scene.now.to_f32()
-            match try Drawing.draw(mut p.renderer, mut p.card, mut c, scene, target) {
+            p.renderer.caption_keys = captions.keys()
+            p.renderer.read_aloud = reads
+            let picture = try {
+                let game = CaptionPainter.prepare(p.band, mut p.card, target, scene.wishes, density)?
+                Drawing.draw(mut p.renderer, mut p.card, mut c, scene, game)?
+                words = p.renderer.take_caption_words()
+                // A new Screen asks for its translations one picture ahead. Recovery can reuse this unchanged scene's last words.
+                if words.is_empty() && p.renderer.language == previous_language { words = previous_words.to_vec() }
+                let lines = captions.text(p.renderer.language, words, p.renderer.caption_ui)
+                CaptionPainter.draw(p.band, mut p.card, mut c, target, lines, p.renderer.language, density, scene.pixel_art || p.renderer.pixel_art)?
+            }
+            match picture {
                 .Ok(_) => drawn=true
                 .Err(e) => {
                 // Return the linear list through submit, but never queue a partial browser picture.
@@ -75,9 +92,11 @@ fn display_draw(id: u64, scene: sack.Scene) needs { gpu.Driver, Drawing, Browser
         c.submit()?
         let paths = p.renderer.take_wanted()
         if !paths.is_empty() { Browser.message(8, std.bytes.of_str(std.json.encode(paths))) }
+        Drawn { reading: p.renderer.take_reading(), words: words.clone(), language: p.renderer.language.clone() }
     }
     let marker: [u8;1]=[if drawn && (done is .Ok(_)) {1} else {0}]
     Browser.message(7,marker)
+    for problem in CaptionPainter.problems(p.band) { Browser.message(4, std.bytes.of_str(problem)) }
     for problem in p.renderer.problems() { Browser.message(4, std.bytes.of_str(problem)) }
     p.renderer.clear_problems()
     display_put(id, move p)
@@ -85,7 +104,7 @@ fn display_draw(id: u64, scene: sack.Scene) needs { gpu.Driver, Drawing, Browser
 }
 
 /// Draws a supplied fixture through the complete engine renderer.
-pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, Drawing, Browser } {
+pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { CaptionPainter, gpu.Driver, Drawing, Browser } {
     let display = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.display } ?? 0
     match try display_draw(display, scene) {
         .Ok(_) => 1
@@ -95,7 +114,7 @@ pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene
 }
 
 /// Adds raw RGBA to the renderer's existing image arrival path.
-pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { gpu.Driver, Browser } {
+pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser } {
     let name = std.text.from_utf8_slice(path) ?? { return 0 }
     let display = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.display } ?? 0
     if width == 0 || height == 0 || width.to_u64() * height.to_u64() * 4 != bytes.len() { return 0 }
@@ -107,7 +126,7 @@ pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], widt
 }
 
 /// Preserves PNG texels exactly as the native host does.
-pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { gpu.Driver, Browser } {
+pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser } {
     let decoded = image.png_decode(bytes, image.Caps.default(), .Libpng) catch { _ => {
         let name = std.text.from_utf8_slice(path) ?? "(invalid UTF-8 path)"
         Browser.message(4, std.bytes.of_str("could not decode the browser PNG `$name`"))

@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 18
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 18
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
 |---|---|
 | `web` | The browser drives one frame at a time |
+| `caption_painter` | The build lends the shared Painter only to a game that uses wishes or menus |
 | `draw` | The shared renderer and passes over the browser gpu.Driver |
 
 ## `web.blood`: The browser drives one frame at a time
@@ -34,7 +35,7 @@ pub struct Event {
 pub fn input(events: Vec<Event>) -> Vec<sack.InputEvent> fails { std.Malformed }
 
 /// Starts a game with the page's saved entries. The opaque handle belongs to this wasm instance.
-pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32) -> u64 needs { Browser, gpu.Driver, wgpu.Host, Drawing }
+pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32) -> u64 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing }
 
 /// The kept driver state for an export to provide before it calls this host.
 pub fn driver<G: sack.Game + sack.World + std.Storable>(id: u64) -> u64
@@ -46,10 +47,10 @@ pub fn keep_layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str, 
 pub fn layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str) -> u64
 
 /// Closes only the graphics. The live world, clock, files, saves and queued input remain in this session.
-pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { gpu.Driver }
+pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { CaptionPainter, gpu.Driver }
 
 /// Attaches a new device and renderer to a suspended game, before its host attaches new kept layers.
-pub fn resume<G: sack.Game + sack.World + std.Storable>(id: u64, driver: u64, format: u32) -> u32 needs { Browser, gpu.Driver, wgpu.Host, Drawing }
+pub fn resume<G: sack.Game + sack.World + std.Storable>(id: u64, driver: u64, format: u32) -> u32 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing }
 
 /// Queues a batch of input for the next frame. 0 refuses the entire batch, 1 accepts it.
 pub fn events<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u8]) -> u32
@@ -61,19 +62,42 @@ pub fn resize<G: sack.Game + sack.World + std.Storable>(id: u64, width: f32, hei
 pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked: [u8], bytes: [u8], why: [u8], look: u32) -> u32
 
 /// Advances and presents one frame. 0 is an invalid handle, 1 continues, 2 ends the game.
-pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser, gpu.Driver, Drawing }
+pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { CaptionPainter, Browser, gpu.Driver, Drawing }
 
 /// Advances a frame and lends the same menus that the game's main shows. The callback receives the world and an opaque display handle.
-pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver, Drawing }
+pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { CaptionPainter, Browser, gpu.Driver, Drawing }
 
 /// Redraws the last scene and original UI callback after recovery, without advancing the game or its clock.
-pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver, Drawing }
+pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G, u64) -> ()) -> u32 needs { CaptionPainter, Browser, gpu.Driver, Drawing }
 
 /// Sends the complete state to the page's inspector, outside the game's hooks.
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.
-pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { gpu.Driver }
+pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { CaptionPainter, gpu.Driver }
+```
+
+## `caption_painter.blood`: The build lends the shared Painter only to a game that uses wishes or menus
+
+```blood
+/// A kept caption compositor outside game state. The generated entry supplies the shared Screen implementation.
+pub service CaptionPainter default NoCaptionPainter {
+    /// Keeps one display's compositor. A plain game returns zero.
+    fn open() -> u64 fails { gpu.Error };
+    /// Drops that compositor while its GPU is still open.
+    fn close(id: u64, mut g: gpu.Gpu);
+    /// Chooses the unchanged-size game target before the renderer draws.
+    fn prepare(id: u64, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32) -> gpu.Texture fails { gpu.Error };
+    /// Fits the complete picture above its translated caption lines.
+    fn draw(id: u64, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, lines: [str], language: str, density: f32, pixel_art: bool) fails { gpu.Error };
+    /// Reports caption layout and missing letters.
+    fn problems(id: u64) -> Vec<str>;
+    /// Whether this build has menus or speech for the accessible live region.
+    fn reads() -> bool;
+}
+
+/// An ordinary game without wishes keeps its original target, with no caption resources.
+pub layer NoCaptionPainter: CaptionPainter
 ```
 
 ## `draw.blood`: The shared renderer and passes over the browser gpu.Driver
@@ -92,11 +116,11 @@ pub layer FlatDrawing: Drawing needs { gpu.Driver, render.Passes }
 pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes }
 
 /// Draws a supplied fixture through the complete engine renderer.
-pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, Drawing, Browser }
+pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { CaptionPainter, gpu.Driver, Drawing, Browser }
 
 /// Adds raw RGBA to the renderer's existing image arrival path.
-pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { gpu.Driver, Browser }
+pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser }
 
 /// Preserves PNG texels exactly as the native host does.
-pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { gpu.Driver, Browser }
+pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser }
 ```

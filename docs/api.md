@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 191 types and 510 functions, in the namespace `sack`.
+Every game has it. These are its 192 types and 511 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3877,6 +3877,12 @@ pub fn Ctx.caption_keys(cx: Ctx) -> Vec<str>
 
 /// What a declaration lacks for sound captions. Calling this is optional, so a game that names none keeps its usual checks.
 pub fn Sound.problems(s: Sound) -> Vec<str>
+
+/// Keeps the last pointer fit without creating motion when a gamepad player has not moved the mouse.
+pub struct CaptionPointer { pub fit: Option<CaptionFit> = .None }
+
+/// Maps live input into the unchanged game coordinates. Recorded and scripted events are already in those coordinates.
+pub fn CaptionPointer.map(mut pointer: CaptionPointer, fit: Option<CaptionFit>, mouse: math.Vec2, events: Vec<InputEvent>, captured: bool = false) -> Vec<InputEvent>
 ```
 
 ## `eyes.blood`: Colours for people who do not see all of them

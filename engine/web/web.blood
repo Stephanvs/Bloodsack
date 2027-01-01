@@ -18,6 +18,13 @@ priv struct Session<G> {
     density: f32 = 1.0
     resized: Option<math.Vec2> = .None
     asked: Option<WindowRequest> = .None
+    captions: sack.Captions = sack.Captions.new()
+    caption_pointer: sack.CaptionPointer = sack.CaptionPointer {}
+    caption_fit: Option<sack.CaptionFit> = .None
+    physical_pointer: math.Vec2 = math.Vec2.ZERO
+    reader: sack.Reader = sack.Reader.new()
+    caption_words: Vec<(str, str)> = []
+    caption_language: str = ""
 }
 
 /// An event from the page. Coordinates are canvas pixels, and pad numbers count from one.
@@ -60,7 +67,7 @@ pub fn input(events: Vec<Event>) -> Vec<sack.InputEvent> fails { std.Malformed }
 }
 
 /// Starts a game with the page's saved entries. The opaque handle belongs to this wasm instance.
-pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32) -> u64 needs { Browser, gpu.Driver, wgpu.Host, Drawing } {
+pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32) -> u64 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing } {
     let entries = std.json.decode<Vec<sack.SaveEntry>>(std.text.from_utf8_slice(saves) ?? "[]") ?? []
     let game = sack.headless<G>(seed: seed, saves: entries)
     let display = display_open(format) catch { e => {
@@ -95,7 +102,7 @@ pub fn layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str) -> u6
 }
 
 /// Closes only the graphics. The live world, clock, files, saves and queued input remain in this session.
-pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { gpu.Driver } {
+pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { CaptionPainter, gpu.Driver } {
     let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
     display_close(s.display)
     s.display = 0
@@ -106,7 +113,7 @@ pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs {
 }
 
 /// Attaches a new device and renderer to a suspended game, before its host attaches new kept layers.
-pub fn resume<G: sack.Game + sack.World + std.Storable>(id: u64, driver: u64, format: u32) -> u32 needs { Browser, gpu.Driver, wgpu.Host, Drawing } {
+pub fn resume<G: sack.Game + sack.World + std.Storable>(id: u64, driver: u64, format: u32) -> u32 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing } {
     let waiting = std.hot.try_with_box_mut<Session<G>, bool>(id) { mut s => s.display == 0 } ?? false
     if !waiting { return 0 }
     let display = display_open(format) catch { e => { Browser.message(4, std.bytes.of_str(e.text())); return 0 } }
@@ -147,17 +154,28 @@ pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked
 }
 
 /// Advances and presents one frame. 0 is an invalid handle, 1 continues, 2 ends the game.
-pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser, gpu.Driver, Drawing } {
+pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { CaptionPainter, Browser, gpu.Driver, Drawing } {
     frame_with<G>(id, ns, width, height) { _, _ => {} }
 }
 
 /// Advances a frame and lends the same menus that the game's main shows. The callback receives the world and an opaque display handle.
-pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver, Drawing } {
+pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { CaptionPainter, Browser, gpu.Driver, Drawing } {
     let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
     let out = advance_session(mut s, ns, width, height)
+    s.captions.hear(out, ns.to_f32() / 1e9)
+    s.caption_fit = if out.scene.wishes.captions { .Some(sack.caption_fit(math.Vec2.new(width, height), out.scene.wishes, s.density)) } else { .None }
     window_request(mut s.asked, s.game.cx.window)
     shown(s.game.world, s.display)
-    display_draw(s.display, out.scene) catch { e => Browser.message(4, std.bytes.of_str(e.text())) }
+    let reads = CaptionPainter.reads() && out.scene.wishes.aloud != .Never
+    let drawn = display_draw(s.display, out.scene, s.captions, s.density, reads) catch { e => { Browser.message(4, std.bytes.of_str(e.text())); Drawn {} } }
+    if !drawn.words.is_empty() {
+        s.caption_words = drawn.words.clone()
+        s.caption_language = drawn.language.clone()
+    }
+    if CaptionPainter.reads() {
+        let spoken = s.reader.hear(out.spoken, drawn.reading, sack.Listening { on: reads, dt: ns.to_f32() / 1e9, game_speaks: out.speech.any({ x => x.abs() > 0.001 }), away: !s.game.cx.window.focused })
+        if spoken.stop || spoken.begin is .Some(_) { Browser.message(12, std.bytes.of_str(std.json.encode(Reading { stop: spoken.stop, text: spoken.begin ?? "", language: s.reader.language() }))) }
+    }
     present(mut s.heard, out)
     s.game.scene = out.scene
     let code: u32 = if out.last { 2 } else { 1 }
@@ -167,18 +185,25 @@ pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, wi
 
 fn advance_session<G: sack.Game + sack.World>(mut s: Session<G>, ns: u64, width: f32, height: f32) -> sack.FrameOut {
     s.game.cx.recycle(mut s.game.scene)
-    let incoming = sack.FrameIn { elapsed_ns: ns, view: math.Vec2.new(width, height), scale: s.density, resized: std.mem.take(mut s.resized), events: std.mem.take(mut s.events), files: std.mem.take(mut s.files) }
+    let raw = std.mem.take(mut s.events)
+    let previous = s.physical_pointer
+    for e in raw { if e is .Pointer(at) { s.physical_pointer = at } }
+    let events = if s.caption_fit is .None && s.caption_pointer.fit is .None { std.mem.take(mut raw) } else { s.caption_pointer.map(s.caption_fit, previous, raw, s.game.cx.window.cursor == .Captured) }
+    let incoming = sack.FrameIn { elapsed_ns: ns, view: math.Vec2.new(width, height), scale: s.density, resized: std.mem.take(mut s.resized), events, files: std.mem.take(mut s.files) }
     sack.advance(mut s.game.world, mut s.game.cx, incoming)
 }
 
 /// Redraws the last scene and original UI callback after recovery, without advancing the game or its clock.
-pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver, Drawing } {
+pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G, u64) -> ()) -> u32 needs { CaptionPainter, Browser, gpu.Driver, Drawing } {
     let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
     shown(s.game.world, s.display)
-    let drawn = try display_draw(s.display, s.game.scene)
+    let drawn = try display_draw(s.display, s.game.scene, s.captions, s.density, CaptionPainter.reads() && s.game.scene.wishes.aloud != .Never, s.caption_words, s.caption_language)
     let _ = std.hot.try_box_put(id, move s)
     match drawn { .Ok(_) => 1, .Err(e) => { Browser.message(4, std.bytes.of_str(e.text())); 0 } }
 }
+
+@derive(std.Json)
+priv struct Reading { stop: bool, text: str, language: str }
 
 /// Sends the complete state to the page's inspector, outside the game's hooks.
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser } {
@@ -189,7 +214,7 @@ pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs {
 }
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.
-pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { gpu.Driver } {
+pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { CaptionPainter, gpu.Driver } {
     let .Some(s) = std.hot.try_box_into_inner<Session<G>>(id) else { return false }
     display_close(s.display)
     true

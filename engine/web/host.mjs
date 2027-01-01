@@ -23,13 +23,13 @@ export function assetURL(path, base) {
 }
 
 export class Host {
-  constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow, onStatus } = {}) {
+  constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow, onStatus, onRead } = {}) {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
     this.images = new Map();
     this.sounds = new Map();
-    Object.assign(this,{onEnd,onError,onWindow,onStatus});
+    Object.assign(this,{onEnd,onError,onWindow,onStatus,onRead});
     this.generation=0;this.recoveries=[];this.losses=[];
     this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
@@ -55,6 +55,7 @@ export class Host {
         else if (kind === 9) this.renderer.discardNext = true;
         else if (kind === 10) this.followWindow(JSON.parse(text));
         else if (kind === 11) this.renderer.preparing=!!this.bytes(p,n)[0];
+        else if (kind === 12) this.onRead?.(JSON.parse(text));
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...gpu,

@@ -24,6 +24,21 @@ A browser without WebGPU gets a readable support page with browser names and
 the HTTPS requirement. The delivery uses plain HTML, CSS and modules, with no
 framework or outside fonts.
 
+Sound captions use `screen.CaptionBand`, shared with the desktop, and the same
+`sack.CaptionPointer` maps live input into the fitted complete game picture.
+Presses in the caption band stay outside the game; releases still reach it.
+The caption UI and atlas allocate only while captions are enabled. The build
+selects its adapter automatically from the same layer table for menus, or from
+wishes and speech in the game's packages. Plain games link no GUI or font data.
+
+The shared `sack.Reader` sends menu and game speech to a language-tagged
+`aria-live="polite"` region. With screen reader mode keeps that region ready;
+browsers expose no dependable screen-reader detection API. Never stops the
+Reader. This path does not need `speechSynthesis` or an external voice service.
+The browser and assistive technology control actual speech, interruption and
+voice speed; no claim about a particular screen reader speaking is made by the
+automated accessibility-tree check.
+
 The build asks Blood which generated shader factories reach the browser's
 renderer, and writes only those registry entries into its private copy. Swarm
 uses 11 entries with the shared renderer; the last uncompressed startup was
@@ -169,6 +184,39 @@ optional ordinary-copy path shares the draw's encoder and submit.
 `firstPictureMs` includes a valid loading picture. `firstGamePictureMs` requires
 the shared renderer to report a successful game draw and GPU completion; it is
 kept separate so a loading clear cannot count as a completed game picture.
+
+## Captions and accessible reading proof
+
+```
+blood build web_access_check.reference.main --dev -o .scratch/access-native.exe
+.scratch/access-native.exe
+blood run sack_tool.main -- build examples/web_access_check --web
+node tools/web/access-prove.mjs build/web/web_access_check .scratch/access-native
+```
+
+The normal game's source has no browser code. Forty frames include captions
+off and on, Dutch and Greek, a muffled sound and a short cue, larger letters,
+a press in the caption band and a press in the fitted menu. Eight checkpoints
+compare complete native state and pictures; Reader decisions must equal the
+live region's text, which must be exposed as a polite log in Edge's accessibility
+tree. The proof also destroys the device while Greek captions are visible and
+compares the recovered picture without another game update. Screen asks for
+caption translations a picture ahead; recovery reuses the unchanged scene's
+last translated words until its replacement state has them.
+
+The final replay passed eight complete states and nine pictures including
+recovery: 2,073,600 pixels, none over 6/255, maximum channel difference 1.
+The caption-enabled fixture is 2,022,870 bytes of wasm and 2,081,757 startup
+bytes raw, 816,347 with per-response gzip6, or 706,517 with Brotli6. Plain Swarm
+is 1,532,086 bytes of wasm and 1,592,083 startup bytes raw. Its eleven shader
+entries contain no Screen shader, and none of the three GUI font payloads is
+linked; the caption fixture contains both Screen entries and all three fonts.
+
+`--omit-captions` removes screen draws only after the off checkpoint and fails
+the Dutch comparison: 106,706 pixels over 6/255, maximum 255.
+`--omit-reading` disconnects the page callback and fails the game speech check
+(`One bell`). Both alter only served test code. Physical screen-reader audio
+remains unproven.
 
 ```
 node --test tools/web/host.test.mjs
