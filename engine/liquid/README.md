@@ -10,6 +10,8 @@ Default coastal absorption hides a bed about 8 metres below the mean waterline. 
 
 [Accepted shore pictures, optical witnesses and 0.0.30 costs](../../docs/design/research/sea-optics.md) record the current native checkpoint and its browser limits.
 
+[Floating crate and box-hull picture, native comparisons and replay proof](../../docs/design/research/sea-floating.md) cover `step_with` on the saved sea. `liquid_check.main -- sea-floating floating.png` captures the fixture without a window or sound.
+
 `blood run liquid_check.main -- sea-quality` compares actual GPU heights, slopes and filtered energy against the CPU. `sea-quality-broken` changes the actual uploaded level by 1 cm and must fail its height tolerance. `vulkan` selects the engine's Vulkan backend for either probe. WGSL is generated as well; the surface's browser execution is not yet validated.
 
 ```blood
