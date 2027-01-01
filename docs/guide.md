@@ -453,6 +453,10 @@ test "Market holds together" { assert sack.try_game<Market>() == "" }
 
 To see it, `main` names the package that draws it, as `sack add gui` prints. The comment in [`engine/gui/package.blood`](../engine/gui/package.blood) lists every widget. `v.controls([JUMP, FIRE])` is a whole page on which players choose their own keys.
 
+An explicit action binding claims that player's chosen movement buttons: bind Jump to W in settings, and W jumps without also moving through `move_dir` or `move_side`. Moving the binding elsewhere, clearing it or restoring its default gives the old buttons back. Each seat has its own choices; the analog stick, raw `held`/`pressed`/`released`, `axis` and `vector` keep their meaning. An action's declared defaults alone do not claim movement buttons.
+
+New recordings include `movement 1`. An older recording still plays when no override claims a movement button; a saved choice or a rebind during that run is refused by name, before its first frame or at the frame of the rebind: "recorded before movement respected rebound keys; record it again". No movement policy is carried in input or snapshots.
+
 ## 6. Put a game together from modules
 
 A module is a package, or a namespace, that owns its components and systems. It holds them in a struct with `@derive(sack.Part)`, and has a system trait of its own that names this part. The game puts the part in its world. The module does not know the game, or any other module.

@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 196 types and 518 functions, in the namespace `sack`.
+Every game has it. These are its 196 types and 521 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2315,11 +2315,17 @@ pub fn Input.stick(i: Input, side: Side) -> math.Vec2
 
 /// WASD, the arrow keys, the d-pad and the left stick as one direction of length at most 1, for a game seen
 /// from above. In one seen from the side W jumps, and with W held this gives less to the side: take `move_side`.
+/// A player's explicit action overrides claim their buttons, so those buttons no longer move that player.
+/// Moving, clearing or resetting the override gives them back; raw button reads and the left stick are unchanged.
 pub fn Input.move_dir(i: Input) -> math.Vec2
 
 /// Left and right alone, from -1 to 1: A and D, the arrow keys, the d-pad and the left stick. For a game seen from
-/// the side, where up is a jump and slows nobody down.
+/// the side, where up is a jump and slows nobody down. Respects the same action overrides as `move_dir`.
 pub fn Input.move_side(i: Input) -> f32
+
+/// An overridden movement button, if one is claimed by this input or any of its seats. Recording readers
+/// use this to refuse older runs whose meaning changed; it does not depend on which buttons are held.
+pub fn Input.claimed_movement(i: Input) -> Option<Button>
 
 /// Four buttons as a direction, for keys the player can rebind.
 pub fn Input.vector(i: Input, left: Button, right: Button, down: Button, up: Button) -> math.Vec2
@@ -3498,6 +3504,8 @@ pub struct Recording {
     pub shape: u64 = 0
     /// Opening-page order: 1 holds the first step, 0 is an older recording or a game without an opening page.
     pub opening: u64 = 0
+    /// Movement respects the player's action overrides from version 1. Zero is an older recording.
+    pub movement: u64 = 0
     // private state
 }
 
@@ -3559,6 +3567,13 @@ pub fn world_shape<W: World>() -> u64
 /// What to tell someone who runs a recording of another version of the game.
 pub const OTHER_VERSION: str = "this was recorded with another version of the game, so it may end differently"
 
+/// Refuses an old recording only when an action override changes ordinary movement. Hosts call it
+/// before running and after each recorded frame, so a later rebind is named at that frame too.
+pub fn check_recorded_movement(version: Option<u64>, input: Input, frame: u64 = 0) fails { BadRecording }
+
+/// Checks this recording against the action overrides currently chosen by its players.
+pub fn Recording.check_movement(r: Recording, input: Input, frame: u64 = 0) fails { BadRecording }
+
 /// Refuses a recording made with the earlier opening-page order. Ordinary games keep reading their recordings unchanged.
 pub fn Recording.check_opening(r: Recording, opening: u64) fails { BadRecording }
 
@@ -3589,6 +3604,8 @@ pub struct Boot {
     pub saves: Vec<SaveEntry> = []
     /// Asks for `FrameOut.snapshot` in the last frame, whoever ends the run.
     pub snapshot_last: bool = false
+    /// The movement version of a recording being played, or None for a live run. Never snapshot state.
+    pub recorded_movement: Option<u64> = .None
 }
 
 /// Everything a platform supplies. A port implements `boot`, `next_frame`, `present` and `log`.

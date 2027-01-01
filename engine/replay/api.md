@@ -42,7 +42,7 @@ pub fn difference<G: sack.World>(a: G, a_cx: sack.Ctx, b: G, b_cx: sack.Ctx) -> 
 pub fn compare<G: sack.Game + sack.World + std.Clone + Storable>(a: sack.Recording, b: sack.Recording, files: Map<str, Vec<u8>> = Map.new()) -> Option<Difference> fails { sack.BadRecording }
 
 /// `compare` for runs whose files differ: each playback was opened with its own folder.
-pub fn side_by_side<G: sack.Game + sack.World + std.Clone + Storable>(mut x: Playback<G>, mut y: Playback<G>) -> Option<Difference>
+pub fn side_by_side<G: sack.Game + sack.World + std.Clone + Storable>(mut x: Playback<G>, mut y: Playback<G>) -> Option<Difference> fails { sack.BadRecording }
 ```
 
 ## `playback.blood`: Going back and forth in a recorded run
@@ -64,10 +64,10 @@ pub struct Playback<G> {
 pub fn open<G: sack.Game + sack.World + std.Clone + Storable>(r: sack.Recording, files: Map<str, Vec<u8>> = Map.new()) -> Playback<G> fails { sack.BadRecording }
 
 /// Runs the next frame, and gives its picture and its sounds. `None` at the end.
-pub fn Playback.next<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>) -> Option<sack.FrameOut>
+pub fn Playback.next<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>) -> Option<sack.FrameOut> fails { sack.BadRecording }
 
 /// Goes to the state after `frame` frames of the run, forwards or backwards.
-pub fn Playback.seek_frame<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, frame: u64)
+pub fn Playback.seek_frame<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, frame: u64) fails { sack.BadRecording }
 
 /// What went wrong in the frames that ran, one line each, as `sack.Sim.problems` has it. A line comes once, also
 /// when the run went back and forth.
@@ -77,7 +77,7 @@ pub fn Playback.problems<G>(p: Playback<G>) -> Vec<str>
 pub fn Playback.problem_text<G>(p: Playback<G>) -> str
 
 /// Goes to `seconds` after the first frame that it shows.
-pub fn Playback.seek<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, seconds: f64)
+pub fn Playback.seek<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, seconds: f64) fails { sack.BadRecording }
 
 /// Frames that have run, counted from the start of the run.
 pub fn Playback.frame<G>(p: Playback<G>) -> u64
@@ -189,5 +189,5 @@ pub struct Film<G> {
 pub fn film<G: sack.Game + sack.World + std.Clone + Storable>(r: sack.Recording, rate: f64, files: Map<str, Vec<u8>> = Map.new()) -> Film<G> fails { sack.BadRecording }
 
 /// The next picture, or `None` at the end.
-pub fn Film.next<G: sack.Game + sack.World + std.Clone + Storable>(mut f: Film<G>) -> Option<Picture>
+pub fn Film.next<G: sack.Game + sack.World + std.Clone + Storable>(mut f: Film<G>) -> Option<Picture> fails { sack.BadRecording }
 ```

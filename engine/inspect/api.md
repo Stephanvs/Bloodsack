@@ -368,7 +368,7 @@ pub struct Session<G> {
 pub fn Session.new<G: sack.Game + sack.World + std.Clone + std.Storable>(how: How, boot: sack.Boot) -> Session<G> fails { sack.BadRecording }
 
 /// One frame of the host: the game runs or stands still, and the panel is built. The answer is for the host.
-pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(mut s: Session<G>, input: sack.FrameIn) -> sack.FrameOut needs { std.tasks.Tasks }
+pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(mut s: Session<G>, input: sack.FrameIn) -> sack.FrameOut needs { std.tasks.Tasks } fails { sack.BadRecording }
 
 /// `sack.run_with` for a game that somebody looks into. `write` puts a text into a file, by its path. A `#` in the path is for
 /// a number that no file there has yet, and the answer is the path that was written.

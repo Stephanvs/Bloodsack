@@ -312,6 +312,8 @@ pub struct DesktopOptions {
     pub script: Vec<Scripted> = []
     /// Does what happens in this recording as if the player did it, in the same frames. `play` puts it into `script`.
     pub hand: str = ""
+    /// The version of a hand-authored input recording, when `play` has read one. No snapshot state.
+    pub hand_movement: Option<u64> = .None
     /// Runs the recording in this file instead of listening to the player, then ends.
     pub replay: str = ""
     /// Hands the recording of `replay` over with `Played.recording`, and goes on reporting what the player does. For a
