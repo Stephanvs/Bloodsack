@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 170
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 172
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -828,6 +828,10 @@ pub fn GroundStream.shown_height(s: GroundStream, x: f32, z: f32, how: PageSampl
 
 /// Surface normal from the same global drawing field, independent of which patch or parent supplies a vertex.
 pub fn GroundStream.shown_normal(s: GroundStream, x: f32, z: f32, exact: bool = false) -> Option<math.Vec3>
+
+/// Explicit painted coverage in the global drawing field, including neighbour halos, ancestor blending and arrival fades.
+/// Automatic material rules belong to ground.Style; fine physics and authored paint queries still use `sample`.
+pub fn GroundStream.shown_paint(s: GroundStream, x: f32, z: f32, exact: bool = false) -> Option<math.Vec4>
 ```
 
 ## `page_lod.blood`: One quadtree across an immutable paged source
@@ -842,6 +846,10 @@ pub struct PageView {
     pub patches: Vec<PagePatch> = []
     pub waiting: bool = true
 }
+
+/// Refuses a paged view whose detail radius could make planning grow with the full finest world.
+/// Paged views allow at most eight patch widths at full detail. Ordinary Terrain keeps its existing choices.
+pub fn Detail.check_pages(d: Detail, build: assets.GroundBuild) fails { assets.BadGround }
 
 /// Plans the same global patch mesh as ordinary terrain. `height` is ground under the viewer in local metres.
 /// Missing data changes only its area's supplying page. The drawing sampler blends ancestor contributions at shared global points.

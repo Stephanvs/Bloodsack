@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 9
+Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 14
 functions of the package, in the namespace `ground`.
 
 | File | What it holds |
@@ -46,11 +46,22 @@ pub struct Layer {
 }
 
 /// Lends terrain to ground.Show. The layer is required, so forgetting it is a compile-time error.
-pub service Shelf { fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) }
+pub service Shelf {
+    fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style)
+    fn lend_pages(terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: Style)
+}
 
-/// Shows all terrain entities at their Transform3, once per picture under platform.play_with.
+/// A terrain store that can be lent to Show. Both views borrow their original store without copying it.
+pub trait Shown {
+    /// The ordinary terrain store, when this is one.
+    fn ordinary(terrain: Self) -> Option<view sack.Store<worlds.Terrain>> from { terrain };
+    /// The paged terrain store, when this is one.
+    fn paged(terrain: Self) -> Option<view sack.Store<worlds.GroundStream>> from { terrain };
+}
+
+/// Shows all ordinary or paged terrain entities at their Transform3, once per picture under platform.play_with.
 /// Positive scale, rotation, edits and holes have the same placement as Part.stand_on.
-pub fn show(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf }
+pub fn show<T: Shown>(terrain: T, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf }
 
 /// Adds terrain to the normal deferred surfaces and the sun's maps, with separate culling for every view.
 /// A game without terrain keeps the ordinary drawing plan and no terrain buffers; its pipeline inventory goes last.
@@ -80,6 +91,21 @@ pub fn ground_fs() -> gpu.Shader
 
 /// `ground_layer_fs` of `shaders/layers.slang`.
 pub fn ground_layer_fs() -> gpu.Shader
+
+/// `ground_pages_layer_fs` of `shaders/page_layers.slang`.
+pub fn ground_pages_layer_fs() -> gpu.Shader
+
+/// `ground_page_probe_cs` of `shaders/page_probe.slang`.
+pub fn ground_page_probe_cs() -> gpu.Shader
+
+/// `ground_pages_vs` of `shaders/pages.slang`.
+pub fn ground_pages_vs() -> gpu.Shader
+
+/// `ground_pages_shadow_vs` of `shaders/pages.slang`.
+pub fn ground_pages_shadow_vs() -> gpu.Shader
+
+/// `ground_pages_fs` of `shaders/pages.slang`.
+pub fn ground_pages_fs() -> gpu.Shader
 ```
 
 ## `weights.blood`: `weights`

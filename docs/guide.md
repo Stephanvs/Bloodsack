@@ -1287,13 +1287,24 @@ The builder derives parents and checks borders before publishing `land.ground-in
 `sack check` validates the source, and `sack bake` copies its files one at a time.
 
 Keep `worlds.GroundStream.open("hills/land.ground-index")` as a component, and call
-`w.land.follow(mut cx, w.transform, [player_place])` once in update, with player places in world coordinates. This single call exchanges recorded file
-answers and selects nearby pages, also when `land` is a store. The default source budget is
-384 MiB; `GroundStream.with(path, limit: 64 * 1024 * 1024, prefetch: 1)` changes it. Missing data
-is `GroundSample.Waiting`, never a zero-height surface. The source cache and offline builders
-are ready; paged drawing, collision and walking support are the next pieces. Use ordinary
-`Terrain` for a game that needs those today. [The paging plan](design/world-pages.md) records
-the limits and remaining proof.
+`w.land.follow(mut cx, w.transform, [player_place])` once in update, with player places in world
+coordinates. This single call exchanges recorded file answers and selects nearby pages. The default source budget is
+384 MiB; `GroundStream.with(path, limit: 256 * 1024 * 1024, prefetch: 1)` changes it. Missing data
+is `GroundSample.Waiting`, never a zero-height surface. A single component's `follow` takes
+source-local places instead, for custom hosts.
+
+Provide `ground.Show` and lend `ground.show(w.land, w.transform)` in the normal drawing callback.
+One global patch mesh covers the source. Missing areas borrow parents while healthy areas keep
+their own detail. Heights and painted coverage blend near missing edges and fade in over 30 game
+ticks after upload; exact pictures finish fades immediately. Each picture uploads at most one
+page. Drawing reserves its CPU copies, atlas and pending uploads under the same source limit,
+and names a budget that is too small. Paged `Detail.near` allows at most eight patch widths;
+reduce it or increase `Detail.patch` when that limit is named.
+
+Paged drawing and file loading are ready. Collision and the walking proof are the next piece:
+use ordinary `Terrain` when a game needs solid ground today. Distant sun maps currently use the
+root parent, with a named limitation when it has geometric error. Accurate distant shadows still
+need ordinary terrain. [The paging record](design/world-pages.md) has the pictures and measured limits.
 
 ### A body that floats
 

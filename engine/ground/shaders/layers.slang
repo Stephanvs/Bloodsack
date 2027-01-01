@@ -12,7 +12,14 @@ FRAGMENT_SAMPLED(Sampler2D, height2, 8);
 FRAGMENT_SAMPLED(Sampler2D, color3, 9);
 FRAGMENT_SAMPLED(Sampler2D, normal3, 10);
 FRAGMENT_SAMPLED(Sampler2D, height3, 11);
+#ifdef PAGE_LAYERS
+#include "pages.slangh"
+FRAGMENT_STORAGE(StructuredBuffer<uint>, page_raw, 12);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, page_table, 13);
+FRAGMENT_UNIFORM(PageField, page_field, 2);
+#else
 FRAGMENT_STORAGE(StructuredBuffer<float>, painted, 12);
+#endif
 
 float4 automatic(float height, float slope)
 {
@@ -24,8 +31,12 @@ float4 cell_weights(int2 cell, float4 rules)
 {
     int n = int(material.grid.x);
     cell = clamp(cell, 0, n - 1);
+#ifdef PAGE_LAYERS
+    float4 weights = page_paint(page_raw, page_table, page_field, cell);
+#else
     uint word = asuint(painted[asuint(material.layers.y) + cell.y * n + cell.x]);
     float4 weights = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255;
+#endif
     weights *= float4(1, material.layers.x > 1 ? 1 : 0, material.layers.x > 2 ? 1 : 0, material.layers.x > 3 ? 1 : 0);
     float sum = dot(weights, 1);
     return weights / max(sum, 1) + rules * (1 - min(sum, 1));
@@ -142,7 +153,14 @@ void sample_layer(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
 [shader("fragment")]
 Out ground_layer_fs(Seen i)
 {
+#ifdef PAGE_LAYERS
+    Out o;
+    o.surface = float4(fold(normalize(i.normal)), clamp(material.eye.z, 0.045, 1), 1);
+    o.albedo = float4(material.color.rgb, 0); o.glow = float4(0, 0, 0, material.eye.w);
+    o.motion = page_changed(page_table, page_field, i.grid.xy) ? float2(8, -8) : (i.last.xy / i.last.z - i.now.xy / i.now.z) * float2(0.5, -0.5);
+#else
     Out o = plain(i, painted);
+#endif
     float4 weights = weights_at(i), heights = 0;
     float3 colors[4], normals[4];
     float2 at = i.grid.xy * material.grid.y * material.layers.w;

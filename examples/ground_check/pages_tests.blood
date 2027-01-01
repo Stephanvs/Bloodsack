@@ -1,0 +1,259 @@
+namespace ground_check
+
+@derive(sack.World)
+pub struct PageTime { pub ids: sack.Entities = sack.Entities.new() }
+impl sack.Game for PageTime { fn start(mut _cx: sack.Ctx) -> PageTime { PageTime {} } }
+
+fn page_value(x: i32, z: i32) -> assets.GroundValue {
+    let a = x.to_f32(); let b = z.to_f32()
+    assets.GroundValue { height: a * 0.001 + b * 0.002 + 4.0 * (std.f32.sin(a * std.f32.PI * 0.5) + std.f32.sin(b * std.f32.PI * 0.5)) + 6.0 * (std.f32.sin(a * std.f32.PI * 0.25) + std.f32.sin(b * std.f32.PI * 0.25)) }
+}
+fn page_time(mut source: worlds.GroundStream, tick: u64, eye: math.Vec3 = math.Vec3.new(40.0, 3.0, 40.0)) {
+    let t = sack.headless<PageTime>(); t.cx.time.tick = tick; t.cx.time.frame = tick + 1
+    source.follow(mut t.cx, [eye])
+}
+fn page_bytes(pages: [assets.GroundPage], key: assets.GroundKey) -> Vec<u8> {
+    for p in pages { if p.key == key { return p.bytes().to_vec() } }
+    assert false; []
+}
+fn pages_source(skip: assets.GroundKey -> bool, failed: bool = false, decorated: bool = false) -> (worlds.GroundStream, Vec<worlds.GroundWant>, Vec<assets.GroundPage>) fails { assets.BadGround } {
+    let build = assets.GroundBuild { pages: 4 }; let index = assets.GroundIndex.new(build)?
+    let pages: Vec<assets.GroundPage> = []
+    for level in 0..3u32 { for z in 0..(4u32 >> level) { for x in 0..(4u32 >> level) {
+        let p = assets.GroundPage.generate(build, assets.GroundKey { level, x: x.to_i32(), z: z.to_i32() }) { x, z =>
+            let value = page_value(x, z)
+            if decorated {
+                let count: u16 = 0; let red: u32 = 0; let green: u32 = 0; let blue: u32 = 0
+                for dz in 0..(1u32 << level).to_i32() { for dx in 0..(1u32 << level).to_i32() {
+                    let a = (x + dx).to_f32() + 0.5 - 128.0; let b = (z + dz).to_f32() + 0.5 - 256.0
+                    if a * a + b * b <= 64.0 { count += 1 }
+                    if z + dz < 160 && ((x + dx) & 1) == 0 { red += 1 } else if x + dx < 256 { green += 1 } else { blue += 1 }
+                } }
+                let total = 1u32 << (level * 2)
+                value.open = count; value.weights = red * 255 / total | (green * 255 / total) << 8 | (blue * 255 / total) << 16
+            }
+            value
+        }?.bounded(-64.0, 64.0, 128.0)?
+        index.add(p)?; pages.push(move p)
+    } } }
+    let source = worlds.GroundStream.open("land.ground-index")
+    source.look([math.Vec3.new(40.0, 3.0, 40.0)]); let first = source.take_wants()[0].clone()
+    assert source.supply(first, index.bytes()?)
+    let delayed: Vec<worlds.GroundWant> = []
+    for _ in 0..32 {
+        source.look([math.Vec3.new(40.0, 3.0, 40.0)])
+        for want in source.take_wants() {
+            let key = want.key ?? { assert false; continue }
+            if skip(key) { if failed { assert !source.supply(want, [], "permanent test page failure") } else { delayed.push(want.clone()) } }
+            else { assert source.supply(want, page_bytes(pages, key)) }
+        }
+    }
+    page_time(mut source, 60)
+    (source, delayed, pages)
+}
+fn page_offset(key: assets.GroundKey) -> u64 {
+    let side: u64 = 4; let out: u64 = 0
+    for _ in 0..key.level { out += side * side; side /= 2 }
+    out + key.z.to_u64() * side + key.x.to_u64()
+}
+fn page_queries() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for z in [127.999f32, 128.0, 128.001, 145.0, 193.0, 255.999, 256.0, 256.001] {
+        for x in [127.999f32, 128.0, 128.001, 145.0, 193.0, 255.999, 256.0, 321.0] { out.append_copy([x, z, 0.0, 0.0]) }
+    }
+    out
+}
+fn page_probe(mut g: gpu.Gpu, source: worlds.GroundStream, exact: bool = false) -> (f32, f32) needs { gpu.Driver } fails { gpu.Error } {
+    try {
+    let raw = g.buffer((21 * assets.GROUND_PAGE_BYTES).to_u32(), gpu.BufferUse { storage: true, compute_read: true })?; defer g.release_buffer(raw)
+    let table = g.buffer((42 + 576) * 4, gpu.BufferUse { storage: true, compute_read: true })?; defer g.release_buffer(table)
+    let queries = g.buffer(64 * 16, gpu.BufferUse { storage: true, compute_read: true })?; defer g.release_buffer(queries)
+    let answers = g.buffer(64 * 32, gpu.BufferUse { storage: true, compute_write: true })?; defer g.release_buffer(answers)
+    let words: Vec<u32> = Vec.filled(42 + 576, 0)
+    let stage = g.staging((21 * (assets.GROUND_PAGE_BYTES + 512) + 4096).to_u32())?; defer g.release_staging(move stage)
+    source.visit { slot, page, arrived, _ =>
+        stage.bytes(g, raw, (slot.to_u64() * assets.GROUND_PAGE_BYTES).to_u32(), page.bytes())
+        let at = page_offset(page.key) * 2; words[at] = slot + 1
+        words[at + 1] = (if source.tick() >= arrived { std.num.min(source.tick() - arrived, 30).to_f32() / 30.0 } else { 0.0 }).to_bits()
+    }
+    for n in 0..source.viewer_places().len() { words[42 + n * 2] = source.viewer_places()[n].x.to_bits(); words[43 + n * 2] = source.viewer_places()[n].z.to_bits() }
+    let q = page_queries(); stage.u32s(g, table, 0, words); stage.f32s(g, queries, 0, q)
+    let pipeline = g.compute(ground.ground_page_probe_cs())?
+    let c = g.commands()?; stage.flush(g, mut c)
+    let pass = c.compute([], [answers]); pass.bind(pipeline); pass.buffers([raw, table, queries])
+    let field: [f32; 8] = [4.0, 1.0, 2.0, source.viewer_places().len().to_f32(), -64.0, 64.0, if exact { 1.0 } else { 0.0 }, 0.0]
+    c.compute_floats(0, field); pass.dispatch(1); pass.end(); c.submit_and_wait(g)?
+    let actual = g.read_buffer(answers, 0, answers.bytes)?
+    let height: f32 = 0.0; let normal: f32 = 0.0
+    for n in 0..64 {
+        let expected = source.shown_height(q[n * 4], q[n * 4 + 1], exact: exact) ?? 1000.0
+        let got = std.f32.from_bits(std.bytes.load_u32_le(actual, n * 32)); height = std.num.max(height, (got - expected).abs())
+        let expected_n = source.shown_normal(q[n * 4], q[n * 4 + 1], exact) ?? math.Vec3.ZERO
+        let got_n = math.Vec3.new(std.f32.from_bits(std.bytes.load_u32_le(actual, n * 32 + 4)), std.f32.from_bits(std.bytes.load_u32_le(actual, n * 32 + 8)), std.f32.from_bits(std.bytes.load_u32_le(actual, n * 32 + 12)))
+        normal = std.num.max(normal, got_n.sub(expected_n).length())
+        let painted = source.shown_paint(std.f32.floor(q[n * 4]) + 0.5, std.f32.floor(q[n * 4 + 1]) + 0.5, exact) ?? math.Vec4.ZERO
+        let want = [painted.x, painted.y, painted.z]
+        for k in 0..3 { let got = std.f32.from_bits(std.bytes.load_u32_le(actual, n * 32 + 16 + k * 4)); assert (want[k] - got).abs() < 0.00001 }
+        for level in 0..3u32 {
+            let stride = (1u32 << level).to_f32()
+            let key = assets.GroundKey { level, x: (q[n * 4] / (128.0 * stride)).to_i32(), z: (q[n * 4 + 1] / (128.0 * stride)).to_i32() }
+            if source.get(key) is .Some(page) {
+                let cell = page.cell((q[n * 4] / stride - key.x.to_f32() * 128.0).to_i32(), (q[n * 4 + 1] / stride - key.z.to_f32() * 128.0).to_i32()) ?? assets.GroundValue {}
+
+                let open = cell.open > 0 && cell.open.to_u32() * 2 >= 1u32 << (level * 2)
+                assert std.f32.from_bits(std.bytes.load_u32_le(actual, n * 32 + 28)) == (if open { 1.0 } else { 0.0 })
+                break
+            }
+        }
+    }
+    g.release_compute(pipeline)
+    assert height < 0.0001 && normal < 0.0005
+    (height, normal)
+    } catch { gpu.Error { what, why } => { dbg("page probe: $what: $why"); fail gpu.Error { what, why } } }
+}
+
+@timeout(ms: 120000)
+test "the actual paged shader matches CPU seams permanent failure delayed walking and cold levels on both backends" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?; defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?; defer g.close()
+            let healthy = pages_source({ _ => false })?.0
+            let a = page_probe(mut g, healthy, true)?
+            let painted = pages_source({ _ => false }, false, true)?.0
+            let _ = page_probe(mut g, painted, true)?
+            let gap = assets.GroundKey { x: 1, z: 1 }
+            let broken = pages_source({ key => key == gap }, true, true)?.0
+            let b = page_probe(mut g, broken)?
+            assert broken.problems().filter({ line => line.contains("permanent test page failure") }).len() == 1
+            let (walk, delayed, pages) = pages_source({ key => key.level == 0 && key.x == 2 }, false, true)?
+            page_time(mut walk, 300, math.Vec3.new(257.0, 3.0, 193.0))
+            let c = page_probe(mut g, walk)?
+            for want in delayed { assert walk.supply(want, page_bytes(pages, want.key ?? { assert false; continue })) }
+            let d = page_probe(mut g, walk)?
+            page_time(mut walk, 315, math.Vec3.new(257.0, 3.0, 193.0)); let e = page_probe(mut g, walk)?
+            page_time(mut walk, 330, math.Vec3.new(257.0, 3.0, 193.0)); let f = page_probe(mut g, walk)?
+            let parent = assets.GroundKey { level: 1 }
+            let (cold, waits, bodies) = pages_source({ key => key == parent || key == gap }, false, true)?
+            let h = page_probe(mut g, cold)?
+            for want in waits { if want.key == .Some(parent) { assert cold.supply(want, page_bytes(bodies, parent)) } }
+            page_time(mut cold, 75); let i = page_probe(mut g, cold)?
+            for want in waits { if want.key == .Some(gap) { assert cold.supply(want, page_bytes(bodies, gap)) } }
+            let j = page_probe(mut g, cold, true)?
+            dbg("page shader $backend: seams=$a failure=$b walk=[$c,$d,$e,$f] cold=[$h,$i,$j]")
+            assert p.complaints().is_empty()
+        }
+    }
+}
+
+fn pages_view(far: bool) -> sack.Scene {
+    let scene = sack.Scene.new(); scene.camera.view = math.Vec2.new(640.0, 360.0); scene.eye.fov = 55.0; scene.adapts = false
+    if far { scene.look(math.Vec3.new(540.0, 350.0, 540.0), math.Vec3.ZERO) }
+    else { scene.look(math.Vec3.new(-63.0, 48.0, 54.0), math.Vec3.new(-63.0, 0.0, -63.0)) }
+    scene.sun(math.Vec3.new(-4.0, -1.0, -0.5))
+    scene
+}
+
+@timeout(ms: 120000)
+test "paged drawing matches whole terrain depth and makes near far and failed-page pictures" {
+    provide { std.sys.Host, platform.Plain, vulkan.Backend, gpu.Checked, ground.Show } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?; defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?; defer g.close()
+            let r = render.Renderer.open(mut g)?; defer r.close(g); r.exact = true
+            let ids = sack.Entities.new(); let e = ids.spawn()
+            let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); let (source, _, _) = pages_source({ _ => false })?; pages.add(e, move source)
+            let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3.at(math.Vec3.new(-256.0, 0.0, -256.0)))
+            let style = ground.Style { detail: worlds.Detail { patch: 8, near: 64.0 }, layers: [ground.Layer { color: sack.Color.rgb(0.12, 0.3, 0.08) }, ground.Layer { color: sack.Color.rgb(0.5, 0.35, 0.2) }, ground.Layer { color: sack.Color.rgb(0.36, 0.4, 0.43) }] }
+            let saved_depth: Vec<Vec<u8>> = []
+            for far in [false, true] {
+                let scene = pages_view(far)
+                let pixels: Vec<u8> = []
+                for _ in 0..(if far { 1u64 } else { 24u64 }) { ground.show(pages, at, style); pixels = r.snapshot(mut g, scene, 640, 360)? }
+                let name = ".scratch/pages-$backend-${if far { "far" } else { "near" }}"
+                ground_check.materials.write_png("$name.png", pixels, 640, 360)?
+                let depth = r.texture("depth") ?? { assert false; return }; saved_depth.push(g.read_texture(depth)?)
+            }
+            let whole: sack.Store<worlds.Terrain> = sack.Store.new(); let terrain = worlds.Terrain.new(512, 1.0)
+            terrain.fill { x, z => page_value(x.to_i32(), z.to_i32()).height }; whole.add(e, move terrain)
+            let most: f32 = 0.0; let wrong: u64 = 0; let visible: u64 = 0
+            for n in 0..2 {
+                ground.show(whole, at, style); let _ = r.snapshot(mut g, pages_view(n == 1), 640, 360)?
+                let depth = g.read_texture(r.texture("depth") ?? { assert false; return })?
+                for i in 0..640 * 360 {
+                    let a = depth_at(saved_depth[n], i); let b = depth_at(depth, i)
+                    if a > 0.0 || b > 0.0 { visible += 1 }
+                    let error = (a - b).abs(); most = std.num.max(most, error); if error > 0.00001 { wrong += 1 }
+                }
+            }
+            dbg("paged raster $backend: visible=$visible wrong=$wrong maximum_depth=$most")
+            assert visible > 20000 && wrong < 24 && most < 0.0001
+            let gap = assets.GroundKey { x: 1, z: 1 }; let (broken, _, _) = pages_source({ key => key == gap }, true)?; pages.add(e, move broken)
+            for far in [false, true] {
+                let pixels: Vec<u8> = []
+                for _ in 0..(if far { 1u64 } else { 24u64 }) { ground.show(pages, at, style); pixels = r.snapshot(mut g, pages_view(far), 640, 360)? }
+                ground_check.materials.write_png(".scratch/pages-$backend-${if far { "far" } else { "near" }}-failed.png", pixels, 640, 360)?
+            }
+            assert p.complaints().is_empty()
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "the parent normal picture and low sun error name the detail lost while a fine page is absent" {
+    provide { std.sys.Host } {
+        let healthy = pages_source({ _ => false })?.0
+        let broken = pages_source({ key => key == assets.GroundKey { x: 1, z: 1 } }, true)?.0
+        let pixels: Vec<u8> = []
+        let degrees: f32 = 0.0; let sum: f32 = 0.0; let changed: u64 = 0
+        for z in 0..128 { for side in 0..2 { for x in 0..128 {
+            let a = healthy.shown_normal(128.5 + x.to_f32(), 128.5 + z.to_f32(), true) ?? math.Vec3.Y
+            let b = broken.shown_normal(128.5 + x.to_f32(), 128.5 + z.to_f32(), true) ?? math.Vec3.Y
+            let angle = std.f32.acos(std.num.clamp(a.dot(b), -1.0, 1.0)) * (180.0 / std.f32.PI)
+            if side == 0 { degrees = std.num.max(degrees, angle); sum += angle; if angle > 1.0 { changed += 1 } }
+            let n = if side == 0 { a } else { b }
+            for value in [n.x, n.y, n.z] { pixels.push(std.num.clamp(std.f32.round((value * 0.5 + 0.5) * 255.0), 0.0, 255.0).to_u8()) }; pixels.push(255)
+        } } }
+        ground_check.materials.write_png(".scratch/pages-parent-normals.png", pixels, 256, 128)?
+        let root = healthy.get(assets.GroundKey { level: 2 }) ?? { assert false; return }
+        let error: f32 = 0.0
+        for z in 0..513 { for x in 0..513 {
+            let fine = healthy.shown_height(x.to_f32(), z.to_f32(), exact: true) ?? 1000.0
+            error = std.num.max(error, (fine - root.height(x.to_f32() * 0.25, z.to_f32() * 0.25)).abs())
+        } }
+        let displacement = error * 4.0
+        dbg("parent normal: maximum=$degrees mean=${sum / 16384.0} pixels_over_1_degree=$changed/16384; root error=$error metres; sun (-4,-1,0) horizontal bound=$displacement metres, ${displacement / (500.0 / 2048.0)} and ${displacement / (1600.0 / 2048.0)} map texels")
+        assert changed > 10000 && degrees > 20.0 && error > 10.0
+    }
+}
+
+@timeout(ms: 120000)
+test "the paged surface really opens a four-page hole and paints both sides of a page border" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked, ground.Show } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?; defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?; defer g.close()
+            let r = render.Renderer.open(mut g)?; defer r.close(g); r.exact = true
+            let ids = sack.Entities.new(); let e = ids.spawn()
+            let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); let (source, _, _) = pages_source({ _ => false }, false, true)?; pages.add(e, move source)
+            let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3.at(math.Vec3.new(-256.0, 0.0, -256.0)))
+            let style = ground.Style { detail: worlds.Detail { patch: 8, near: 64.0 }, layers: [ground.Layer { color: sack.Color.rgb(1.0, 0.0, 0.0) }, ground.Layer { color: sack.Color.rgb(0.0, 1.0, 0.0) }, ground.Layer { color: sack.Color.rgb(0.0, 0.0, 1.0) }] }
+            let scene = sack.Scene.new(); scene.camera.view = math.Vec2.new(640.0, 360.0); scene.adapts = false
+            scene.look(math.Vec3.new(-128.0, 50.0, 0.001), math.Vec3.new(-128.0, 0.0, 0.0)); scene.eye.fov = 50.0
+            for _ in 0..24 { ground.show(pages, at, style); let _ = r.snapshot(mut g, scene, 640, 360)? }
+            let depth = g.read_texture(r.texture("depth") ?? { assert false; return })?
+            assert depth_at(depth, 180 * 640 + 320) == 0.0
+            let point = math.Vec3.new(150.0 - 256.0, page_value(150, 256).height, 0.0)
+            let pixel = scene.pixel_of(point) ?? { assert false; return }
+            assert depth_at(depth, pixel.y.to_u64() * 640 + pixel.x.to_u64()) > 0.0
+            scene.look(math.Vec3.new(0.0, 48.0, -62.999), math.Vec3.new(0.0, 0.0, -63.0)); scene.eye.fov = 100.0
+            ground.show(pages, at, style); let _ = r.snapshot(mut g, scene, 640, 360)?
+            for (x, color) in [(223i32, [0u8, 255, 0]), (289, [0, 0, 255])] {
+                let point = math.Vec3.new(x.to_f32() - 256.0, page_value(x, 193).height, -63.0)
+                let pixel = scene.pixel_of(point) ?? { assert false; return }
+                solid_at(g, r, pixel.y.to_u64() * 640 + pixel.x.to_u64(), color)?
+            }
+            assert p.complaints().is_empty()
+        }
+    }
+}

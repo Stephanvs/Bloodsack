@@ -12,6 +12,9 @@ pub struct PageSample { pub minimum: u32 = 0, pub exact: bool = false }
 @derive(Copy)
 priv struct PageMix { own: f32 = 0.0, value: f32 = 0.0, near: f32 = 0.0, edge: f32 = 0.0 }
 
+@derive(Copy)
+priv struct PagePaintMix { own: f32 = 0.0, value: math.Vec4 = math.Vec4.ZERO, near: f32 = 0.0, edge: math.Vec4 = math.Vec4.ZERO }
+
 priv fn GroundStream.page_record(s: GroundStream, key: assets.GroundKey) -> Option<view GroundResident> from { s } {
     for r in s.slots { if r.key == .Some(key) && r.page.is_some() { return .Some(r) } }
     .None
@@ -134,4 +137,65 @@ priv fn GroundStream.field_normal_at(s: GroundStream, x: i32, z: i32, spacing: f
     let c = s.shown_height(x.to_f32() * spacing, north, exact: exact) ?? { return .None }
     let d = s.shown_height(x.to_f32() * spacing, south, exact: exact) ?? { return .None }
     .Some(math.Vec3.new(-(b - a) / (east - west), 1.0, -(d - c) / (south - north)).normalize_or_zero())
+}
+
+priv fn page_paint_value(page: assets.GroundPage, x: f32, z: f32) -> math.Vec4 {
+    let c = page.cell(std.num.clamp(std.f32.floor(x).to_i32(), -1, 128), std.num.clamp(std.f32.floor(z).to_i32(), -1, 128)) ?? assets.GroundValue {}
+    math.Vec4.new((c.weights & 255).to_f32(), ((c.weights >> 8) & 255).to_f32(), ((c.weights >> 16) & 255).to_f32(), (c.weights >> 24).to_f32()).scale(1.0 / 255.0)
+}
+
+priv fn GroundStream.paint_mix(s: GroundStream, build: assets.GroundBuild, level: u32, u: f32, v: f32, close: bool, exact: bool) -> PagePaintMix {
+    let stride = (1u32 << level).to_f32(); let side = (build.pages >> level).to_i32()
+    let x = std.num.min((u / (128.0 * stride)).to_i32(), side - 1); let z = std.num.min((v / (128.0 * stride)).to_i32(), side - 1)
+    let root = (build.levels() ?? 1) - 1
+    let out = PagePaintMix {}; let own_left = 1.0f32; let near_left = 1.0f32; let weight = 0.0f32; let sum = math.Vec4.ZERO
+    for (dx, dz) in [(0i32, 0i32), (-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+        let key = assets.GroundKey { level, x: x + dx, z: z + dz }
+        if key.x < 0 || key.z < 0 || key.x >= side || key.z >= side { continue }
+        let px = u / stride - key.x.to_f32() * 128.0; let pz = v / stride - key.z.to_f32() * 128.0
+        let ex = px - std.num.clamp(px, 0.0, 128.0); let ez = pz - std.num.clamp(pz, 0.0, 128.0)
+        let distance = std.f32.sqrt(ex * ex + ez * ez)
+        if distance >= PAGE_BLEND_CELLS { continue }
+        let .Some(r) = s.page_record(key) else { continue }; let .Some(page) = r.page else { continue }
+        let age = if s.clock_tick >= r.arrived { std.num.min(s.clock_tick - r.arrived, PAGE_FADE_TICKS).to_f32() / PAGE_FADE_TICKS.to_f32() } else { 0.0 }
+        if exact || level == root || (close && distance <= 1.0) { age = 1.0 }
+        if age <= 0.0 { continue }
+        let value = page_paint_value(page, px, pz)
+        if distance == 0.0 { own_left *= 1.0 - age; out.value = value; if age == 1.0 { return PagePaintMix { own: 1.0, value } } }
+        else {
+            let a = 1.0 - distance / PAGE_BLEND_CELLS; let influence = age * a * a * (3.0 - 2.0 * a)
+            near_left *= 1.0 - influence
+            let w = influence / std.num.max(distance * distance, 0.000001); sum = sum.add(value.scale(w)); weight += w
+        }
+    }
+    out.own = 1.0 - own_left; out.near = 1.0 - near_left
+    if weight > 0.0 { out.edge = sum.scale(1.0 / weight) }
+    out
+}
+
+priv fn GroundStream.paint_cell(s: GroundStream, build: assets.GroundBuild, x: i32, z: i32, exact: bool) -> math.Vec4 {
+    let n = (build.pages * 128).to_i32()
+    let u = std.num.clamp(x, 0, n - 1).to_f32() + 0.5; let v = std.num.clamp(z, 0, n - 1).to_f32() + 0.5
+    let close = false
+    for place in s.viewer_places() { let dx = place.x - u * build.spacing; let dz = place.z - v * build.spacing; if dx * dx + dz * dz <= PAGE_CLOSE_METRES * PAGE_CLOSE_METRES { close = true; break } }
+    let mixes: [PagePaintMix; 8] = [PagePaintMix {}; 8]; let count: u64 = 0; let value = math.Vec4.ZERO
+    for level in 0..(build.levels() ?? 1) {
+        let mix = s.paint_mix(build, level, u, v, close, exact)
+        if mix.own == 1.0 { value = mix.value; break }; mixes[count] = mix; count += 1
+    }
+    while count > 0 { count -= 1; let mix = mixes[count]; value = mix.value.scale(mix.own).add(mix.edge.scale(mix.near).add(value.scale(1.0 - mix.near)).scale(1.0 - mix.own)) }
+    value
+}
+
+/// Explicit painted coverage in the global drawing field, including neighbour halos, ancestor blending and arrival fades.
+/// Automatic material rules belong to ground.Style; fine physics and authored paint queries still use `sample`.
+pub fn GroundStream.shown_paint(s: GroundStream, x: f32, z: f32, exact: bool = false) -> Option<math.Vec4> {
+    let .Some(index) = s.directory else { return .None }; let build = index.build
+    let end = (build.pages * 128).to_f32() * build.spacing
+    if !x.is_finite() || !z.is_finite() || x < 0.0 || z < 0.0 || x > end || z > end || s.get(assets.GroundKey { level: (build.levels() ?? 1) - 1 }).is_none() { return .None }
+    let u = x / build.spacing - 0.5; let v = z / build.spacing - 0.5
+    let i = std.f32.floor(u).to_i32(); let j = std.f32.floor(v).to_i32(); let fu = u - i.to_f32(); let fv = v - j.to_f32()
+    let a = s.paint_cell(build, i, j, exact).scale(1.0 - fu).add(s.paint_cell(build, i + 1, j, exact).scale(fu))
+    let b = s.paint_cell(build, i, j + 1, exact).scale(1.0 - fu).add(s.paint_cell(build, i + 1, j + 1, exact).scale(fu))
+    .Some(a.scale(1.0 - fv).add(b.scale(fv)))
 }

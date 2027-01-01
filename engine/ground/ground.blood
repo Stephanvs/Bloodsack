@@ -33,11 +33,33 @@ pub struct Layer {
 }
 
 /// Lends terrain to ground.Show. The layer is required, so forgetting it is a compile-time error.
-pub service Shelf { fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) }
+pub service Shelf {
+    fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style)
+    fn lend_pages(terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: Style)
+}
 
-/// Shows all terrain entities at their Transform3, once per picture under platform.play_with.
+/// A terrain store that can be lent to Show. Both views borrow their original store without copying it.
+pub trait Shown {
+    /// The ordinary terrain store, when this is one.
+    fn ordinary(terrain: Self) -> Option<view sack.Store<worlds.Terrain>> from { terrain };
+    /// The paged terrain store, when this is one.
+    fn paged(terrain: Self) -> Option<view sack.Store<worlds.GroundStream>> from { terrain };
+}
+impl Shown for sack.Store<worlds.Terrain> {
+    fn ordinary(terrain: sack.Store<worlds.Terrain>) -> Option<view sack.Store<worlds.Terrain>> { .Some(terrain) }
+    fn paged(terrain: sack.Store<worlds.Terrain>) -> Option<view sack.Store<worlds.GroundStream>> { .None }
+}
+impl Shown for sack.Store<worlds.GroundStream> {
+    fn ordinary(terrain: sack.Store<worlds.GroundStream>) -> Option<view sack.Store<worlds.Terrain>> { .None }
+    fn paged(terrain: sack.Store<worlds.GroundStream>) -> Option<view sack.Store<worlds.GroundStream>> { .Some(terrain) }
+}
+
+/// Shows all ordinary or paged terrain entities at their Transform3, once per picture under platform.play_with.
 /// Positive scale, rotation, edits and holes have the same placement as Part.stand_on.
-pub fn show(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf } { Shelf.lend(terrain, transform, style) }
+pub fn show<T: Shown>(terrain: T, transform: sack.Store<sack.Transform3>, style: Style = Style {}) needs { Shelf } {
+    if Shown.ordinary(terrain) is .Some(land) { Shelf.lend(land, transform, style) }
+    if Shown.paged(terrain) is .Some(land) { Shelf.lend_pages(land, transform, style) }
+}
 
 struct Land {
     entity: sack.Id
@@ -58,6 +80,8 @@ struct Land {
 
 struct Picture {
     lands: Vec<Land> = []
+    pages: Vec<PagedLand> = []
+    exact: bool = false
     style: Style = Style {}
     device: u64 = 0
     notes: Vec<str> = []
@@ -77,6 +101,7 @@ fn mark_of(t: worlds.Terrain) -> u64 {
 }
 
 fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) {
+    for land in mut s.pages { land.active = false }
     let appearance = s.style.layers != style.layers || s.style.high != style.high || s.style.height_fade != style.height_fade || s.style.steep != style.steep || s.style.slope_fade != style.slope_fade || s.style.blend != style.blend || s.style.color != style.color || s.style.roughness != style.roughness
     if appearance { s.style = style.clone() } else { s.style.detail = style.detail }
     s.notes.clear()
@@ -201,7 +226,10 @@ pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, ren
     defer end_picture(move held);
 
     fn prepare(mut p: render.Preparation) {
-        let active = std.sync.Shared.with_mutex(held) { mut s => s.lands.any({ land => land.active }) }
+        let (active, paged) = std.sync.Shared.with_mutex(held) { mut s =>
+            let paged = s.pages.any({ land => land.active })
+            (paged || s.lands.any({ land => land.active }), paged)
+        }
         if active { p.space = true; p.surfaces = true }
         render.Prepares.prepare(mut p)
         let order: render.LoadOrder = if active { .First } else { .Last }
@@ -210,10 +238,21 @@ pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, ren
         p.draw("ground shadow", shadow_spec(), order)
         p.draw("ground far", far_spec(), order)
         p.draw("ground numeric image", numeric_spec(), order)
+        if paged {
+            p.draw("ground pages surface", page_surface_spec(), .First)
+            p.draw("ground pages layers", page_surface_spec(true), .First)
+            p.draw("ground pages shadow", page_shadow_spec(), .First)
+            p.draw("ground pages far", page_shadow_spec(true), .First)
+        }
     }
 
     fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) {
         std.sync.Shared.with_mutex(held) { mut s => s.keep(terrain, transform, style) }
+        lent.lend(!terrain.is_empty())
+    }
+
+    fn lend_pages(terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: Style) {
+        std.sync.Shared.with_mutex(held) { mut s => s.keep_pages(terrain, transform, style) }
         lent.lend(!terrain.is_empty())
     }
 
@@ -223,15 +262,17 @@ pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, ren
         if plan.is_first() && !lent.open() { plan.refuse(render.not_lent("ground.Show", "ground.show(w.terrain, w.transform)")) }
         let draws = false
         std.sync.Shared.with_mutex(held) { mut s =>
+            s.exact = plan.exact
             for note in s.notes { plan.note(note) }
-            if s.lands.any({ land => land.active || land.buffer.is_some() }) {
+            if s.lands.any({ land => land.active || land.buffer.is_some() }) || !s.pages.is_empty() {
                 plan.pass("ground prepare", at: .Prepare, once: true)
-                if s.lands.any({ land => land.active }) {
+                if s.lands.any({ land => land.active }) || s.pages.any({ land => land.active }) {
                     plan.space = true
                     draws = true
                     if plan.has("depth") { plan.pass("ground surface", at: .Surface, writes: ["depth", "surface", "albedo", "glow", "motion"]) }
                     else { plan.pass("ground surface", at: .Surface, makes: [render.Make { name: "depth", format: .Depth32 }, render.Make { name: "surface" }, render.Make { name: "albedo", format: .Rgba8 }, render.Make { name: "glow" }, render.Make { name: "motion", format: .Rg16Float }]) }
                     for land in s.lands { if land.active { plan.shadow_casters.push(caster(land)) } }
+                    for land in s.pages { if land.active && land.ready() { plan.shadow_casters.push(page_caster(land)); land.shadow_note(mut plan) } }
                 }
             }
         }
@@ -268,7 +309,12 @@ fn hold_ground() -> std.sync.Shared<std.sync.Mutex<Picture>> needs { render.Laye
 }
 
 fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
-    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; s.images.clear(); s.blank = .None; s.tiled = .None; s.device = g.id() }
+    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; for land in mut s.pages { land.forgot_device() }; s.images.clear(); s.blank = .None; s.tiled = .None; s.device = g.id() }
+    for land in mut s.pages {
+        if !land.active { if land.retired(g)? { land.close(mut g) }; continue }
+        land.upload(mut g, mut c, s.exact)?
+    }
+    s.pages.retain { land => land.active || land.buffer.is_some() }
     for land in mut s.lands {
         if !land.active { if land.buffer is .Some(b) { g.release_buffer(b) }; land.buffer = .None; continue }
         if !land.dirty { continue }
@@ -295,7 +341,7 @@ fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
         land.dirty = false; land.full = false; land.rows.clear()
     }
     s.lands.retain { land => land.active }
-    if s.lands.is_empty() { for image in s.images { g.release_texture(image.texture) }; s.images.clear(); if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None; if s.tiled is .Some(t) { g.release_sampler(t) }; s.tiled = .None }
+    if s.lands.is_empty() && s.pages.is_empty() { for image in s.images { g.release_texture(image.texture) }; s.images.clear(); if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None; if s.tiled is .Some(t) { g.release_sampler(t) }; s.tiled = .None }
 }
 
 /// Heights followed by sums of open cells at each power-of-two level. A coarse hole follows Terrain.mesh's majority rule.
@@ -460,6 +506,7 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
         }
     }
     pass.end()
+    s.page_surface(mut g, mut c, mut f, pictures, available)?
 }
 
 fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
@@ -488,6 +535,7 @@ fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
         }
         pass.end()
     }
+    s.page_shadows(mut g, mut c, mut f, far)?
 }
 
 fn surface_spec(layered: bool = false) -> gpu.GraphicsSpec {

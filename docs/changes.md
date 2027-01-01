@@ -5,6 +5,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 ## January 2027
 
 - **A recording keeps the whole loading progress.** The count of prepared drawing programs, which comes before the first picture is known, was left out, so a loading page could hear one answer more in the run than in its replay. Older recordings still play.
+- **Paged terrain can be drawn with the ordinary ground call.** `ground.show(w.land, w.transform)` accepts a store of `worlds.GroundStream`. One global quadtree keeps shared edges while missing areas borrow parents; local height and paint blends use game time. Uploads and retained drawing copies share the source's byte limit. Ordinary terrain keeps its existing shaders, buffers and passes. Paged collision remains unfinished. Distant shadows use the root parent and name their accuracy limitation.
+
 - **Following paged terrain uses its placement.** Stores now call `w.land.follow(mut cx, w.transform, [player_place])` with world-space player places, matching `ground.show` and `stand_on`. Missing or invalid transforms are named before loading. A single `GroundStream` still takes source-local places for custom hosts.
 
 - **A UI loads its font assets without a saved readiness flag.** Call `ui.load_font(mut cx.files, FONT)` in every update, including while paused. It caches the host checksum beside the decoded font, retries corrected files and names missing or broken files by path in `cx.problems`; built-in letters stay available. New projects link to the recipe. Desktop input methods receive a candidate-area update only when its rectangle or field changes, or text input reopens.

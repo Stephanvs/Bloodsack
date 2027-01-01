@@ -1,0 +1,156 @@
+namespace ground
+
+@derive(sack.World)
+pub struct PageClock { pub ids: sack.Entities = sack.Entities.new() }
+impl sack.Game for PageClock { fn start(mut _cx: sack.Ctx) -> PageClock { PageClock {} } }
+
+fn page_test_source(limit: u64 = worlds.GROUND_MEMORY, shadow_error: f32 = 0.0) -> worlds.GroundStream fails { assets.BadGround } {
+    let build = assets.GroundBuild { pages: 2 }
+    let index = assets.GroundIndex.new(build)?
+    let pages: Vec<assets.GroundPage> = []
+    for level in 0..2u32 { for z in 0..(2u32 >> level) { for x in 0..(2u32 >> level) {
+        let p = assets.GroundPage.generate(build, assets.GroundKey { level, x: x.to_i32(), z: z.to_i32() }) { x, z => assets.GroundValue { height: x.to_f32() * 0.02 + z.to_f32() * 0.01 } }?
+        let p = p.bounded(p.low, p.high, shadow_error)?
+        index.add(p)?; pages.push(move p)
+    } } }
+    let source = worlds.GroundStream.with("land.ground-index", worlds.GroundStreamOptions { limit })
+    source.look([math.Vec3.new(20.0, 3.0, 30.0)])
+    let first = source.take_wants()[0].clone(); assert source.supply(first, index.bytes()?)
+    for _ in 0..4 {
+        source.look([math.Vec3.new(20.0, 3.0, 30.0)])
+        for want in source.take_wants() { for page in pages { if want.key == .Some(page.key) { assert source.supply(want, page.bytes().to_vec()) } } }
+    }
+    let t = sack.headless<PageClock>(); t.cx.time.tick = 60
+    source.follow(mut t.cx, [math.Vec3.new(20.0, 3.0, 30.0)])
+    source
+}
+
+test "the parent shadow limitation is named in ordinary frame problems" {
+    provide { gpu.Sim, render.Engine, Show } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, page_test_source(worlds.GROUND_MEMORY, 1.0)?)
+        let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3 {})
+        for _ in 0..2 { show(pages, at); let _ = r.snapshot(mut g, scene(), 64, 64)? }
+        assert r.problems().any { note => note.contains("paged distant shadows use parent") && note.contains("ordinary terrain") }
+    }
+}
+
+test "drawing reserves the whole source and GPU lifetime before retaining a CPU copy" {
+    let ids = sack.Entities.new(); let e = ids.spawn()
+    let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, page_test_source(3 * 1024 * 1024)?)
+    let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3 {})
+    let picture = Picture {}; picture.keep_pages(pages, at, Style {})
+    assert picture.pages.is_empty()
+    assert picture.notes.any { note => note.contains("source, drawing and fenced uploads") && note.contains("raise ground `limit`") }
+}
+
+test "a replacement atlas waits for its last submitted picture before taking new GPU room" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let land = PagedLand { entity: e, source: page_test_source()?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent?
+        let before = land.buffer; assert before.is_some() && land.ready()
+        land.reset = true
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent?
+        assert land.buffer == before && land.copied == 0 && !land.ready()
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent?
+        assert land.buffer != before && land.ready() && land.keys.filter({ key => key.is_some() }).len() == 1
+        land.close(mut g)
+    }
+}
+
+test "page uploads publish complete payloads only and copy one page per picture within the byte limit" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let source = page_test_source()?
+        let land = PagedLand { entity: e, source, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        let build = (land.source.index() ?? { assert false; return }).build
+        let root = assets.GroundKey { level: 1 }
+        assert !land.has(root)
+        for frame in 0..5 {
+            let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent?
+            assert land.copied <= PAGE_BYTES + page_table_bytes(build) && land.copied < 1024 * 1024
+            assert land.keys.filter({ key => key.is_some() }).len() == frame + 1
+            assert land.has(root)
+            let table = land.table ?? { assert false; return }
+            let actual = g.read_buffer(table, 0, table.bytes)?
+            for n in 0..land.words.len() { assert std.bytes.load_u32_le(actual, n * 4) == land.words[n] }
+            land.source.visit { slot, page, _, _ =>
+                if land.has(page.key) {
+                    let buffer = land.buffer ?? { assert false; return }
+                    let bytes = g.read_buffer(buffer, 0, buffer.bytes) ?? { assert false; return }
+                    let start = slot.to_u64() * PAGE_BYTES
+                    assert bytes[start..start + PAGE_BYTES] == page.bytes()
+                }
+            }
+        }
+        assert land.keys.cap() == land.keys.len() && land.ticks.cap() == land.ticks.len() && land.words.cap() == land.words.len() && land.uploads.len() == 3
+        assert page_room(land.source, build) <= land.source.limit()
+        land.close(mut g)
+    }
+}
+
+test "queued GPU pages begin their fade when published in game time and pictures finish it" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let land = PagedLand { entity: e, source: page_test_source()?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        let build = (land.source.index() ?? { assert false; return }).build
+        for _ in 0..2 {
+            let c = g.commands()?; let up = try land.upload(mut g, mut c, false); let sent = try c.submit(); up?; sent?
+        }
+        let fine: Option<assets.GroundKey> = .None
+        for key in land.keys { if key is .Some(k) && k.level == 0 { fine = .Some(k) } }
+        let fine = fine ?? { assert false; return }; let age_at = page_address(build, fine) * 2 + 1
+        assert land.words[age_at] == 0.0f32.to_bits()
+        let old = land.words[age_at]
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, false); let sent = try c.submit(); up?; sent?
+        assert land.words[age_at] == old
+        let t = sack.headless<PageClock>(); t.cx.time.tick = 75; t.cx.time.frame = 1
+        land.source.follow(mut t.cx, [math.Vec3.new(20.0, 3.0, 30.0)])
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, false); let sent = try c.submit(); up?; sent?
+        assert land.words[age_at] == 0.5f32.to_bits()
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, true); let sent = try c.submit(); up?; sent?
+        assert land.words[age_at] == 1.0f32.to_bits()
+        land.close(mut g)
+    }
+}
+
+test "a busy upload ring keeps its mapping instead of growing staging memory" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let land = PagedLand { entity: e, source: page_test_source()?, at: sack.Transform3 {}, before: sack.Transform3 {} }
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, false); let sent = try c.submit(); up?; sent?
+        // All three fences can remain pending. A skipped preparation does not allocate another ring.
+        for ring in mut land.uploads { ring.fence.ask(g, land.table ?? { assert false; return }, 0, 1)?; ring.state = 2 }
+        let before = land.words.clone(); let keys = land.keys.clone()
+        let c = g.commands()?; let up = try land.upload(mut g, mut c, false); let sent = try c.submit(); up?; sent?
+        assert land.words == before && land.keys == keys && land.uploads.len() == 3
+        land.close(mut g)
+    }
+}
+
+test "paged loans prepare their four shader families while ordinary loans keep five unchanged families" {
+    provide { gpu.Sim, render.Engine, Show } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let ids = sack.Entities.new(); let e = ids.spawn()
+        let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, page_test_source()?)
+        let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3 {})
+        show(pages, at)
+        let p = r.preparation_for(sack.Scene.new())
+        assert p.space && p.surfaces
+        let names = ["ground pages surface", "ground pages layers", "ground pages shadow", "ground pages far"]
+        for name in names { assert p.wants.any { want => want is .Drawing { name: found, order: .First, .. } && name == found } }
+        for job in p.jobs_through(g, .First) { assert g.prepare_job(job) }
+        g.defer_pipelines(true); r.scheduled(true)
+        let before = gpu.SimCounts.pipelines()
+        let _ = r.snapshot(mut g, scene(), 64, 64)?
+        assert gpu.SimCounts.pipelines() == before
+    }
+}

@@ -1,0 +1,201 @@
+// Matches worlds/page_field.blood. All patch and page boundaries query this one global field.
+#include "output.slangh"
+struct PageField { float4 shape; float4 range; }; // pages, spacing, root level, players; low, high, exact, minimum
+
+WGSL_INLINE uint page_index(PageField field, uint level, int2 cell)
+{
+    uint side = uint(field.shape.x), at = 0;
+    for (uint k = 0; k < level; ++k) { at += side * side; side /= 2; }
+    return at + uint(cell.y) * side + uint(cell.x);
+}
+WGSL_INLINE uint page_count(PageField field)
+{
+    uint side = uint(field.shape.x), count = 0;
+    for (uint k = 0; k <= uint(field.shape.z); ++k) { count += side * side; side /= 2; }
+    return count;
+}
+WGSL_INLINE uint page_slot(StructuredBuffer<uint> table, PageField field, uint level, int2 cell)
+{
+    int side = int(uint(field.shape.x) >> level);
+    if (any(cell < 0) || any(cell >= side)) return 0;
+    return table[page_index(field, level, cell) * 2];
+}
+WGSL_INLINE bool page_close(StructuredBuffer<uint> table, PageField field, float2 uv)
+{
+    uint at = page_count(field) * 2;
+    for (uint k = 0; k < uint(field.shape.w); ++k) {
+        float2 delta = uv * field.shape.y - asfloat(uint2(table[at + k * 2], table[at + k * 2 + 1]));
+        if (dot(delta, delta) <= 256) return true;
+    }
+    return false;
+}
+WGSL_INLINE float page_at(StructuredBuffer<uint> raw, uint slot, int2 cell)
+{
+    cell = clamp(cell, -1, 129);
+    return asfloat(raw[(slot - 1) * 46752 + 16 + (cell.y + 1) * 131 + cell.x + 1]);
+}
+WGSL_INLINE float page_halo(StructuredBuffer<uint> raw, uint slot, float2 uv)
+{
+    uv = clamp(uv, -1, 129); int2 p = clamp(int2(floor(uv)), -1, 128); float2 f = uv - p;
+    float a = page_at(raw, slot, p), d = page_at(raw, slot, p + 1);
+    return f.x >= f.y ? a + (page_at(raw, slot, p + int2(1, 0)) - a) * f.x + (d - page_at(raw, slot, p + int2(1, 0))) * f.y
+                     : a + (page_at(raw, slot, p + int2(0, 1)) - a) * f.y + (d - page_at(raw, slot, p + int2(0, 1))) * f.x;
+}
+WGSL_INLINE float page_age(StructuredBuffer<uint> table, PageField field, uint level, int2 cell, bool close, float distance)
+{
+    if (field.range.z > 0 || level == uint(field.shape.z) || (close && distance <= 1)) return 1;
+    return asfloat(table[page_index(field, level, cell) * 2 + 1]);
+}
+struct PageMix { float own; float value; float near; float edge; };
+WGSL_INLINE PageMix page_mix(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, uint level, float2 uv, bool close)
+{
+    float stride = float(1u << level), root_stride = float(1u << uint(field.shape.z));
+    int side = int(uint(field.shape.x) >> level);
+    int2 cell = min(int2(uv / (128 * stride)), side - 1);
+    uint root = page_slot(table, field, uint(field.shape.z), int2(0));
+    float base = page_halo(raw, root, uv / root_stride);
+    PageMix out = { 0, 0, 0, 0 };
+    float own_left = 1, near_left = 1, weight = 0, sum = 0;
+    for (int k = 0; k < 9; ++k) {
+        // Centre first, followed by the eight neighbours in the CPU reference's order.
+        int j = k - 1;
+        int2 delta = k == 0 ? int2(0) : int2(j % 3 - 1, j / 3 - 1);
+        if (k >= 5) { ++j; delta = int2(j % 3 - 1, j / 3 - 1); }
+        int2 key = cell + delta;
+        uint slot = page_slot(table, field, level, key);
+        if (slot == 0) continue;
+        float2 p = uv / stride - float2(key) * 128;
+        float distance = length(p - clamp(p, 0, 128));
+        if (distance >= 16) continue;
+        float age = page_age(table, field, level, key, close, distance);
+        if (age <= 0) continue;
+        float2 at = clamp(p, -1, 129), global = (float2(key) * 128 + at) * stride;
+        float value = clamp(page_halo(raw, slot, at) + base - page_halo(raw, root, global / root_stride), field.range.x, field.range.y);
+        if (distance == 0) {
+            own_left *= 1 - age; out.value = value;
+            if (age == 1) { out.own = 1; return out; }
+        } else {
+            float a = 1 - distance / 16, influence = age * a * a * (3 - 2 * a);
+            near_left *= 1 - influence;
+            float w = influence / max(distance * distance, 0.000001); sum += value * w; weight += w;
+        }
+    }
+    out.own = 1 - own_left; out.near = 1 - near_left;
+    if (weight > 0) out.edge = sum / weight;
+    return out;
+}
+WGSL_INLINE float page_height(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, float2 uv)
+{
+    uv = clamp(uv, 0, field.shape.x * 128);
+    bool close = page_close(table, field, uv);
+    PageMix mixes[8]; uint count = 0; float value = 0;
+    for (uint level = uint(field.range.w); level <= uint(field.shape.z); ++level) {
+        PageMix mix = page_mix(raw, table, field, level, uv, close);
+        if (mix.own == 1) { value = mix.value; break; }
+        mixes[count++] = mix;
+    }
+    while (count > 0) { PageMix mix = mixes[--count]; value = mix.own * mix.value + (1 - mix.own) * (mix.near * mix.edge + (1 - mix.near) * value); }
+    return clamp(value, field.range.x, field.range.y);
+}
+WGSL_INLINE float3 page_normal_at(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, int2 p)
+{
+    int n = int(field.shape.x) * 128;
+    int w = max(p.x - 1, 0), e = min(p.x + 1, n), a = max(p.y - 1, 0), b = min(p.y + 1, n);
+    return normalize(float3(-(page_height(raw, table, field, float2(e, p.y)) - page_height(raw, table, field, float2(w, p.y))) / ((e - w) * field.shape.y), 1,
+                            -(page_height(raw, table, field, float2(p.x, b)) - page_height(raw, table, field, float2(p.x, a))) / ((b - a) * field.shape.y)));
+}
+WGSL_INLINE float3 page_normal(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, float2 uv)
+{
+    int2 p = min(int2(clamp(uv, 0, field.shape.x * 128)), int(field.shape.x * 128) - 1); float2 f = uv - p;
+    return normalize(lerp(lerp(page_normal_at(raw, table, field, p), page_normal_at(raw, table, field, p + int2(1, 0)), f.x),
+                          lerp(page_normal_at(raw, table, field, p + int2(0, 1)), page_normal_at(raw, table, field, p + 1), f.x), f.y));
+}
+// Selects the best resident cell. The one-cell halo supplies the shared material and hole edge.
+WGSL_INLINE uint3 page_cell(StructuredBuffer<uint> table, PageField field, float2 uv, uint minimum = 0)
+{
+    for (uint level = minimum; level <= uint(field.shape.z); ++level) {
+        float stride = float(1u << level); int2 cell = min(int2(max(uv, 0) / (128 * stride)), int(uint(field.shape.x) >> level) - 1);
+        uint slot = page_slot(table, field, level, cell);
+        if (slot != 0) {
+            int2 at = clamp(int2(floor(uv / stride - float2(cell) * 128)), -1, 128);
+            return uint3(slot, uint((at.y + 1) * 130 + at.x + 1), level);
+        }
+    }
+    return uint3(0);
+}
+WGSL_INLINE float4 page_color(StructuredBuffer<uint> raw, uint slot, float2 uv)
+{
+    int2 cell = clamp(int2(floor(uv)), -1, 128);
+    uint word = raw[(slot - 1) * 46752 + 29852 + (cell.y + 1) * 130 + cell.x + 1];
+    return float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255;
+}
+struct PagePaintMix { float own; float4 value; float near; float4 edge; };
+WGSL_INLINE PagePaintMix page_paint_mix(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, uint level, float2 uv, bool close)
+{
+    float stride = float(1u << level); int side = int(uint(field.shape.x) >> level);
+    int2 cell = min(int2(uv / (128 * stride)), side - 1);
+    PagePaintMix out = { 0, float4(0), 0, float4(0) };
+    float own_left = 1, near_left = 1, weight = 0; float4 sum = 0;
+    for (int k = 0; k < 9; ++k) {
+        int j = k - 1; int2 delta = k == 0 ? int2(0) : int2(j % 3 - 1, j / 3 - 1);
+        if (k >= 5) { ++j; delta = int2(j % 3 - 1, j / 3 - 1); }
+        int2 key = cell + delta; uint slot = page_slot(table, field, level, key);
+        if (slot == 0) continue;
+        float2 p = uv / stride - float2(key) * 128; float distance = length(p - clamp(p, 0, 128));
+        if (distance >= 16) continue;
+        float age = page_age(table, field, level, key, close, distance);
+        if (age <= 0) continue;
+        float4 value = page_color(raw, slot, p);
+        if (distance == 0) {
+            own_left *= 1 - age; out.value = value;
+            if (age == 1) { out.own = 1; return out; }
+        } else {
+            float a = 1 - distance / 16, influence = age * a * a * (3 - 2 * a);
+            near_left *= 1 - influence;
+            float w = influence / max(distance * distance, 0.000001); sum += value * w; weight += w;
+        }
+    }
+    out.own = 1 - own_left; out.near = 1 - near_left;
+    if (weight > 0) out.edge = sum / weight;
+    return out;
+}
+WGSL_INLINE float4 page_paint(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, int2 cell)
+{
+    float2 uv = float2(clamp(cell, 0, int(field.shape.x * 128) - 1)) + 0.5;
+    bool close = page_close(table, field, uv);
+    PagePaintMix mixes[8]; uint count = 0; float4 value = 0;
+    for (uint level = 0; level <= uint(field.shape.z); ++level) {
+        PagePaintMix mix = page_paint_mix(raw, table, field, level, uv, close);
+        if (mix.own == 1) { value = mix.value; break; }
+        mixes[count++] = mix;
+    }
+    while (count > 0) { PagePaintMix mix = mixes[--count]; value = mix.own * mix.value + (1 - mix.own) * (mix.near * mix.edge + (1 - mix.near) * value); }
+    return value;
+}
+
+WGSL_INLINE bool page_changed(StructuredBuffer<uint> table, PageField field, float2 uv)
+{
+    for (uint level = 0; level <= uint(field.shape.z); ++level) {
+        float stride = float(1u << level); int2 cell = min(int2(max(uv, 0) / (128 * stride)), int(uint(field.shape.x) >> level) - 1);
+        for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x) {
+            int2 key = cell + int2(x, z);
+            if (page_slot(table, field, level, key) == 0) continue;
+            float2 p = uv / stride - float2(key) * 128;
+            if (length(p - clamp(p, 0, 128)) < 16 && asfloat(table[page_index(field, level, key) * 2 + 1]) < 1) return true;
+        }
+        if (page_slot(table, field, level, cell) != 0) return false;
+    }
+    return true;
+}
+
+WGSL_INLINE bool page_open(StructuredBuffer<uint> raw, StructuredBuffer<uint> table, PageField field, float2 base, uint step)
+{
+    uint3 cell = page_cell(table, field, base, min(uint(field.shape.z), max(uint(field.range.w), uint(log2(float(step))))));
+    uint stride = 1u << cell.z, side = max(step / stride, 1u), count = 0;
+    for (uint z = 0; z < side; ++z) for (uint x = 0; x < side; ++x) {
+        uint at = cell.y + z * 130 + x;
+        uint word = raw[(cell.x - 1) * 46752 + 17177 + at / 2];
+        count += (word >> ((at & 1) * 16)) & 65535;
+    }
+    return count > 0 && count * 2 >= max(step * step, stride * stride);
+}

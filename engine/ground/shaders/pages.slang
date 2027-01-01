@@ -1,0 +1,55 @@
+#define PAGE_LAYERS
+#include "ground.slangh"
+#include "pages.slangh"
+
+VERTEX_FRAME;
+VERTEX_UNIFORM(Ground, ground, 1);
+VERTEX_UNIFORM(float4x4, shadow_clip, 2);
+VERTEX_UNIFORM(PageField, field, 3);
+VERTEX_STORAGE(StructuredBuffer<uint>, raw, 0);
+VERTEX_STORAGE(StructuredBuffer<uint>, table, 1);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, history, 0);
+FRAGMENT_UNIFORM(PageField, ffield, 2);
+
+float3 page_move(float4 rows[3], float3 p) { return float3(dot(rows[0], float4(p, 1)), dot(rows[1], float4(p, 1)), dot(rows[2], float4(p, 1))); }
+float3 page_turn(float4 rows[3], float3 p) { return float3(dot(rows[0].xyz, p), dot(rows[1].xyz, p), dot(rows[2].xyz, p)); }
+float3 page_point(uint id, out bool open, out float2 uv)
+{
+    uint cells = uint(ground.patch.w), step = uint(ground.patch.z), quad = id / 6, corner = id % 6;
+    uint2 offset = corner == 0 || corner == 3 ? uint2(0, 0) : corner == 1 || corner == 5 ? uint2(1, 1) : corner == 2 ? uint2(1, 0) : uint2(0, 1);
+    uint2 base = uint2(ground.patch.xy) + uint2(quad % cells, quad / cells) * step;
+    open = page_open(raw, table, field, float2(base), step);
+    uint2 grid = base + offset * step;
+    float distance = max(length(float2(grid) * ground.grid.y - ground.eye.xy), ground.morph.z);
+    float k = saturate((distance - ground.morph.x) / max(ground.morph.y - ground.morph.x, 1e-8));
+    uv = float2(grid) - float2((grid / step) & 1) * (step * k);
+    float2 low = floor(uv / step) * step, f = (uv - low) / step;
+    float a = page_height(raw, table, field, low), d = page_height(raw, table, field, low + step);
+    float h = f.x >= f.y ? a + (page_height(raw, table, field, low + float2(step, 0)) - a) * f.x + (d - page_height(raw, table, field, low + float2(step, 0))) * f.y
+                        : a + (page_height(raw, table, field, low + float2(0, step)) - a) * f.y + (d - page_height(raw, table, field, low + float2(0, step))) * f.x;
+    return float3(uv.x * ground.grid.y, h, uv.y * ground.grid.y);
+}
+[shader("vertex")]
+Seen ground_pages_vs(uint id : SV_VertexID)
+{
+    bool open; float2 uv; float3 local = page_point(id, open, uv), world = page_move(ground.now, local);
+    float3 normal = page_normal(raw, table, field, uv);
+    Seen o; o.pos = open ? float4(0, 0, 0, 1) : mul(vframe.to_clip, float4(world, 1));
+    o.normal = page_turn(ground.now, normal);
+    o.now = mul(vframe.to_clip_now, float4(world, 1)).xyw;
+    o.last = mul(vframe.to_clip_last, float4(page_move(ground.last, local), 1)).xyw;
+    o.grid = float4(uv, local.y, normal.y); return o;
+}
+[shader("vertex")]
+float4 ground_pages_shadow_vs(uint id : SV_VertexID) : SV_Position
+{
+    bool open; float2 uv; float3 local = page_point(id, open, uv);
+    return open ? float4(0, 0, 0, 1) : mul(shadow_clip, float4(page_move(ground.now, local), 1));
+}
+[shader("fragment")]
+Out ground_pages_fs(Seen i)
+{
+    Out o; o.surface = float4(fold(normalize(i.normal)), clamp(material.eye.z, 0.045, 1), 1);
+    o.albedo = float4(material.color.rgb, 0); o.glow = float4(0, 0, 0, material.eye.w);
+    o.motion = page_changed(history, ffield, i.grid.xy) ? float2(8, -8) : (i.last.xy / i.last.z - i.now.xy / i.now.z) * float2(0.5, -0.5); return o;
+}

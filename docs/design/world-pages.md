@@ -2,8 +2,8 @@
 
 Plan and implementation record, 2027-01-01. Initial source audit:
 `31321a2c19656c3894f391d3b530431b3d785199f7373f7dbab52d3f09fec478`.
-The CPU file format, offline builders, validation and source cache are implemented. Drawing,
-collision and the finished walking proof remain separate parts; their numbers below are estimates.
+The file format, offline builders, source cache and read-only drawing are implemented.
+Collision and the finished walking proof remain separate parts. Later sections retain their estimates.
 
 ## The CPU piece
 
@@ -84,13 +84,102 @@ Keep the present CDLOD patches. Add tile pages through the same file and save se
 crossing works. Do not extend entity sleeping into a second paging system: an attic still holds
 everything it has seen. Navigation across unloaded land is a later, separate piece.
 
+## Read-only drawing
+
+`ground.show(w.land, w.transform)` accepts `Store<worlds.GroundStream>` under the same `ground.Show`.
+The store follows world-space players with `w.land.follow(mut cx, w.transform, [player_place])`.
+Missing or invalid transforms are named before I/O. Single-component/custom-host calls use local
+places. The source inspector remains opaque, now saved shape version 2.
+
+One quadtree covers the global fine grid. Global parity, morph ranges, diagonal interpolation and
+one height under the viewer are shared with ordinary terrain. A missing page changes only its
+area's supplier. Healthy fine data remains exact near players. Encoded halos lend known heights
+and painted coverage into a missing neighbour, over a 16-cell band at each level. Arrivals fade
+for 30 game ticks. GPU publication starts its own fade at the current game tick, so an upload
+queue cannot skip the transition. A pause cannot advance it; exact pictures finish it immediately.
+Normals come from differences of this one global height field, regardless of patch supplier.
+
+The planner refuses a nonfinite `Detail.near`, or one larger than eight patch widths, before
+allocating a mesh. With at most twelve levels this bounds each planning vector below 32,768
+entries. Six MiB covers its temporary vectors, including their allocator capacities. Ordinary
+terrain's detail choices and planner are unchanged. Drawing reports its refusal in frame problems.
+
+Each source retains one incremental CPU copy and one packed GPU atlas. No full finest raster is
+constructed. One complete 187,008-byte page is copied per picture, then its mapping is published
+in the same ordered copy pass. Three retained staging buffers have asynchronous completion
+markers; an occupied ring keeps the last complete mapping rather than adding memory. Replacing
+an atlas waits asynchronously for its last picture. A smaller replacement also charges the old
+larger atlas until it retires. Device changes drop old handles and rebuild through the same pace.
+
+For the 16.384 km directory the conservative source-plus-drawing admission is **234,949,576 bytes
+(224.07 MiB)**. This includes source capacities and outstanding replies, the retained CPU copy,
+two 53,858,304-byte atlas lifetimes, two 177,064-byte CPU/GPU tables, three 364,456-byte staging
+allocations, decode/index scratch, fixed bookkeeping and the six MiB planner reservation. Only
+one atlas is ordinarily live; the second lifetime is reserved for replacement. No collision
+memory is claimed here. Material images and the renderer's ordinary frame targets keep their
+existing separate budgets. A too-small source limit is named before retaining the drawing copy.
+
+The focused numeric shader proof reads 64 boundary queries per state on Direct3D 12 and Vulkan:
+healthy seams, a permanently failed fine page, delayed walking before/at/halfway/after arrival,
+and cold parent/fine stages. Height error is at most **2.3841858e-7 metres** and normal-vector
+error **1.8980711e-7**. Paint coverage and hole counts are checked too. Another actual surface
+proof opens a hole across four pages and reads painted pixels on both sides of a page border.
+The rendered near/far depth oracle compares **188,802 visible pixels per backend**, with **zero**
+pixels over 1e-5 and maximum depth difference **1.1641532e-10** against one whole terrain.
+
+Nine deliberate faults are caught: advancing arrival fades immediately, wrong global vertex
+parity, skipping upload-time fade age, omitting full lifetime admission, removing the spatial
+height blend, ignoring holes at the actual vertex entry, skipping paint fades on CPU or GPU,
+and accepting an unbounded detail radius. Every fault is restored before the acceptance run.
+
+These are correctness checks, not frame-time or walking-deadline measurements. An unpaged game
+keeps the existing five-program preparation inventory, buffers and passes. Its existing native
+shader payloads are byte-identical. All ten ground WGSL modules, including the numeric oracle,
+validate at WebGPU default limits; the compute layout is created too. This is native module/layout
+validation, not a browser run. Full repository CI, browser drawing and recovery remain pending.
+
+Near and far, with complete data and with one permanently absent fine page:
+
+| View | Complete | Missing one fine page |
+|---|---|---|
+| Near | [picture](research/ground-pages/near.png) | [picture](research/ground-pages/near-missing.png) |
+| Far | [picture](research/ground-pages/far.png) | [picture](research/ground-pages/far-missing.png) |
+
+### Parent normals and distant sun maps
+
+The deliberately severe test uses fine ripples at four- and eight-metre wavelengths. The
+[normal comparison](research/ground-pages/normals.png) shows complete fine data on the left,
+then the drawing field with one fine page absent on the right, one pixel per metre. Across its
+16,384 pixel centres, **16,366** change by more than one degree; mean change is **28.381666 degrees**,
+maximum **111.8103 degrees**. The geometry loses the same fine ripples there. The shared field
+keeps borders consistent; it cannot retain detail that the missing page would have supplied.
+No stored normals or page-format growth is proposed by this result.
+
+Distant maps draw the immutable root parent as sixteen global patches. Its caster identity uses
+source content and placement, independent of fine residency or fade age. A root that is not yet
+uploaded contributes no caster until it is ready. This provides bounded distant casters, **not
+a general accurate distant-shadow guarantee**. The renderer names a root's nonzero geometric
+error in ordinary frame problems and says that accurate distant shadows still need ordinary terrain.
+
+The ripple fixture's measured fine-to-root height error is **16.485615 metres** over all 513 by
+513 vertices. At sun direction (-4,-1,0), projection onto a horizontal receiver gives a conservative
+horizontal displacement bound of **65.94246 metres**, or **270.1003 / 84.40635 texels** in the
+500/1,600-metre, 2,048-texel far maps. This is a measured height error converted to a projection
+bound, not an observed per-pixel shadow-displacement measurement. It is far above the existing
+0.2-texel geometry allowance. Error-selected distant page requests and pins remain unfinished.
+
+Physics in the next piece must use **fine pages only**. During a visual fallback a body could
+stand on a fine ridge while the drawn parent lies below it, or be held above missing fine ground
+while a coarse parent is visible. Drawing residency and upload completion must never advance a
+physics step. No collision, contact-hold, zero-hold walking or writable-page claim is made here.
+
 ## What exists
 
 | Part | Already works in pieces | Still held or done as a whole |
 |---|---|---|
 | [Entity streaming](../../engine/worlds/stream.blood) | Cells wake and sleep under an entity budget; ids and changed components survive; an optional 64-bit origin moves by cells | The complete baked level, placements, ids and cell list; sleeping components stay in another world in RAM. Each stream step considers every cell |
 | [Terrain](../../engine/worlds/terrain.blood) | Changes, bounds and content stamps per 32-cell tile; holes, four painted weights, rays and saves | All heights, holes, paint and optional mixes. `Terrain.new` accepts at most 8,192 cells per side. Saving serializes the whole terrain |
-| [Ground drawing](../../engine/ground/ground.blood) | Fixed quadtree patches, culling, morphs, changed-row uploads and local history rejection | A full terrain clone, packed CPU data and a GPU buffer per terrain entity. A new entity creates and uploads everything in one frame |
+| [Ground drawing](../../engine/ground/ground.blood) | Global quadtree patches, local fallback, bounded paged uploads, culling and morphs; ordinary edits retain changed-row uploads | Ordinary terrain keeps its full copies. Paged capacities are bounded above; accurate distant parent shadows remain unfinished |
 | [Ground collision](../../engine/phys3/terrain.blood) | Independent 32-cell meshes; stamps skip unchanged chunks; removed chunks release mesh contents and reuse slots | `stand_on` visits and initially builds every chunk supplied. Each mesh keeps points, expanded triangles, adjacency and a BVH, not just heights |
 | [Tiles](../../engine/worlds/tiles.blood) | Sparse 32 by 32 chunks; camera-bounded drawing; `chunk_boxes` for collision | Chunks never leave their layer, even after becoming empty. Saving keeps all layers. Whole-map outlines join neighboring cells. Missing currently means empty |
 | [Navigation](../../engine/nav/level.blood) | Rebuild queues, tiled voxel work, border stitching and stable polygon stamps | The original soup or dense grid and the complete mesh. Grid search scratch alone is 16 bytes per cell; flow fields add another 12 |
@@ -131,17 +220,18 @@ This leaves at least 128 metres between the fine-view boundary and its prefetch 
 The page carries a one-cell halo: 131 by 131 heights and 130 by 130 cell values. Each cell has a
 two-byte count of open finest cells, a paint byte and four weight bytes. Exact counts cover all
 eight levels; recursively taking majority booleans would lose information. The uncompressed
-payload is 186,944 bytes; a 64-byte header makes a **187,008-byte file**. That is also the exact
-retained source buffer capacity. The proposed packed ground buffer is 223,688 bytes: halo
-heights, the core hole pyramid, history flags and halo weights. Drawing has not measured it yet.
+payload is 186,944 bytes; a 64-byte header makes a **187,008-byte file**. Drawing now reads these
+same packed bytes directly, rather than the separate 223,688-byte packed buffer first proposed.
 
-Initially allow the present renderer's copies rather than make shared mutable storage a prerequisite:
-source data, its retained clone, packed CPU data and GPU data would total **821,392 bytes per page**.
-The 266-page set would be 218,490,272 bytes. A cap of 288 slots, including versions still used by submitted
-frames, would be 236,560,896 bytes, about 225.6 MiB. Further requests wait for room; replacing a page reserves
-both versions first. Extra shadow or body pins compete for this same cap.
+Source data, its retained CPU copy and the GPU atlas total **561,024 bytes per live page**.
+The 266-page set takes 149,232,384 bytes; 288 slots take 161,574,912 bytes. Complete admission also
+reserves another atlas lifetime, metadata, source replies, fenced staging, index/decode scratch
+and bounded planning, as costed in the implemented drawing section above. Further requests wait
+for room. Collision and any future extra shadow/body pins must compete under the same limit.
 
-Proposed default accounting limit for streamed world data:
+The original planning envelope for later collision and writable work was the following. Its
+source/drawing estimates are superseded by the complete 224.07 MiB read-only admission above;
+the remaining rows are still estimates, not measured allocations:
 
 | Reserved use | MiB |
 |---|---:|
@@ -204,7 +294,7 @@ explicitly exclude a general distant-shadow claim. It is the largest unresolved 
 Proposed names, following the current terrain store and `Transform3` pattern. Put one
 `worlds.GroundStream.open("valley/land.ground-index")` component in `w.land` instead of `worlds.Terrain`.
 The normal hooks then add these lines; existing physics and rendering setup stays beside them.
-Only `follow` is implemented in the CPU piece; the other two keep the ordinary terrain names:
+`follow` and `show` are implemented. The collision call is still planned, using the ordinary terrain name:
 
 ```blood
 // update: file work also goes on behind the loading page.
