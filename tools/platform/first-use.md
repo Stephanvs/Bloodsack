@@ -54,3 +54,21 @@ measure compositor display time or physical input latency. Its combined binary
 contains all fixture worlds, so whole-process startup is not the size or launch
 cost of a separately packed ordinary 2D game. No production host or backend
 policy is changed by the probe.
+For the retained-cache baseline and its raw program samples, see
+`docs/design/research/sdl-first-use.md`. The follow-up with private fresh DXIL
+bodies and CPU attribution is `docs/design/research/sdl-fresh-first-use.md`.
+It uses separate tooling and output, preserving the original fixture/results.
+
+Build the original fixture first to prepare its owned starter copy, then run
+`python tools/platform/fresh_use.py`. Set `SLANGC` and `DXC_DIR` to the pinned
+Slang compiler and an existing DXC directory. For each number 1, 2 and 3, run
+`python tools/platform/fresh_use_runs.py NUMBER --compile`; this opens no GPU.
+`--selftest` checks original-byte matching without opening the GPU.
+
+Reserve each new set for its single timing process: run
+`python tools/platform/fresh_use_runs.py NUMBER` only in an authorized quiet
+interval through `card.py`. A submission marker refuses accidental reuse as a
+fresh sample. After timing, `--pictures` reuses those bodies for fixed-input
+verification; `1 --pictures --base` captures the base-shader reference.
+`python tools/platform/fresh_use_report.py` writes the JSON and CSV and refuses
+any changed picture or final state. Picture runs are never timing samples.
