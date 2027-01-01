@@ -13,6 +13,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
   | `render.Loading.draw_loading(..)` | `render.Passes.draw_loading(..)` |
 
   A layer that only draws keeps `list`, `run` and adds `..` to forward preparation and loading. A layer that also provides a Shelf or Easel forwards missing operations explicitly, because Blood 0.0.27 permits `..` only with one provided service. [The guide](guide.md#a-frame-layer-of-your-own) shows both forms. `sack check` and `sack build` name uses of the removed services before compiling.
+- **Screen reflections retain bright sheen.** The lens filters incident light linearly, keeps moments and surface guides, and checks reflected hits locally when their light changes. Rough doors retain their sheen while the camera moves. Tiny bulbs remain noisy, with more visible absolute flicker now that their light is present. The measured cost is about 0.22 to 0.24 ms more at 720p, with 19 MB more frame memory. Reflections disabled keep the same pictures and allocate none of these histories. [Measurements and pictures](design/research/mirrors-sheen.md).
 
 - **Long builds, checks and tests show their progress.** Every ten seconds `sack` reports the task and elapsed time on stderr. `build/sack-progress.log` keeps those lines and the exact commands, with a final status when the task ends. Steps under ten seconds stay quiet. `sack run` builds first and announces the launch once, then stays quiet while you play. Captured compiler answers keep their original stdout.
 

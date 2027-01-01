@@ -1,0 +1,123 @@
+/// Deterministic offscreen reflection captures. Build `lens_check.sheen.main`; picture runs are never timings.
+namespace lens_check.sheen
+
+fn word(args: Vec<str>, i: u64, fallback: str = "") -> str { if i < args.len() { args[i].clone() } else { fallback.clone() } }
+fn number(args: Vec<str>, i: u64, fallback: u32) -> u32 { (std.num.parse_u64(word(args, i)) ?? fallback.to_u64()).to_u32() }
+
+fn scene_at(s: lens_check.Studio, name: str, frame: u32, dark: bool = false) -> sack.Scene fails { lens_check.Unknown } {
+    if name == "bulb" || name == "door" { return lens_check.hall(name == "door", frame.to_f32() * 0.0006 - 0.02, dark) }
+    let scene = s.scene(if name.starts_with("floor") { "floor" } else { name.clone() })?
+    let by = math.Vec3.new(if name.contains("still") { 0.0 } else { frame.to_f32() * 0.005 - 0.18 }, 0.0, 0.0)
+    scene.eye.pos = scene.eye.pos.add(by)
+    scene.eye.target = scene.eye.target.add(by)
+    if name.contains("walk") {
+        let t = frame.to_f32()
+        scene.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(1.7 + 0.6 * std.f32.sin(t * 0.12), 0.7, 1.8), scale: 0.5 }, color: sack.Color.rgb(0.1, 0.2, 0.5), stretch: math.Vec3.new(0.6, 2.4, 0.6), key: 900)
+        scene.model(sack.Model { path: "sheen/fire/${(frame / 6) % 4}" }, sack.Transform3 { pos: math.Vec3.new(1.0, 0.45, 0.5), rotation: math.Quat.from_rotation_y(t * 0.05) }, key: 901)
+    }
+    scene.adapts = false
+    scene
+}
+
+fn rgba(bytes: [u8], pixel: u64, channel: u64) -> f32 { lens_check.half(bytes, pixel * 8 + channel * 2) }
+
+fn save_texture(mut s: lens_check.Studio, name: str, folder: str, frame: u32) needs { gpu.Driver, std.sys.Fs } fails { gpu.Error, std.sys.IoError, image.Error } {
+    let .Some(t) = s.r.texture(name) else { fail gpu.Error { what: "capture reflections", why: "no `$name` texture" } }
+    let bytes = s.g.read_texture(t)?
+    let n = t.width.to_u64() * t.height.to_u64()
+    let picture = reference.Picture { width: t.width.to_u64(), height: t.height.to_u64(), pixels: [math.Vec3.new(rgba(bytes, i, 0), rgba(bytes, i, 1), rgba(bytes, i, 2)) for i in 0..n] }
+    let trust = reference.Picture { width: t.width.to_u64(), height: t.height.to_u64(), pixels: [math.Vec3.splat(rgba(bytes, i, 3)) for i in 0..n] }
+    std.sys.Fs.write("$folder/$frame.pfm", picture.to_pfm())?
+    std.sys.Fs.write("$folder/$frame-trust.pfm", trust.to_pfm())?
+    std.sys.Fs.write("$folder/$frame.png", picture.to_png(1.0)?)?
+}
+
+@derive(std.Json)
+struct SheenFrame { search: f32 = 0.0, filter: f32 = 0.0, resolve: f32 = 0.0, all: f32 = 0.0 }
+@derive(std.Json)
+struct SheenTimes { scene: str, mode: str, width: u32, height: u32, memory: u64 = 0, frames: Vec<SheenFrame> }
+
+fn capture(args: Vec<str>) needs { platform.Plain, lens.Camera, render.Passes, render.Prepares, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, lens_check.Unknown, std.sys.IoError, image.Error } {
+    let (name, mode, folder) = (word(args, 0, "door"), word(args, 1, "moving"), word(args, 2, ".scratch/mirrors/capture"))
+    let frames = number(args, 3, 72)
+    let moment = number(args, 4, 35)
+    let (width, height) = (number(args, 5, 320), number(args, 6, 180))
+    let shown = word(args, 7, "lens_mirror")
+    let s = lens_check.open(.NativeVulkan)?
+    defer s.close()
+    s.add_hall()?
+    for i in 0..4u32 {
+        s.r.add_model(mut s.g, "sheen/fire/$i", render.Model.ball_of(0.22, 16, render.Material { color: sack.Color.BLACK, glow: sack.Color { r: 1.0, g: 0.15, b: 0.02, a: [2.0f32, 25.0, 8.0, 0.0][i.to_u64()] } }))?
+    }
+    s.r.exact = true
+    s.r.show = if shown == "beauty" { "" } else { shown.clone() }
+    lens.Camera.set_player(lens.Player { antialiasing: if mode.contains("jitter") { .Temporal(.Native) } else { .Off } })
+    lens.Camera.set_look(lens.Look { adapt: 0.0, glow: 0.0, sharpness: 0.0, reflections: if mode == "off" || mode == "timeoff" { 0.0 } else { 1.0 } })
+    let target = s.canvas(width, height)?
+    defer s.g.release_texture(target)
+    s.r.cut = true
+    let timed = mode.starts_with("time")
+    if timed { s.r.show = ""; s.g.time_groups(true) }
+    let times = SheenTimes { scene: name.clone(), mode: mode.clone(), width, height, frames: [] }
+    std.sys.Fs.make_dir_all(folder)?
+    for k in 0..48u32 { s.r.time = k.to_f32() / 60.0; let scene = scene_at(s, name, if mode.starts_with("truth") { moment } else { 0 }, mode == "truthgone")?; s.frame(scene, target)? }
+    let mean: Vec<math.Vec3> = []
+    let coverage: Vec<math.Vec3> = []
+    let size = (0u64, 0u64)
+    for k in 0..frames {
+        s.r.time = (k + 48).to_f32() / 60.0
+        let scene = scene_at(s, name, if mode.starts_with("truth") { moment } else { k }, mode == "truthgone" || mode == "gone" && k >= 36)?
+        s.frame(scene, target)?
+        if timed {
+            s.g.wait()
+            let measured = SheenFrame {}
+            for group in s.g.group_times() {
+                if group.name == "lens_rays" { measured.search += group.ms }
+                if group.name == "lens_history" || group.name == "lens_mirror_weights" || group.name == "lens_mirror" { measured.filter += group.ms }
+                if group.name == "lens_reflect" { measured.resolve += group.ms }
+                if group.name == "(all)" { measured.all += group.ms }
+            }
+            if measured.all <= 0.0 { fail gpu.Error { what: "time reflections", why: "no native timestamps" } }
+            times.frames.push(measured)
+        } else if mode.starts_with("truth") {
+            let .Some(t) = s.r.texture(shown) else { fail gpu.Error { what: "average reflections", why: "no `$shown` texture" } }
+            let bytes = s.g.read_texture(t)?
+            size = (t.width.to_u64(), t.height.to_u64())
+            if mean.is_empty() { for _ in 0..size.0 * size.1 { mean.push(math.Vec3.ZERO); coverage.push(math.Vec3.ZERO) } }
+            for i in 0..mean.len() {
+                mean[i] = mean[i].add(math.Vec3.new(rgba(bytes, i, 0), rgba(bytes, i, 1), rgba(bytes, i, 2)))
+                coverage[i] = coverage[i].add(math.Vec3.splat(rgba(bytes, i, 3)))
+            }
+        } else if (k + 1) % 6 == 0 || k + 1 == frames || k >= 30 && k <= 41 {
+            if shown == "beauty" {
+                let picture = image.Image { w: width, h: height, pixels: s.g.read_texture(target)? }
+                lens_check.save("$folder/$k.png", picture)?
+            } else { save_texture(mut s, shown, folder, k)? }
+        }
+    }
+    if mode.starts_with("truth") {
+        for i in 0..mean.len() { mean[i] = mean[i].scale(1.0 / frames.to_f32()); coverage[i] = coverage[i].scale(1.0 / frames.to_f32()) }
+        let picture = reference.Picture { width: size.0, height: size.1, pixels: move mean }
+        let trust = reference.Picture { width: size.0, height: size.1, pixels: move coverage }
+        std.sys.Fs.write("$folder/$moment.pfm", picture.to_pfm())?
+        std.sys.Fs.write("$folder/$moment-trust.pfm", trust.to_pfm())?
+        std.sys.Fs.write("$folder/$moment.png", picture.to_png(1.0)?)?
+    }
+    if !s.r.problems().is_empty() { fail gpu.Error { what: "capture reflections", why: s.r.problems()[0].clone() } }
+    if timed {
+        times.memory = s.r.memory()
+        std.sys.Stdio.write_out("${std.json.encode(times)}\n")?
+        return
+    }
+    std.sys.Stdio.write_out("scene=$name mode=$mode source=$shown frames=$frames ${width}x$height\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads } {
+    try { provide { platform.Plain, vulkan.Backend, lens.Film } { capture(std.os.args())? }; 0 }
+    catch {
+        platform.Error { what, why } | gpu.Error { what, why } => { std.sys.Stdio.eprintln("sheen: $what: $why"); 1 }
+        lens_check.Unknown { why } => { std.sys.Stdio.eprintln(why); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { std.sys.Stdio.eprintln("could not encode picture"); 1 }
+    }
+}
