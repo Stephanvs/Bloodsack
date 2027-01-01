@@ -23,12 +23,13 @@ export function assetURL(path, base) {
 }
 
 export class Host {
-  constructor(canvas, { name = 'game', renderer = null, muted = false, storage } = {}) {
+  constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow } = {}) {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
     this.images = new Map();
     this.sounds = new Map();
+    Object.assign(this,{onEnd,onError,onWindow});
     this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
     catch (e) { this.problem(`could not read saves: ${e.message}`); }
@@ -48,6 +49,7 @@ export class Host {
         else if (kind === 6) this.snapshot = JSON.parse(text);
         else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
         else if (kind === 9) this.renderer.discardNext = true;
+        else if (kind === 10) this.followWindow(JSON.parse(text));
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...this.renderer.imports(),
@@ -121,32 +123,78 @@ export class Host {
     if (this.queue.length >= 4096) { this.queue = [{ kind: 'blur' }]; this.problem('too much input before a frame'); return; }
     this.queue.push(event); this.inputCount++;
   }
+  resize() {
+    const r=this.canvas.getBoundingClientRect(),scale=globalThis.devicePixelRatio || 1;
+    if (!(r.width>0 && r.height>0)) return;
+    const width=Math.max(1,Math.round(r.width*scale)),height=Math.max(1,Math.round(r.height*scale));
+    if(this.canvas.width!==width)this.canvas.width=width;
+    if(this.canvas.height!==height)this.canvas.height=height;
+    if(this.view?.width!==r.width || this.view?.height!==r.height || this.view?.scale!==scale){
+      this.view={width:r.width,height:r.height,scale};
+      if(this.exports.sack_web_resize && !this.exports.sack_web_resize(this.id,r.width,r.height,scale))throw Error('game refused the window size');
+    }
+  }
+  followWindow(want) {
+    this.windowRequest=want;
+    if(want.title)document.title=want.title;
+    this.canvas.style.cursor=want.cursor==='shown'?'default':'none';
+    this.applyWindow();
+  }
+  applyWindow() {
+    const want=this.windowRequest;if(!want || this.stopped)return;
+    const stage=this.canvas.parentElement || this.canvas;
+    if(!want.fullscreen && document.fullscreenElement===stage)void document.exitFullscreen().catch(e=>this.problem(e.message));
+    if(want.cursor!=='captured' && document.pointerLockElement===this.canvas)document.exitPointerLock();
+    const active=navigator.userActivation?.isActive;
+    if(active && want.fullscreen && !document.fullscreenElement && !this.fullscreenWaiting){
+      this.fullscreenWaiting=true;
+      void Promise.resolve().then(()=>stage.requestFullscreen()).catch(e=>this.problem(`could not enter fullscreen: ${e.message}`)).finally(()=>{this.fullscreenWaiting=false;this.onWindow?.(this);});
+    }
+    if(active && want.cursor==='captured' && document.pointerLockElement!==this.canvas && !this.lockWaiting){
+      this.lockWaiting=true;
+      try {const pending=this.canvas.requestPointerLock();pending?.catch(e=>{this.lockWaiting=false;this.problem(`could not capture the cursor: ${e.message}`);this.onWindow?.(this);});}
+      catch(e){this.lockWaiting=false;this.problem(`could not capture the cursor: ${e.message}`);}
+    }
+    this.onWindow?.(this);
+  }
+  pauseForPage() {
+    this.keys.clear();this.touches.clear();this.send({kind:'blur'});this.pagePaused=true;
+  }
   listen() {
     const options = { signal: this.abort.signal };
     const on = (target, name, fn, extra = {}) => target.addEventListener(name, fn, { ...options, ...extra });
     const point = e => { const r = this.canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * this.canvas.width / r.width, y: (e.clientY - r.top) * this.canvas.height / r.height }; };
     on(this.canvas, 'contextmenu', e => e.preventDefault());
     on(window, 'keydown', e => {
+      if(e.target!==this.canvas)return;
+      if(e.key==='Escape' && e.shiftKey){e.preventDefault();this.pauseForPage();document.querySelector('#page-menu')?.focus();return;}
+      this.applyWindow();
       void this.wake(); const button = keyButton(e.code);
       if (button && !e.repeat && !this.keys.has(e.code)) { this.keys.add(e.code); this.send({ kind: 'down', button }); e.preventDefault(); }
       if ([...e.key].length === 1 && !e.ctrlKey && !e.metaKey) this.send({ kind: 'typed', number: e.key.codePointAt(0) });
     });
     on(window, 'keyup', e => {
+      if(e.target!==this.canvas)return;
       const button = keyButton(e.code); this.keys.delete(e.code);
       if (button && ![...this.keys].some(code => keyButton(code) === button)) this.send({ kind: 'up', button });
     });
     on(window, 'blur', () => { this.keys.clear(); this.touches.clear(); this.send({ kind: 'blur' }); });
     on(window, 'focus', () => this.send({ kind: 'focus' }));
+    on(this.canvas,'focus',()=>{if(this.pagePaused){this.pagePaused=false;this.send({kind:'focus'});}});
     on(document, 'visibilitychange', () => this.send({ kind: document.hidden ? 'blur' : 'focus' }));
     on(this.canvas, 'pointerdown', e => {
+      this.applyWindow();
       void this.wake(); this.canvas.focus(); this.canvas.setPointerCapture(e.pointerId);
       if (e.pointerType === 'touch') { const p = point(e); this.touches.set(e.pointerId, { ...p, side: p.x < this.canvas.width / 2 ? 'left' : 'right' }); this.send({ kind: 'touchstart', number: e.pointerId, ...p }); this.touchStick(e, p); }
       else { this.send({ kind: 'pointer', ...point(e) }); if (mouse[e.button]) this.send({ kind: 'down', button: mouse[e.button] }); }
     });
     on(this.canvas, 'pointermove', e => {
       if (e.pointerType === 'touch') { const p = point(e); this.send({ kind: 'touchmove', number: e.pointerId, ...p }); this.touchStick(e, p); }
-      else if (document.pointerLockElement === this.canvas) this.send({ kind: 'travel', x: e.movementX, y: e.movementY });
-      else this.send({ kind: 'pointer', ...point(e) });
+      else if(document.pointerLockElement!==this.canvas)this.send({ kind: 'pointer', ...point(e) });
+    });
+    // Pointer lock supplies relative MouseEvents; pointer events remain the free pointer and touch path.
+    on(this.canvas,'mousemove',e=>{
+      if(document.pointerLockElement===this.canvas){const r=this.canvas.getBoundingClientRect();this.send({kind:'travel',x:e.movementX*this.canvas.width/r.width,y:e.movementY*this.canvas.height/r.height});}
     });
     const up = e => {
       if (e.pointerType === 'touch') { const t = this.touches.get(e.pointerId); this.send({ kind: 'touchend', number: e.pointerId, ...point(e) }); if (t) { this.send({ kind: t.side, pad: 8 }); if (t.side === 'right') this.send({ kind: 'up', button: 'PadR2', pad: 8 }); } this.touches.delete(e.pointerId); }
@@ -154,10 +202,14 @@ export class Host {
     };
     on(this.canvas, 'pointerup', up); on(this.canvas, 'pointercancel', up);
     on(this.canvas, 'wheel', e => { this.send({ kind: 'scroll', y: -e.deltaY / 100 }); e.preventDefault(); }, { passive: false });
+    on(document,'fullscreenchange',()=>this.onWindow?.(this));
+    on(document,'pointerlockchange',()=>{this.lockWaiting=false;this.onWindow?.(this);});
+    on(document,'pointerlockerror',()=>{this.lockWaiting=false;this.onWindow?.(this);});
   }
   touchStick(e, p) {
     const t = this.touches.get(e.pointerId); if (!t) return;
-    const dx = (p.x - t.x) / 60, dy = (t.y - p.y) / 60, length = Math.max(1, Math.hypot(dx, dy));
+    const r=this.canvas.getBoundingClientRect(),reach=60*this.canvas.width/r.width;
+    const dx = (p.x - t.x) / reach, dy = (t.y - p.y) / reach, length = Math.max(1, Math.hypot(dx, dy));
     this.send({ kind: t.side, x: dx / length, y: dy / length, pad: 8 });
     if (t.side === 'right') this.send({ kind: 'down', button: 'PadR2', pad: 8 });
   }
@@ -211,28 +263,32 @@ export class Host {
   }
   step(ns = 16666667n) {
     if (this.stopped) return false;
+    if(this.pagePaused)return true;
     try {
+      this.resize();
       this.pollPads();
       for (const f of this.files.splice(0)) this.withBytes([f.path, f.baked || '', f.bytes, f.why], (...args) => this.exports.sack_web_file(this.id, ...args, f.look ? 1 : 0));
       if (this.queue.length) this.withBytes([JSON.stringify(this.queue.splice(0))], (p, n) => { if (!this.exports.sack_web_events(this.id, p, n)) throw Error('game refused input'); });
       const code = this.exports.sack_web_frame(this.id, ns, this.canvas.width, this.canvas.height);
       if (!code) throw Error('game handle is invalid');
-      if (code === 2) this.close();
+      if (code === 2) {this.inspect();this.close();this.onEnd?.();}
       return code === 1;
     } catch (e) { this.failed = true; this.close(); throw e; }
   }
-  inspect() { this.exports.sack_web_inspect(this.id); return this.snapshot; }
+  inspect() { if(!this.stopped)this.exports.sack_web_inspect(this.id); return this.snapshot; }
   start() {
     let before;
     const frame = now => {
       try { const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now; if (this.step(ns)) this.animation = requestAnimationFrame(frame); }
-      catch (e) { this.problem(e.message); document.querySelector('#status').textContent = e.message; }
+      catch (e) { this.problem(e.message); this.onError?.(e); }
     };
     this.animation = requestAnimationFrame(frame);
   }
   close() {
     if (this.stopped) return;
     this.stopped = true; cancelAnimationFrame(this.animation); this.abort.abort();
+    if(document.pointerLockElement===this.canvas)document.exitPointerLock();
+    if(document.fullscreenElement===(this.canvas.parentElement || this.canvas))void document.exitFullscreen().catch(()=>{});
     if (!this.failed && this.id) this.exports.sack_web_close(this.id);
     void this.audio?.close(); this.renderer?.close?.();
   }

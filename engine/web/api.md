@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 14
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 15
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -47,6 +47,9 @@ pub fn layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str) -> u6
 
 /// Queues a batch of input for the next frame. 0 refuses the entire batch, 1 accepts it.
 pub fn events<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u8]) -> u32
+
+/// Reports the page's size in points and pixels per point. The next frame takes the desktop resize path.
+pub fn resize<G: sack.Game + sack.World + std.Storable>(id: u64, width: f32, height: f32, scale: f32) -> u32
 
 /// A fetch result, including a failure, arrives as part of the next frame.
 pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked: [u8], bytes: [u8], why: [u8], look: u32) -> u32

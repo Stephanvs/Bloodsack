@@ -29,3 +29,26 @@ test('storage writes merge with earlier keys and report refusal', () => {
   fake.storage.setItem = () => { throw Error('full'); }; fake.problem = text => written = text;
   Host.prototype.save.call(fake, []); assert.match(written, /full/);
 });
+
+test('resize reports points and density while the render target uses real pixels', () => {
+  const saved=globalThis.devicePixelRatio,calls=[];
+  globalThis.devicePixelRatio=3;
+  try{
+    const canvas={width:1280,height:720,getBoundingClientRect:()=>({width:390,height:844})};
+    const fake={canvas,id:7,exports:{sack_web_resize:(...args)=>{calls.push(args);return 1;}}};
+    Host.prototype.resize.call(fake);
+    assert.deepEqual([canvas.width,canvas.height],[1170,2532]);
+    assert.deepEqual(calls,[[7,390,844,3]]);
+    Host.prototype.resize.call(fake);assert.equal(calls.length,1);
+    globalThis.devicePixelRatio=2;Host.prototype.resize.call(fake);
+    assert.deepEqual([canvas.width,canvas.height],[780,1688]);assert.equal(calls.length,2);
+  }finally{if(saved===undefined)delete globalThis.devicePixelRatio;else globalThis.devicePixelRatio=saved;}
+});
+
+test('leaving the canvas releases held input and pauses until it regains focus', () => {
+  const fake={keys:new Set(['KeyD']),touches:new Map([[1,{}]]),queue:[],inputCount:0,send:Host.prototype.send};
+  Host.prototype.pauseForPage.call(fake);
+  assert.equal(fake.keys.size,0);assert.equal(fake.touches.size,0);assert.equal(fake.pagePaused,true);
+  assert.deepEqual(fake.queue,[{kind:'blur'}]);
+  assert.equal(Host.prototype.step.call(fake),true);
+});

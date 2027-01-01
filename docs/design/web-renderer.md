@@ -150,3 +150,35 @@ with the final Edge frame they change 272, 248 and 7,110 pixels respectively.
 The shadow therefore changes pixels beyond the tile's 30 by 30 box. Keeping
 the atlas fetch pending with `--omit-late-sheet` must fail the arrival picture.
 These are functional checks with fresh muted Edge profiles, not timing samples.
+
+## The page and the native resize path
+
+Milestone A, based on `59f2f971`, supplies point sizes and display density to
+`FrameIn.resized` and `FrameIn.scale`; the renderer receives physical pixels.
+The page has no fixed aspect ratio. The game's camera fit is the same one as
+on the desktop. Window title, fullscreen and cursor requests use the same
+game fields. Quit releases the host and focuses an accessible end page with
+Play again; a missing WebGPU adapter gets one clear support page. A keyboard
+player can use Shift+Escape for the page menu and return to the canvas.
+
+The unchanged starter has fourteen full-state checkpoints in four fresh Edge
+profiles. Thirteen pictures agree exactly with Direct3D12: 24,620,400 pixels,
+maximum channel difference zero. They cover 390 by 844, 1280 by 720 and 2560
+by 1440 windows, plus 390 by 844 points at density 3 (1170 by 2532 pixels).
+The ordinary settings enter and leave actual browser fullscreen. Quit and
+keyboard Play again work. The keyboard page menu pauses host frame delivery
+and returns control, and the missing-WebGPU page exposes its heading and
+button in the accessibility tree. Omitting resizing fails the first phone state.
+
+A second ordinary game captures and releases its cursor, changes fullscreen,
+resizes from 480 by 270 points at density 2 to 270 by 480 at density 3 and quits.
+All nine actual browser input frames end in the identical complete native
+state. Real relative MouseEvents deliver 30 by 10 points as 60 by 20 pixels.
+Omitting capture fails the DOM pointer-lock check.
+
+These are functional checks, not timing measurements. Headless Edge's default
+permission rejects fullscreen even from a plain local button. Granting it in
+the fresh disposable test profile permits the real DOM transition. A second
+plain-button control establishes that its root accepts pointer lock only after
+fullscreen, even when pointer-lock permission is granted; the actual game proof
+uses that sequence. Windowed-browser capture is not established by this check.

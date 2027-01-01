@@ -14,6 +14,16 @@ to the page and game. Web Audio starts on the first key or pointer press and
 drops samples until then, so it cannot build a backlog before a gesture.
 File requests use fetch inside `assets/` and arrive as later-frame input.
 
+The canvas fills the available window, at the display's real pixels. Point size
+and display density go through `FrameIn.resized` and `FrameIn.scale`, as on the
+desktop. The game's own camera fit still chooses how much world it shows.
+`cx.window.fullscreen`, `cursor` and `title` reach the page. A request that needs
+a press can be retried from the page menu. Shift+Escape reaches that menu with
+the keyboard; Back to game returns control. Quit ends on a calm Play again page.
+A browser without WebGPU gets a readable support page with browser names and
+the HTTPS requirement. The delivery uses plain HTML, CSS and modules, with no
+framework or outside fonts.
+
 The build asks Blood which generated shader factories reach the browser's
 renderer, and writes only those registry entries into its private copy. Swarm
 uses 11 entries with the shared renderer; the last uncompressed startup was
@@ -90,6 +100,35 @@ control pictures remove animation, mirroring or the standing tile's shadow
 separately; each must visibly differ, and the shadow must reach beyond the tile.
 `--omit-late-sheet` keeps the fetch waiting and must fail the arrival picture.
 The game source and the delivered files are unchanged by these controls.
+
+For native comparisons of an unchanged starter at different window sizes:
+
+```
+node tools/web/prepare-page.mjs PROJECT
+cd PROJECT
+blood build page_proof.main --dev -o page-proof.exe
+./page-proof.exe
+blood run sack_tool.main -- build --web
+cd ..
+node tools/web/page-prove.mjs PROJECT/build/web/NAME PROJECT/page-proof
+```
+
+This checks title, play and pause at 390x844 and 2560x1440, the unchanged settings
+and Quit at 1280x720, and a 390x844 window at density 3 (1170x2532 pixels).
+Keyboard access to the page menu, Play again and the accessible missing-WebGPU
+page are checked too. `--omit-resize` must fail the first phone state.
+
+`examples/web_window_check` uses only ordinary window fields. Build its native
+`web_window_check.reference.main`, then its normal web delivery. Run
+`node tools/web/window-prove.mjs DELIVERY NATIVE_EXE RECORD_JSON` to record real
+fullscreen, pointer lock, release, travel, live resize and Quit, and replay every
+input natively. Thirty by ten points of captured travel must become sixty by
+twenty pixels at density 2. `--omit-capture` must fail the actual DOM lock check.
+Headless Edge denies even a plain button's fullscreen by default, so these
+disposable test profiles alone grant fullscreen permission. Its root document
+accepts pointer lock only in fullscreen; the cursor proof uses that sequence
+and a test-profile pointer-lock permission. Normal windowed-browser pointer
+lock remains unproven here. No permission is changed in an existing profile.
 
 ```
 node --test tools/web/host.test.mjs
