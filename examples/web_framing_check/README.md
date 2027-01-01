@@ -7,10 +7,10 @@ uses SDL Direct3D12 offscreen with no window or sound device. It writes seven
 
 Three cameras compare full portrait widening (about 131 degrees vertically)
 against the default 100-degree ceiling: the starter board, a camera behind a
-character and first person. The board also shows `Eye3.fit` around the actual floor edges and
+character and first person. The board also shows `Eye3.fit` around the box containing the floor and
 star appearance points. The bounded follow and first-person pictures keep objects
-larger. The starter uses a shallower portrait pose and fits the actual points
-with a five-percent margin; its board occupies about 82 percent of the width.
+larger. The starter uses a shallower portrait pose and fits that box
+with a five-percent margin; its board occupies about 76 percent of the width.
 
 The executable asserts actual submitted view angles, and byte equality of the
 old and live-window paths at 16:9 and wider, plus an explicit square camera.

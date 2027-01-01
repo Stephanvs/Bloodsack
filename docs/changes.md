@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **The 3D starter keeps its dark desktop ground.** Only narrow windows darken the sky to match the sunlit lower background, with a small fill light for shaded objects. `Eye3.fit(corner, opposite, aspect)` now frames a box given by two opposite corners.
+
 - **Frame layers use one service, `render.Passes`.** It now owns `list`, `run`, `prepare` and `draw_loading`. This removes the compiler cost that multiplied with each atmosphere, lighting, water or menu layer. The removed `render.Prepares` and `render.Loading` services have no adapters. Change both the provided and needs rows, and rename their calls:
 
   | Before | After |

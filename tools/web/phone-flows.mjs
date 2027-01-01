@@ -6,7 +6,7 @@ import {proveStorage} from './phone-storage.mjs';
 import {scoreContrast,horizonBands} from './phone-pixels.mjs';
 
 export async function provePhone(c,{entry,base,output,inspect,screenshot}){
-  const proofs=[],pictures=[];
+  const proofs=[],pictures=[],fullDevice=process.argv.includes('--full-device');
   let phase='start';const stages=[];const note=name=>{phase=name;stages.push(name);writeFileSync(join(output,entry.name+'-stages.json'),JSON.stringify(stages));};
   const protocol=await (await fetch(`http://${new URL(c.ws.url).host}/json/protocol`)).json();
   const safeCommand=protocol.domains.find(d=>d.domain==='Emulation').commands.find(x=>/setSafeAreaInsets/.test(x.name));
@@ -41,8 +41,10 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
     const frame=await screenshot(c,entry.name+'-'+orientation);
     const where=await c.evaluate('(()=>{const r=sack.canvas.getBoundingClientRect();return {origin:[r.x*sack.canvas.width/r.width,r.y*sack.canvas.height/r.height],width:sack.canvas.width,height:sack.canvas.height}})()');
     const contrast=scoreContrast(frame.decoded,{...where,score});
-    const bands=entry.spatial?horizonBands(frame.decoded,{...where,uniforms:await c.evaluate('sack.renderer.proofUniforms')}):null;
-    writeFileSync(join(output,entry.name+'-'+orientation+'-pixels.json'),JSON.stringify({contrast,bands},null,2));
+    const uniforms=entry.spatial?await c.evaluate('sack.renderer.proofUniforms'):null;
+    const bands=uniforms?horizonBands(frame.decoded,{...where,uniforms}):null;
+    const light=uniforms?{top:uniforms.slice(104,107),side:uniforms.slice(108,111),ground:uniforms.slice(112,115)}:null;
+    writeFileSync(join(output,entry.name+'-'+orientation+'-pixels.json'),JSON.stringify({contrast,bands,light},null,2));
     assert(contrast.ratio>=4.5,'score contrast below 4.5:1: '+JSON.stringify(contrast));
     if(bands)assert(bands.maxChannelStep<=4,'visible horizon band: '+JSON.stringify(bands));
     proofs.push({orientation,scoreContrast:contrast,horizonBands:bands});pictures.push(frame.picture);
@@ -61,11 +63,12 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
   }
   await c.call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:3,mobile:true});
   await c.call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
-  await c.call('Page.navigate',{url:base+'?manual&mute&test-device=baseline'});
+  await c.call('Page.navigate',{url:base+'?manual&mute'+(fullDevice?'':'&test-device=baseline')});
   await c.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+20000;const f=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#message-text').textContent)):setTimeout(f,20);f()})`);
   let state=await until(s=>s.basic&&(!entry.field?s.front===(entry.controls?'Play':'Title'):s.widgets.some(w=>w.kind==='Field')),'first complete UI');
   const device=await c.evaluate('({request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,bytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage}})');
-  assert.deepEqual(device.request,{requiredFeatures:[],requiredLimits:{}});assert.deepEqual(device.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(device.limits,{textures:4,bytes:32,buffers:8});proofs.push({device});
+  if(!fullDevice){assert.deepEqual(device.request,{requiredFeatures:[],requiredLimits:{}});assert.deepEqual(device.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(device.limits,{textures:4,bytes:32,buffers:8});}
+  proofs.push({fullDevice,device});
   if(process.argv.includes('--software')){
     const adapter=await c.evaluate('(()=>{const a=sack.renderer.adapter,i=a.info;return {vendor:i?.vendor,architecture:i?.architecture,description:i?.description,fallback:i?.isFallbackAdapter??a.isFallbackAdapter}})()');
     assert(adapter.fallback||/swiftshader|software/i.test(JSON.stringify(adapter)),'software run selected a hardware adapter');proofs.push({softwareAdapter:adapter});

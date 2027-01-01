@@ -2935,9 +2935,9 @@ pub fn Eye3.angle(e: Eye3) -> f32
 /// `frame_aspect: 0.0` keeps the authored angle at every window shape.
 pub fn Eye3.angle_for(e: Eye3, aspect: f32) -> f32
 
-/// Centres visible points and moves back until they fit this window, keeping the direction and field of view.
-/// Give the edges of a board and the places where falling objects appear; it leaves a five-percent margin.
-pub fn Eye3.fit(mut e: Eye3, points: [math.Vec3], aspect: f32)
+/// Centres a box, given by opposite corners, and moves back until it fits this window with a five-percent margin.
+/// Keeps the viewing direction and field of view. Either corner may come first.
+pub fn Eye3.fit(mut e: Eye3, corner: math.Vec3, opposite: math.Vec3, aspect: f32)
 
 /// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye. A picture of several players has
 /// a place for each of them: see `SceneView.pixel_of`.
