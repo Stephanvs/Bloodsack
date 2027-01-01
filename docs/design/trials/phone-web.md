@@ -41,6 +41,7 @@ needs validation. The retained browser layer table is in
 | `ground.Show` | Up to 12 samplers; surface/albedo/glow/motion cost **28 bytes/sample**. Fits the default, but ordinary models drawn beside it still meet the solid-pass problem. Image material decoding and numeric formats also need the restricted proof. |
 | Generated `_glazes.Ready` | 10 sampled images, 2 uniforms, 8 vertex attributes, one colour output. Refused optional programs already draw plain sprites and report once. |
 
-Next: an explicit test-only default-device mode with no optional features,
-then complete-picture proofs for the two untouched starters, menus, lamps and
-terrain. Desktop requests and pictures remain the reference path.
+The [restricted-device results](phone-results.md) record the actual failures,
+repairs and complete pictures. `?test-device=baseline` requests exactly empty
+optional-feature and required-limit lists; normal play keeps its existing
+request. This validates the core profile on Edge, not phone hardware.

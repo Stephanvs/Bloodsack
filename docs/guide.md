@@ -34,6 +34,8 @@ Open `http://localhost:8000/`. Keep the server running while you play; Ctrl+C st
 
 Browser games load the same glTF and GLB model files as the desktop. Keep their buffers and images in the served asset folder; relative references can move between its subfolders, but cannot leave it or name another host. Loading waits for their files and programs, and graphics recovery brings them back. A missing or broken model names its path. [The model proof](design/trials/browser-models.md) covers animated skinning, ordinary file models and device loss.
 
+A game needs no setting of its own for the small graphics chip of a phone. The picture is drawn in smaller steps there and looks the same. Only `light.Dynamic` uses basic light when the device lets a shader write to fewer than six textures, and says once that bounced light and soft lamp shadows are off. Images that are compressed in a BC format do not work on phones, so use ordinary image files. Write `?test-device=baseline` after the address of a game to see it on such a device. This was tried in Edge on a computer, with its limits turned down, and not on a real phone: [the phone trial](design/trials/phone-web.md) has the limits and [the results](design/trials/phone-results.md) what was seen.
+
 | When | What to type |
 |---|---|
 | To begin | `sack new FOLDER`, `sack run`, `sack check`, `sack add phys3` |

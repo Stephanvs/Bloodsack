@@ -161,7 +161,7 @@ try{
       const got=await screenshot(c,entry.name+'-portrait');
       await c.evaluate('sack.close()');return {name:entry.name,status:'PASS',picture:got.picture,colours:got.colours,...state,resources:undefined};
     });}catch(error){row={name:entry.name,status:'FAIL',why:error.message};}
-    rows.push(row);writeFileSync(join(output,'phone.json'),JSON.stringify({method:modelsOnly?'Fresh muted Edge, 390x844 points, DPR 2, touch emulation, ordinary full-limit device, animated native model comparison and actual device destruction. This is not a physical phone.':'Fresh muted Edge, 390x844 points, DPR 2, touch emulation, real default-limit device with no optional features. Actual presentation and nonempty pixels required. This is not a physical phone.',rows},null,2));
+    rows.push(row);writeFileSync(join(output,'phone.json'),JSON.stringify({method:'Fresh muted Edge, 390x844 points, DPR 2, touch emulation, real default-limit device with no optional features. Actual presentation and nonempty pixels required. This is not a physical phone.',rows},null,2));
     console.log(JSON.stringify({name:row.name,status:row.status,picture:row.picture,differences:row.differences,why:row.why}));
   }
 }finally{await new Promise(r=>server.close(r));}

@@ -50,10 +50,14 @@ try {
    }
    const errors=await cdp.evaluate('({problems:sack.problems,gpu:sack.renderer.errors,failed:sack.failed})');
    if(budget32){
-    assert(errors.problems.some(p=>p.includes('needs 36 colour attachment bytes')&&p.includes('allows 32')),JSON.stringify(errors));
+    assert(errors.problems.every(p=>p.includes('separate surface and light passes')),JSON.stringify(errors));
     assert.deepEqual(errors.gpu,[]);assert.equal(errors.failed,false);
-    console.log('PASS 32-byte device refuses the 3D layout by name without asynchronous GPU errors');
-    await cdp.evaluate('sack.close()');return;
+    if(frame===19){
+     const complete=await cdp.evaluate('({basic:sack.renderer.lastSubmittedFrame?.basic,picture:sack.renderer.firstGamePictureMs,problems:sack.problems})');
+     assert(complete.basic&&complete.picture&&complete.problems.some(p=>p.includes('separate surface and light passes')),JSON.stringify(complete));
+     console.log('PASS 32-byte device draws the complete 3D picture with split solid passes');
+    }
+    continue;
    }
    if(errors.problems.length||errors.gpu.length||errors.failed)throw Error(JSON.stringify({frame:frame+1,...errors},null,2));
    const check=checks.find(x=>x.frame===frame+1);if(!check)continue;

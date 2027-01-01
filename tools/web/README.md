@@ -435,10 +435,21 @@ The prover starts its own muted, headless Edge profile, steps twenty fixed frame
 with the same menu and movement input, and compares six pictures and complete
 raw state dump strings. Comparing the strings preserves negative zero and large
 integers across the debugger transport. It writes `starter-proof.json` beside
-the delivery. `--budget-32` instead checks the named refusal when a device allows
-only 32 colour attachment bytes per sample; this 3D renderer needs 36. A card
-that supports a larger budget is requested automatically by the normal host.
+the delivery. `--budget-32` instead checks a complete 3D picture and the named
+split-pass choice when a device allows only 32 colour attachment bytes per
+sample. The ordinary combined solid pass needs 36. A card that supports a
+larger budget is requested automatically by the normal host.
 Startup timings require the shared card turn, as with `prove.mjs` above.
+
+`phone-prove.mjs CASES.json OUTPUT` validates complete pictures on an actual
+default-limit device without optional features, using a fresh muted Edge
+profile per case. Its JSON case objects have `name`, absolute `delivery`,
+optional `front`, and `allowedProblems` words. The page switch is
+`?test-device=baseline`, off in ordinary play. The proof asserts the actual
+4/32/8 writable-texture/attachment-byte/storage-buffer limits and enabled
+features, rejects runtime/GPU errors, saves nonempty PNGs and a JSON report.
+The [phone results](../../docs/design/trials/phone-results.md) describe scope
+and failure controls. Emulation does not prove a physical phone.
 
 For startup investigation, `startup-profile.mjs` observes three fresh Edge
 profiles, each followed by a warm navigation in the same profile. The server
