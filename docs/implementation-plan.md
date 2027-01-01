@@ -34,7 +34,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, generated layouts, things that stream | Terrain and tiles that stream in pieces |
 | Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
-| Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, captions, saves and gamepads in a browser with `sack build --web`; the first picture of a 3D game comes after 2.4 seconds in Edge. An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | Terrain in a browser, which is nearly done, and a trial on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
+| Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, captions, saves and gamepads in a browser with `sack build --web`; the first picture of a 3D game comes after 2.4 seconds in Edge. An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
 
 ## What is built next
 
@@ -44,14 +44,13 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-01:
 
-1. **Terrain in the browser,** with the same pictures as on the desktop.
+1. **No stop at the first use of anything on the desktop.** What is built for the browser is there, and off for native Vulkan. SDL, which is the default, is being measured first.
 2. **Native Vulkan that never leaves a player without a picture.** When something fails while a game loads, SDL takes over. SDL stays the default: [`design/default-backend.md`](design/default-backend.md) says why, and what would have to change.
 3. **Chinese, Japanese and Korean,** with a font that the game brings along.
 4. **Checks on GitHub,** green in every lane.
 
 After them:
 
-- **No stop at the first use of anything on the desktop.** What is built for the browser is there, and off. A cache of finished programs on the disk comes first: [`design/research/pipeline-preparation.md`](design/research/pipeline-preparation.md).
 - **Terrain and tiles that stream in pieces,** for worlds larger than the memory.
 - **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
