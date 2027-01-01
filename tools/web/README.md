@@ -39,6 +39,14 @@ The browser and assistive technology control actual speech, interruption and
 voice speed; no claim about a particular screen reader speaking is made by the
 automated accessibility-tree check.
 
+While a GUI field asks for `Window.typing`, a local textarea receives the
+browser's input method, paste events and virtual keyboard. Its accessible name,
+language and position follow the focused field. Composition is visible in the
+same GUI field before it becomes committed text; commit and cancellation are
+distinct. The textarea is hidden again when editing ends. It uses no clipboard
+permission or background clipboard read. SDL editing events use the same
+`InputEvent.Composition` stream, and `Ui.show` needs no game-specific bridge.
+
 The build asks Blood which generated shader factories reach the browser's
 renderer, and writes only those registry entries into its private copy. Swarm
 uses 11 entries with the shared renderer; the last uncompressed startup was
@@ -217,6 +225,39 @@ the Dutch comparison: 106,706 pixels over 6/255, maximum 255.
 `--omit-reading` disconnects the page callback and fails the game speech check
 (`One bell`). Both alter only served test code. Physical screen-reader audio
 remains unproven.
+
+## Browser text proof
+
+```
+blood build web_text_check.reference.main --dev -o .scratch/text-native.exe
+blood run sack_tool.main -- build examples/web_text_check --web
+node tools/web/text-prove.mjs build/web/web_text_check .scratch/text-native.exe
+```
+
+The normal GUI game has no browser code. Two fresh Edge profiles exercise a
+640x360 desktop and a 390x844 phone viewport at density 2. Real DOM composition
+events come from `Input.imeSetComposition` and `Input.insertText`. Paste uses a
+local event DataTransfer, and no test reads or writes the system clipboard.
+The phone case opens the field by touch, has a real editable textarea with
+`inputmode=text`, and exposes its Name label in the accessibility tree. Physical
+phone keyboard appearance is unproven by emulation.
+
+The native driver replays every actual event batch and compares raw state dump
+strings, preserving complete integer identities. Four selected pictures per
+profile cover preview, a one-frame Ctrl+A replacement, paste and ending the edit.
+Before each manual frame the functional proof waits for compilation requests
+that already started. This lets the next normal draw replace the loading frame;
+it changes neither production presentation nor game time and measures no startup timing.
+The replay passed 29 raw states and eight exact pictures: 6,188,160 pixels,
+maximum difference zero. `--omit-composition`, `--omit-paste` and `--omit-focus`
+change served test code and each must fail its independent semantic check.
+Ctrl+A's native regression failed as `abcZ` instead of `Z` before the fix; a
+separate regression keeps ordinary key rebinding unchanged.
+The joined-startup repeat used 2,082,484 bytes of wasm and 2,151,660 bytes for
+the five startup responses: 844,881 with per-response gzip level 6 or 730,192
+with Brotli quality 6. This is the GUI fixture, including its bundled fonts.
+The inspector's separate regression routes a composition to its open field
+and otherwise to the game; forwarding that panel preview deliberately fails.
 
 ```
 node --test tools/web/host.test.mjs

@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 192 types and 511 functions, in the namespace `sack`.
+Every game has it. These are its 192 types and 512 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2182,6 +2182,8 @@ pub enum InputEvent {
     Travel(math.Vec2)
     /// One character of typed text, or 8 for Backspace. Only while `Window.typing` is on.
     Typed(u32)
+    /// An input method's uncommitted text. Zero starts an empty composition; following Unicode scalars append to it.
+    Composition(u32)
     /// `finger` tells fingers apart while they touch. `at` counts like `Pointer`.
     Touch { finger: u32, phase: TouchPhase, at: math.Vec2 }
     Scroll(f32)
@@ -2261,6 +2263,9 @@ pub fn Input.any_pressed(i: Input) -> Option<Button>
 /// Adds what the player typed since this hook last ran to `text`, and takes characters away for
 /// Backspace. Turn `cx.window.typing` on while a text field has the focus.
 pub fn Input.type_into(i: Input, mut text: str)
+
+/// The input method's current preview, or none after committed text. It never becomes typed text by itself.
+pub fn Input.composition(i: Input) -> Option<str>
 
 /// A stick with its dead zone removed: `+Y` is up, and the length is at most 1.
 pub fn Input.stick(i: Input, side: Side) -> math.Vec2

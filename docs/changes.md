@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **The browser supplies text through a real input method.** Normal GUI fields show composition previews without committing them, accept plain-text paste, and request a phone keyboard while `Window.typing` is on. Ending an edit returns focus to the canvas. The same scalar composition stream reaches GUI fields from SDL editing events and survives text recordings; its transient host state is omitted from snapshots. Ctrl+A delivered in one frame now selects before replacement text in an open field, while key rebinding keeps its original order.
 - **Optional browser pipelines leave room for play and reloads.** First-picture and active Later requests remain parallel in their phase. Last starts after two seconds of complete active game pictures, compiles one request at a time and waits at least a second of quiet drawing between requests. A slow frame or resumed page restarts that quiet interval; hidden and closing pages begin no prepared modules or pipelines. Unused solid kinds belong to Last.
 
 - **Solid models request only the visible shader kinds.** Ordinary opaque and multisample edge passes compile the kinds their visible pieces use on every backend. Browser frames keep existing pieces drawing while a later kind prepares, using a ready two-sided equivalent when available and otherwise leaving those pieces out quietly until ready. First-scene preparation reads loaded mesh metadata, including custom replacements.

@@ -44,6 +44,8 @@ pub struct Event {
     pub y: f32 = 0.0
     pub number: u32 = 0
     pub pad: u8 = 0
+    /// Committed text or the input method's current preview, according to kind.
+    pub text: str = ""
 }
 
 /// Turns browser messages into the engine's input. Unknown event names are refused.

@@ -7,6 +7,7 @@ const mouse = ['MouseLeft', 'MouseMiddle', 'MouseRight'];
 const padButtons = ['PadSouth', 'PadEast', 'PadWest', 'PadNorth', 'PadL1', 'PadR1', 'PadL2', 'PadR2', 'PadSelect', 'PadStart', 'PadL3', 'PadR3', 'PadUp', 'PadDown', 'PadLeft', 'PadRight'];
 
 export function keyButton(code) {
+  if(code==='NumpadEnter')return 'Enter';
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^(Digit[0-9]|F([1-9]|1[0-2]))$/.test(code)) return code;
   if (/^(Shift|Control|Alt)(Left|Right)$/.test(code)) return code.replace(/Left|Right/, '');
@@ -49,7 +50,7 @@ export class Host {
         else if (kind === 3) void this.fetchFile(JSON.parse(text));
         else if (kind === 4) this.problem(text);
         else if (kind === 5) void this.playFile(JSON.parse(text));
-        else if (kind === 6) this.snapshot = JSON.parse(text);
+        else if (kind === 6) {this.snapshotText=text;this.snapshot = JSON.parse(text);}
         else if (kind === 7) this.renderer.markGamePicture(!!this.bytes(p,n)[0]);
         else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
         else if (kind === 9) this.renderer.discardNext = true;
@@ -60,6 +61,7 @@ export class Host {
           this.renderer.setPreparation(bytes[0] === 1);
         }
         else if (kind === 12) this.onRead?.(JSON.parse(text));
+        else if (kind === 13) this.textInput?.place(JSON.parse(text));
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...gpu,
@@ -198,6 +200,7 @@ export class Host {
     this.windowRequest=want;
     if(want.title)document.title=want.title;
     this.canvas.style.cursor=want.cursor==='shown'?'default':'none';
+    this.textInput?.typing(want.typing);
     this.applyWindow();
   }
   applyWindow() {
@@ -218,33 +221,41 @@ export class Host {
     this.onWindow?.(this);
   }
   pauseForPage() {
+    this.textInput?.cancel();
     this.keys.clear();this.touches.clear();this.send({kind:'blur'});this.pagePaused=true;
   }
   listen() {
     const options = { signal: this.abort.signal };
     const on = (target, name, fn, extra = {}) => target.addEventListener(name, fn, { ...options, ...extra });
+    this.textInput=new TextInput(this,on);this.textInput.typing(!!this.windowRequest?.typing);
     const point = e => { const r = this.canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * this.canvas.width / r.width, y: (e.clientY - r.top) * this.canvas.height / r.height }; };
     on(this.canvas, 'contextmenu', e => e.preventDefault());
     on(window, 'keydown', e => {
-      if(e.target!==this.canvas)return;
+      const editing=this.textInput.owns(e.target);
+      if(e.target!==this.canvas && !editing)return;
       if(e.key==='Escape' && e.shiftKey){e.preventDefault();this.pauseForPage();document.querySelector('#page-menu')?.focus();return;}
+      const policy=editing?this.textInput.key(e):'engine';if(policy==='ignore')return;
+      if(editing && policy==='engine')e.preventDefault();
       this.applyWindow();
       void this.wake(); const button = keyButton(e.code);
-      if (button && !e.repeat && !this.keys.has(e.code)) { this.keys.add(e.code); this.send({ kind: 'down', button }); e.preventDefault(); }
-      if ([...e.key].length === 1 && !e.ctrlKey && !e.metaKey) this.send({ kind: 'typed', number: e.key.codePointAt(0) });
+      if (button && !e.repeat && !this.keys.has(e.code)) { this.keys.add(e.code); this.send({ kind: 'down', button }); if(policy!=='browser')e.preventDefault(); }
+      if (!editing && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey) this.send({ kind: 'typed', number: e.key.codePointAt(0) });
     });
     on(window, 'keyup', e => {
-      if(e.target!==this.canvas)return;
+      if(e.target!==this.canvas && !this.textInput.owns(e.target))return;
       const button = keyButton(e.code); this.keys.delete(e.code);
       if (button && ![...this.keys].some(code => keyButton(code) === button)) this.send({ kind: 'up', button });
     });
-    on(window, 'blur', () => { this.keys.clear(); this.touches.clear(); this.send({ kind: 'blur' }); });
+    on(window, 'blur', () => { this.textInput.cancel();this.keys.clear(); this.touches.clear(); this.send({ kind: 'blur' }); });
     on(window, 'focus', () => this.send({ kind: 'focus' }));
-    on(this.canvas,'focus',()=>{if(this.pagePaused){this.pagePaused=false;this.send({kind:'focus'});}});
-    on(document, 'visibilitychange', () => this.send({ kind: document.hidden ? 'blur' : 'focus' }));
+    on(this.canvas,'focus',()=>{if(this.pagePaused){this.pagePaused=false;this.send({kind:'focus'});}if(this.windowRequest?.typing)queueMicrotask(()=>this.textInput.typing(true));});
+    on(document, 'visibilitychange', () => {
+      if(document.hidden){this.textInput.cancel();this.keys.clear();this.touches.clear();}
+      this.send({ kind: document.hidden ? 'blur' : 'focus' });
+    });
     on(this.canvas, 'pointerdown', e => {
       this.applyWindow();
-      void this.wake(); this.canvas.focus(); this.canvas.setPointerCapture(e.pointerId);
+      void this.wake(); if(this.windowRequest?.typing)this.textInput.typing(true);else this.canvas.focus(); this.canvas.setPointerCapture(e.pointerId);
       if (e.pointerType === 'touch') { const p = point(e); this.touches.set(e.pointerId, { ...p, side: p.x < this.canvas.width / 2 ? 'left' : 'right' }); this.send({ kind: 'touchstart', number: e.pointerId, ...p }); this.touchStick(e, p); }
       else { this.send({ kind: 'pointer', ...point(e) }); if (mouse[e.button]) this.send({ kind: 'down', button: mouse[e.button] }); }
     });
@@ -259,6 +270,7 @@ export class Host {
     const up = e => {
       if (e.pointerType === 'touch') { const t = this.touches.get(e.pointerId); this.send({ kind: 'touchend', number: e.pointerId, ...point(e) }); if (t) { this.send({ kind: t.side, pad: 8 }); if (t.side === 'right') this.send({ kind: 'up', button: 'PadR2', pad: 8 }); } this.touches.delete(e.pointerId); }
       else if (mouse[e.button]) this.send({ kind: 'up', button: mouse[e.button] });
+      if(this.windowRequest?.typing)this.textInput.typing(true);
     };
     on(this.canvas, 'pointerup', up); on(this.canvas, 'pointercancel', up);
     on(this.canvas, 'wheel', e => { this.send({ kind: 'scroll', y: -e.deltaY / 100 }); e.preventDefault(); }, { passive: false });
@@ -354,5 +366,72 @@ export class Host {
     if(document.fullscreenElement===(this.canvas.parentElement || this.canvas))void document.exitFullscreen().catch(()=>{});
     if (!this.failed && this.id) this.exports.sack_web_close(this.id);
     void this.audio?.close(); this.renderer?.close?.();
+  }
+}
+
+// The browser owns composition and its keyboard. Only committed text enters the game's Typed stream.
+export class TextInput {
+  constructor(host,on) {this.host=host;this.on=on;this.active=false;this.composing=false;this.preview='';this.trailing=null;}
+  owns(target) {return !!this.element && target===this.element;}
+  ensure() {
+    if(this.element)return;
+    const input=document.createElement('textarea');this.element=input;
+    input.hidden=true;input.tabIndex=-1;input.rows=1;input.autocomplete='off';input.autocapitalize='off';input.spellcheck=false;
+    input.setAttribute('autocorrect','off');input.setAttribute('aria-label','Game text input');input.inputMode='text';
+    input.style.cssText='position:absolute;left:50%;top:50%;width:1px;height:1px;padding:0;border:0;opacity:0;resize:none;pointer-events:none;font:16px/1 system-ui;';
+    (this.host.canvas.parentElement||document.body).append(input);this.reset();
+    this.host.abort.signal.addEventListener('abort',()=>input.remove(),{once:true});
+    this.on(input,'compositionstart',()=>{if(!this.active)return;this.cancelled=false;this.composing=true;this.preview='';this.host.send({kind:'composition',text:''});});
+    this.on(input,'compositionupdate',e=>{if(!this.active)return;this.preview=e.data||'';this.host.send({kind:'composition',text:this.preview});});
+    this.on(input,'compositionend',e=>this.end(e.data||''));
+    this.on(input,'beforeinput',e=>this.before(e));
+    this.on(input,'input',e=>this.input(e));
+    this.on(input,'paste',e=>this.paste(e));
+    // The engine owns its field selection, so copying this empty browser buffer would copy the sentinel.
+    this.on(input,'copy',e=>e.preventDefault());this.on(input,'cut',e=>e.preventDefault());
+  }
+  reset() {if(!this.element)return;this.element.value='\u200b';this.element.setSelectionRange(1,1);}
+  typing(on) {
+    if(!on){this.cancel();this.active=false;if(this.owns(document.activeElement)&&!this.host.pagePaused&&!this.host.stopped)this.host.canvas.focus();if(this.element){this.element.readOnly=true;this.element.hidden=true;}return;}
+    this.ensure();this.active=true;this.element.hidden=false;this.element.readOnly=false;
+    if(!this.host.pagePaused&&!this.host.stopped && (document.activeElement===this.host.canvas || this.owns(document.activeElement))){
+      this.element.focus({preventScroll:true});try{navigator.virtualKeyboard?.show();}catch{}
+    }
+  }
+  place(where) {
+    this.ensure();this.element.setAttribute('aria-label',where.name||'Game text input');
+    this.element.lang=where.language||'en';
+    const r=this.host.canvas.getBoundingClientRect(),p=this.element.parentElement.getBoundingClientRect();
+    this.element.style.left=`${r.left-p.left+where.x*r.width/this.host.canvas.width}px`;
+    this.element.style.top=`${r.top-p.top+where.y*r.height/this.host.canvas.height}px`;
+  }
+  key(e) {
+    if(this.composing||e.isComposing||e.keyCode===229)return 'ignore';
+    this.trailing=null;
+    if((e.ctrlKey||e.metaKey)&&e.code==='KeyV')return 'ignore';
+    if(['Enter','NumpadEnter','Escape','Tab','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.code)||(e.ctrlKey||e.metaKey)&&['KeyA','KeyC','KeyX'].includes(e.code))return 'engine';
+    return 'browser';
+  }
+  commit(text) {text=text.replace(/\r\n?/g,'\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,'');if(this.active&&!this.host.pagePaused&&text)this.host.send({kind:'text',text});}
+  end(text) {
+    if(this.cancelled){this.cancelled=false;this.trailing=text;queueMicrotask(()=>{this.trailing=null;});this.reset();return;}
+    if(!this.active||this.host.pagePaused){this.cancel();return;}
+    this.composing=false;this.preview='';this.host.send({kind:'composition',text:''});this.commit(text);
+    this.trailing=text;queueMicrotask(()=>{this.trailing=null;});this.reset();
+  }
+  cancel() {if(this.composing||this.preview){this.cancelled=true;this.host.send({kind:'composition',text:''});}this.composing=false;this.preview='';this.trailing=null;this.reset();}
+  paste(e) {if(!this.active)return;e.preventDefault();this.cancel();this.commit(e.clipboardData?.getData('text/plain')||'');this.reset();}
+  before(e) {
+    if(!this.active||this.host.pagePaused)return;
+    if(e.inputType==='deleteContentBackward'&&!this.composing&&e.cancelable){e.preventDefault();this.host.send({kind:'typed',number:8});this.reset();}
+    if(['insertLineBreak','insertParagraph'].includes(e.inputType)&&!this.composing){e.preventDefault();this.host.send({kind:'down',button:'Enter'});this.host.send({kind:'up',button:'Enter'});this.reset();}
+  }
+  input(e) {
+    if(!this.active||this.host.pagePaused)return;
+    if(!this.composing&&this.trailing!==null&&e.data===this.trailing){this.trailing=null;this.reset();return;}
+    if(this.composing||e.isComposing){if(typeof e.data==='string'&&e.data!==this.preview){this.preview=e.data;this.host.send({kind:'composition',text:this.preview});}return;}
+    if(e.inputType?.startsWith('delete'))this.host.send({kind:'typed',number:8});
+    else this.commit(e.data??this.element.value.replace(/^\u200b/,''));
+    this.reset();
   }
 }

@@ -1,11 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { keyButton, assetURL, Host } from '../../engine/web/host.mjs';
+import { keyButton, assetURL, Host, TextInput } from '../../engine/web/host.mjs';
 
 test('physical keyboard codes have engine button names', () => {
   assert.equal(keyButton('KeyD'), 'D'); assert.equal(keyButton('ShiftRight'), 'Shift');
   assert.equal(keyButton('Digit9'), 'Digit9'); assert.equal(keyButton('F12'), 'F12');
+  assert.equal(keyButton('NumpadEnter'),'Enter');
   assert.equal(keyButton('F13'), null); assert.equal(keyButton('Semicolon'), null);
+});
+
+function textInput(){const events=[],host={send:e=>events.push(e)},input=new TextInput(host,()=>{});input.active=true;return {input,events};}
+
+test('composition previews never type and the final native input commits only once',async()=>{
+  const {input,events}=textInput();input.composing=true;
+  input.input({isComposing:true,data:'é',inputType:'insertCompositionText'});
+  assert.deepEqual(events,[{kind:'composition',text:'é'}]);
+  input.end('é');input.input({isComposing:false,data:'é',inputType:'insertFromComposition'});
+  assert.equal(events.filter(e=>e.kind==='text').length,1);assert.equal(events.at(-1).text,'é');
+  await Promise.resolve();input.input({data:'é',inputType:'insertText'});
+  assert.equal(events.filter(e=>e.kind==='text').length,2,'a later identical commit is still new text');
+});
+
+test('cancelling an input method cannot commit its later end event',()=>{
+  const {input,events}=textInput();input.composing=true;input.preview='old';input.cancel();input.end('old');input.input({data:'old',inputType:'insertFromComposition'});
+  assert.deepEqual(events,[{kind:'composition',text:''}]);
+});
+
+test('paste uses only the event plain text and phone Backspace reaches the native typed stream',()=>{
+  const {input,events}=textInput();let cancelled=0;
+  input.paste({preventDefault:()=>cancelled++,clipboardData:{getData:name=>{assert.equal(name,'text/plain');return 'Zoë\b\r\n<&';}}});
+  input.before({inputType:'deleteContentBackward',cancelable:true,preventDefault:()=>cancelled++});
+  assert.equal(cancelled,2);assert.deepEqual(events,[{kind:'text',text:'Zoë\n<&'},{kind:'typed',number:8}]);
+  input.composing=true;assert.equal(input.key({code:'KeyA',key:'a'}),'ignore');
+  input.composing=false;assert.equal(input.key({code:'KeyV',key:'v',ctrlKey:true}),'ignore','paste must not also invoke the GUI internal clipboard shortcut');
 });
 test('fetch stays in the asset folder, including encoded traversal', () => {
   const base = 'http://localhost/game/index.html';
