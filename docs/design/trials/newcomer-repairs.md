@@ -91,3 +91,8 @@ failure rows before a function body are skipped. Blood's line comments retain
 their existing syntax; unsupported block-comment text remains visible to
 callers that must refuse it. All 144 sack_tool tests passed on Windows; one
 additional Linux-only case was skipped.
+
+Both `sack new --help` and `-h` previously tried to create a game and failed in
+an empty filesystem. Both now print the 2D/3D switches and final-folder naming
+rule without reading an engine checkout or writing files. Their regression is
+included in the passing 144-test package run, and the guide states the same rule.
