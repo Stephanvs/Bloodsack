@@ -45,6 +45,7 @@ def main():
     p.add_argument('--lamp-only', action='store_true')
     p.add_argument('--clip-only', action='store_true')
     p.add_argument('--detail-only', action='store_true')
+    p.add_argument('--adaptive-only', action='store_true')
     args = p.parse_args()
     results = []
     tests = [
@@ -58,7 +59,7 @@ def main():
          'if a[i * n + at] != b[i * n + at] { return false }',
          'if a[i * n + at] != b[i * n + at] {}', 'topology does'),
     ]
-    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only or args.clip_only or args.detail_only else tests):
+    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only or args.clip_only or args.detail_only or args.adaptive_only else tests):
         with changed({name: [(before, after)]}):
             code, output = run(['blood', 'test', 'engine/paths', '-k', test])
             caught = code != 0 and 'assert failed' in output and 'refused=0' in output
@@ -167,6 +168,34 @@ def main():
                 print(f'{"PASS" if caught else "FAIL"} caught {label}', flush=True)
                 if not caught:
                     raise RuntimeError(str(result))
+    if args.adaptive_only:
+        import motion_detail
+        variants = [
+            ('young history stays narrow', 'engine/paths/shaders/spatial.slang',
+             'bool wide = moving.valid != 0 &&', 'bool wide = false &&', 'sanity'),
+            ('replay forgets the second path', 'engine/paths/shaders/probes.slang',
+             'if (old_light.a > 1.5)', 'if (false)', 'frozen'),
+        ]
+        for label, name, before, after, kind in variants:
+            with changed({name: [(before, after)]}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+                binary = ROOT / '.scratch/paths-filter/fault-adaptive.exe'
+                entry = 'paths_check.sanity.main' if kind == 'sanity' else 'paths_check.main'
+                for command in (['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths'],
+                                ['blood', 'build', entry, '-o', str(binary)]):
+                    code, output = run(command)
+                    if code:
+                        raise RuntimeError(output[-2500:])
+                if kind == 'sanity':
+                    code, output = run([str(binary)])
+                    caught = code != 0 and 'FAIL young history is wider ' in output
+                    result = None
+                else:
+                    result = motion_detail.control(binary, kind, ROOT / '.scratch/paths-filter/adaptive-fault/frozen')
+                    caught = not result['pass']
+                results.append({'fault': label, 'caught': caught, 'measurement': result})
+                print(f'{"PASS" if caught else "FAIL"} caught {label}', flush=True)
+                if not caught:
+                    raise RuntimeError(output[-2500:] if result is None else str(result))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({'checks': results, 'restored': True}, indent=2) + '\n')
 

@@ -31,9 +31,16 @@ void probes_cs(uint3 id : SV_DispatchThreadID)
         uint2 old_pixel = min(uint2(then * frame.size.xy), uint2(frame.size.xy) - 1);
         float3 response, emission;
         uint identity;
-        float3 now = moving_sample(pixel, old_pixel.x + old_pixel.y * mine.width, response, emission, identity);
+        float3 now = moving_sample(pixel, old_pixel.x + old_pixel.y * mine.width, mine.index * 2, response, emission, identity);
         float4 old_paint = previous_paint.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0);
-        float3 before = previous_light.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0).rgb * (frame.expose.x / max(frame.expose.y, 1e-9));
+        float4 old_light = previous_light.SampleLevel((old_pixel + 0.5) * frame.size.zw, 0);
+        if (old_light.a > 1.5) {
+            float3 extra_response, extra_emission;
+            uint extra_identity;
+            float3 extra = moving_sample(pixel, old_pixel.x + old_pixel.y * mine.width, mine.index * 2 + 1, extra_response, extra_emission, extra_identity);
+            now = (now + extra) * 0.5;
+        }
+        float3 before = old_light.rgb * (frame.expose.x / max(frame.expose.y, 1e-9));
         float a = luminance(now), b = luminance(before);
         // Replay lands on a nearby point of a curve. Allow its angular displacement, up to ten percent; flat surfaces
         // retain the sensitive change test. An abrupt lamp change still exceeds this allowance.

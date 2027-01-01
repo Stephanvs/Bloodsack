@@ -7,6 +7,7 @@ COMPUTE_SAMPLED(Sampler2D, signal, 0);
 COMPUTE_SAMPLED(Sampler2D, geometry, 1);
 COMPUTE_SAMPLED(Sampler2D, paint, 2);
 COMPUTE_SAMPLED(Sampler2D, degrees, 3);
+COMPUTE_SAMPLED(Sampler2D, statistics, 4);
 COMPUTE_WRITE(RWTexture2D<float4>, filtered, 0);
 
 float pair_weight(uint2 pixel, int2 q, int2 offset, float4 center, float4 geom, float identity, out float4 other)
@@ -14,6 +15,8 @@ float pair_weight(uint2 pixel, int2 q, int2 offset, float4 center, float4 geom, 
     other = 0;
     if (any(q < 0) || any(q >= int2(frame.size.xy))) return 0;
     float2 uv = (pixel + 0.5) * frame.size.zw, at = (q + 0.5) * frame.size.zw;
+    bool wide = moving.valid != 0 && min(statistics.SampleLevel(uv, 0).z, statistics.SampleLevel(at, 0).z) < 4;
+    if (!wide && any(abs(offset) > 2)) return 0;
     float4 other_geom = geometry.SampleLevel(at, 0);
     other = signal.SampleLevel(at, 0);
     if (paint.SampleLevel(at, 0).a != identity || abs(other_geom.w - geom.w) > 0.15) return 0;
@@ -28,6 +31,10 @@ float pair_weight(uint2 pixel, int2 q, int2 offset, float4 center, float4 geom, 
     float sigma = 4 * sqrt(max(center.a + other.a, 0)) + 0.01;
     float wl = exp(-abs(luminance(other.rgb) - luminance(center.rgb)) / sigma);
     float kernel = (offset.x == 0 ? 6 : (abs(offset.x) == 1 ? 4 : 1)) * (offset.y == 0 ? 6 : (abs(offset.y) == 1 ? 4 : 1));
+    if (wide) {
+        static const float weights[5] = {70, 56, 28, 8, 1};
+        kernel = weights[abs(offset.x)] * weights[abs(offset.y)] / 256;
+    }
     return kernel * wn * wz * wl;
 }
 
@@ -42,7 +49,8 @@ void spatial_weights_cs(uint3 id : SV_DispatchThreadID)
     float identity = paint.SampleLevel(uv, 0).a;
     if (identity <= 0 || geom.w < 0.15) { filtered[pixel] = float4(1, 0, 0, 0); return; }
     float sum = 0;
-    [unroll] for (int dy = -2; dy <= 2; dy++) [unroll] for (int dx = -2; dx <= 2; dx++) {
+    int radius = moving.valid != 0 ? 4 : 2;
+    [loop] for (int dy = -radius; dy <= radius; dy++) [loop] for (int dx = -radius; dx <= radius; dx++) {
         float4 other;
         int2 offset = int2(dx, dy), q = int2(pixel) + offset * int(moving.step);
         sum += pair_weight(pixel, q, offset, center, geom, identity, other);
@@ -63,7 +71,8 @@ void spatial_cs(uint3 id : SV_DispatchThreadID)
     float degree = max(degrees.SampleLevel(uv, 0).r, 1e-9);
     float3 change = 0;
     float share = 0, variance = 0;
-    [unroll] for (int dy = -2; dy <= 2; dy++) [unroll] for (int dx = -2; dx <= 2; dx++) {
+    int radius = moving.valid != 0 ? 4 : 2;
+    [loop] for (int dy = -radius; dy <= radius; dy++) [loop] for (int dx = -radius; dx <= radius; dx++) {
         if (dx == 0 && dy == 0) continue;
         int2 offset = int2(dx, dy), q = int2(pixel) + offset * int(moving.step);
         float4 other;

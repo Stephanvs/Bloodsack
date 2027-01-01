@@ -17,6 +17,9 @@
 COMPUTE_FRAME;
 // `tile` is a piece of `rays.tiles`. `index` is how many paths each of its pixels has had since the picture began.
 struct Mine { uint4 tile; uint index; uint width; uint lamps; uint bounces; };
+#ifndef PATH_INDEX
+#define PATH_INDEX mine.index
+#endif
 static const uint DRY = 0xFFFFFFFFu;
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, depth, 0);
@@ -63,7 +66,7 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
 {
     float3 sum = 0, from_ = leave(at, flat_n, 0);
     if (frame.sun_toward.w > 0) {
-        float3 toward = toward_sun(frame.sun_toward.xyz, spread(mine.index, pixel, use));
+        float3 toward = toward_sun(frame.sun_toward.xyz, spread(PATH_INDEX, pixel, use));
         float3 f = dot(flat_n, toward) > 0 ? reflect_light(s, toward) : 0;
         if (any(f > 0) && open_to(ray(from_, toward))) sum += f * frame.sun_light.rgb * sun_left(frame, at);
     }
@@ -73,7 +76,7 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
     if (most == LOOKS && mine.lamps <= ASKED) {
         [loop] for (uint j = 0; j < mine.lamps; j++) {
             float3 end;
-            float3 f = lamp_from(lamps[j], s, at, flat_n, spread(mine.index, pixel, MOST_BOUNCES * 4 + j), end);
+            float3 f = lamp_from(lamps[j], s, at, flat_n, spread(PATH_INDEX, pixel, MOST_BOUNCES * 4 + j), end);
             if (any(f > 0) && open_to(ray_at(lamps[j], from_, end))) sum += f;
         }
         return sum;
@@ -93,7 +96,7 @@ float3 straight(Surface s, float3 at, float3 flat_n, uint pixel, uint use, uint 
     }
     if (best <= 0) return sum;
     float3 point;
-    float3 f = lamp_from(lamps[chosen], s, at, flat_n, spread(mine.index, pixel, use + 1), point) * (whole / best) * (float(mine.lamps) / looks);
+    float3 f = lamp_from(lamps[chosen], s, at, flat_n, spread(PATH_INDEX, pixel, use + 1), point) * (whole / best) * (float(mine.lamps) / looks);
     if (any(f > 0) && open_to(ray_at(lamps[chosen], from_, point))) sum += f;
     return sum;
 #endif
@@ -181,13 +184,13 @@ float3 follow(uint2 pixel, uint id)
     }
     Surface s = surface_of(paint.rgb, paint.a, g.z, toward_eye(n, view), view, energy);
     float3 through = 1;
-    uint seed = stirred(id * 0x9E3779B9u ^ mine.index * 0x85EBCA77u);
+    uint seed = stirred(id * 0x9E3779B9u ^ PATH_INDEX * 0x85EBCA77u);
     uint bounces = min(mine.bounces, MOST_BOUNCES);
     [loop] for (uint i = 0; i < bounces; i++) {
         uint use = i * 4;
         sum += through * straight(s, at, flat_n, id, use, i == 0 ? LOOKS : 4, seed);
         float mirrors = mirrors_of(s);
-        float3 dir = onward(s, mirrors, spread(mine.index, id, use + 2).x, spread(mine.index, id, use + 3));
+        float3 dir = onward(s, mirrors, spread(PATH_INDEX, id, use + 2).x, spread(PATH_INDEX, id, use + 3));
         float p = likely(s, mirrors, dir);
         if (p <= 0 || dot(flat_n, dir) <= 0) break;
         through *= reflect_light(s, dir) / p;

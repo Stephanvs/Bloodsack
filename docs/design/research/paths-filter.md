@@ -213,3 +213,33 @@ controls with `python examples/paths_check/motion_detail.py --binary BINARY --ki
 `motion_faults.py --detail-only` removes the fine finishing levels and the curved replay allowance in turn, and catches both
 through actual rendered pictures. `motion ... 120 59 proof hold` freezes the moving estimator at moment 59 without changing
 its independent random sequence. Diagnostic `stages` captures include actual history lengths and sparse transport probes.
+
+
+## Final moving-wall attempt
+
+A frame still traces at least one path everywhere. It now traces a second independent path where previous validated history
+has fewer than four frames, or where a nearby prior probe detected changed light. Admission uses only previous evidence, so
+the energy of the current random path cannot choose whether it is averaged. Probe replay repeats the same one- or two-path
+estimator. Its first spatial level has a wider symmetric kernel where either end has short history, then narrows as history
+grows. The remaining levels and fine finishing passes keep the previous edge rules.
+
+| Sequence | Mean light over truth | RGB L1 before | RGB L1 after |
+|---|---:|---:|---:|
+| Camera | 0.99755 | 0.07475 | 0.07049 |
+| Street | 0.99054 | 0.15829 | 0.14975 |
+| Moving light | 1.00566 | 0.13082 | 0.11497 |
+
+At moving-light moments 17, 35 and 53, mean paths per pixel are 1.372, 1.456 and 1.477. At moment 35, 26,285 of 57,600 pixels
+receive a second path. The whole 720p Cornell frame costs roughly 4.682 ms versus 3.128 ms before this attempt. Sampling is
+1.372 ms, probes 0.319 ms, and reconstruction 2.866 ms. These are medians of three run medians, 24 moving frames per run,
+ABBAAB order through the card-turn runner, under shared load. They are not accepted quiet performance measurements.
+
+The moving back wall is improved, but soft clouds are still clearly visible in the six consecutive enlarged frames 30 to 35.
+This was the last quality attempt. The filter remains off by default and explicitly experimental; it is not offered as a
+settled game-quality choice in the guide. Sharp mirrors stay grainy, glass is still an integrator limitation, and changing
+light can produce clouds and a short ghost tail. Memory work follows without another quality redesign.
+
+[paths-filter-adaptive.json](paths-filter-adaptive.json) records the numbers. Actual native controls verify that the wider
+kernel reaches a fourth neighbour on a young history, narrows on an old one, and conserves the sum. A frozen adaptive scene
+keeps all 82 central ball pixels at 25 samples. Deliberately disabling the wide kernel or replaying only the first of a saved
+two-path sample fails those controls (`motion_faults.py --adaptive-only`).

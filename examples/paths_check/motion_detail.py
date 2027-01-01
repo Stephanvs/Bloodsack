@@ -60,18 +60,23 @@ def control(binary, kind, out):
         result = ceiling(out / '59.pfm')
         # The uncorrected 1,2,4,8 sequence gives 1.928; the fine finish gives 0.331 nits.
         result['pass'] = result['high_frequency_rms'] < .5
-    else:
+    elif kind == 'ball':
         motion.invoke(binary, 'motion', 'camera', 'street', 'stages', out, 320, 180, 60)
         result = ball(out)
         # Underlying surface is roughness .9. A replay approximation must not reset it almost every frame.
         result['pass'] = result['history']['median'] > 3 and result['blue_over_green'] < .64
+    else:
+        motion.invoke(binary, 'motion', 'camera', 'street', 'stages', out, 320, 180, 120, 59, 'proof', 'hold')
+        result = ball(out, 119)
+        # A static same-point replay must compare the same one- or two-path estimator.
+        result['pass'] = result['history']['min'] >= 24
     return result
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary', type=Path, required=True)
-    p.add_argument('--kind', choices=('ceiling', 'ball'), required=True)
+    p.add_argument('--kind', choices=('ceiling', 'ball', 'frozen'), required=True)
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     result = control(args.binary, args.kind, args.out)
