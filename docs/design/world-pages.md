@@ -31,6 +31,13 @@ allocation on the final unchanged view. Disabling the rebuild deliberately fails
 The ground package passes 45 tests and the silent two-backend native suite passes 16 after these
 changes. No new processor-time claim is made for this memory and culling step.
 
+`worlds.GroundDrawingMemory.of` now owns the pure presentation allowance, shared by source
+admission and drawing rather than copied between them. The renderer keeps an independent test
+of its actual CPU records, GPU buffers and three upload slots over four views and both busy and
+available paths. Halving the declared batch room deliberately makes those real allocations
+exceed it. The table, staging and atlas terms are also compared with the renderer's real layout.
+No graphics-device state enters source selection or collision admission.
+
 ## Follow-up to the read-only drawing piece
 
 The source now has 384 slots and saved shape version 3. Older stream shapes are refused before their

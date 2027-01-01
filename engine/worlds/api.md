@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 175
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 76 types and 177
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -16,6 +16,7 @@ functions of the package, in the namespace `worlds`.
 | `draw` | Tile pictures, with their image sizes left to the host and their work bounded by the cameras |
 | `erosion` | Rain and landslides that wear ground down |
 | `grid` | The three grids a tile map can have, and the way between cells and places in the world |
+| `ground_budget` | Pure lifetime allowances shared by source admission, drawing and paged collision |
 | `ground_stream` | Read-only ground residency |
 | `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
 | `levels` | The derive that lets a world take levels |
@@ -459,6 +460,30 @@ pub fn Grid.neighbours(g: Grid, x: i32, y: i32) -> Vec<(i32, i32)>
 
 /// The outline of a cell in the world, anticlockwise.
 pub fn Grid.outline(g: Grid, x: i32, y: i32) -> Vec<math.Vec2>
+```
+
+## `ground_budget.blood`: Pure lifetime allowances shared by source admission, drawing and paged collision
+
+```blood
+/// A fixed upper bound on the number of records emitted by the ordinary global quadtree.
+/// No page residency, drawing state or allocation is involved. Invalid spacing keeps the full-grid bound.
+pub fn ground_patch_capacity(size: u32, spacing: f32, detail: Detail = Detail {}) -> u64
+
+/// Presentation capacities reserved alongside a source, independently of any graphics device.
+/// They include retained CPU data, one atlas lifetime, three uploads, four views and both instance paths.
+@derive(Copy, Eq, Show)
+pub struct GroundDrawingMemory {
+    pub slots: u64
+    pub table: u64
+    pub staging: u64
+    pub retained: u64
+    pub gpu: u64
+    pub batches: u64
+    pub total: u64
+}
+
+/// The complete presentation allowance for a validated source size. The source and collision reserve separately.
+pub fn GroundDrawingMemory.of(build: assets.GroundBuild) -> GroundDrawingMemory fails { assets.BadGround }
 ```
 
 ## `ground_stream.blood`: Read-only ground residency
