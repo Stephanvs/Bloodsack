@@ -25,6 +25,8 @@ The first command that needs Blood packages fetches the versions in `package.loc
 
 The final folder name becomes the game's package name, with hyphens changed to `_`. Use lowercase letters, digits, `_` and hyphens, starting with a letter, such as `my-game` or `pong2`. Engine package names such as `sack` and `math` are reserved. Parent folders may have other names. `sack new --help` (or `-h`) shows the rule and creates no files.
 
+From another folder, `sack run path/to/my-game` accepts the project root made by `sack new`. Relative asset paths, recordings and build output belong to that project; `sack run examples/hopper` still accepts a package folder in the current workspace.
+
 **Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../engine/pages/package.blood) says how to change them.
 
 **The time of the game stands still on every page, before the first fixed step too.** A world with `pages.Front` opens with a hold that `front.show` gives back when Play begins; no guard is needed in `fixed_update`. If nobody shows that field, `problems()` names it after a second and says to call `show` in `update`. So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game. New page recordings include `opening 1`; recordings from the earlier opening order are refused by name and must be recorded again. Games without pages keep their order and recordings.
@@ -456,6 +458,65 @@ To see it, `main` names the package that draws it, as `sack add gui` prints. The
 An explicit action binding claims that player's chosen movement buttons: bind Jump to W in settings, and W jumps without also moving through `move_dir` or `move_side`. Moving the binding elsewhere, clearing it or restoring its default gives the old buttons back. Each seat has its own choices; the analog stick, raw `held`/`pressed`/`released`, `axis` and `vector` keep their meaning. An action's declared defaults alone do not claim movement buttons.
 
 New recordings include `movement 1`. An older recording still plays when no override claims a movement button; a saved choice or a rebind during that run is refused by name, before its first frame or at the frame of the rebind: "recorded before movement respected rebound keys; record it again". No movement policy is carried in input or snapshots.
+
+### A test that presses Play
+
+Wait for the title's state, press Enter, then wait for `playing()`. The limit below is a deadline for a broken or missing load, so a failed test ends; it does not prescribe how many frames loading takes. Use your own world in place of `Ready`. This complete example tries several loading delays, with loading work in `update` while gameplay stands still.
+
+<!-- program: play -->
+```blood
+namespace guide.play
+
+@derive(sack.World)
+pub struct Ready {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub front: pages.Front = pages.Front.new()
+    pub updates: u64 = 0
+    pub loading_for: u64 = 0
+    pub ticks: u64 = 0
+}
+
+impl sack.Game for Ready {
+    fn start(mut _cx: sack.Ctx) -> Ready { Ready {} }
+    fn fixed_update(mut w: Ready, mut _cx: sack.Ctx) { w.ticks += 1 }
+    fn update(mut w: Ready, mut cx: sack.Ctx) {
+        w.updates += 1
+        let progress = pages.Loading { part: if w.updates <= w.loading_for { 0.0 } else { 1.0 }, done: w.updates }
+        let _ = w.front.show<()>(mut cx, pages.Look { title: "Ready", loading: progress }) { _ => {} }
+        if w.front.begins() { w.ticks = 0 }
+    }
+}
+
+/// Waits for the title and Play, returning false at either deadline.
+fn press_play(mut t: sack.Sim<Ready>) -> bool {
+    for _ in 0..600 {
+        if t.world.front.page() == .Title { break }
+        t.step(1)
+    }
+    if t.world.front.page() != .Title { return false }
+    t.tap(.Enter)
+    for _ in 0..600 {
+        if t.world.front.playing() { return true }
+        t.step(1)
+    }
+    t.world.front.playing()
+}
+
+test "Play follows the page state with short and long loading" {
+    for delay in [0u64, 80, 200] {
+        let t = sack.headless<Ready>(); t.world.loading_for = delay
+        assert press_play(mut t)
+        let before = t.world.ticks
+        t.step(1)
+        assert t.world.ticks == before + 1 && t.problem_text() == ""
+    }
+}
+
+test "the Play recipe stops waiting when loading never finishes" {
+    let t = sack.headless<Ready>(); t.world.loading_for = 10000
+    assert !press_play(mut t) && t.cx.time.frame <= 600 && t.world.ticks == 0
+}
+```
 
 ## 6. Put a game together from modules
 

@@ -41,10 +41,11 @@ def main():
     program = str(Path(sys.argv[1]).resolve())
     old = "--old-run" in sys.argv
     real = "--real-compiler" in sys.argv
+    roots_only = "--project-roots" in sys.argv
     with tempfile.TemporaryDirectory(prefix="sack-runs-") as temporary:
         root = Path(temporary)
         compiler = Path(shutil.which("blood")) if real else make_compiler(root)
-        game = root / "playing"
+        game = root / "playing with spaces"
         (game / "game").mkdir(parents=True)
         (game / "game/package.blood").write_text('Package { name: "progress_game", caps: [.Fs, .Stdio, .Env, .Clock, .Process] }', encoding="utf-8")
         (game / "workspace.blood").write_text('Workspace { toolchain: "0.0.27", members: ["game"] }', encoding="utf-8")
@@ -60,9 +61,10 @@ def main():
             mock.write_bytes(b"mock")
         children = []
 
-        def launch():
+        def launch(project=None):
             release = root / f"release-{len(children)}"
-            p = subprocess.Popen([program, "run", "--offscreen", "--hold", str(release)], cwd=game,
+            args = [program, "run"] + ([] if project is None else [project]) + ["--offscreen", "--hold", str(release)]
+            p = subprocess.Popen(args, cwd=game if project is None else root,
                                  env={**os.environ, "BLOOD": str(compiler)}, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True, encoding="utf-8")
             children.append((p, release))
@@ -87,6 +89,14 @@ def main():
                 assert p.returncode == 0, (p.returncode, out, err)
 
         try:
+            if roots_only:
+                for project in [str(game), game.name]:
+                    p = launch(project)
+                    executable = started(p)
+                    assert executable.is_relative_to(game / "build"), "the game built outside its own project"
+                    end(p)
+                print("runs: absolute and relative project roots with spaces use the target workspace and build folder")
+                return
             # Edit and change SDL while the first executable is still loaded.
             first = launch()
             one = started(first)
