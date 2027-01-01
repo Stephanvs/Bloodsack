@@ -1,0 +1,137 @@
+/// Presentation samples for paged ground. Physics always uses GroundStream.sample and its fine pages instead.
+namespace worlds
+
+priv const PAGE_FADE_TICKS: u64 = 30
+priv const PAGE_BLEND_CELLS: f32 = 16.0
+priv const PAGE_CLOSE_METRES: f32 = 16.0
+
+/// Drawing sample choices. Exact pictures finish arrival fades; physics does not use this filtered field.
+@derive(Copy, Eq, Show)
+pub struct PageSample { pub minimum: u32 = 0, pub exact: bool = false }
+
+@derive(Copy)
+priv struct PageMix { own: f32 = 0.0, value: f32 = 0.0, near: f32 = 0.0, edge: f32 = 0.0 }
+
+priv fn GroundStream.page_record(s: GroundStream, key: assets.GroundKey) -> Option<view GroundResident> from { s } {
+    for r in s.slots { if r.key == .Some(key) && r.page.is_some() { return .Some(r) } }
+    .None
+}
+
+// The encoded halo is used as well: a healthy page already knows one cell beyond its border.
+priv fn page_halo_height(p: assets.GroundPage, u: f32, v: f32) -> f32 {
+    let x = std.num.clamp(u, -1.0, 129.0)
+    let z = std.num.clamp(v, -1.0, 129.0)
+    let i = std.num.clamp(std.f32.floor(x).to_i32(), -1, 128)
+    let j = std.num.clamp(std.f32.floor(z).to_i32(), -1, 128)
+    let fu = x - i.to_f32(); let fv = z - j.to_f32()
+    let a = p.at(i, j) ?? 0.0; let d = p.at(i + 1, j + 1) ?? 0.0
+    if fu >= fv { let b = p.at(i + 1, j) ?? 0.0; a + (b - a) * fu + (d - b) * fv }
+    else { let b = p.at(i, j + 1) ?? 0.0; a + (b - a) * fv + (d - b) * fu }
+}
+
+priv fn GroundStream.page_mix(s: GroundStream, root: assets.GroundPage, build: assets.GroundBuild, level: u32, u: f32, v: f32, close: bool, exact: bool) -> PageMix {
+    let stride = (1u32 << level).to_f32()
+    let side = (build.pages >> level).to_i32()
+    let x = std.num.min((u / (128.0 * stride)).to_i32(), side - 1)
+    let z = std.num.min((v / (128.0 * stride)).to_i32(), side - 1)
+    let root_stride = (1u32 << root.key.level).to_f32()
+    let base = page_halo_height(root, u / root_stride, v / root_stride)
+    let out = PageMix {}
+    let own_left = 1.0f32; let near_left = 1.0f32
+    let weight = 0.0f32; let sum = 0.0f32
+    // Centre first makes the usual fully arrived page one lookup with no neighbour work.
+    for (dx, dz) in [(0i32, 0i32), (-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+        let key = assets.GroundKey { level, x: x + dx, z: z + dz }
+        if key.x < 0 || key.z < 0 || key.x >= side || key.z >= side { continue }
+        let px = u / stride - key.x.to_f32() * 128.0
+        let pz = v / stride - key.z.to_f32() * 128.0
+        let ex = px - std.num.clamp(px, 0.0, 128.0)
+        let ez = pz - std.num.clamp(pz, 0.0, 128.0)
+        let distance = std.f32.sqrt(ex * ex + ez * ez)
+        if distance >= PAGE_BLEND_CELLS { continue }
+        let .Some(r) = s.page_record(key) else { continue }
+        let .Some(page) = r.page else { continue }
+        let age = if s.clock_tick >= r.arrived { std.num.min(s.clock_tick - r.arrived, PAGE_FADE_TICKS).to_f32() / PAGE_FADE_TICKS.to_f32() } else { 0.0 }
+        if exact || level == root.key.level || (close && distance <= 1.0) { age = 1.0 }
+        if age <= 0.0 { continue }
+        let hx = std.num.clamp(px, -1.0, 129.0)
+        let hz = std.num.clamp(pz, -1.0, 129.0)
+        let at_u = (key.x.to_f32() * 128.0 + hx) * stride
+        let at_v = (key.z.to_f32() * 128.0 + hz) * stride
+        let edge = page_halo_height(page, hx, hz) + (base - page_halo_height(root, at_u / root_stride, at_v / root_stride))
+        let value = std.num.clamp(edge, root.low, root.high)
+        if distance == 0.0 {
+            own_left *= 1.0 - age; out.value = value
+            if age == 1.0 { return PageMix { own: 1.0, value } }
+        } else {
+            let a = 1.0 - distance / PAGE_BLEND_CELLS
+            let influence = age * a * a * (3.0 - 2.0 * a)
+            near_left *= 1.0 - influence
+            let w = influence / std.num.max(distance * distance, 0.000001)
+            sum += value * w; weight += w
+        }
+    }
+    out.own = 1.0 - own_left; out.near = 1.0 - near_left
+    if weight > 0.0 { out.edge = sum / weight }
+    out
+}
+
+/// Height used for drawing, with local ancestor fallback and a half-second game-tick fade. Fine physics must use `sample`.
+/// Healthy pages stay exact near players; neighbours lend their known edges into missing areas. Exact pictures finish fades at once.
+pub fn GroundStream.shown_height(s: GroundStream, x: f32, z: f32, how: PageSample = PageSample {}) -> Option<f32> {
+    let .Some(index) = s.directory else { return .None }
+    let build = index.build
+    let end = (build.pages * 128).to_f32() * build.spacing
+    if !x.is_finite() || !z.is_finite() || x < 0.0 || z < 0.0 || x > end || z > end { return .None }
+    let root_level = (build.levels() ?? 1) - 1
+    let .Some(root) = s.get(assets.GroundKey { level: root_level }) else { return .None }
+    let close = false
+    for n in 0..s.viewer_count {
+        let place = s.places[n]
+        if !place.is_finite() { continue }
+        let dx = place.x - x; let dz = place.z - z
+        if dx * dx + dz * dz <= PAGE_CLOSE_METRES * PAGE_CLOSE_METRES { close = true; break }
+    }
+    let mixes: [PageMix; 8] = [PageMix {}; 8]
+    let count: u64 = 0
+    let value = 0.0f32
+    for level in std.num.min(how.minimum, root_level)..root_level + 1 {
+        let mix = s.page_mix(root, build, level, x / build.spacing, z / build.spacing, close, how.exact)
+        if mix.own == 1.0 { value = mix.value; break }
+        mixes[count] = mix; count += 1
+    }
+    while count > 0 {
+        count -= 1
+        let mix = mixes[count]
+        value = mix.own * mix.value + (1.0 - mix.own) * (mix.near * mix.edge + (1.0 - mix.near) * value)
+    }
+    .Some(std.num.clamp(value, root.low, root.high))
+}
+
+/// Surface normal from the same global drawing field, independent of which patch or parent supplies a vertex.
+pub fn GroundStream.shown_normal(s: GroundStream, x: f32, z: f32, exact: bool = false) -> Option<math.Vec3> {
+    let .Some(index) = s.directory else { return .None }
+    let spacing = index.build.spacing
+    let n = index.build.pages * 128
+    let end = n.to_f32() * spacing
+    if !x.is_finite() || !z.is_finite() || x < 0.0 || z < 0.0 || x > end || z > end { return .None }
+    let u = x / spacing; let v = z / spacing
+    let i = std.num.min(u.to_i32(), n.to_i32() - 1); let j = std.num.min(v.to_i32(), n.to_i32() - 1)
+    let fu = u - i.to_f32(); let fv = v - j.to_f32()
+    let a = s.field_normal_at(i, j, spacing, n.to_i32(), exact) ?? { return .None }
+    let b = s.field_normal_at(i + 1, j, spacing, n.to_i32(), exact) ?? { return .None }
+    let c = s.field_normal_at(i, j + 1, spacing, n.to_i32(), exact) ?? { return .None }
+    let d = s.field_normal_at(i + 1, j + 1, spacing, n.to_i32(), exact) ?? { return .None }
+    let top = a.scale(1.0 - fu).add(b.scale(fu)); let low = c.scale(1.0 - fu).add(d.scale(fu))
+    .Some(top.scale(1.0 - fv).add(low.scale(fv)).normalize_or_zero())
+}
+
+priv fn GroundStream.field_normal_at(s: GroundStream, x: i32, z: i32, spacing: f32, n: i32, exact: bool) -> Option<math.Vec3> {
+    let west = std.num.max(x - 1, 0).to_f32() * spacing; let east = std.num.min(x + 1, n).to_f32() * spacing
+    let north = std.num.max(z - 1, 0).to_f32() * spacing; let south = std.num.min(z + 1, n).to_f32() * spacing
+    let a = s.shown_height(west, z.to_f32() * spacing, exact: exact) ?? { return .None }
+    let b = s.shown_height(east, z.to_f32() * spacing, exact: exact) ?? { return .None }
+    let c = s.shown_height(x.to_f32() * spacing, north, exact: exact) ?? { return .None }
+    let d = s.shown_height(x.to_f32() * spacing, south, exact: exact) ?? { return .None }
+    .Some(math.Vec3.new(-(b - a) / (east - west), 1.0, -(d - c) / (south - north)).normalize_or_zero())
+}

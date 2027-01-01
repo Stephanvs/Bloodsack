@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 74 types and 162
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 75 types and 170
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -21,6 +21,7 @@ functions of the package, in the namespace `worlds`.
 | `levels` | The derive that lets a world take levels |
 | `load` | Loading a level into a world, and writing a world as a level |
 | `lod` | Levels of detail for ground, without cracks |
+| `page_field` | Presentation samples for paged ground |
 | `page_lod` | One quadtree across an immutable paged source |
 | `parse` | The reader of the text format |
 | `pass` | One walk over the fields of an entity type, which reads them from text, writes them as text, or does the same with bytes |
@@ -526,6 +527,24 @@ pub fn GroundStream.index(s: GroundStream) -> Option<view assets.GroundIndex> fr
 /// Borrows a complete page. Pending, failed and absent pages have no payload to borrow.
 pub fn GroundStream.get(s: GroundStream, key: assets.GroundKey) -> Option<view assets.GroundPage> from
 
+/// Visits resident slots without cloning payloads. Arrival ticks are game time; priority zero is the first wanted page.
+pub fn GroundStream.visit(s: GroundStream, read: (u32, assets.GroundPage, u64, u32) -> ())
+
+/// The last update's game tick, for repeatable presentation fades. It never reads a platform clock.
+pub fn GroundStream.tick(s: GroundStream) -> u64
+
+/// Immutable source identity, changed when an index with different bytes is adopted.
+pub fn GroundStream.revision(s: GroundStream) -> u64
+
+/// The last update's player places, without allocating a copy.
+pub fn GroundStream.viewer_places(s: GroundStream) -> [math.Vec3]
+
+/// A fixed upper bound on this source's capacities, including outstanding replies. Retained drawing and collision reserve separately.
+pub fn GroundStream.source_bound(s: GroundStream) -> u64
+
+/// Updates a presentation copy, cloning only changed immutable pages. The copy sends no requests and is not another live source.
+pub fn GroundStream.copy_for_draw(mut into: GroundStream, source: GroundStream) fails { assets.BadGround }
+
 /// Capacity accounting is independent of allocator observations: all retained arrays are created at their exact fixed size.
 /// Tests also compare those capacities with the compiler's cap counters outside hooks. A request reserves its maximum before dispatch.
 pub fn GroundStream.memory(s: GroundStream) -> GroundMemory
@@ -794,6 +813,21 @@ pub fn Terrain.mesh(t: Terrain, patches: [Patch], eye: math.Vec3) -> GroundMesh
 
 /// How many triangles the patches have, holes included.
 pub fn triangle_count(patches: [Patch]) -> u64
+```
+
+## `page_field.blood`: Presentation samples for paged ground
+
+```blood
+/// Drawing sample choices. Exact pictures finish arrival fades; physics does not use this filtered field.
+@derive(Copy, Eq, Show)
+pub struct PageSample { pub minimum: u32 = 0, pub exact: bool = false }
+
+/// Height used for drawing, with local ancestor fallback and a half-second game-tick fade. Fine physics must use `sample`.
+/// Healthy pages stay exact near players; neighbours lend their known edges into missing areas. Exact pictures finish fades at once.
+pub fn GroundStream.shown_height(s: GroundStream, x: f32, z: f32, how: PageSample = PageSample {}) -> Option<f32>
+
+/// Surface normal from the same global drawing field, independent of which patch or parent supplies a vertex.
+pub fn GroundStream.shown_normal(s: GroundStream, x: f32, z: f32, exact: bool = false) -> Option<math.Vec3>
 ```
 
 ## `page_lod.blood`: One quadtree across an immutable paged source
