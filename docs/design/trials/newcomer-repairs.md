@@ -69,3 +69,14 @@ repair, both a normal and a deliberately refused effect presented and continued
 stepping. The refused program appeared once in Host.problems and once in the
 console, with `glaze_fs:446:1: unexpected token`. The proof itself refused that
 delivery with the same diagnostic despite the drawable fallback picture.
+
+## Browser bootstrap
+
+The original page's static import ran before its error handler. Both new unit
+regressions failed there: a rejected module left no visible message and a
+stalled module installed no timeout. The page now installs its controls and
+watchdog before dynamically importing Host. Five real fresh-profile browser
+cases passed: missing host, wrong MIME, invalid module syntax, missing transitive
+module and stalled response. Refusals show an actionable panel; the stalled
+response names the modules after five seconds. The guide gives explicit module
+and wasm MIME types and a Python static-server command that sets them.

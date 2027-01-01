@@ -21,6 +21,15 @@ That is a small game with a picture, a sound and tests, and with a copy of the e
 
 **The time of the game stands still on every page.** So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game.
 
+**In a browser**, `sack build --web` makes `build/web/my_game`. Serve that whole folder with a static server over HTTPS, or HTTP on localhost for testing. Modules (`.mjs`) need `text/javascript` (or `application/javascript`); `.wasm` needs `application/wasm`. A server that sends modules as `text/plain` cannot start the game. With Python installed, this command explicitly sets both types, including on Windows:
+
+```sh
+cd build/web/my_game
+python -c "from http.server import SimpleHTTPRequestHandler as H, test; H.extensions_map.update({'.mjs':'text/javascript','.wasm':'application/wasm'}); test(H,port=8000,bind='127.0.0.1')"
+```
+
+Open `http://localhost:8000/`. Keep the server running while you play; Ctrl+C stops it. A missing or refused module now shows what to check on the page. A startup that has not finished after five seconds names the files or graphics it is waiting for.
+
 | When | What to type |
 |---|---|
 | To begin | `sack new FOLDER`, `sack run`, `sack check`, `sack add phys3` |
