@@ -17,7 +17,7 @@ Native reduces CPU recording, but memory is not neutral: the 2D fixture peaks at
 
 **Before changing the default, in order of player risk:**
 
-1. Make a Linux program start without a Vulkan loader. Its ELF dependency on `libvulkan.so.1` can prevent `main` and a friendly diagnostic or SDL attempt. The disposable-runner smoke covers this case; corrected CI execution is pending.
+1. Make a Linux program start without a Vulkan loader. Its ELF dependency on `libvulkan.so.1` can prevent `main` and a friendly diagnostic or SDL attempt. A check on GitHub's Linux machine removes the loader and reproduces exactly this failure; it ran on `d4e2167e`.
 2. Check the whole graphics setup and fallback through renderer, shader and resource creation, including low-memory failures. Opening and window attachment can fall back; an ordinary later pipeline failure generally cannot. Bound the 64 MiB pool cost and retry an exact-size allocation when a full block fails. Adapter selection is repaired: check every adapter before ranking; try SDL when only CPU/virtual Vulkan works; keep explicit software Vulkan usable in CI.
 3. Exercise integrated, AMD and Intel cards and visible Windows, X11 and Wayland desktops: minimise/restore, focus/fullscreen, mixed DPI/refresh monitors, sleep/wake, overlays and capture. Existing evidence is hidden-window resize/vsync, offscreen pictures and injected losses. Output is SDR; an HDR-enabled desktop still needs checking.
 4. Choose the public desktop bundle. `vulkan` depends on `platform`; adding the reverse dependency to make `platform.Native` carry it creates a cycle. Put the combined provider above them, or move their common interface below them. Preserve the workspace/FFI packaging route used by `sack add vulkan`.
