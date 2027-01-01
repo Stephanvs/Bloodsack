@@ -30,6 +30,10 @@ dot arithmetic. A changed cut exposed a pre-existing full-blend rounding sliver
 after posing; CPU and GPU positions now return the coarser endpoint directly.
 The packed bake is unchanged. [Diagnosis and controls](research/cluster-precision.md).
 
+Particle ground and wall projections also keep f32 dot sums, matching their
+existing shaders. This preserves exact CPU/GPU parity for bouncing hill sparks
+and constrained particle budgets. [Method](research/fx-precision.md).
+
 The mechanical patterns are:
 
 1. Change `toolchain: "0.0.27"` to `toolchain: "0.0.30"` in workspace manifests

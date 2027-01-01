@@ -15,7 +15,7 @@ WIDE_FUNCTIONS = {
     "hull.blood": {b"facet", b"hull_within", b"first_facets", b"add_point", b"merge_facets", b"facet_size", b"bulk_of"},
     "gjk_tests.blood": {b"point_triangle", b"point_segment", b"distance_by_trying_all"},
 }
-FIXED_FILES = {"clusters": {"view.blood"}, "vgeo": {"camera.blood"}}
+FIXED_FILES = {"clusters": {"view.blood"}, "vgeo": {"camera.blood"}, "fx": {"bed.blood", "sight.blood"}, "vfx": {"view.blood", "check.blood"}}
 
 
 def explicit_wide(path, source):
@@ -32,11 +32,11 @@ def explicit_wide(path, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true")
-    parser.add_argument("--package", action="append", choices=["phys3", "phys2", "soft", "clusters", "vgeo"], help="default: the solvers and shader-facing geometry modules")
+    parser.add_argument("--package", action="append", choices=["phys3", "phys2", "soft", "clusters", "vgeo", "fx", "vfx"], help="default: the solvers and shader-facing geometry and effect modules")
     parser.add_argument("--blood", default=os.environ.get("BLOOD", "blood"))
     parser.add_argument("--db", help="optional absolute path to this checkout's private store")
     args = parser.parse_args()
-    packages = args.package or ["phys3", "phys2", "soft", "clusters", "vgeo"]
+    packages = args.package or ["phys3", "phys2", "soft", "clusters", "vgeo", "fx", "vfx"]
     originals = {}
     replacements = {}
     count = 0
@@ -71,7 +71,7 @@ def main():
     if args.db:
         command += ["--db", args.db]
     command += ["check"] + [f"engine/{name}" for name in packages]
-    # Dot32 has Vec3 receivers in phys3/soft/clusters/vgeo, Vec2 in phys2, and soft's existing
+    # Dot32 has Vec3 receivers in phys3/soft/clusters/vgeo/fx/vfx, Vec2 in phys2, and soft's existing
     # f32 Vecs implementation. Dot64 exists only for D3. The package check proves
     # these classifications and restores edits on an unexpected receiver.
     passed = False

@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Particles keep exact CPU/GPU collision parity on Blood 0.0.30.** Ground and wall projections use explicit f32 dots, matching the existing shader arithmetic. Hill sparks again agree bit for bit on Direct3D12 and Vulkan, including full particle budgets. Shader-facing vfx view and distance checks use the same contract. No tolerance changed. [Method](design/research/fx-precision.md).
 - **Cluster cuts keep the shader's f32 view contract on Blood 0.0.30.** Cluster view predicates and the companion clip matrix use explicit f32 dots. Fully blended corners return their exact coarser endpoint, including after posing, so collapsed triangles leave no rounding slivers. The bake format and bytes are unchanged. [Diagnosis and controls](design/research/cluster-precision.md).
 **Stopped things have placement handles in the inspector.** Run `sack run --inspect`,
 Stop, and choose a thing. Move works in 2D and 3D; Turn works in 2D. Shift snaps,
