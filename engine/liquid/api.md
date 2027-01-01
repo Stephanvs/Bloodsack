@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 16 types and 59
+Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 60
 functions of the package, in the namespace `liquid`.
 
 | File | What it holds |
@@ -51,8 +51,17 @@ pub fn Part.clear_problems(mut p: Part)
 /// Takes one fixed step of pools and pours without bodies. Floating things need `step_with`.
 pub fn step(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx)
 
+/// Choices for a fixed liquid step with bodies. The sea stays a plain saved value owned by the game.
+@derive(Copy)
+pub struct Step {
+    /// Sample this sea at `cx.time.now` for floating bodies. A supported pool owns each sample in its XZ footprint,
+    /// including an empty pool; the sea supplies only the remaining samples. Omit for unchanged pool behaviour.
+    pub sea: Option<Sea> = .None
+}
+
 /// Exchanges body motion and buoyancy in one call. Call before the physics step. Own physics implements `sack.Bodies`.
-pub fn step_with<B: sack.Bodies>(mut p: Part, transform: sack.Store<sack.Transform3>, mut bodies: B, mut cx: sack.Ctx)
+/// With `sea: .Some(w.sea)`, the same eight-point Float also rides the sea's fixed-step gravity waves.
+pub fn step_with<B: sack.Bodies>(mut p: Part, transform: sack.Store<sack.Transform3>, mut bodies: B, mut cx: sack.Ctx, how: Step = Step {})
 
 /// Pools and pours without a context, for headless tests and applications with their own fixed loop.
 pub fn simulate(mut w: Water, pool: sack.Store<Pool>, pour: sack.Store<Pour>, transform: sack.Store<sack.Transform3>, seconds: f32)
@@ -209,8 +218,8 @@ pub struct Pour {
 
 /// A closed box whose displacement lifts its body. `liquid.step_with` reads that body's mass and motion
 /// through `sack.Bodies` and applies the forces before the physics step.
-/// Eight vertical sample prisms approximate the box when it is tilted. It does not change the pool's
-/// calm height. The visual waves fade to within 2 cm of that height around this box.
+/// Eight vertical sample prisms approximate the box when it is tilted. In a pool it does not change the
+/// calm height, and visual ripples fade to within 2 cm there. With a sea it follows the shared gameplay waves.
 @derive(Copy, sack.Component)
 pub struct Float {
     pub size: math.Vec3 = math.Vec3.ONE
@@ -246,7 +255,7 @@ pub fn Volume.height(v: Volume, at: math.Vec3) -> Option<f32>
 pub fn Volume.add(mut v: Volume, cubic_metres: f32) -> f32
 
 /// An impulse at a world point, for `kick_at` of the body's own physics.
-@derive(Copy, sack.Dump)
+@derive(Copy, Eq, sack.Dump)
 pub struct Lift { pub impulse: math.Vec3, pub at: math.Vec3 }
 
 /// Archimedes lift and bounded drag for eight samples of a box. Rotation moves the sample centres;
@@ -283,6 +292,11 @@ pub fn Sea.height(s: Sea, at: math.Vec3, time: sack.Time) -> f32
 
 /// X and Z derivatives of the same height function, for a boat's tilt or a floating object's waterline.
 pub fn Sea.slope(s: Sea, at: math.Vec3, time: sack.Time) -> math.Vec2
+
+/// Archimedes lift and bounded point drag for the same eight Float prisms as pools, on gravity-wave height at game time.
+/// Returns impulses for `time.dt`; `step_with` turns them into body forces before physics. No picture or GPU is read.
+/// Tilted hulls are an approximation of the closed box. Invalid inputs return no impulses.
+pub fn Sea.lifts(s: Sea, f: Float, body: sack.BodyMotion, at: math.Vec3, rotation: math.Quat, time: sack.Time, gravity: f32 = 9.81) -> Vec<Lift>
 
 /// Height and slope together, without repeating the wave evaluation. No frame or wall clock is consulted.
 pub fn Sea.sample(s: Sea, at: math.Vec3, time: sack.Time) -> SeaSample
