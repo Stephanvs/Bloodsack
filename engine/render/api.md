@@ -1403,7 +1403,8 @@ pub fn Renderer.preparation_for(r: Renderer, scene: sack.Scene) -> Preparation n
 pub fn Renderer.prepare(mut r: Renderer, mut g: gpu.Gpu, space: bool) needs { gpu.Driver, Prepares } fails { gpu.Error }
 
 /// The host owns the inventory now. Cache misses wait while it prepares, instead of compiling in a draw.
-pub fn Renderer.scheduled(mut r: Renderer, space: bool)
+/// First jobs are checked before planning a frame, so waiting advances no picture or layer clock.
+pub fn Renderer.scheduled(mut r: Renderer, space: bool, first: Vec<gpu.PipelineJob> = [])
 
 /// A small loading picture using only the painter opened with this renderer.
 pub fn Renderer.loading(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture) needs { gpu.Driver } fails { gpu.Error }
