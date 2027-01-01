@@ -19,7 +19,7 @@ Each history tap must match surface identity, normal, roughness and expected pre
 
 The strongest remembered incident sample supplies a local witness: a screen position, source luminance and strength. One incident-light read checks it in the next frame, without a ray. Motion at the hit carries its screen position forward. A changed hit shortens only the affected history. There is no global reset when another object or lamp changes.
 
-The history has four storage outputs, within WebGPU's core limit. All hit and witness metadata now uses RGBA16 storage. Numeric WGSL inputs use sampler-free texel loads, including R32 degree data, so no optional float32 filtering is required. New programs are in the loading inventory. Native DXIL/SPIR-V and WGSL outputs are generated together; 34 existing native payloads outside the raw search and mirror history remain byte-identical.
+The history has four storage outputs, within WebGPU's core limit. All hit and witness metadata now uses RGBA16 storage. Numeric WGSL inputs use sampler-free texel loads, including R32 degree data, so no optional float32 filtering is required. New programs are in the loading inventory. Native DXIL/SPIR-V and WGSL outputs are generated together. The original sheen left 34 native payloads outside search and history byte-identical; this combined version also changes the compositor to hand rough light to Dynamic.
 
 ## Pictures and error
 
