@@ -51,7 +51,9 @@ The extra settling interval drains initial page uploads before the measured warm
 starts the walk with an ordinary synthetic W press when sampling begins, so movement still uses
 only game input and fixed ticks and crosses the intended page boundary. It rejects on-demand
 program misses after preparation. Use the shared graphics-card turn when measuring. Picture writing is absent from this run.
-Aggregate all 240 pictures in a run before comparing the median and minimum of repeated runs,
+The same low-overhead meter records drawing-thread cycles for per-picture peaks. Calibrate those
+against the run's aggregate processor time; they remain estimates. Aggregate all 240 pictures
+in a run before comparing the median and minimum of repeated runs,
 because individual thread-time readings can have a coarser accounting quantum.
 
 The meter also accepts a third argument, `none`, `ordinary` or `paged`, for the same spatial host
