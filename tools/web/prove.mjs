@@ -90,7 +90,7 @@ try {
       await cdp.call('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       await cdp.evaluate("sack.save([{key:'web-proof',text:'7'}]); sack.fetchFile({path:'proof.txt',baked:'',look:false})");
       assert(await cdp.evaluate("sack.files.some(x=>x.path==='proof.txt' && new TextDecoder().decode(x.bytes)==='fetch works\\n')"), 'fetch result did not arrive');
-      assert(await cdp.evaluate("JSON.parse(localStorage.getItem(sack.storageKey)).some(x=>x.key==='web-proof'&&x.text==='7')"), 'save did not persist');
+      assert(await cdp.evaluate("(async()=>{await sack.persistence;return (await sack.gameStore.read()).entries.some(x=>x.key==='web-proof'&&x.text==='7');})()"), 'save did not persist');
       const measured = await cdp.evaluate('({firstPictureMs:sack.renderer.firstPictureMs,firstGamePictureMs:sack.renderer.firstGamePictureMs,frames:sack.frames,inputCount:sack.inputCount,problems:sack.problems,gpuErrors:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
       measured.firstFrameRedraws=first.redraws;
       assert(measured.wasmBytes <= 1700000, `Swarm wasm exceeds the 1.7 MB size guard: ${measured.wasmBytes}`);

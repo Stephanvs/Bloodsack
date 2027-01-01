@@ -16,7 +16,7 @@ const server=createServer((req,res)=>{
     let bytes=readFileSync(path);
     for(const [flag,file,before,after] of [
       ['--omit-export','index.html','link.click();',''],
-      ['--omit-storage','host.mjs','this.storage.setItem(this.storageKey,JSON.stringify(entries));','void 0;'],
+      ['--omit-storage','host.mjs','await this.gameStore.write(entries,null);','void 0;'],
       ['--omit-game-check','host.mjs',"if(file.game!==game)throw Error('This save file belongs to another game.');",'']
     ])if(name===file&&process.argv.includes(flag)){const source=bytes.toString();assert(source.includes(before),flag);bytes=Buffer.from(source.replaceAll(before,after));}
     res.setHeader('content-type',extname(path)==='.wasm'?'application/wasm':extname(path)==='.mjs'?'text/javascript':'text/html');res.end(bytes);
@@ -48,17 +48,17 @@ try{
     assert.equal(await c.evaluate('beforeImport.stopped'),true);
     const after=await c.evaluate('({best:sack.inspect().world.resources.score.best,entries:[...sack.saved].map(([key,text])=>({key,text}))})');
     assert.equal(after.best,123,'the unchanged game must read the imported high score on restart');assert.deepEqual(after.entries,entries,'import replaces all of this game saved keys');
-    await menu();await c.evaluate('window.beforeRejected=sack;window.beforeSave=localStorage.getItem(sack.storageKey)');
+    await menu();await c.evaluate('(async()=>{window.beforeRejected=sack;await sack.persistence;window.beforeSave=JSON.stringify((await sack.gameStore.read()).entries);})()');
     async function rejects(file,words){
       await choose(file);
       await c.evaluate(`new Promise((r,j)=>{const end=Date.now()+4000;const f=()=>sack!==beforeRejected||document.querySelector('#save-note').textContent.includes(${JSON.stringify(words)})?r():Date.now()>end?j(Error('import result did not arrive')):setTimeout(f,10);f()})`);
       assert.equal(await c.evaluate('sack===beforeRejected'),true,'a refused file must not restart the current game');
-      assert((await note()).includes(words));assert.equal(await c.evaluate('localStorage.getItem(sack.storageKey)===beforeSave'),true,'a refused file must keep the stored save');
+      assert((await note()).includes(words));assert.equal(await c.evaluate('sack.gameStore.read().then(d=>JSON.stringify(d.entries)===beforeSave)'),true,'a refused file must keep the stored save');
       assert.equal(await c.evaluate('document.activeElement.id'),'import-save');
     }
     const other=join(run,'another-game.json');writeFileSync(other,JSON.stringify({...JSON.parse(exported),game:'another game'}));await rejects(other,'another game');
     const bad=join(run,'broken.json');writeFileSync(bad,'{');await rejects(bad,'JSON');
-    await c.evaluate('sack.storage={setItem(){throw Error("test quota")}};void 0');await rejects(file,'unchanged');
+    await c.evaluate('sack.gameStore.write=()=>{throw Error("test quota")};void 0');await rejects(file,'unchanged');
     const doc=await c.call('DOM.getDocument'),{nodeId}=await c.call('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'#save-note'});
     const status=(await c.call('Accessibility.getPartialAXTree',{nodeId})).nodes;assert(status.some(n=>n.role?.value==='status'),'import errors must have a status role');
     assert.deepEqual(await c.evaluate('sack.problems'),[]);assert.deepEqual(c.errors,[]);await c.evaluate('sack.close()');
