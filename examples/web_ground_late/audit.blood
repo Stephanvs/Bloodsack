@@ -2,12 +2,16 @@
 namespace web_ground_late
 
 @derive(Copy, Show)
-struct Counts { ordinary: u64 = 0, ordinary_shadow: u64 = 0, paged: u64 = 0, paged_shadow: u64 = 0 }
+struct Counts {
+    ordinary: u64 = 0, ordinary_shadow: u64 = 0, paged: u64 = 0, paged_shadow: u64 = 0
+    far_cleared: u64 = 0, ordinary_far_layers: u64 = 0, paged_far_layers: u64 = 0
+}
 struct AuditState {
     target_paged: bool
     released: bool = false
     pipelines: Map<u64, (bool, bool)> = Map.new()
     passes: Map<u64, (bool, bool)> = Map.new()
+    far_passes: Map<u64, u8> = Map.new()
     counts: Counts = Counts {}
 }
 service Audit {
@@ -16,6 +20,7 @@ service Audit {
     fn counts() -> Counts;
     fn blocks(paged: bool) -> bool;
     fn pipeline(raw: u64, paged: bool, shadow: bool);
+    fn pass(pass: u64, far_layer: Option<u8>, clear: bool);
     fn bind(pass: u64, raw: u64);
     fn draw(pass: u64);
 }
@@ -25,10 +30,18 @@ layer AuditData(first_paged: bool): Audit {
     let held: std.sync.Shared<std.sync.Mutex<AuditState>> = open_audit(first_paged);
     defer release_audit(move held);
     fn release() { held.with_mutex { mut s => s.released = true } }
-    fn reset() { held.with_mutex { mut s => s.counts = Counts {} } }
+    fn reset() { held.with_mutex { mut s => s.counts = Counts {}; s.far_passes.clear() } }
     fn counts() -> Counts { held.with_mutex { mut s => s.counts } }
     fn blocks(paged: bool) -> bool { held.with_mutex { mut s => paged == s.target_paged && !s.released } }
     fn pipeline(raw: u64, paged: bool, shadow: bool) { held.with_mutex { mut s => s.pipelines.insert(raw, (paged, shadow)) } }
+    fn pass(pass: u64, far_layer: Option<u8>, clear: bool) {
+        held.with_mutex { mut s =>
+            if far_layer is .Some(layer) {
+                s.far_passes.insert(pass, layer)
+                if clear { s.counts.far_cleared |= 1u64 << layer.to_u64() }
+            } else { let _ = s.far_passes.remove(pass) }
+        }
+    }
     fn bind(pass: u64, raw: u64) {
         held.with_mutex { mut s =>
             if s.pipelines.lookup(raw) is .Some(kind) { s.passes.insert(pass, kind) } else { let _ = s.passes.remove(pass) }
@@ -39,6 +52,10 @@ layer AuditData(first_paged: bool): Audit {
             if s.passes.lookup(pass) is .Some(kind) {
                 if kind.0 { if kind.1 { s.counts.paged_shadow += 1 } else { s.counts.paged += 1 } }
                 else { if kind.1 { s.counts.ordinary_shadow += 1 } else { s.counts.ordinary += 1 } }
+                if kind.1 && s.far_passes.lookup(pass) is .Some(layer) {
+                    if kind.0 { s.counts.paged_far_layers |= 1u64 << layer.to_u64() }
+                    else { s.counts.ordinary_far_layers |= 1u64 << layer.to_u64() }
+                }
             }
         }
     }
@@ -52,6 +69,13 @@ layer HeldShadowPrograms: gpu.Driver needs { gpu.Driver, Audit } {
         let raw = gpu.Driver.make_pipeline(device, spec)?
         if terrain { Audit.pipeline(raw, paged, shadow) }
         raw
+    }
+    fn begin_render(c: u64, colours: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        let pass = gpu.Driver.begin_render(c, colours, depth)
+        // Native render-pass handles may be reused later in the same picture.
+        if depth is .Some(d) && d.texture.format == .Depth16 { Audit.pass(pass, .Some(d.layer), d.clear.is_some()) }
+        else { Audit.pass(pass, .None, false) }
+        pass
     }
     fn bind(pass: u64, pipeline: gpu.Pipeline) { Audit.bind(pass, pipeline.id()); gpu.Driver.bind(pass, pipeline) }
     fn draw(pass: u64, vertices: u32, how: gpu.Draw) { Audit.draw(pass); gpu.Driver.draw(pass, vertices, how) }
@@ -102,6 +126,50 @@ fn verify(mut g: gpu.Gpu, first_paged: bool) -> Vec<u8> needs { gpu.Driver, rend
     for job in jobs { assert g.prepare_job(job) }
     t.step(1); draw(mut r, mut g, t, target)?
     assert draws_old(Audit.counts(), first_paged) && draws_new(Audit.counts(), first_paged)
+    assert r.take_pipeline_requests().is_empty() && g.pipeline_misses() == 0
+    g.read_texture(target)?
+}
+
+fn new_far_layers(c: Counts, first_paged: bool) -> u64 { if first_paged { c.ordinary_far_layers } else { c.paged_far_layers } }
+
+/// A fixed camera and sun must refresh the two cached far maps after the held family becomes drawable.
+fn verify_far(mut g: gpu.Gpu, first_paged: bool) -> Vec<u8> needs { gpu.Driver, render.Passes, ground.Shelf, Audit } fails { gpu.Error } {
+    let r = render.Renderer.open(mut g)?; defer r.close(g)
+    let t = sack.headless<Islands>()
+    t.world.paged_first = first_paged; t.step(1); show(t.world)
+    for job in r.preparation_for(t.scene).jobs_through(g, .Later) { assert g.prepare_job(job) }
+    r.scheduled(true); g.defer_pipelines(true); g.count_pipeline_misses(true)
+    let target = g.texture(gpu.TextureSpec { width: 480, height: 270, uses: gpu.TextureUse { sampled: true, target: true } })?
+    // Let the first terrain's distant maps finish their draw/glide cycle.
+    let initial_layers: u64 = 0
+    for _ in 0..80 { draw(mut r, mut g, t, target)?; initial_layers |= new_far_layers(Audit.counts(), !first_paged) }
+    assert initial_layers == 5 || initial_layers == 10 || initial_layers == 15
+    assert draws_old(Audit.counts(), first_paged) && Audit.counts().far_cleared == 0
+    t.tap(.N); t.step(1); draw(mut r, mut g, t, target)?
+    let jobs = r.take_pipeline_requests(); assert jobs.len() == 6
+    let ready: u64 = 0
+    for job in jobs { if g.prepare_job(job) { ready += 1 } }
+    assert ready == 2
+    for frame in 0..80 {
+        draw(mut r, mut g, t, target)?
+        let counts = Audit.counts()
+        assert draws_old(counts, first_paged) && no_new(counts, first_paged)
+        if frame >= 64 { assert counts.far_cleared == 0 }
+    }
+    Audit.release()
+    for job in jobs { assert g.prepare_job(job) }
+    let refreshes: u64 = 0
+    for _ in 0..80 {
+        draw(mut r, mut g, t, target)?
+        let counts = Audit.counts()
+        assert draws_old(counts, first_paged) && draws_new(counts, first_paged)
+        if counts.far_cleared != 0 {
+            assert counts.far_cleared == 5 || counts.far_cleared == 10
+            assert new_far_layers(counts, first_paged) == counts.far_cleared
+            refreshes += 1
+        } else { assert new_far_layers(counts, first_paged) == 0 }
+    }
+    assert refreshes == 1
     assert r.take_pipeline_requests().is_empty() && g.pipeline_misses() == 0
     g.read_texture(target)?
 }

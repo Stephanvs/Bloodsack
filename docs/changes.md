@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Arriving terrain refreshes its distant shadow.** A terrain family waiting for drawing programs no longer publishes a shadow caster or a paged accuracy note. Once drawable, its caster joins the list and invalidates the cached far maps even with a still sun and camera.
+
 - **A terrain family can first appear during play.** Ordinary and paged terrain ask for their colour and shadow programs together when first lent. The existing picture keeps drawing while the host prepares them; the new family appears only when all are ready, without restarting loading. An unused storage family is absent from the initial inventory. Exact pictures prepare immediately. Build `examples/web_ground_late` with the other baseline browser fixtures; the gate accepts that delivery as its fifth optional argument.
 
 - **A program needed during play moves ahead of unused choices.** Desktop and browser hosts now promote a drawing-site request even when its preparation inventory already lists it as Last. It is not queued or counted twice. Native worker plans after the first-picture gate stay limited to one in flight, so an unused backlog cannot hide a newly needed program.
