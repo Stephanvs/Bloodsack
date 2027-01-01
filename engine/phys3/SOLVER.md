@@ -443,6 +443,89 @@ rows over 32 starts are identical before and after the last two joint optimisati
 quality comparison and its spread between starts are recorded above. No speed target was met by
 reducing the precision of exact joints, skipping wall protection, or disabling heavy-load support.
 
+### Whole-step scheduling audit
+
+The named repository workloads above have new local baselines; their sources are not the old
+Linux comparison sources. A soft-joint scheduling prototype remains unmerged on
+`feature/swarm-3-phys3-seam`, at
+`01699cdcdf9523d2e64418cb36be331c724ce4afc8a4f8912855481f568d136a`.
+It connects the existing SIMD batches by every nonzero writable body slot and packs twenty
+independent components into four private jobs. Lanes and each body's batch order stay the
+same. A cutoff of 128 batches leaves the 5/20/60-person controls on the original solve path.
+Safe warm-start fusion and narrower copies improved earlier attempts with one job per
+component, separate warm jobs and complete motion copies, but the result did not justify
+merging the extra code. Serial Heavy execution also lacks a runtime-width hint and would
+still gather groups above its 1,000-awake-body threshold.
+
+Five alternating comparisons on Windows used 160 ragdolls, 240 steps and eight actual threads
+pinned to the same eight physical cores. The order of the frozen solver, the prototype and
+both diagnostic carriers was reversed every other round. Other engine jobs were held off;
+the initial five-second system CPU mean was 11.3 percent. All twenty final digests were
+`11008120242912189717`. The frozen source was the workload-only commit
+`11fbc22c240afb6ad61b0583267ddeeee74490db6d0453000ab6d8d4986159ed`;
+its `phys3` and `phys3_check` sources also match `3736d3b4`.
+
+The uninstrumented medians of run medians were 4.354 ms for the frozen solver and 4.171 ms
+for the prototype. Their medians of run means were 4.463 and 4.232 ms. This is still far
+short of making eight threads a third faster than one. Earlier paired process-cycle runs
+also found about sixteen percent more aggregate cycles on eight threads for the prototype.
+
+The table gives additive means from paired round two, chosen because its uninstrumented
+baseline mean was the median of the five. Owner work is all on one thread. Worker-round
+wall time includes dispatch, waking threads, staggered starts, kernels and joining them;
+none of that wait is missing from the totals. That round's uninstrumented means were
+4.463 and 4.155 ms, against the profiled 4.378 and 4.070 ms. This roughly two-percent
+variation limits the precision of small differences. Another frozen diagnostic run had
+54 steps over 10 ms, with a maximum of 308.6 ms; its raw samples were retained. Wall clocks
+alone do not establish the cause of those stalls.
+
+| Part, in step order | Prototype owner, ms | Prototype worker rounds, ms | Prototype total, ms | Frozen total, ms |
+|---|---|---|---|---|
+| Broad phase and pairs | 0.117 | 0.057 | 0.174 | 0.181 |
+| Narrow phase | 0.028 | 0.056 | 0.084 | 0.088 |
+| Preparation | 0.332 | 0.062 | 0.394 | 0.316 |
+| Solve and substeps | 1.762 | 0.965 | 2.727 | 3.094 |
+| Movement, landing and wall protection | 0.603 | 0.036 | 0.638 | 0.654 |
+| Rest and events | 0.040 | 0 | 0.040 | 0.035 |
+| Probe and other bookkeeping | 0.012 | 0 | 0.012 | 0.010 |
+| Whole step | 2.894 | 1.176 | 4.070 | 4.378 |
+
+The old serial soft-joint passes cost 1.044 ms in this round. The prototype's corresponding
+service costs 0.784 ms:
+
+| Soft-group cost | ms per step |
+|---|---|
+| Critical worker-kernel time | 0.260 |
+| Dispatch, start spread and join residual | 0.142 |
+| Building the group plan | 0.073 |
+| Gathering input motions | 0.070 |
+| Publishing velocities and joint impulses | 0.239 |
+
+Of the 0.142 ms residual, 0.116 ms is measured before the first callback or after the last.
+The group jobs are fairly even: their maximum kernel duration is only nine percent above
+their mean. Only four jobs execute at once, despite the twenty independent components.
+Planning and transfers, then the short jobs' meeting costs, consume most of their expected
+gain. Cache stalls, thread preemption and memory traffic cannot be separated by these wall
+clocks. The ordinary contact blocks are less balanced, with maximum durations about three
+times their mean; this audit changes no contact work.
+
+Exact-tree velocity solves and repairs cost 0.849 ms on the owner. The following are
+subtractions on the same recorded trajectories, not simulations with joints disabled:
+
+| Optimistic estimate | This round, ms | Median of five run estimates, ms |
+|---|---|---|
+| Exact solves and repairs free | 3.221 | 3.271 |
+| Exact work four times as fast, no added overhead | 3.433 | 3.483 |
+| Soft kernels and exact solves free, today's handoffs retained | 2.961 | 3.010 |
+| All joint service free, including preparation, planning, transfers and complete dedicated group rounds | 2.217 | 2.253 |
+
+The last row ranges from 2.217 to 2.528 ms across the five runs; the row above it from
+2.961 to 3.408 ms. Joints are theoretically enough work to remove, but the current handoffs
+leave almost no room near 3 ms for real joint kernels. Even free exact-tree solves do not
+close the gap. The decision is to keep the measurements and the isolated prototype, and
+not add exact-tree jobs to this exchange scheme. A different ownership or movement plan
+needs its own evidence before more scheduling code is added.
+
 ## Choices that follow
 
 - **No EPA.** Every core is a point, a segment or a solid with flat faces. For those the separating axis test gives the exact depth, so a search with an expanding polytope would add nothing.
