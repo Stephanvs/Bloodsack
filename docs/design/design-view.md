@@ -1,6 +1,6 @@
 # A design view while the game runs
 
-Proposal for review. No implementation starts before this proposal is answered.
+Approved for step one. Steps two and three await a separate review.
 
 ## What the author does
 

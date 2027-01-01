@@ -1,0 +1,199 @@
+/// Transform access, local offsets and copyable text for stopped placement. No file writing.
+namespace inspect
+
+priv fn placement_edit(docs: Vec<sack.ComponentInfo>, edit: sack.Edit) -> bool {
+    if !edit.resource.is_empty() { return false }
+    for d in docs {
+        if d.path is "sack.Transform2" | "sack.Transform3" | "sack.Offset2" | "sack.Offset3" {
+            if edit.what == "${d.name}.pos" || edit.what == "${d.name}.rotation" { return true }
+        }
+    }
+    false
+}
+
+priv fn placement_component(all: Vec<Component>, docs: Vec<sack.ComponentInfo>, path: str) -> Option<Component> {
+    for d in docs { if d.path == path { for c in all { if c.name == d.name { return .Some(c.clone()) } } } }
+    .None
+}
+
+priv fn placement_field(c: Component, name: str) -> str {
+    for f in c.fields { if f.name == name { return f.value.clone() } }
+    ""
+}
+
+priv fn placement_vec(text: str) -> Option<math.Vec3> {
+    let n = numbers(text)
+    if n.len() < 2 { .None } else { .Some(math.Vec3.new(n[0], n[1], if n.len() > 2 { n[2] } else { 0.0 })) }
+}
+
+priv fn placement_quat(text: str) -> math.Quat {
+    let n = numbers(text)
+    if n.len() == 4 { math.Quat { x: n[0], y: n[1], z: n[2], w: n[3] } } else { math.Quat.IDENTITY }
+}
+
+priv fn placement_pose<G: sack.World>(world: G, e: sack.Id, docs: Vec<sack.ComponentInfo>) -> Option<PlacementPose> {
+    let all = components(text_of(world, e))
+    if placement_component(all, docs, "sack.Transform3") is .Some(c) {
+        let .Some(pos) = placement_vec(placement_field(c, "pos")) else { return .None }
+        return .Some(PlacementPose { entity: e, component: c.name.clone(), flat: false, pos, rotation: placement_quat(placement_field(c, "rotation")), scale: (std.num.parse_f64(placement_field(c, "scale")) ?? 1.0).to_f32() })
+    }
+    if placement_component(all, docs, "sack.Transform2") is .Some(c) {
+        let .Some(pos) = placement_vec(placement_field(c, "pos")) else { return .None }
+        let angle = (std.num.parse_f64(placement_field(c, "rotation")) ?? 0.0).to_f32()
+        return .Some(PlacementPose { entity: e, component: c.name.clone(), flat: true, pos, rotation: math.Quat.from_rotation_z(angle), flat_turn: angle })
+    }
+    .None
+}
+
+priv fn placement_links<G: sack.World>(world: G) -> Vec<(sack.Id, sack.Id)> {
+    let out: Vec<(sack.Id, sack.Id)> = []
+    let resources = ""
+    sack.World.dump_resources(world, mut resources)
+    let layout = sack.layout(world)
+    let live = sack.World.live(world)
+    for d in layout.resources {
+        if d.path != "sack.Links" { continue }
+        for r in members(resources) {
+            if r.name != d.field { continue }
+            for link in members(r.value) {
+                let parent = std.json.decode<str>(link.value) ?? ""
+                let child = live.find_index { e => e.label() == link.name }
+                let above = live.find_index { e => e.label() == parent }
+                if child is .Some(c) && above is .Some(p) { out.push((live[c], live[p])) }
+            }
+        }
+    }
+    out
+}
+
+priv fn placement_parent(links: Vec<(sack.Id, sack.Id)>, e: sack.Id) -> Option<sack.Id> {
+    for (child, parent) in links { if child == e { return .Some(parent) } }
+    .None
+}
+
+priv fn placement_offset<G: sack.World>(world: G, p: PlacementPose, docs: Vec<sack.ComponentInfo>) -> Option<Component> {
+    placement_component(components(text_of(world, p.entity)), docs, if p.flat { "sack.Offset2" } else { "sack.Offset3" })
+}
+
+priv fn placement_position(p: PlacementPose, value: math.Vec3) -> str {
+    if p.flat { "[${value.x},${value.y}]" } else { "[${value.x},${value.y},${value.z}]" }
+}
+
+priv fn placement_rotation(p: PlacementPose) -> str {
+    if p.flat { "${p.flat_turn}" } else { let q = p.rotation; "[${q.x},${q.y},${q.z},${q.w}]" }
+}
+
+/// A change to a child also changes its offset, so carry2/carry3 cannot undo it on the next step.
+priv fn placement_edits<G: sack.World>(world: G, pose: PlacementPose, docs: Vec<sack.ComponentInfo>, turn: bool) -> Vec<sack.Edit> {
+    let field = if turn { "rotation" } else { "pos" }
+    let out: Vec<sack.Edit> = [sack.Edit { entity: pose.entity, what: "${pose.component}.$field", value: if turn { placement_rotation(pose) } else { placement_position(pose, pose.pos) } }]
+    let links = placement_links(world)
+    if placement_parent(links, pose.entity) is .Some(parent) && placement_pose(world, parent, docs) is .Some(above) && placement_offset(world, pose, docs) is .Some(offset) {
+        if above.scale.abs() < 0.000001 { return [] }
+        let local = PlacementPose {
+            pos: above.rotation.conjugate().mul_vec3(pose.pos.sub(above.pos)).scale(1.0 / above.scale)
+            rotation: above.rotation.conjugate().mul(pose.rotation), flat_turn: pose.flat_turn - above.flat_turn, ..pose.clone()
+        }
+        out.push(sack.Edit { entity: pose.entity, what: "${offset.name}.$field", value: if turn { placement_rotation(local) } else { placement_position(local, local.pos) } })
+    }
+    out
+}
+
+/// Carries the preview through the existing links without running a game hook or physics step.
+priv fn placement_carry<G: sack.World>(mut preview: G, docs: Vec<sack.ComponentInfo>) {
+    for (child, parent) in placement_links(preview) {
+        let (.Some(p), .Some(c)) = (placement_pose(preview, parent, docs), placement_pose(preview, child, docs)) else { continue }
+        let .Some(offset) = placement_offset(preview, c, docs) else { continue }
+        let .Some(local) = placement_vec(placement_field(offset, "pos")) else { continue }
+        let t = PlacementPose { pos: p.pos.add(p.rotation.mul_vec3(local.scale(p.scale))), ..c.clone() }
+        if c.flat {
+            t.flat_turn = p.flat_turn + (std.num.parse_f64(placement_field(offset, "rotation")) ?? 0.0).to_f32()
+            t.rotation = math.Quat.from_rotation_z(t.flat_turn)
+        } else {
+            t.rotation = p.rotation.mul(placement_quat(placement_field(offset, "rotation")))
+            t.scale = p.scale * (std.num.parse_f64(placement_field(offset, "scale")) ?? 1.0).to_f32()
+        }
+        let _ = sack.edit_fault(mut preview, sack.Edit { entity: child, what: "${c.component}.pos", value: placement_position(t, t.pos) })
+        let _ = sack.edit_fault(mut preview, sack.Edit { entity: child, what: "${c.component}.rotation", value: placement_rotation(t) })
+        if !c.flat { let _ = sack.edit_fault(mut preview, sack.Edit { entity: child, what: "${c.component}.scale", value: "${t.scale}" }) }
+    }
+}
+
+priv fn placement_blood(p: PlacementPose, offset: bool = false) -> str {
+    let kind = if offset { "Offset" } else { "Transform" }
+    if p.flat { return "sack.${kind}2 { pos: math.Vec2.new(${p.pos.x}, ${p.pos.y}), rotation: ${p.flat_turn} }" }
+    let q = p.rotation
+    "sack.${kind}3 { pos: math.Vec3.new(${p.pos.x}, ${p.pos.y}, ${p.pos.z}), rotation: math.Quat { x: ${q.x}, y: ${q.y}, z: ${q.z}, w: ${q.w} }, scale: ${p.scale} }"
+}
+
+priv fn placement_placed<G: sack.World>(world: G, e: sack.Id, docs: Vec<sack.ComponentInfo>) -> Option<str> {
+    let .Some(c) = placement_component(components(text_of(world, e)), docs, "worlds.Placed") else { return .None }
+    .Some(std.json.decode<str>(placement_field(c, "name")) ?? "")
+}
+
+priv fn placement_name<G: sack.World>(world: G, e: sack.Id, docs: Vec<sack.ComponentInfo>) -> str {
+    if placement_placed(world, e, docs) is .Some(name) && !name.is_empty() { name } else { e.label() }
+}
+
+priv fn placement_parents<G: sack.World>(world: G, e: sack.Id, docs: Vec<sack.ComponentInfo>) -> str {
+    let links = placement_links(world)
+    let names: Vec<str> = [placement_name(world, e, docs)]
+    let at = e
+    for _ in 0..128 {
+        let .Some(parent) = placement_parent(links, at) else { break }
+        names.push(placement_name(world, parent, docs))
+        at = parent
+    }
+    std.text.join(names, " on ")
+}
+
+priv struct PlacementText { blood: str, level: str = "", why: str = "" }
+
+/// The level's Y-X-Z convention, written as degrees about X, Y and Z.
+priv fn placement_euler(rotation: math.Quat) -> math.Vec3 {
+    let q = rotation.normalize_or_identity()
+    let m10 = 2.0 * (q.x * q.y + q.z * q.w)
+    let m11 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
+    let cosine = std.f32.sqrt(m10 * m10 + m11 * m11)
+    let pitch = std.f32.atan2(2.0 * (q.x * q.w - q.y * q.z), cosine)
+    let yaw: f32 = 0.0
+    let roll: f32 = 0.0
+    if cosine > 0.0001 {
+        yaw = std.f32.atan2(2.0 * (q.x * q.z + q.y * q.w), 1.0 - 2.0 * (q.x * q.x + q.y * q.y))
+        roll = std.f32.atan2(m10, m11)
+    } else { yaw = std.f32.atan2(2.0 * (q.y * q.w - q.x * q.z), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)) }
+    math.Vec3.new(pitch, yaw, roll).scale(180.0 / std.f32.PI)
+}
+
+priv fn placement_text<G: sack.World>(world: G, p: PlacementPose, docs: Vec<sack.ComponentInfo>, kinds: Vec<sack.KindInfo>) -> PlacementText {
+    let local = p.clone()
+    let parent = placement_parent(placement_links(world), p.entity)
+    let offset = parent.is_some() && placement_offset(world, p, docs).is_some()
+    if offset && parent is .Some(e) && placement_pose(world, e, docs) is .Some(above) {
+        if above.scale.abs() < 0.000001 { return PlacementText { blood: placement_blood(p), why: "The parent has zero scale; copy the world transform only." } }
+        local.pos = above.rotation.conjugate().mul_vec3(p.pos.sub(above.pos)).scale(1.0 / above.scale)
+        local.rotation = above.rotation.conjugate().mul(p.rotation)
+        local.flat_turn = p.flat_turn - above.flat_turn
+        local.scale = p.scale / above.scale
+    }
+    let out = PlacementText { blood: placement_blood(local, offset) }
+    let .Some(name) = placement_placed(world, p.entity, docs) else { out.why = "Temporary: no level placement. Copy Blood for the moved component."; return out }
+    if name.contains(".") || parent.is_some() { out.why = "This placement is attached or inside another placement. Copy its component; source-aware level copying comes later."; return out }
+    let names = sack.components_of(world, p.entity)
+    let matches: Vec<str> = []
+    let safe: Vec<bool> = []
+    for k in kinds {
+        if k.components.is_empty() { continue }
+        let fits = true
+        for c in k.components { if !names.contains(c) { fits = false } }
+        if fits { matches.push(k.name.clone()); safe.push(k.given.contains(p.component)) }
+    }
+    if matches.len() != 1 { out.why = "The level kind is not unambiguous. Copy the component instead."; return out }
+    if !safe[0] { out.why = "This kind supplies a transform default. Copy the component until its source placement can be preserved."; return out }
+    if !p.flat && !(p.scale > 0.0 && p.scale.is_finite()) { out.why = "A level needs positive scale. Copy the component instead."; return out }
+    let at = if local.flat { "[${local.pos.x}, ${local.pos.y}]" } else { "[${local.pos.x}, ${local.pos.y}, ${local.pos.z}]" }
+    let turn = if local.flat { "${local.flat_turn * 180.0 / std.f32.PI}" } else { let e = placement_euler(local.rotation); "[${e.x}, ${e.y}, ${e.z}]" }
+    let label = if name.is_empty() { "" } else { " $name" }
+    out.level = "${matches[0]}$label { at: $at, turn: $turn${if local.flat { "" } else { ", scale: ${local.scale}" }} }"
+    out
+}

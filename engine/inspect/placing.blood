@@ -1,0 +1,359 @@
+/// A stopped edit session. Only accepted field edits reach the game's next recorded input.
+namespace inspect
+
+/// The placement controls shown beside the selected component's numbers.
+pub struct PlacementBoard {
+    pub ready: bool = false
+    pub flat: bool = true
+    pub chain: str = ""
+    pub position: str = ""
+    pub turn: str = ""
+    pub tool: PlacementTool = .Move
+    pub axis: u64 = 2
+    pub local: bool = false
+    pub grid: str = "0.25"
+    pub angle: str = "15"
+    pub undo: u64 = 0
+    pub redo: u64 = 0
+    pub level: bool = false
+    pub why: str = ""
+}
+
+priv struct PlacementBefore { entity: sack.Id, what: str, queued: Option<str> }
+priv struct PlacementChange { before: Vec<PlacementBefore>, after: Vec<sack.Edit> }
+priv struct PlacementDrag {
+    frame: HandleFrame
+    handle: Handle
+    start: math.Vec2
+    before: Vec<PlacementBefore> = []
+    after: Vec<sack.Edit> = []
+    changed: bool = false
+    moved: bool = false
+}
+
+priv enum PlacementEvent {
+    Begin(HandleFrame, Handle, math.Vec2), Move(math.Vec2, bool), End, Cancel
+    Nudge(math.Vec3), Turn(f32), Undo, Redo, Discard
+}
+
+priv struct Placing {
+    frames: Vec<HandleFrame> = []
+    events: Vec<PlacementEvent> = []
+    drag: Option<PlacementDrag> = .None
+    capture: bool = false
+    finish: bool = false
+    control: bool = false
+    tool: PlacementTool = .Move
+    axis: u64 = 1
+    local: bool = false
+    grid: f32 = 0.25
+    angle: f32 = 0.2617994
+    grid_text: str = "0.25"
+    angle_text: str = "15"
+    undo: Vec<PlacementChange> = []
+    redo: Vec<PlacementChange> = []
+    copy: Option<bool> = .None
+    density: f32 = 1.0
+    /// Selection cycling is local to the same click position and player view.
+    pick_at: Option<math.Vec2> = .None
+    pick_part: u64 = std.u64.MAX
+}
+
+priv fn placement_before(queued: Vec<sack.Edit>, after: Vec<sack.Edit>) -> Vec<PlacementBefore> {
+    let out: Vec<PlacementBefore> = []
+    for edit in after {
+        let value: Option<str> = .None
+        for old in queued { if old.entity == edit.entity && old.resource.is_empty() && old.what == edit.what { value = .Some(old.value.clone()) } }
+        out.push(PlacementBefore { entity: edit.entity, what: edit.what.clone(), queued: value })
+    }
+    out
+}
+
+priv fn placement_queue(mut queued: Vec<sack.Edit>, edits: Vec<sack.Edit>) {
+    for edit in edits {
+        queued.retain { old => old.entity != edit.entity || !old.resource.is_empty() || old.what != edit.what }
+        queued.push(edit.clone())
+    }
+}
+
+priv fn placement_restore(mut queued: Vec<sack.Edit>, before: Vec<PlacementBefore>) {
+    for old in before {
+        queued.retain { e => e.entity != old.entity || !e.resource.is_empty() || e.what != old.what }
+        if old.queued is .Some(value) { queued.push(sack.Edit { entity: old.entity, what: old.what.clone(), value: value.clone() }) }
+    }
+}
+
+priv fn placing_end(mut i: Inspector) {
+    if i.placing.drag is .Some(d) && d.changed { i.placing.undo.push(PlacementChange { before: d.before.clone(), after: d.after.clone() }) }
+    let count = i.placing.undo.len()
+    if count > 0 { i.board.said = "Go keeps $count ${if count == 1 { "change" } else { "changes" }}; a new stopped session has a new undo list." }
+    i.placing.undo.clear()
+    i.placing.redo.clear()
+    i.placing.drag = .None
+    i.placing.capture = false
+    i.placing.events.clear()
+    i.placing.frames.clear()
+}
+
+priv fn placing_ask(mut i: Inspector, a: Ask) -> bool {
+    match a {
+        .PlaceTool(tool) => {
+            if tool == .Turn && i.board.placement.ready && !i.board.placement.flat {
+                i.board.said = "3D turning is unavailable. Move and Copy preserve the current rotation."
+            } else { i.placing.tool = tool }
+        }
+        .PlaceAxis(axis) => { i.placing.axis = std.num.min(axis, 2) }
+        .PlaceLocal(on) => { i.placing.local = on }
+        .PlaceGrid(text) => {
+            i.placing.grid_text = text.clone()
+            let n = (std.num.parse_f64(text) ?? 0.0).to_f32()
+            if n > 0.0 && n.is_finite() { i.placing.grid = n } else { i.board.said = "Grid needs a number above zero." }
+        }
+        .PlaceAngle(text) => {
+            i.placing.angle_text = text.clone()
+            let n = (std.num.parse_f64(text) ?? 0.0).to_f32()
+            if n > 0.0 && n <= 180.0 && n.is_finite() { i.placing.angle = n * std.f32.PI / 180.0 } else { i.board.said = "Angle needs degrees above zero and at most 180." }
+        }
+        .PlaceUndo => i.placing.events.push(.Undo)
+        .PlaceRedo => i.placing.events.push(.Redo)
+        .PlaceDiscard => i.placing.events.push(.Discard)
+        .CopyPlacement(level) => { i.placing.copy = .Some(level) }
+        _ => return false
+    }
+    true
+}
+
+priv fn placement_pixel(f: HandleFrame, p: math.Vec2, view: math.Vec2, inside: bool) -> Option<math.Vec2> {
+    let share = math.Vec2.new(p.x / std.num.max(view.x, 1.0), p.y / std.num.max(view.y, 1.0))
+    if inside && (share.x < f.view.from_.x || share.y < f.view.from_.y || share.x >= f.view.to.x || share.y >= f.view.to.y) { return .None }
+    let span = f.view.to.sub(f.view.from_)
+    if span.x <= 0.0 || span.y <= 0.0 { return .None }
+    .Some(math.Vec2.new((share.x - f.view.from_.x) / span.x * f.view.camera.view.x, (share.y - f.view.from_.y) / span.y * f.view.camera.view.y))
+}
+
+/// Takes a complete press and release for a handle, even when the pointer leaves the viewport or panel.
+priv fn placing_event(mut i: Inspector, event: sack.InputEvent, over: bool, typing: bool) -> bool {
+    if event == .Down(.Control) { i.placing.control = true }
+    if event == .Up(.Control) { i.placing.control = false }
+    if event == .FocusLost {
+        if i.placing.capture { i.placing.events.push(.Cancel) }
+        i.placing.capture = false
+        i.placing.control = false
+        i.shift = false
+        return false
+    }
+    if !i.open || !i.board.held || i.steps > 0 { return false }
+    if event is .Pointer(at) && i.placing.capture {
+        i.pointer = at
+        i.placing.events.push(.Move(at, i.shift))
+        return true
+    }
+    if event == .Down(.MouseLeft) && !over && !typing && i.board.tab == 0 {
+        for f in i.placing.frames {
+            if placement_pixel(f, i.pointer, i.view, true) is .Some(p) && f.hit(p) is .Some(h) {
+                i.placing.events.push(.Begin(f.clone(), h, p))
+                i.placing.capture = true
+                i.mine.push((.MouseLeft, false))
+                return true
+            }
+        }
+    }
+    if event == .Up(.MouseLeft) && i.placing.capture {
+        i.placing.events.push(.End)
+        i.placing.capture = false
+        i.mine.retain { x => x.0 != .MouseLeft }
+        return true
+    }
+    if typing || !i.board.placement.ready { return false }
+    if event is .Down(button) {
+        let command = true
+        if i.placing.control && button == .Z { i.placing.events.push(if i.shift { .Redo } else { .Undo }) }
+        else if i.placing.control && button == .Y { i.placing.events.push(.Redo) }
+        else if button == .Escape && i.placing.capture { i.placing.events.push(.Cancel); i.placing.capture = false }
+        else if button is .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown {
+            let sign: f32 = if button == .ArrowLeft || button == .ArrowDown { -1.0 } else { 1.0 }
+            if i.placing.tool == .Turn { i.placing.events.push(.Turn(sign * i.placing.angle)) } else {
+                let axis: u64 = if button == .ArrowLeft || button == .ArrowRight { 0 } else if i.board.placement.flat { 1 } else { 2 }
+                i.placing.events.push(.Nudge(handle_axis(axis).scale((if axis == 2 { -sign } else { sign }) * i.placing.grid)))
+            }
+        } else { command = false }
+        if command { i.mine.push((button, false)); return true }
+    }
+    false
+}
+
+priv fn placing_cancel(mut i: Inspector) {
+    if std.mem.take(mut i.placing.drag) is .Some(d) { placement_restore(mut i.late.edits, d.before) }
+    i.placing.capture = false
+}
+
+priv fn placing_commit<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, mut preview: G, edits: Vec<sack.Edit>, remember: bool) -> bool {
+    if edits.is_empty() { i.board.said = "This parent has zero scale; its local position cannot be changed."; return false }
+    let trial = preview.clone()
+    for e in edits {
+        let why = sack.edit_fault(mut trial, e)
+        if !why.is_empty() { i.board.said = why; return false }
+    }
+    let before = placement_before(i.late.edits, edits)
+    placement_queue(mut i.late.edits, edits)
+    if remember {
+        i.placing.undo.push(PlacementChange { before, after: edits.clone() })
+        i.placing.redo.clear()
+    }
+    preview = move trial
+    placement_carry(mut preview, i.docs)
+    i.drawn_at = .None
+    true
+}
+
+priv fn placing_rebuild<G: sack.World + std.Clone + std.Storable>(i: Inspector, mut preview: G, base: G) {
+    preview = base.clone()
+    for e in i.late.edits { let _ = sack.edit_fault(mut preview, e) }
+    placement_carry(mut preview, i.docs)
+}
+
+priv fn placing_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, base: G, mut preview: G) {
+    let events = std.mem.take(mut i.placing.events)
+    for event in events {
+        match event {
+            .Begin(frame, handle, start) => { i.placing.drag = .Some(PlacementDrag { frame: frame.clone(), handle, start }) }
+            .Move(at, snap) => {
+                let .Some(d) = i.placing.drag.clone() else { continue }
+                let .Some(pixel) = placement_pixel(d.frame, at, i.view, false) else { continue }
+                if !d.moved && pixel.distance(d.start) < 3.0 * d.frame.density { continue }
+                let pose = d.frame.pose.clone()
+                let changed = false
+                if d.handle == .Turn {
+                    let .Some(angle) = d.frame.angle(d.start, pixel, snap, i.placing.angle) else { continue }
+                    pose.rotation = math.Quat.from_axis_angle(d.frame.directions[d.frame.turn_axis], angle).mul(pose.rotation).normalize_or_identity()
+                    pose.flat_turn += angle
+                    changed = angle.abs() > 0.000001
+                } else {
+                    let (.Some(start), .Some(now)) = (d.frame.point(d.handle, d.start), d.frame.point(d.handle, pixel)) else { continue }
+                    let delta = d.frame.snap(now.sub(start), i.placing.grid, snap)
+                    pose.pos = pose.pos.add(delta)
+                    changed = delta.length() > 0.000001
+                }
+                let edits = placement_edits(preview, pose, i.docs, d.handle == .Turn)
+                if edits.is_empty() { continue }
+                let before = if d.after.is_empty() { placement_before(i.late.edits, edits) } else { d.before.clone() }
+                if placing_commit(mut i, mut preview, edits, false) {
+                    i.placing.drag = .Some(PlacementDrag { before, after: edits.clone(), changed, moved: true, ..d.clone() })
+                }
+            }
+            .End => {
+                if std.mem.take(mut i.placing.drag) is .Some(d) {
+                    if d.changed { i.placing.undo.push(PlacementChange { before: d.before.clone(), after: d.after.clone() }); i.placing.redo.clear() }
+                    else { placement_restore(mut i.late.edits, d.before); placing_rebuild(i, mut preview, base) }
+                    // A click without a drag still cycles the entities beneath the handle.
+                    if !d.moved { i.click = .Some(i.pointer) }
+                }
+            }
+            .Cancel => { placing_cancel(mut i); placing_rebuild(i, mut preview, base) }
+            .Undo => {
+                placing_cancel(mut i)
+                if (try i.placing.undo.pop()) is .Ok(change) {
+                    placement_restore(mut i.late.edits, change.before)
+                    i.placing.redo.push(change.clone())
+                }
+                placing_rebuild(i, mut preview, base)
+            }
+            .Redo => {
+                placing_cancel(mut i)
+                if (try i.placing.redo.pop()) is .Ok(change) {
+                    if placing_commit(mut i, mut preview, change.after, false) { i.placing.undo.push(change.clone()) }
+                }
+                placing_rebuild(i, mut preview, base)
+            }
+            .Discard => {
+                placing_cancel(mut i)
+                while (try i.placing.undo.pop()) is .Ok(change) { placement_restore(mut i.late.edits, change.before) }
+                i.placing.redo.clear()
+                placing_rebuild(i, mut preview, base)
+            }
+            .Nudge(delta) => if i.picked is .Some(e) && placement_pose(preview, e, i.docs) is .Some(p) {
+                let delta = if i.placing.local { p.rotation.mul_vec3(delta) } else { delta }
+                let pose = PlacementPose { pos: p.pos.add(delta), ..p.clone() }
+                let edits = placement_edits(preview, pose, i.docs, false)
+                let _ = placing_commit(mut i, mut preview, edits, true)
+            }
+            .Turn(angle) => if i.picked is .Some(e) && placement_pose(preview, e, i.docs) is .Some(p) {
+                let axis = handle_axis(if p.flat { 2 } else { i.placing.axis })
+                let axis = if i.placing.local { p.rotation.mul_vec3(axis) } else { axis }
+                let pose = PlacementPose { rotation: math.Quat.from_axis_angle(axis, angle).mul(p.rotation).normalize_or_identity(), flat_turn: p.flat_turn + angle, ..p.clone() }
+                let edits = placement_edits(preview, pose, i.docs, true)
+                let _ = placing_commit(mut i, mut preview, edits, true)
+            }
+        }
+    }
+}
+
+priv fn placing_look<G: sack.World>(mut i: Inspector, world: G, scene: sack.Scene) {
+    i.placing.frames.clear()
+    i.board.placement = PlacementBoard {}
+    if !i.open || !i.board.held || i.steps > 0 { return }
+    let .Some(e) = i.picked else { return }
+    let .Some(p) = placement_pose(world, e, i.docs) else { return }
+    if !p.flat && i.placing.tool == .Turn { i.placing.tool = .Move }
+    let text = placement_text(world, p, i.docs, i.kinds)
+    i.board.placement = PlacementBoard {
+        ready: true, flat: p.flat, chain: placement_parents(world, e, i.docs)
+        position: placement_position(p, p.pos), turn: placement_rotation(p)
+        tool: i.placing.tool, axis: if p.flat { 2 } else { i.placing.axis }, local: i.placing.local
+        grid: i.placing.grid_text.clone(), angle: i.placing.angle_text.clone(), undo: i.placing.undo.len(), redo: i.placing.redo.len(), level: !text.level.is_empty(), why: text.why.clone()
+    }
+    if std.mem.take(mut i.placing.copy) is .Some(level) {
+        if level && text.level.is_empty() { i.board.said = text.why.clone() }
+        else { i.clipboard = .Some(if level { text.level.clone() } else { text.blood.clone() }); i.board.said = "Placement copied. Paste it into your ${if level { "level" } else { "Blood code" }}; no file was changed." }
+    }
+    if i.board.tab != 0 { return }
+    let parts = scene.parts()
+    for n in 0..parts.len() {
+        let screen_width = i.view.x * (parts[n].to.x - parts[n].from_.x)
+        let density = i.placing.density * parts[n].camera.view.x / std.num.max(screen_width, 1.0)
+        if handle_frame(p, n, parts[n], i.placing.tool, i.placing.axis, i.placing.local, density) is .Some(frame) { i.placing.frames.push(frame) }
+    }
+}
+
+priv fn placing_draw(i: Inspector, mut scene: sack.Scene) {
+    if !i.open || !i.board.held || i.steps > 0 || i.board.tab != 0 { return }
+    for f in i.placing.frames {
+        let hover: Option<Handle> = if placement_pixel(f, i.pointer, i.view, true) is .Some(pixel) { f.hit(pixel) } else { .None }
+        f.draw(mut scene, hover)
+    }
+}
+
+priv fn placement_panel(b: PlacementBoard, mut v: gui.View<Ask>) {
+    if !b.ready { return }
+    v.col(surface: .Sunken, gap: 5.0, pad: .Some(.All(8.0))) { mut v =>
+        v.plain(b.chain, tone: .Accent, lines: 2)
+        v.row(gap: 5.0) { mut v =>
+            v.button("Move", .PlaceTool(.Move), weight: if b.tool == .Move { .Main } else { .Quiet })
+            if b.flat { v.button("Turn", .PlaceTool(.Turn), weight: if b.tool == .Turn { .Main } else { .Quiet }) }
+            v.button("Copy Blood", .CopyPlacement(false))
+            if b.level { v.button("Copy level", .CopyPlacement(true)) }
+        }
+        v.plain("Position ${b.position}", size: 12.5)
+        v.plain("Turn ${b.turn}", size: 12.5)
+        if !b.flat { v.plain("3D turning is unavailable; Copy preserves the current rotation.", size: 12.5, tone: .Dim, lines: 2) }
+        v.row(gap: 5.0) { mut v =>
+            v.input("Grid", b.grid, Ask.PlaceGrid, w: .Share(1.0))
+            v.input("Degrees", b.angle, Ask.PlaceAngle, w: .Share(1.0))
+        }
+        if !b.flat {
+            v.row(gap: 5.0) { mut v =>
+                if b.tool == .Turn { for (n, name) in [(0u64, "X"), (1, "Y"), (2, "Z")] { v.button(name, .PlaceAxis(n), weight: if b.axis == n { .Main } else { .Quiet }) } }
+                v.toggle("Local axes", b.local, Ask.PlaceLocal)
+            }
+        }
+        v.row(gap: 5.0) { mut v =>
+            v.button("Undo (${b.undo})", .PlaceUndo)
+            v.button("Redo (${b.redo})", .PlaceRedo)
+            if b.undo > 0 { v.button("Discard", .PlaceDiscard, weight: .Quiet) }
+        }
+        v.plain("Shift snaps. Arrows nudge. Escape cancels a drag. Ctrl+Z undoes.", size: 12.5, tone: .Dim, lines: 2)
+        if b.undo > 0 { v.plain("Go keeps ${b.undo} ${if b.undo == 1 { "change" } else { "changes" }} and ends this undo list.", size: 12.5, tone: .Warn, lines: 2) }
+        if !b.why.is_empty() { v.plain(b.why, size: 12.5, tone: .Dim, lines: 2) }
+        if b.level { v.plain("Copy level gives a pose snippet. Keep the other fields of your placement.", size: 12.5, tone: .Dim, lines: 2) }
+    }
+}

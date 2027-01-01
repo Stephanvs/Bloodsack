@@ -1,0 +1,231 @@
+/// Screen-sized placement handles. These belong to the inspector, not the game's scene or input.
+namespace inspect
+
+@derive(Copy, Eq)
+pub enum Handle { X, Y, Z, XY, XZ, YZ, View, Turn }
+
+@derive(Copy, Eq)
+pub enum PlacementTool { Move, Turn }
+
+/// A stopped entity's supported transform. Component names are the world's dump names.
+pub struct PlacementPose {
+    pub entity: sack.Id
+    pub component: str
+    pub flat: bool
+    pub pos: math.Vec3
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub flat_turn: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+/// The same geometry is drawn and hit-tested. Coordinates are pixels of one player's view.
+pub struct HandleFrame {
+    pub part: u64
+    pub view: sack.SceneView
+    pub pose: PlacementPose
+    pub origin: math.Vec2
+    pub axes: [math.Vec2; 3]
+    pub directions: [math.Vec3; 3]
+    pub tool: PlacementTool
+    pub turn_axis: u64 = 2
+    pub ring: Vec<math.Vec2> = []
+    pub density: f32 = 1.0
+}
+
+priv const HANDLE_LENGTH: f32 = 76.0
+priv const HANDLE_CATCH: f32 = 13.0
+priv const HANDLE_RADIUS: f32 = 58.0
+
+priv fn handle_axis(n: u64) -> math.Vec3 { match n { 0 => math.Vec3.X, 1 => math.Vec3.Y, _ => math.Vec3.Z } }
+
+priv fn projected(view: sack.SceneView, flat: bool, at: math.Vec3) -> Option<math.Vec2> {
+    if flat { .Some(view.camera.to_view(at.truncate())) } else { view.pixel_of(at) }
+}
+
+/// Builds fixed pixel lengths even when a camera zooms or the selected entity is far away.
+pub fn handle_frame(pose: PlacementPose, part: u64, view: sack.SceneView, tool: PlacementTool, turn_axis: u64, local: bool, density: f32) -> Option<HandleFrame> {
+    let .Some(origin) = projected(view, pose.flat, pose.pos) else { return .None }
+    let density = if density.is_finite() && density > 0.0 { std.num.clamp(density, 0.05, 8.0) } else { 1.0 }
+    let length = HANDLE_LENGTH * density
+    let axes = [math.Vec2.ZERO; 3]
+    let directions = [math.Vec3.ZERO; 3]
+    for i in 0..3 {
+        directions[i] = if local { pose.rotation.mul_vec3(handle_axis(i)) } else { handle_axis(i) }
+        if pose.flat && i == 2 { continue }
+        if projected(view, pose.flat, pose.pos.add(directions[i])) is .Some(end) {
+            let d = end.sub(origin)
+            if d.length() > 0.001 { axes[i] = d.scale(length / d.length()) }
+        }
+    }
+    let f = HandleFrame { part, view: view.clone(), pose: pose.clone(), origin, axes, directions, tool, turn_axis: if pose.flat { 2 } else { std.num.min(turn_axis, 2) }, density }
+    if tool == .Turn {
+        let n = f.directions[f.turn_axis]
+        let a = if n.cross(math.Vec3.Y).length() > 0.1 { n.cross(math.Vec3.Y).normalize_or_zero() } else { n.cross(math.Vec3.X).normalize_or_zero() }
+        let b = n.cross(a).normalize_or_zero()
+        let raw_a = if projected(view, pose.flat, pose.pos.add(a)) is .Some(p) { p.sub(origin) } else { math.Vec2.ZERO }
+        let raw_b = if projected(view, pose.flat, pose.pos.add(b)) is .Some(p) { p.sub(origin) } else { math.Vec2.ZERO }
+        let widest = std.num.max(raw_a.length(), raw_b.length())
+        if widest > 0.001 && (raw_a.x * raw_b.y - raw_a.y * raw_b.x).abs() > widest * widest * 0.025 {
+            // A small ring follows the projection of its rotation plane. The ray test uses that plane too.
+            let radius = HANDLE_RADIUS * density / widest
+            for i in 0..=48 {
+                let angle = i.to_f32() * std.f32.TAU / 48.0
+                let point = pose.pos.add(a.scale(std.f32.cos(angle) * radius)).add(b.scale(std.f32.sin(angle) * radius))
+                if projected(view, pose.flat, point) is .Some(p) { f.ring.push(p) }
+            }
+        }
+    }
+    .Some(f)
+}
+
+priv fn line_distance(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    let d = b.sub(a)
+    let q = p.sub(a)
+    let square = d.x * d.x + d.y * d.y
+    let t = if square > 0.001 { std.num.clamp((q.x * d.x + q.y * d.y) / square, 0.0, 1.0) } else { 0.0 }
+    p.distance(a.add(d.scale(t)))
+}
+
+priv fn plane_axes(h: Handle) -> (u64, u64) { match h { .XZ => (0, 2), .YZ => (1, 2), _ => (0, 1) } }
+
+priv fn plane_weights(a: math.Vec2, b: math.Vec2, p: math.Vec2) -> Option<(f32, f32)> {
+    let det = a.x * b.y - a.y * b.x
+    if det.abs() < 1.0 { return .None }
+    .Some(((p.x * b.y - p.y * b.x) / det, (a.x * p.y - a.y * p.x) / det))
+}
+
+/// The catch area is deliberately wider than the visible strokes and wins before entity picking.
+pub fn HandleFrame.hit(f: HandleFrame, p: math.Vec2) -> Option<Handle> {
+    if f.tool == .Turn {
+        if f.ring.len() < 2 { return .None }
+        for i in 1..f.ring.len() { if line_distance(p, f.ring[i - 1], f.ring[i]) <= HANDLE_CATCH * f.density { return .Some(.Turn) } }
+        return .None
+    }
+    let d = p.sub(f.origin)
+    if d.length() <= 11.0 * f.density { return .Some(.View) }
+    for h in [Handle.XY, Handle.XZ, Handle.YZ] {
+        let (a, b) = plane_axes(h)
+        if f.pose.flat && h != .XY { continue }
+        if plane_weights(f.axes[a], f.axes[b], d) is .Some((x, y)) && x >= 0.18 && x <= 0.47 && y >= 0.18 && y <= 0.47 { return .Some(h) }
+    }
+    let nearest: Option<Handle> = .None
+    let distance = HANDLE_CATCH * f.density
+    for i in 0..3 {
+        if f.axes[i].length() < 1.0 { continue }
+        let from = f.origin.add(f.axes[i].scale(0.18))
+        let n = line_distance(p, from, f.origin.add(f.axes[i]))
+        if n <= distance { nearest = .Some(match i { 0 => .X, 1 => .Y, _ => .Z }); distance = n }
+    }
+    nearest
+}
+
+priv fn handle_normal(f: HandleFrame, h: Handle) -> math.Vec3 {
+    match h {
+        .XY => f.directions[2]
+        .XZ => f.directions[1]
+        .YZ => f.directions[0]
+        .Turn => f.directions[f.turn_axis]
+        _ => f.view.eye.axes().0
+    }
+}
+
+priv fn point_on_plane(f: HandleFrame, p: math.Vec2, normal: math.Vec3) -> Option<math.Vec3> {
+    if f.pose.flat { return .Some(f.view.camera.to_world(p).extend(0.0)) }
+    let d = ray(f.view, p)
+    let divisor = d.dot(normal)
+    if divisor.abs() < 0.0001 { return .None }
+    let t = f.pose.pos.sub(f.view.eye.pos).dot(normal) / divisor
+    if t <= 0.0 || !t.is_finite() { return .None }
+    .Some(f.view.eye.pos.add(d.scale(t)))
+}
+
+/// The world-space point of a drag on one axis or a plane, measured against its fixed starting pose.
+pub fn HandleFrame.point(f: HandleFrame, h: Handle, p: math.Vec2) -> Option<math.Vec3> {
+    let axis: Option<u64> = match h { .X => .Some(0), .Y => .Some(1), .Z => .Some(2), _ => .None }
+    if axis is .Some(i) {
+        let u = f.directions[i]
+        if f.pose.flat {
+            let at = f.view.camera.to_world(p).extend(0.0)
+            return .Some(f.pose.pos.add(u.scale(at.sub(f.pose.pos).dot(u))))
+        }
+        let d = ray(f.view, p)
+        let w = f.view.eye.pos.sub(f.pose.pos)
+        let along = u.dot(d)
+        let divisor = 1.0 - along * along
+        if divisor < 0.0001 { return .None }
+        .Some(f.pose.pos.add(u.scale((u.dot(w) - along * d.dot(w)) / divisor)))
+    } else { point_on_plane(f, p, handle_normal(f, h)) }
+}
+
+/// A held modifier rounds displacement to the configured grid; it never changes the drag's starting pose.
+pub fn snapped_delta(delta: math.Vec3, grid: f32, snap: bool) -> math.Vec3 {
+    if !snap || !(grid > 0.0) || !grid.is_finite() { return delta }
+    math.Vec3.new(std.f32.round(delta.x / grid) * grid, std.f32.round(delta.y / grid) * grid, std.f32.round(delta.z / grid) * grid)
+}
+
+/// Local grids snap in their own axes, so a rounded drag cannot drift off its selected axis.
+pub fn HandleFrame.snap(f: HandleFrame, delta: math.Vec3, grid: f32, snap: bool) -> math.Vec3 {
+    if !snap { return delta }
+    let local = math.Vec3.new(delta.dot(f.directions[0]), delta.dot(f.directions[1]), delta.dot(f.directions[2]))
+    let rounded = snapped_delta(local, grid, true)
+    f.directions[0].scale(rounded.x).add(f.directions[1].scale(rounded.y)).add(f.directions[2].scale(rounded.z))
+}
+
+/// The signed turn in radians on the selected axis, optionally snapped to an angle grid.
+pub fn HandleFrame.angle(f: HandleFrame, start: math.Vec2, now: math.Vec2, snap: bool, step: f32) -> Option<f32> {
+    let n = handle_normal(f, .Turn)
+    let .Some(a) = point_on_plane(f, start, n) else { return .None }
+    let .Some(b) = point_on_plane(f, now, n) else { return .None }
+    let u = a.sub(f.pose.pos).normalize_or_zero()
+    let v = b.sub(f.pose.pos).normalize_or_zero()
+    if u.length() < 0.5 || v.length() < 0.5 { return .None }
+    let angle = std.f32.atan2(n.dot(u.cross(v)), std.num.clamp(u.dot(v), -1.0, 1.0))
+    .Some(if snap && step > 0.0 { std.f32.round(angle / step) * step } else { angle })
+}
+
+priv fn handle_color(h: Handle) -> sack.Color {
+    match h {
+        .X | .YZ => sack.Color.rgb(1.0, 0.3, 0.25)
+        .Y | .XZ => sack.Color.rgb(0.3, 1.0, 0.5)
+        .Z | .XY => sack.Color.rgb(0.3, 0.65, 1.0)
+        _ => sack.Color.rgb(1.0, 0.85, 0.3)
+    }
+}
+
+priv fn handle_line(mut scene: sack.Scene, f: HandleFrame, a: math.Vec2, b: math.Vec2, width: f32, color: sack.Color) {
+    let d = b.sub(a)
+    let center = f.view.camera.to_world(a.add(b).scale(0.5))
+    let shape = sack.Shape2.rect(center, std.num.max(d.length(), 1.0) / f.view.camera.zoom, width / f.view.camera.zoom)
+    let draw = sack.Draw2 { look: .Shape(shape), pos: center, rotation: -std.f32.atan2(d.y, d.x), color, layer: std.i32.MAX, glows: true }
+    if scene.views.is_empty() { scene.draws2.push(draw) } else { scene.views[f.part].over.push(draw) }
+}
+
+priv fn handle_stroke(mut scene: sack.Scene, f: HandleFrame, a: math.Vec2, b: math.Vec2, h: Handle, lit: bool) {
+    handle_line(mut scene, f, a, b, 10.0 * f.density, sack.Color.rgb(0.025, 0.03, 0.04))
+    handle_line(mut scene, f, a, b, if lit { 5.0 * f.density } else { 3.0 * f.density }, if lit { sack.Color.WHITE } else { handle_color(h) })
+}
+
+/// Draws in the view's overlay, above game geometry, with a dark outline and a lit hovered handle.
+pub fn HandleFrame.draw(f: HandleFrame, mut scene: sack.Scene, hover: Option<Handle>) {
+    if f.tool == .Turn {
+        for i in 1..f.ring.len() { handle_stroke(mut scene, f, f.ring[i - 1], f.ring[i], .Turn, hover == .Some(.Turn)) }
+        return
+    }
+    for h in [Handle.XY, Handle.XZ, Handle.YZ] {
+        let (a, b) = plane_axes(h)
+        if f.pose.flat && h != .XY || plane_weights(f.axes[a], f.axes[b], math.Vec2.ZERO).is_none() { continue }
+        let points: Vec<math.Vec2> = [f.origin.add(f.axes[a].scale(x)).add(f.axes[b].scale(y)) for (x, y) in [(0.23f32, 0.23f32), (0.4, 0.23), (0.4, 0.4), (0.23, 0.4)]]
+        for i in 0..4 { handle_stroke(mut scene, f, points[i], points[(i + 1) % 4], h, hover == .Some(h)) }
+    }
+    for i in 0..3 {
+        if f.axes[i].length() < 1.0 { continue }
+        let h: Handle = match i { 0 => .X, 1 => .Y, _ => .Z }
+        let end = f.origin.add(f.axes[i])
+        let side = math.Vec2.new(-f.axes[i].y, f.axes[i].x).scale(0.09)
+        handle_stroke(mut scene, f, f.origin, end, h, hover == .Some(h))
+        for sign in [-1.0f32, 1.0] { handle_stroke(mut scene, f, end, f.origin.add(f.axes[i].scale(0.82)).add(side.scale(sign)), h, hover == .Some(h)) }
+    }
+    let center = f.view.camera.to_world(f.origin)
+    scene.shape_over(f.part, sack.Shape2.circle(center, 8.0 * f.density / f.view.camera.zoom), sack.Color.rgb(0.025, 0.03, 0.04))
+    scene.shape_over(f.part, sack.Shape2.circle(center, 4.0 * f.density / f.view.camera.zoom), if hover == .Some(.View) { sack.Color.WHITE } else { handle_color(.View) })
+}

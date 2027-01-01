@@ -24,6 +24,7 @@ const PATIENCE: u64 = 60
 
 /// The state of the inspector. Nothing of it is in the game, and the game cannot see it.
 pub struct Inspector {
+    priv placing: Placing = Placing {}
     priv effect_numbers: Vec<EffectNumber> = []
     priv effect_reverts: Vec<str> = []
     priv effect_revert: bool = false
@@ -113,7 +114,9 @@ pub fn Inspector.runs(i: Inspector) -> bool { !i.board.held || i.steps > 0 }
 /// stands still it gets nothing. What it must not miss, such as a key that is let go, waits for its next frame. A game that
 /// has its input from a recording hears nothing of the hands that are here now.
 pub fn Inspector.sort(mut i: Inspector, input: sack.FrameIn) -> sack.FrameIn {
+    if input.view != i.view && i.placing.capture { i.placing.events.push(.Cancel); i.placing.capture = false }
     i.view = input.view
+    i.placing.density = input.scale
     if input.resized is .Some(_) { i.size = input.resized }
     let typing = i.open && i.ui.caret().is_some()
     if !typing { i.composing = "" }
@@ -137,6 +140,7 @@ pub fn Inspector.sort(mut i: Inspector, input: sack.FrameIn) -> sack.FrameIn {
             over = i.open && !i.ui.pointer_is_free()
             moved = false
         }
+        if placing_event(mut i, e, over, typing) { continue }
         match e {
             .Pointer(at) => {
                 i.pointer = at
@@ -234,7 +238,10 @@ pub fn letter(c: u32) -> str {
 /// Does what one of the keys F1 to F6 asks for.
 priv fn Inspector.command(mut i: Inspector, b: sack.Button) -> bool {
     match b {
-        .F1 => { i.open = !i.open }
+        .F1 => {
+            if i.open && i.placing.capture { i.placing.events.push(.Cancel); i.placing.capture = false }
+            i.open = !i.open
+        }
         .F2 => i.ask(.Hold)
         .F3 => i.ask(.Step)
         .F4 => i.ask(.Back)
@@ -248,16 +255,22 @@ priv fn Inspector.command(mut i: Inspector, b: sack.Button) -> bool {
 /// Does what somebody asked for in the panel.
 pub fn Inspector.ask(mut i: Inspector, move a: Ask) {
     i.board.said = ""
+    if placing_ask(mut i, a.clone()) { return }
     if i.effect_ask(a.clone()) { return }
     match move a {
-        .Hold => if i.board.held { i.board.held = false } else { i.stops = !i.stops }
+        .Hold => if i.board.held { i.board.held = false; i.placing.finish = true } else { i.stops = !i.stops }
         .Side => { i.board.left = !i.board.left }
         .Step => {
+            i.placing.finish = true
             i.steps += 1
             i.board.held = true
             i.stops = false
         }
         .Back => {
+            if !i.placing.undo.is_empty() || i.placing.drag.is_some() {
+                i.board.said = "Undo or Discard placement changes before Back, or Go to keep them."
+                return
+            }
             i.back = .Some(if i.shift { 1 } else { SECOND })
             i.hold()
             i.steps = 0
@@ -325,9 +338,21 @@ pub fn Inspector.take_change<G: sack.World + std.Clone + std.Storable>(mut i: In
     let copy = world.clone()
     i.board.wrong = sack.edit_fault(mut copy, sack.Edit { entity: e, what: what.clone(), value: value.clone() })
     if !i.board.wrong.is_empty() { return }
-    i.late.edits.retain { x => x.entity != e || x.what != what }
-    i.late.edits.push(sack.Edit { entity: e, what: what.clone(), value: value.clone() })
-    i.board.said = "$what becomes $value in the next step. F3 makes one"
+    let edit = sack.Edit { entity: e, what: what.clone(), value: value.clone() }
+    let edits: Vec<sack.Edit> = [edit.clone()]
+    if i.board.held && placement_edit(i.docs, edit) {
+        if placement_pose(copy, e, i.docs) is .Some(pose) {
+            if what == "${pose.component}.pos" || what == "${pose.component}.rotation" {
+                edits = placement_edits(world, pose, i.docs, what == "${pose.component}.rotation")
+                if edits.is_empty() { i.board.wrong = "The parent has zero scale."; return }
+            }
+        }
+        let before = placement_before(i.late.edits, edits)
+        i.placing.undo.push(PlacementChange { before, after: edits.clone() })
+        i.placing.redo.clear()
+    }
+    placement_queue(mut i.late.edits, edits)
+    i.board.said = if i.board.held && placement_edit(i.docs, edit) { "Placement preview changed. Go or Step keeps it; Undo restores it." } else { "$what becomes $value in the next step. F3 makes one" }
     i.board.change = .None
 }
 
@@ -379,7 +404,10 @@ pub fn Inspector.look<G: sack.Game + sack.World + std.Clone + std.Storable>(mut 
         } else {
             // A second click on the same spot goes to the thing behind.
             let next: u64 = 0
-            for n in 0..found.len() { if i.picked == .Some(found[n]) { next = (n + 1) % found.len() } }
+            if i.placing.pick_at is .Some(previous) && previous.distance(click) <= 5.0 {
+                for n in 0..found.len() { if i.picked == .Some(found[n]) { next = (n + 1) % found.len() } }
+            }
+            i.placing.pick_at = .Some(click)
             i.choose(found[next])
             i.others = found.filter { e => e != found[next] }
         }
@@ -611,6 +639,20 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
         if s.script.own_files { s.run.cx.ask_for_files_again() }
     }
     let given = s.inspector.sort(input)
+    let placement_changed = !s.inspector.placing.events.is_empty()
+    if placement_changed {
+        let preview = s.run.world.clone()
+        for edit in given.edits { if edit.resource.is_empty() { let _ = sack.edit_fault(mut preview, edit) } }
+        for edit in s.inspector.late.edits { if edit.resource.is_empty() { let _ = sack.edit_fault(mut preview, edit) } }
+        placement_carry(mut preview, s.inspector.docs)
+        placing_apply(mut s.inspector, s.run.world, mut preview)
+        s.inspector.drawn_at = .None
+        if s.inspector.runs() {
+            placement_queue(mut given.edits, s.inspector.late.edits)
+            s.inspector.late.edits.clear()
+        }
+    }
+    if std.mem.take(mut s.inspector.placing.finish) { placing_end(mut s.inspector) }
     let out = sack.FrameOut { scene: sack.Scene.new(), cues: [], samples: [], rumbles: [], saves: [], wants: [], snapshot: .None, running: false }
     let ended = false
     if std.mem.take(mut s.inspector.back) is .Some(n) { s.go_back(n) } else if s.inspector.runs() {
@@ -643,13 +685,33 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
         s.scene = sack.draw_again(s.run.world, s.run.cx)
         s.inspector.drawn_at = .None
     }
-    s.inspector.look(s.run.world, s.run.cx, s.past, s.scene)
+    let pending = s.inspector.late.edits.any { e => e.resource.is_empty() }
     s.inspector.look_effects(mut s.run.world)
     s.inspector.effect_at = if s.scene.draws3.is_empty() { s.run.cx.camera.pos.extend(0.0) } else { s.scene.eye.target }
-    s.inspector.show(input.view, input.scale, input.elapsed_ns.to_f32() / 1000000000.0)
-    s.inspector.take_change(s.run.world)
+    if !s.inspector.runs() && (pending || placement_changed) {
+        let preview = s.run.world.clone()
+        for edit in s.inspector.late.edits { if edit.resource.is_empty() { let _ = sack.edit_fault(mut preview, edit) } }
+        placement_carry(mut preview, s.inspector.docs)
+        s.scene = sack.draw_again(preview, s.run.cx)
+        s.inspector.drawn_at = .None
+        s.inspector.look(preview, s.run.cx, s.past, s.scene)
+        placing_look(mut s.inspector, preview, s.scene)
+        s.inspector.show(input.view, input.scale, input.elapsed_ns.to_f32() / 1000000000.0)
+        s.inspector.take_change(preview)
+    } else {
+        s.inspector.look(s.run.world, s.run.cx, s.past, s.scene)
+        placing_look(mut s.inspector, s.run.world, s.scene)
+        s.inspector.show(input.view, input.scale, input.elapsed_ns.to_f32() / 1000000000.0)
+        s.inspector.take_change(s.run.world)
+    }
     s.inspector.take_effects(mut s.run.world)
-    if std.mem.take(mut s.inspector.effect_redraw) { s.scene = sack.draw_again(s.run.world, s.run.cx); s.inspector.look_effects(mut s.run.world) }
+    if std.mem.take(mut s.inspector.effect_redraw) {
+        let preview = s.run.world.clone()
+        for edit in s.inspector.late.edits { if edit.resource.is_empty() { let _ = sack.edit_fault(mut preview, edit) } }
+        placement_carry(mut preview, s.inspector.docs)
+        s.scene = sack.draw_again(preview, s.run.cx)
+        s.inspector.look_effects(mut s.run.world)
+    }
     if std.mem.take(mut s.inspector.effect_save) is .Some(text) { s.files.push(("${s.how.folder}/effect-#.blood", text)) }
     if std.mem.take(mut s.inspector.keep) { s.files.push(("${s.how.folder}/looked-#.txt", s.past.recording())) }
     if out.last && !s.how.record.is_empty() { s.files.push((s.how.record.clone(), s.past.recording())) }
@@ -657,6 +719,7 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
     sack.lend_shown(mut s.run.world, mut s.run.cx, s.scene.share, !s.inspector.board.shown.is_empty()) { w, c => out.marks = sack.debug_views(w, c, s.scene, s.inspector.board.shown) }
     for m in s.marks { out.marks.push(m.clone()) }
     s.inspector.mark(mut out.scene)
+    placing_draw(s.inspector, mut out.scene)
     out
 }
 

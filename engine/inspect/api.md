@@ -2,16 +2,18 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 39
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 24 types and 46
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
 |---|---|
 | `effects` | The live effect tab |
+| `handles` | Screen-sized placement handles |
 | `look` | An entity as rows of text |
 | `panel` | The panel: what it shows, and how it is laid out |
 | `past` | The last half minute of a run |
 | `pick` | What is under a place in the picture, and where that is |
+| `placing` | A stopped edit session |
 | `run` | The loop of a game that somebody looks into |
 | `whose` | Which entity something in the picture belongs to |
 
@@ -34,6 +36,61 @@ pub struct EffectsBoard {
 
 /// Only changed lines, grouped by the emitter that originally contains them.
 pub fn effect_snippet(name: str, emitters: Vec<fx.EffectEmitter>) -> str
+```
+
+## `handles.blood`: Screen-sized placement handles
+
+```blood
+@derive(Copy, Eq)
+pub enum Handle { X, Y, Z, XY, XZ, YZ, View, Turn }
+@derive(Copy, Eq)
+pub enum PlacementTool { Move, Turn }
+
+/// A stopped entity's supported transform. Component names are the world's dump names.
+pub struct PlacementPose {
+    pub entity: sack.Id
+    pub component: str
+    pub flat: bool
+    pub pos: math.Vec3
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub flat_turn: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+/// The same geometry is drawn and hit-tested. Coordinates are pixels of one player's view.
+pub struct HandleFrame {
+    pub part: u64
+    pub view: sack.SceneView
+    pub pose: PlacementPose
+    pub origin: math.Vec2
+    pub axes: [math.Vec2; 3]
+    pub directions: [math.Vec3; 3]
+    pub tool: PlacementTool
+    pub turn_axis: u64 = 2
+    pub ring: Vec<math.Vec2> = []
+    pub density: f32 = 1.0
+}
+
+/// Builds fixed pixel lengths even when a camera zooms or the selected entity is far away.
+pub fn handle_frame(pose: PlacementPose, part: u64, view: sack.SceneView, tool: PlacementTool, turn_axis: u64, local: bool, density: f32) -> Option<HandleFrame>
+
+/// The catch area is deliberately wider than the visible strokes and wins before entity picking.
+pub fn HandleFrame.hit(f: HandleFrame, p: math.Vec2) -> Option<Handle>
+
+/// The world-space point of a drag on one axis or a plane, measured against its fixed starting pose.
+pub fn HandleFrame.point(f: HandleFrame, h: Handle, p: math.Vec2) -> Option<math.Vec3>
+
+/// A held modifier rounds displacement to the configured grid; it never changes the drag's starting pose.
+pub fn snapped_delta(delta: math.Vec3, grid: f32, snap: bool) -> math.Vec3
+
+/// Local grids snap in their own axes, so a rounded drag cannot drift off its selected axis.
+pub fn HandleFrame.snap(f: HandleFrame, delta: math.Vec3, grid: f32, snap: bool) -> math.Vec3
+
+/// The signed turn in radians on the selected axis, optionally snapped to an angle grid.
+pub fn HandleFrame.angle(f: HandleFrame, start: math.Vec2, now: math.Vec2, snap: bool, step: f32) -> Option<f32>
+
+/// Draws in the view's overlay, above game geometry, with a dark outline and a lit hovered handle.
+pub fn HandleFrame.draw(f: HandleFrame, mut scene: sack.Scene, hover: Option<Handle>)
 ```
 
 ## `look.blood`: An entity as rows of text
@@ -86,6 +143,8 @@ pub enum Ask {
     /// Shows or hides what one package knows, by its place in `Board.views`, or all that was shown last.
     View(u64), Views
     EffectStage(u64), Effect(u64), Emitter(u64), Loop(bool), RevertNumbers(Vec<str>), RevertEffect, CopyEffect, SaveEffect
+    PlaceTool(PlacementTool), PlaceAxis(u64), PlaceLocal(bool), PlaceGrid(str), PlaceAngle(str)
+    PlaceUndo, PlaceRedo, PlaceDiscard, CopyPlacement(bool)
 }
 
 /// More fields than any component has.
@@ -143,6 +202,7 @@ pub struct Thing {
 /// Everything that the panel shows.
 pub struct Board {
     pub effects: EffectsBoard = EffectsBoard {}
+    pub placement: PlacementBoard = PlacementBoard {}
     pub held: bool = false
     /// The panel is at the left edge of the window. It covers a part of the picture, and on the other side it covers another one.
     pub left: bool = false
@@ -286,6 +346,28 @@ pub fn frame_of(scene: sack.Scene, part: sack.SceneView, sizes: screen.Sizes, dr
 /// Where a thing is in a part of the picture, in pixels. `.None` when it is behind the eye, and for a place in the plane when the
 /// picture is in 3D and the game does not say with `Scene.plane` how the one lies in the other.
 pub fn on_screen(scene: sack.Scene, part: sack.SceneView, p: Place) -> Option<math.Vec2>
+```
+
+## `placing.blood`: A stopped edit session
+
+```blood
+/// The placement controls shown beside the selected component's numbers.
+pub struct PlacementBoard {
+    pub ready: bool = false
+    pub flat: bool = true
+    pub chain: str = ""
+    pub position: str = ""
+    pub turn: str = ""
+    pub tool: PlacementTool = .Move
+    pub axis: u64 = 2
+    pub local: bool = false
+    pub grid: str = "0.25"
+    pub angle: str = "15"
+    pub undo: u64 = 0
+    pub redo: u64 = 0
+    pub level: bool = false
+    pub why: str = ""
+}
 ```
 
 ## `run.blood`: The loop of a game that somebody looks into
