@@ -4,7 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
-- **The guide has a complete car game.** It imports body components without advancing time, creates the car before the first tick, and retains its changing wheel state while driving. The same source is tested for creation order, acceleration, pushing a crate and exact snapshot continuation. [Driving a car](guide.md#driving-a-car).
+- **Cars are components of `phys3.Part`.** Add `Car.four(half: ...)` to `part.car` beside the entity's body and collider, set its controls, then call `step`. It finds the body and retains its wheel state from the first step; `step_for` and both halves use their own time too. `wheel.pose(transform, local)` includes suspension, steering and rolling for wheel models and their parts. A missing or fixed body is named once. The guide's complete car game uses this path. **Migration:** `Car.four(body, half, radius)` becomes `Car.four(half: half, radius: radius, body: body)` for a bare Space, whose explicit `space.drive` remains available; a Part needs neither an ID nor an extra initialization step. Existing Part snapshots have a different shape.
 
 - **Caption plates fit their words; round touch labels stay on one line.** One centred plate follows the longest visible caption line plus padding, growing only as far as the text needs. Round action names first reduce their letter size, then use initials if the full name still cannot fit. The full label remains available as the element's title.
 

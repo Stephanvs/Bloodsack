@@ -1212,11 +1212,11 @@ It pays on smooth floors, metal and water that should reflect something behind t
 <!-- car recipe -->
 ### Driving a car
 
-A `phys3.Car` controls a body and keeps changing wheel data: suspension drop, road contact, slip and accumulated rotation. Keep the whole car in the world. The body components must first enter `Part.space`: after spawning them, `phys3.step_for(..., 0.0)` imports them without advancing time. `body_of` then returns the chassis's `BodyId`, so the car can exist before its first tick.
+Add a `phys3.Car` to `w.phys.car` on the same entity as a dynamic body, collider and transform. Set its controls in `fixed_update`, then call `phys3.step` once. The step finds the entity's body, drives the car and retains its changing wheel data from its very first step. No separate initialization step or body ID is needed.
 
-In each fixed step, own the car, set its controls, call `space.drive` and put it back, then call `phys3.step` once with the same time. `std.mem.take(mut w.car)` leaves `None` in the option and gives the game an owned value to change. A plain `if w.car is .Some(car)` borrows that payload; use it for reading, as in `draw`. Do not rebuild `Car.four` each tick: that discards its wheel state.
+Use `car.edit(entity) { mut car => ... }` for one car, or `sack.each` for several. Read its wheels with `car.get(entity)`; `wheel.pose(transform)` gives each wheel's complete drawing transform. Its optional second transform places a rim, tyre or another model part relative to the wheel. The chassis's scale, suspension, steering and rolling are included. A program that uses a bare `phys3.Space` instead of a Part can still pass `body: id` to `Car.four` and call `space.drive` itself.
 
-This complete game uses only built-in models. It accelerates with W or the right trigger, reverses with S or the left trigger, steers with A/D or the left stick, and brakes with Space or the bottom gamepad button. Its actions can use the same rebinding UI as other games. The tests check creation order, retained wheels, pushing a crate and continuing from a snapshot. In this repository `blood run guide.car.main` opens it. In a project from `sack new --3d`, add `phys3` and use this world in the project's `main`.
+This complete game uses only built-in models. It accelerates with W or the right trigger, reverses with S or the left trigger, steers with A/D or the left stick, and brakes with Space or the bottom gamepad button. Its actions can use the same rebinding UI as other games. The three tests check the first step, retained wheels, pushing a crate and continuing from a snapshot. In this repository `blood run guide.car.main` opens it. In a project from `sack new --3d`, add `phys3` and use this world in the project's `main`.
 
 <!-- file: examples/phys3_check/guide_car.blood -->
 ```blood
@@ -1229,16 +1229,13 @@ const LEFT: sack.Action = sack.Action { name: "Steer left", buttons: [.A] }
 const RIGHT: sack.Action = sack.Action { name: "Steer right", buttons: [.D] }
 const BRAKE: sack.Action = sack.Action { name: "Brake", buttons: [.Space, .PadSouth] }
 
-/// Physics owns the bodies; the game keeps one car's controls and changing wheel state.
+/// Physics keeps the bodies, car controls and changing wheel state together.
 @derive(sack.World)
 pub struct Driving {
     pub ids: sack.Entities = sack.Entities.new()
     pub transform: sack.Store<sack.Transform3> = sack.Store.new()
     pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
     pub phys: phys3.Part = phys3.Part {}
-    pub chassis: Option<sack.Id> = .None
-    pub crate: Option<sack.Id> = .None
-    pub car: Option<phys3.Car> = .None
 }
 
 fn box(mut w: Driving, pos: math.Vec3, sides: math.Vec3, body: phys3.Body, density: f32, colour: sack.Color) -> sack.Id {
@@ -1255,40 +1252,26 @@ impl sack.Game for Driving {
         let w = Driving {}
         let _ = box(mut w, math.Vec3.new(0.0, -0.5, 0.0), math.Vec3.new(200.0, 1.0, 200.0), phys3.Body.fixed(), 100.0, sack.Color.GRAY)
         let chassis = box(mut w, math.Vec3.new(0.0, 1.0, -8.0), math.Vec3.new(1.8, 0.6, 4.0), phys3.Body {}, 280.0, sack.Color.ORANGE)
-        w.chassis = .Some(chassis)
-        let crate = box(mut w, math.Vec3.new(0.0, 0.4, 8.0), math.Vec3.splat(0.8), phys3.Body {}, 100.0, sack.Color.GREEN)
-        w.crate = .Some(crate)
-        // A component is not a BodyId yet. Import the stores without advancing the simulation.
-        phys3.step_for(mut w.phys, mut w.transform, mut cx, 0.0)
-        if w.phys.body_of(chassis) is .Some(body) {
-            w.car = .Some(phys3.Car.four(body, math.Vec3.new(0.8, 0.1, 1.3)))
-        }
+        w.phys.car.add(chassis, phys3.Car.four(half: math.Vec3.new(0.8, 0.1, 1.3)))
+        let _ = box(mut w, math.Vec3.new(0.0, 0.4, 8.0), math.Vec3.splat(0.8), phys3.Body {}, 100.0, sack.Color.GREEN)
         w
     }
     fn fixed_update(mut w: Driving, mut cx: sack.Ctx) {
-        // Own the Option payload, retain the changed wheels, and put the whole car back.
-        if std.mem.take(mut w.car) is .Some(car) {
+        sack.each(mut w.phys.car) { _e, mut car =>
             car.throttle = (if FORWARD.held(cx.input) { 1.0 } else { 0.0 }) - (if REVERSE.held(cx.input) { 1.0 } else { 0.0 })
             car.steer = std.num.clamp((if RIGHT.held(cx.input) { 1.0 } else { 0.0 }) - (if LEFT.held(cx.input) { 1.0 } else { 0.0 }) + cx.input.stick(.Left).x, -1.0, 1.0)
             car.brake = if BRAKE.held(cx.input) { 1.0 } else { 0.0 }
-            w.phys.space.drive(mut car, cx.time.dt)
-            w.car = .Some(move car)
         }
         phys3.step(mut w.phys, mut w.transform, mut cx)
     }
     fn draw(w: Driving, mut cx: sack.Ctx) {
         sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
-        let .Some(entity) = w.chassis else { return }
-        let .Some(t) = w.transform.get(entity) else { return }
-        if w.car is .Some(car) {
-            let lock = car.steer * car.feel.steering / (1.0 + car.speed.abs() / 20.0)
+        sack.read2(w.phys.car, w.transform) { _e, car, t =>
             for wheel in car.wheels {
-                let at = t.to_world(wheel.pos.sub(math.Vec3.Y.scale(wheel.drop)))
-                let turn = math.Quat.from_rotation_y(if wheel.steers { -lock } else { 0.0 }).mul(math.Quat.from_rotation_x(wheel.turned))
-                cx.scene.model(sack.BALL, sack.Transform3 { pos: at, rotation: t.rotation.mul(turn) }, stretch: math.Vec3.new(0.28, wheel.radius * 2.0, wheel.radius * 2.0), color: sack.Color.BLACK)
+                cx.scene.model(sack.BALL, wheel.pose(t), stretch: math.Vec3.new(0.28, wheel.radius * 2.0, wheel.radius * 2.0), color: sack.Color.BLACK)
             }
+            cx.scene.look(t.pos.add(math.Vec3.new(0.0, 4.0, -9.0)), t.pos.add(math.Vec3.new(0.0, 0.5, 3.0)))
         }
-        cx.scene.look(t.pos.add(math.Vec3.new(0.0, 4.0, -9.0)), t.pos.add(math.Vec3.new(0.0, 0.5, 3.0)))
         cx.scene.sun(math.Vec3.new(-0.5, -1.0, -0.3))
     }
 }
@@ -1298,26 +1281,29 @@ pub fn main() -> u8 needs { platform.Computer } {
     provide { platform.Native } { platform.play<Driving>("A car") }
 }
 
-test "guide car bodies exist before the first tick without moving them" {
+test "guide car components are ready at start and acquire their body on the first positive tick" {
     let t = sack.headless<Driving>()
-    let .Some(car) = t.world.car else { assert false; return }
-    let .Some(chassis) = t.world.chassis else { assert false; return }
-    assert t.world.phys.body_of(chassis) == .Some(car.body) && t.world.phys.space.has(car.body)
-    assert t.world.phys.space.pose(car.body).pos == math.Vec3.new(0.0, 1.0, -8.0)
-    assert t.cx.time.tick == 0 && t.problem_text() == ""
+    let .Some(e) = t.world.phys.car.first() else { assert false; return }
+    assert t.world.phys.body_of(e).is_none() && t.cx.time.tick == 0
+    assert t.world.transform.get(e) is .Some(at) && at.pos == math.Vec3.new(0.0, 1.0, -8.0)
+    t.step(1)
+    let .Some(car) = t.world.phys.car.get(e) else { assert false; return }
+    assert t.world.phys.body_of(e) == .Some(car.body) && t.world.phys.space.has(car.body)
+    assert t.problem_text() == ""
 }
 
 test "the guide car keeps its wheel state while accelerating and pushing a crate" {
     let t = sack.headless<Driving>(); t.step(120)
     t.hold(.W); t.step(120)
-    let .Some(before) = t.world.car else { assert false; return }
+    let .Some(before) = t.world.phys.car.one() else { assert false; return }
     let turned = before.wheels[0].turned
     assert before.speed > 5.0 && before.wheels.all { wheel => wheel.ground.is_some() }
     t.step(120)
-    let .Some(after) = t.world.car else { assert false; return }
+    let .Some(after) = t.world.phys.car.one() else { assert false; return }
     assert after.wheels[0].turned > turned + 10.0
-    let .Some(crate) = t.world.crate else { assert false; return }
-    assert t.world.transform.get(crate) is .Some(at) && at.pos.z > 8.5
+    sack.read2(t.world.phys.body, t.world.transform) { e, body, at =>
+        if body.kind == .Dynamic && !t.world.phys.car.has(e) { assert at.pos.z > 8.5 }
+    }
     assert t.problem_text() == ""
 }
 

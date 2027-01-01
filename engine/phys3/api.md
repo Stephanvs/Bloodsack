@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 51 types and 161
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 163
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -87,6 +87,7 @@ pub struct Part {
     pub colliders: sack.Store<Colliders> = sack.Store.new()
     pub tie: sack.Store<Tie> = sack.Store.new()
     pub mover: sack.Store<Mover> = sack.Store.new()
+    pub car: sack.Store<Car> = sack.Store.new()
     /// Gravity, the solver's settings, and every query.
     pub space: Space = Space {}
     /// What touched in the last step.
@@ -121,7 +122,7 @@ pub fn Owners.near(o: Owners, s: Space, at: math.Vec3, reach: f32, filter: Filte
 /// A layer in the filter is quicker than a store in `ok`, because a hidden body is not looked at.
 pub fn Owners.nearest(o: Owners, s: Space, at: math.Vec3, reach: f32, filter: Filter = Filter {}, ok: sack.Id -> bool) -> Option<(sack.Id, f32)>
 
-/// Runs this module's systems in order: the bodies, then the movers. A game calls it once from
+/// Runs this module's systems in order: imports bodies, drives cars, solves bodies, then moves characters. A game calls it once from
 /// `fixed_update`.
 ///
 /// What the space refused goes to `cx.problems`, so the terminal and a test show it without being asked.
@@ -162,7 +163,7 @@ pub fn end_step(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx:
 /// Moves every body by one step and writes transforms and velocities back.
 pub fn simulate(
     mut space: Space, mut owners: Owners, mut bumps: Bumps, mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<Body>,
-    collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, tie: sack.Store<Tie>, seconds: f32,
+    collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, tie: sack.Store<Tie>, mut car: sack.Store<Car>, seconds: f32,
 )
 
 /// Brings into the space what the game added and changed.
@@ -373,12 +374,16 @@ pub struct Wheel {
     pub ground: Option<BodyId> = .None
     /// How much of its grip it uses. From 1 on it slides, for smoke and sound.
     pub slip: f32 = 0.0
+    /// The current steering angle, written by the drive, for drawing.
+    pub steering: f32 = 0.0
 }
 
-/// A car. The game sets `throttle`, `steer` and `brake`, and calls `space.drive` before each step.
-@derive(sack.Dump)
+/// A car on an entity with a dynamic body. Set its controls; `phys3.step` drives it and retains its wheels.
+/// Without a Part, set `body` and call `space.drive` before each space step instead.
+@derive(sack.Component)
 pub struct Car {
-    pub body: BodyId
+    /// For a bare Space only. A Part finds the entity's body itself on each step.
+    pub body: BodyId = NO_BODY
     pub feel: CarFeel = CarFeel {}
     pub wheels: Vec<Wheel> = []
     /// From -1, backwards, to 1.
@@ -391,10 +396,26 @@ pub struct Car {
     pub speed: f32 = 0.0
 }
 
-/// A car with four wheels around `body`. `half` is from the middle to a wheel: to the side, down to the
+/// The dimensions for `Car.four`. Leave `body` out when the car belongs to a Part.
+@derive(Copy)
+pub struct FourWheels {
+    pub half: math.Vec3
+    pub radius: f32 = 0.35
+    /// Only for a bare Space, whose caller drives the car explicitly.
+    pub body: BodyId = NO_BODY
+}
+
+/// A car with four wheels. `half` is from the middle to a wheel: to the side, down to the
 /// springs, and to the front. The front is `+Z`, as for a model, and the front wheels steer. They come first, the left one before
-/// the right one.
-pub fn Car.four(body: BodyId, half: math.Vec3, radius: f32 = 0.35) -> Car
+/// the right one. Add it to `part.car`; only a bare Space needs the optional `body`.
+pub fn Car.four(size: FourWheels) -> Car
+
+/// The wheel's world transform, including suspension, steering and rolling. Its axle is X.
+/// `local` places a rim, tyre or another model part relative to the wheel; the chassis's scale is retained.
+pub fn Wheel.pose(w: Wheel, chassis: sack.Transform3, local: sack.Transform3 = sack.Transform3 {}) -> sack.Transform3
+
+/// Drives the cars after their bodies have entered the space, with the time of this step.
+pub fn drive_cars(mut space: Space, mut owners: Owners, mut car: sack.Store<Car>, body: sack.Store<Body>, seconds: f32)
 
 /// Lets the wheels carry, drive and steer the car in the next step. Call it once before each
 /// `space.step(dt)` with the same `dt`. A car that rests with its hands off falls asleep like any body. One body has one `Car`, with all
