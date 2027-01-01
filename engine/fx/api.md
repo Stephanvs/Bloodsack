@@ -298,6 +298,9 @@ pub struct Effect {
     /// Its description is in world coordinates and already contains its height. A stage refuses a moved, turned or
     /// scaled root and names it in `problems`. Weather uses this so a cloud transform cannot raise its ground too.
     pub world_origin: bool = false
+    /// With `world_origin`, allow the root to move in X and Z while keeping Y=0, no rotation and scale 1.
+    /// Flat rain uses this to follow a player. Sampled-ground rain keeps its world grid anchored.
+    pub allow_xz: bool = false
 }
 
 /// A stream of particles that share one behaviour and one look.
@@ -839,8 +842,8 @@ pub fn sparks() -> Effect
 /// Thick smoke that rises and leans with the wind, written into a fog grid.
 pub fn smoke_column() -> Effect
 
-/// Rain with splashes and rings on the world-Y=0 floor. Its cloud is already six metres up: keep the effect's
-/// Transform3 at the world origin. For terrain and water use `rain_on`; a stage diagnoses a raised root.
+/// Rain with splashes and rings on the world-Y=0 floor. Its cloud is already six metres up. The effect's root
+/// may follow a player in X and Z; keep Y=0, no turn and scale 1. For terrain and water use `rain_on`.
 pub fn rain() -> Effect
 
 /// Rain with splashes on sampled terrain and water heights, in world coordinates. Keep the effect's Transform3
