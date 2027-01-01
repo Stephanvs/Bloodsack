@@ -4,6 +4,8 @@
 // these lamps that arrives: Heitz, Hill and McGuire, "Combining Analytic Direct Illumination and Stochastic Shadows", 2018.
 #include "shade_cast.slangh"
 #include "geometry.slangh"
+#include "atomic.slangh"
+#include "shade_hints.slangh"
 
 COMPUTE_FRAME;
 struct Mine
@@ -23,6 +25,7 @@ CAST_BUFFERS(7, 8, 9)
 COMPUTE_READ(StructuredBuffer<Light>, lamps, 10);
 COMPUTE_READ(StructuredBuffer<uint>, bits, 11);
 COMPUTE_READ(StructuredBuffer<uint>, steps, 12);
+COMPUTE_READ(StructuredBuffer<uint>, reached_last, 13);
 // The share for each colour, and how bright the lamps are together. 0 is a place that none of them reaches, and -1 a group whose
 // pixel is outside of the picture.
 COMPUTE_OUTPUT_2D(float4, shade, 0, "rgba16f");
@@ -32,7 +35,7 @@ COMPUTE_OUTPUT_2D(float4, reach, 1, "rgba16f");
 
 // Lamps that rays have reached from a small cell of the world, eight for each. Strong lamps behind walls would else take all rays
 // from the few that shine into a room. Cells share their places by chance, and nobody minds: it is only a hint.
-COMPUTE_WRITE(RWStructuredBuffer<uint>, reached, 2);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, reached_next, 2);
 static const uint PLACES = 65536, SLOTS = 8;
 
 // The most lamps that one pixel draws from.
@@ -41,7 +44,7 @@ static const uint MOST_DRAWN = 1024;
 static const float ANY_SHARE = 0.1, KNOWN_SHARE = 0.75;
 
 // A name for a lamp that stays while it hangs still. Never 0.
-uint name_of(Light l) { return scramble(asuint(l.at.x) ^ scramble(asuint(l.at.y) ^ scramble(asuint(l.at.z)))) | 1; }
+uint name_of(Light l) { return (scramble(asuint(l.at.x) ^ scramble(asuint(l.at.y) ^ scramble(asuint(l.at.z)))) & HINT_NAME) | 1; }
 
 // The slot of a lamp in a cell. The lowest bit of a name is always 1.
 uint slot_of(uint name) { return (name >> 1) % SLOTS; }
@@ -66,8 +69,7 @@ struct Draw
     float weight, weight_known, lit, lit_known, lit_moved, shine;
     uint3 lamp;
     uint drawn, count_known, seed;
-    // The lamps that rays have reached from this cell, as they were when the pixel began. Others write there meanwhile, and a lamp that is known
-    // when it is drawn and unknown when its chance is worked out would count far too much.
+    // The previous picture's stable hints. Every invocation and every dispatch piece sees the same table.
     uint4 known_a, known_b;
 };
 // A name stands in its own slot only, so all eight may be asked at once.
@@ -127,8 +129,8 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
     Surface s = surface_of(a.rgb, a.a, half_surface.SampleLevel(at, 0).z, normalize(n + view * max(0, 0.001 - dot(n, view))), view, energy);
     Draw t = (Draw)0;
     t.seed = seed;
-    t.known_a = uint4(reached[cell], reached[cell + 1], reached[cell + 2], reached[cell + 3]);
-    t.known_b = uint4(reached[cell + 4], reached[cell + 5], reached[cell + 6], reached[cell + 7]);
+    t.known_a = uint4(reached_last[cell], reached_last[cell + 1], reached_last[cell + 2], reached_last[cell + 3]) & HINT_NAME;
+    t.known_b = uint4(reached_last[cell + 4], reached_last[cell + 5], reached_last[cell + 6], reached_last[cell + 7]) & HINT_NAME;
     float3 falls;
     float h, w;
     EACH_LAMP(k, whole_pixel, d, bits, steps) {
@@ -160,9 +162,8 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
     // It ends as near to the lamp as the near side of a shadow map.
     q.far = min(q.far, 1 - 0.02 / max(length(q.way), 0.021));
     float3 share = share_on(q, l);
-    // A slot stays with its lamp until that is hidden, or what is known would waver from frame to frame.
-    if (any(share > 0)) { if (!was_known && (reached[slot] == 0 || chance(seed) < 0.02)) reached[slot] = name; }
-    else if (was_known && chance(seed) < 0.05) reached[slot] = 0;
+    // A commutative merge chooses the strongest observation, with deterministic ties. Hidden/unseen hints age out.
+    if (any(share > 0)) ATOMIC_MAX(reached_next[slot], hint_for(name, own * luminance(share)));
     float3 ratio = share * select(t.all > 0, light / max(t.all * likely, 1e-20), 1);
     COMPUTE_STORE(shade, ray, float4(min(ratio, 32), clamp(bright, 1e-4, 60000)));
     float mirrored = t.shine > 1e-6 * t.weight ? min(luminance(share) * own_shine / max(t.shine * likely, 1e-20), 32) : luminance(ratio);

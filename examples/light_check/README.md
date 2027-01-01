@@ -29,6 +29,11 @@ blood build --release light_check.main -o light.exe
 
 Add `--tier medium` or `--tier low`, `--bounce points`, `--backend vulkan`, or `--only SCENE`.
 
+`--backend vulkan` uses SDL Vulkan. `--backend native-vulkan` uses `engine/vulkan`,
+refuses fallback and checks the actual driver. For example,
+`./light.exe marks street --frames 90 --backend native-vulkan` prints each
+picture's target hashes for comparison with a fresh process.
+
 `truth` keeps its pictures in two folders for two seeds. Their distance is the noise beside each score.
 
 ## How bounced light is found, and why
@@ -180,7 +185,7 @@ The passes for the rays took 0.2 to 0.7 ms less before highlights got a share of
   | Panel | 0.62, 22.7, 36 | 1.00, 1.4, 5.7 | 1.00, 1.5, 5.5 | 1.01, 1.8, 10.8 |
 
   Three things were wrong. Half of a panel below a ceiling was asked for inside the ceiling. A lamp behind a wall was still mirrored by a smooth floor, because the share of the dull light was used for the highlight as well. And rays took a long tube for a point, so that lamps behind walls seemed to matter more beside its ends. Now the rays and the picture ask the same function, `lamp_light`, how strong a lamp is.
-- **A cell of the world remembers eight lamps.** For a while it was only four, because all names were odd. Eight frames after a cut a room with eight lamps is 3.5 % off with eight places and 4.4 % with four, and in `low` 5.4 and 8.7 %. Each pixel takes a copy of the eight before it begins. Others write there at the same time, and a lamp that is known when it is drawn and unknown when its chance is worked out counts far too much: the walls of `cells` then had other stains in each run, up to 16 steps apart.
+- **A cell of the world remembers eight lamps.** For a while it was only four, because all names were odd. Eight frames after a cut a room with eight lamps was 3.5 % off with eight places and 4.4 % with four, and in `low` 5.4 and 8.7 %. Those are historical measurements. Every pixel now reads the same previous-picture table. Visible rays merge into a separate next table by atomic maximum; the tables swap after all ray pieces finish. Importance, age and a stable lamp name choose the winner, and hints not refreshed expire after fifteen active ray pictures. This removes the scheduling-dependent writes that made repeated street shadows differ. [Exact-repeat checks and current quality evidence](../../docs/design/research/street-determinism.md).
 - **A lamp ends at the horizon of the surface.** The side of a crate below a tube may cut through the tube, and only the part in front of that side lights it. The light was cut off there, but rays still asked for all of the tube, and those to the part behind ended in the crate. So what was cut off counted twice: the side had 56 to 82 % of its light, and now it has 98 to 100.
 - **While the camera stands, no ray is cast.** So rays go on for 24 frames after a stop, or what came into view last would keep its stains. Antialiasing shifts each frame a little, and along an edge a pixel is the wall in one frame and the sky in the next. It takes what its neighbours on the wall know.
 - **Wires, railings and poles** of a pixel or less have few half-size pixels, and those show them in some frames only. Four things keep them right:

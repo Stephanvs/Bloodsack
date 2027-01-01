@@ -40,7 +40,7 @@ const SMOOTHINGS: u32 = 4
 /// The most frames whose rays are added up.
 const REMEMBERED: u32 = 24
 
-/// 65,536 cells with eight lamps each: `reached` in `shade_rays.slang`.
+/// Bytes in each of the two tables: 65,536 cells with eight packed lamp hints each.
 const REACHED_BYTES: u32 = 65536 * 8 * 4
 
 /// Whether this frame casts rays to lamps, and what it remembers of the last ones.
@@ -166,6 +166,7 @@ fn cast_shades(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.
     let .Some(k) = s.kit else { return }
     // Asked for in each frame, also without a lamp for them. Else the first large fight would wait for the driver to build them.
     let x = f.compute_pipeline(mut g, "light shade rays") { => shade_rays_cs() }?
+    let carry = f.compute_pipeline(mut g, "light shade hints") { => shade_hints_cs() }?
     let _ = f.compute_pipeline(mut g, "light shade steady") { => shade_steady_cs() }?
     let _ = f.compute_pipeline(mut g, "light shade smooth") { => shade_smooth_cs() }?
     let to = f.texture("shade raw")
@@ -173,24 +174,44 @@ fn cast_shades(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.
     let maps = [f.whole("half depth"), f.whole("half surface"), f.whole("shade held.last"), f.whole("shade lamps.last"), f.whole("albedo"), f.sampled("energy"), gpu.Sampled { texture: k.lobes, sampler: f.smooth }]
     if k.reached.bytes < REACHED_BYTES {
         // Buffers begin with zeros, which name no lamp.
+        let last = g.buffer(REACHED_BYTES, BOTH)?
+        let next = g.buffer(REACHED_BYTES, BOTH) catch { e => {
+            g.release_buffer(last)
+            fail e
+        } }
         g.release_buffer(k.reached)
-        k.reached = g.buffer(REACHED_BYTES, gpu.BufferUse { compute_read: true, compute_write: true })?
-        g.name_buffer(k.reached, "lamps that rays reached")
+        g.release_buffer(k.reaching)
+        k.reached = last
+        k.reaching = next
+        g.name_buffer(k.reached, "previous ray lamp hints")
+        g.name_buffer(k.reaching, "next ray lamp hints")
         s.kit = .Some(k)
         let empty = f.compute_pipeline(mut g, "light forget") { => forget_cs() }?
         forget_samples(mut c, empty, k.reached)
+        forget_samples(mut c, empty, k.reaching)
     }
     if !s.shades.runs || s.shades_rest() { return }
+    // Preserve unobserved hints for a bounded time. This dispatch ends before rays read last and write next.
+    c.compute_uniform(1, [REACHED_BYTES / 4, 0, 0, 0])
+    let aged = c.compute([], [k.reaching])
+    aged.bind(carry)
+    aged.buffers([k.reached])
+    aged.dispatch((REACHED_BYTES / 4 + 255) / 256)
+    aged.end()
     s.shades.turn = (s.shades.turn + 1) % 60480
-    let p = c.compute([gpu.TextureWrite { texture: to }, gpu.TextureWrite { texture: f.texture("shade reach") }], [k.reached])
+    let p = c.compute([gpu.TextureWrite { texture: to }, gpu.TextureWrite { texture: f.texture("shade reach") }], [k.reaching])
     p.bind(x)
     p.textures(maps)
-    p.buffers([k.field.room.nodes, k.field.room.tris, k.field.room.things, k.lamps, k.near_bits, k.steps])
+    p.buffers([k.field.room.nodes, k.field.room.tris, k.field.room.things, k.lamps, k.near_bits, k.steps, k.reached])
     for q in pieces_of(groups(to.width, every.0), groups(to.height, every.1)) {
         c.compute_uniform(1, [q[0], q[1], q[2], q[3], every.0, every.1, s.shades.turn, 0])
         p.dispatch((q[2] + 7) / 8, (q[3] + 7) / 8)
     }
     p.end()
+    let last = k.reached
+    k.reached = k.reaching
+    k.reaching = last
+    s.kit = .Some(k)
 }
 
 fn steady_shades(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {

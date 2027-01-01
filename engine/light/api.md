@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 68
+Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 69
 functions of the package, in the namespace `light`.
 
 | File | What it holds |
@@ -399,6 +399,9 @@ pub fn pane_sun_fs() -> gpu.Shader
 
 /// `picks_cs` of `shaders/picks.slang`.
 pub fn picks_cs() -> gpu.Shader
+
+/// `shade_hints_cs` of `shaders/shade_hints.slang`.
+pub fn shade_hints_cs() -> gpu.Shader
 
 /// `shade_rays_cs` of `shaders/shade_rays.slang`.
 pub fn shade_rays_cs() -> gpu.Shader
