@@ -2,11 +2,34 @@
 namespace ground
 
 /// The ground's plain surface and its levels of detail. Colours are linear, like render.Material.
-@derive(Copy)
 pub struct Style {
     pub color: sack.Color = sack.Color { r: 0.24, g: 0.34, b: 0.19, a: 1.0 }
     pub roughness: f32 = 0.95
     pub detail: worlds.Detail = worlds.Detail {}
+    /// Up to four ground materials. Empty keeps the plain surface and its cheaper shader.
+    pub layers: Vec<Layer> = []
+    /// The second material takes over above this local height in metres, with a soft transition.
+    pub high: f32 = 12.0
+    pub height_fade: f32 = 4.0
+    /// The third material is rock on steep ground. Angles are in degrees.
+    pub steep: f32 = 40.0
+    pub slope_fade: f32 = 12.0
+    /// Height or brightness blend width. Smaller leaves more of each material's detail at the seam.
+    pub blend: f32 = 0.2
+}
+
+/// A repeating ground surface. Image paths are relative to the game's assets, loaded by the normal host.
+/// With no pictures its colour and a flat normal still work. Colour maps are sRGB; normals are data.
+@derive(Eq)
+pub struct Layer {
+    pub picture: str = ""
+    pub normal: str = ""
+    /// Optional linear height in red. Without it, colour brightness chooses the detailed seam.
+    pub height: str = ""
+    pub color: sack.Color = sack.Color.WHITE
+    pub roughness: f32 = 0.9
+    /// Width of one repetition in world metres. A rotated second scale breaks repeating landmarks.
+    pub size: f32 = 4.0
 }
 
 /// Lends terrain to ground.Show. The layer is required, so forgetting it is a compile-time error.
@@ -30,6 +53,7 @@ struct Land {
     rows: Vec<(u64, u64)> = []
     cuts: Vec<u64> = []
     full: bool = true
+    painted: bool = false
 }
 
 struct Picture {
@@ -37,7 +61,11 @@ struct Picture {
     style: Style = Style {}
     device: u64 = 0
     notes: Vec<str> = []
+    images: Vec<GroundImage> = []
+    blank: Option<gpu.Texture> = .None
 }
+
+struct GroundImage { source: gpu.Texture, texture: gpu.Texture, numbers: bool, used: bool = true }
 
 @overflow(wrap)
 fn mark_of(t: worlds.Terrain) -> u64 {
@@ -47,8 +75,11 @@ fn mark_of(t: worlds.Terrain) -> u64 {
 }
 
 fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: Style) {
-    s.style = style
+    let appearance = s.style.layers != style.layers || s.style.high != style.high || s.style.height_fade != style.height_fade || s.style.steep != style.steep || s.style.slope_fade != style.slope_fade || s.style.blend != style.blend || s.style.color != style.color || s.style.roughness != style.roughness
+    if appearance { s.style = style.clone() } else { s.style.detail = style.detail }
     s.notes.clear()
+    if style.layers.len() > 4 { s.notes.push("ground.Style.layers holds at most four materials") }
+    for layer in style.layers { if !(layer.size > 0.0 && layer.size.is_finite()) { s.notes.push("a ground layer needs a finite positive size in metres") } }
     for land in mut s.lands { land.active = false }
     sack.read(terrain) { e, t =>
         let .Some(raw) = transform.get(e) else { s.notes.push("ground entity ${e.index()} needs Transform3 for its place"); return }
@@ -63,8 +94,9 @@ fn Picture.keep(mut s: Picture, terrain: sack.Store<worlds.Terrain>, transform: 
             s.lands[i].before = s.lands[i].at
             s.lands[i].at = at
             s.lands[i].active = true
-            s.lands[i].refresh(t)
-        } else { s.lands.push(Land { entity: e, terrain: t.clone(), at, before: at, mark: mark_of(t) }) }
+            s.lands[i].refresh(t, !style.layers.is_empty())
+            if appearance { s.lands[i].cut = true }
+        } else { s.lands.push(Land { entity: e, terrain: t.clone(), at, before: at, mark: mark_of(t), painted: !style.layers.is_empty() }) }
     }
 }
 
@@ -74,10 +106,11 @@ fn history_at(n: u32) -> u64 {
     loop { at += side * side; if side == 1 { return at }; side /= 2 }
 }
 
-fn Land.refresh(mut land: Land, t: worlds.Terrain) {
+fn Land.refresh(mut land: Land, t: worlds.Terrain, painted: bool) {
     land.cut = land.buffer.is_none()
-    if land.terrain.size() != t.size() || land.terrain.spacing() != t.spacing() {
+    if land.terrain.size() != t.size() || land.terrain.spacing() != t.spacing() || land.painted != painted {
         land.terrain = t.clone(); land.data.clear(); land.rows.clear(); land.cuts.clear()
+        land.painted = painted
         land.full = true; land.dirty = true; land.cut = true; land.mark = mark_of(t)
         return
     }
@@ -90,8 +123,9 @@ fn Land.refresh(mut land: Land, t: worlds.Terrain) {
     let changed: Vec<(u32, u32)> = []
     for z in 0..tiles { for x in 0..tiles {
         let geometry = land.terrain.stamp(x, z) != t.stamp(x, z)
-        if geometry || land.terrain.version(x, z) != t.version(x, z) { changed.push((x, z)) }
-        if geometry { land.cuts.push((z * tiles + x).to_u64()) }
+        let paint = painted && land.terrain.paint_stamp(x, z) != t.paint_stamp(x, z)
+        if geometry || paint || land.terrain.version(x, z) != t.version(x, z) { changed.push((x, z)) }
+        if geometry || paint { land.cuts.push((z * tiles + x).to_u64()) }
     } }
     for (x, z) in changed {
         land.terrain.copy_tile(t, x, z)
@@ -138,6 +172,19 @@ fn Land.patch_rows(mut land: Land, x: u32, z: u32) {
         }
         offset = next; side /= 2
     }
+    if land.painted {
+        let tiles = n / 32
+        let weights = history_at(t.size()) + tiles * tiles
+        for j in z0..z0 + 32 {
+            let first = weights + j * n + x0
+            for i in 0..32 { land.data[first + i] = std.f32.from_bits(paint_word(t.painted((x0 + i).to_i32(), j.to_i32()))) }
+            land.rows.push((first, 32))
+        }
+    }
+}
+
+fn paint_word(w: math.Vec4) -> u32 {
+    std.f32.round(w.x * 255.0).to_u32() | std.f32.round(w.y * 255.0).to_u32() << 8 | std.f32.round(w.z * 255.0).to_u32() << 16 | std.f32.round(w.w * 255.0).to_u32() << 24
 }
 
 fn end_loan(move l: render.Loan<bool>) { l.close() }
@@ -193,7 +240,7 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
 }
 
 fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
-    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; s.device = g.id() }
+    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; s.images.clear(); s.blank = .None; s.device = g.id() }
     for land in mut s.lands {
         if !land.active { if land.buffer is .Some(b) { g.release_buffer(b) }; land.buffer = .None; continue }
         if !land.dirty { continue }
@@ -203,6 +250,7 @@ fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
             land.data.append_copy(Vec.filled((tiles * tiles).to_u64(), 0.0))
             let flags = history_at(land.terrain.size())
             for k in land.cuts { land.data[flags + k] = 1.0 }
+            if land.painted { for z in 0..land.terrain.size() { for x in 0..land.terrain.size() { land.data.push(std.f32.from_bits(paint_word(land.terrain.painted(x.to_i32(), z.to_i32())))) } } }
         }
         let bytes = (land.data.len() * 4).to_u32()
         if land.buffer is .Some(b) && b.bytes != bytes { g.release_buffer(b); land.buffer = .None }
@@ -219,6 +267,7 @@ fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
         land.dirty = false; land.full = false; land.rows.clear()
     }
     s.lands.retain { land => land.active }
+    if s.lands.is_empty() { for image in s.images { g.release_texture(image.texture) }; s.images.clear(); if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None }
 }
 
 /// Heights followed by sums of open cells at each power-of-two level. A coarse hole follows Terrain.mesh's majority rule.
@@ -305,13 +354,66 @@ fn numbers(land: Land, p: worlds.Patch, eye: math.Vec3, style: Style) -> Vec<f32
     out.append_copy([p.morph_from, p.morph_to, std.num.max(eye.y - height(land.terrain, eye), 0.0), if land.cut { 0.0 } else { 1.0 }])
     out.append_copy([eye.x, eye.z, style.roughness, (land.entity.key() % 1023 + 1).to_f32()])
     out.append_copy([style.color.r, style.color.g, style.color.b, std.f32.from_bits(history_at(n).to_u32())])
+    if !style.layers.is_empty() {
+        let tiles = n / 32
+        out.append_copy([std.num.min(style.layers.len(), 4).to_f32(), std.f32.from_bits((history_at(n) + (tiles * tiles).to_u64()).to_u32()), std.num.clamp(style.blend, 0.01, 1.0), land.at.scale])
+        out.append_copy([style.high, std.num.max(style.height_fade, 0.001), style.steep, std.num.max(style.slope_fade, 0.001)])
+        for k in 0..4 {
+            if k < style.layers.len() {
+                let l = style.layers[k]
+                out.append_copy([l.color.r, l.color.g, l.color.b, l.roughness])
+                out.append_copy([if l.size > 0.0 && l.size.is_finite() { l.size } else { 4.0 }, if l.picture.is_empty() { 0.0 } else { 1.0 }, if l.normal.is_empty() { 0.0 } else { 1.0 }, if l.height.is_empty() { 0.0 } else { 1.0 }])
+            } else { out.append_copy([1.0, 1.0, 1.0, 0.9, 4.0, 0.0, 0.0, 0.0]) }
+        }
+    }
     out
 }
 
-fn Picture.surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
-    let pipeline = f.pipeline(mut g, "ground surface") { => surface_spec() }?
+fn Picture.image(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, path: str, numbers: bool) -> Option<gpu.Texture> needs { gpu.Driver } fails { gpu.Error } {
+    if path.is_empty() { return .None }
+    let .Some(source) = f.loaded_image(path) else { return .None }
+    for image in mut s.images { if image.source == source && image.numbers == numbers { image.used = true; return .Some(image.texture) } }
+    let texture = g.texture(gpu.TextureSpec { width: source.width, height: source.height, format: if numbers { .Rgba8 } else { source.format }, mips: 32 - std.num.max(source.width, source.height).leading_zeros(), uses: gpu.TextureUse { sampled: true, target: true } })?
+    if numbers {
+        let pipeline = f.pipeline(mut g, "ground numeric image") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: ground_data_fs(), outputs: [gpu.Output { format: .Rgba8 }] } }?
+        let pass = c.render([gpu.ColorTarget { texture }], .None)
+        pass.bind(pipeline); pass.textures([gpu.Sampled { texture: source, sampler: f.smooth }])
+        c.fragment_uniform(1, [if source.format == .Rgba8Srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+        pass.draw(3); pass.end()
+    } else { c.blit(source, texture) }
+    c.make_mips(texture)
+    s.images.push(GroundImage { source, texture, numbers })
+    .Some(texture)
+}
+
+fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let layered = !s.style.layers.is_empty()
+    let pipeline = f.pipeline(mut g, if layered { "ground layers" } else { "ground surface" }) { => surface_spec(layered) }?
+    let pictures: Vec<gpu.Sampled> = []
+    let available: Vec<f32> = []
+    for image in mut s.images { image.used = false }
+    if layered {
+        if s.blank is .None {
+            let t = g.texture(gpu.TextureSpec { width: 1, height: 1 })?
+            let staging = g.staging(4)?; staging.image(g, t, [255, 255, 255, 255]); staging.flush(g, mut c); g.release_staging(move staging)
+            s.blank = .Some(t)
+        }
+        let .Some(blank) = s.blank else { return }
+        for k in 0..4 {
+            let paths = if k < s.style.layers.len() { [s.style.layers[k].picture.clone(), s.style.layers[k].normal.clone(), s.style.layers[k].height.clone()] } else { ["", "", ""] }
+            for map in 0..3 {
+                let texture = s.image(mut g, mut c, mut f, paths[map], map != 0)?
+                available.push(if texture is .Some(t) { if t.format == .Rgba8Srgb { 1.0 } else { 2.0 } } else { 0.0 })
+                pictures.push(gpu.Sampled { texture: texture ?? blank, sampler: f.tiled })
+            }
+        }
+    }
+    for image in s.images { if !image.used { g.release_texture(image.texture) } }
+    s.images.retain { image => image.used }
+    if !layered { if s.blank is .Some(t) { g.release_texture(t) }; s.blank = .None }
     let pass = f.render(mut c, ["surface", "albedo", "glow", "motion"], "depth")
     pass.bind(pipeline)
+    if layered { pass.textures(pictures) }
     c.vertex_uniform(2, gpu.matrix(f.view.to_clip))
     for land in s.lands {
         if !land.active { continue }
@@ -322,6 +424,7 @@ fn Picture.surface(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
         for patch in land.terrain.patches(eye, s.style.detail) {
             if !visible(land.terrain, patch, land.at, f.view.to_clip) { continue }
             let nums = numbers(land, patch, eye, s.style)
+            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = available[k * 3 + map] } } }
             c.vertex_uniform(1, nums)
             c.fragment_uniform(1, nums)
             pass.draw(patch.cells * patch.cells * 6)
@@ -358,8 +461,8 @@ fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     }
 }
 
-fn surface_spec() -> gpu.GraphicsSpec {
-    gpu.GraphicsSpec { vertex: ground_vs(), fragment: ground_fs(), outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back }
+fn surface_spec(layered: bool = false) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec { vertex: ground_vs(), fragment: if layered { ground_layer_fs() } else { ground_fs() }, outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back }
 }
 fn shadow_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth32, pass: .LessEqual, write: true }), cull: .Back } }
 fn far_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth16, pass: .LessEqual, write: true }), cull: .Back } }

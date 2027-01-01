@@ -2,23 +2,47 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 4
+Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 7
 functions of the package, in the namespace `ground`.
 
 | File | What it holds |
 |---|---|
 | `ground` | Terrain entities in the shared frame |
 | `shaders` | `shaders` |
+| `weights` | `weights` |
 
 ## `ground.blood`: Terrain entities in the shared frame
 
 ```blood
 /// The ground's plain surface and its levels of detail. Colours are linear, like render.Material.
-@derive(Copy)
 pub struct Style {
     pub color: sack.Color = sack.Color { r: 0.24, g: 0.34, b: 0.19, a: 1.0 }
     pub roughness: f32 = 0.95
     pub detail: worlds.Detail = worlds.Detail {}
+    /// Up to four ground materials. Empty keeps the plain surface and its cheaper shader.
+    pub layers: Vec<Layer> = []
+    /// The second material takes over above this local height in metres, with a soft transition.
+    pub high: f32 = 12.0
+    pub height_fade: f32 = 4.0
+    /// The third material is rock on steep ground. Angles are in degrees.
+    pub steep: f32 = 40.0
+    pub slope_fade: f32 = 12.0
+    /// Height or brightness blend width. Smaller leaves more of each material's detail at the seam.
+    pub blend: f32 = 0.2
+}
+
+/// A repeating ground surface. Image paths are relative to the game's assets, loaded by the normal host.
+/// With no pictures its colour and a flat normal still work. Colour maps are sRGB; normals are data.
+@derive(Eq)
+pub struct Layer {
+    pub picture: str = ""
+    pub normal: str = ""
+    /// Optional linear height in red. Without it, colour brightness chooses the detailed seam.
+    pub height: str = ""
+    pub color: sack.Color = sack.Color.WHITE
+    pub roughness: f32 = 0.9
+    /// Width of one repetition in world metres. A rotated second scale breaks repeating landmarks.
+    pub size: f32 = 4.0
 }
 
 /// Lends terrain to ground.Show. The layer is required, so forgetting it is a compile-time error.
@@ -36,6 +60,9 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver }
 ## `shaders.blood`: `shaders`
 
 ```blood
+/// `ground_data_fs` of `shaders/copy.slang`.
+pub fn ground_data_fs() -> gpu.Shader
+
 /// `ground_vs` of `shaders/ground.slang`.
 pub fn ground_vs() -> gpu.Shader
 
@@ -44,4 +71,16 @@ pub fn ground_shadow_vs() -> gpu.Shader
 
 /// `ground_fs` of `shaders/ground.slang`.
 pub fn ground_fs() -> gpu.Shader
+
+/// `ground_layer_fs` of `shaders/layers.slang`.
+pub fn ground_layer_fs() -> gpu.Shader
+```
+
+## `weights.blood`: `weights`
+
+```blood
+/// The four surface weights at a terrain-local place, before picture-height blending. Cell paint
+/// blends between cell centres; unpainted cells use the same height and slope rules as the shader.
+/// Layer zero is low ground, one is high ground, two is steep rock, and three is paint only.
+pub fn weights(t: worlds.Terrain, x: f32, z: f32, style: Style) -> math.Vec4
 ```
