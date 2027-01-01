@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 18
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 19
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -71,6 +71,10 @@ pub fn resume<G: sack.Game + sack.World + std.Storable>(id: u64, driver: u64, fo
 
 /// Queues a batch of input for the next frame. 0 refuses the entire batch, 1 accepts it.
 pub fn events<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u8]) -> u32
+
+/// Selects gradual glyph preparation for the animation loop. Manual and exact runs leave it off.
+/// This changes only the host's picture policy, outside the game's state and recording.
+pub fn live_picture<G: sack.Game + sack.World + std.Storable>(id: u64, on: bool) -> u32
 
 /// Reports the page's size in points and pixels per point. The next frame takes the desktop resize path.
 pub fn resize<G: sack.Game + sack.World + std.Storable>(id: u64, width: f32, height: f32, scale: f32) -> u32

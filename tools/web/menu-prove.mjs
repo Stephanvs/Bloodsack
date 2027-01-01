@@ -12,6 +12,7 @@ const root = resolve(delivery), native = resolve(baselines);
 const runs = JSON.parse(readFileSync(join(native, 'replay.json'), 'utf8'));
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 const omit = process.argv.includes('--omit-menu');
+const liveGlyphs = process.argv.includes('--live-glyphs');
 const canvasPNG = process.argv.includes('--canvas-png');
 let downloadBytes = 0;
 const server = createServer((req, res) => {
@@ -42,6 +43,7 @@ try {
     await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+14000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#status')?.textContent)):setTimeout(check,20);check()})`);
     assert(downloadBytes <= 4550000, `starter startup exceeds the 4.55 MB size guard: ${downloadBytes}`);
     const startupBytes = downloadBytes;
+    if(liveGlyphs)assert.equal(await cdp.evaluate('sack.exports.sack_web_live_picture(sack.id,1)'),1);
     await cdp.evaluate("document.querySelector('#status').style.display='none'; window.arriving=[]; const fetchFile=sack.fetchFile.bind(sack); sack.fetchFile=want=>{const p=fetchFile(want);arriving.push(p);return p}");
     for (let frame=0; frame<run.frames.length; frame++) {
       for (const e of run.frames[frame].events) {
@@ -57,6 +59,11 @@ try {
       await pictureReady(cdp);
       const check=run.checks.find(c=>c.frame===frame+1);
       if (!check) continue;
+      if(liveGlyphs){
+        const before=await cdp.evaluate('(sack.inspect(),sack.snapshotText)');
+        await cdp.evaluate('(async()=>{for(let i=0;i<64;i++){if(!sack.exports.sack_web_redraw(sack.id))throw Error("menu redraw failed");await sack.settled();}})()');
+        assert.equal(await cdp.evaluate('(sack.inspect(),sack.snapshotText)'),before,'glyph preparation redraw advanced game state');
+      }
       await cdp.evaluate('sack.inspect()');const state=await cdp.evaluate('sack.snapshotText');
       assert.equal(JSON.parse(state).world.resources.front.page,JSON.parse(check.state).world.resources.front.page,`${check.name}: the recorded menu action must still reach its intended page`);
       await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
@@ -80,9 +87,9 @@ try {
     const got=decodePNG(check.bytes),want=decodePNG(readFileSync(join(native,`${check.name}.png`)));
     assert.equal(got.width,want.width);assert.equal(got.height,want.height);
     let mismatched=0,maxDelta=0;
-    for(let pixel=0;pixel<want.width*want.height;pixel++){let delta=0;for(let channel=0;channel<4;channel++)delta=Math.max(delta,Math.abs(want.pixels[pixel*4+channel]-got.pixels[pixel*4+channel]));maxDelta=Math.max(maxDelta,delta);if(delta>6)mismatched++;}
+    for(let pixel=0;pixel<want.width*want.height;pixel++){let delta=0;for(let channel=0;channel<4;channel++)delta=Math.max(delta,Math.abs(want.pixels[pixel*4+channel]-got.pixels[pixel*4+channel]));maxDelta=Math.max(maxDelta,delta);if(delta>(liveGlyphs?0:6))mismatched++;}
     results.push({name:check.name,frame:check.frame,mismatched,maxDelta,pixels:want.width*want.height});
-    assert.equal(mismatched,0,`${check.name}: ${mismatched} pixels differ by more than 6, max ${maxDelta}`);
+    assert.equal(mismatched,0,`${check.name}: ${mismatched} pixels differ beyond the selected tolerance, max ${maxDelta}`);
   }
   assert.equal(results.length,6);
   writeFileSync(join(root,'menus.json'),JSON.stringify({status:'PASS',results,deliveries},null,2));

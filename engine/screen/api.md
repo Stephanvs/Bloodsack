@@ -107,7 +107,7 @@ pub struct Painter {
 pub fn Painter.new() -> Painter
 
 /// Lends one frame, including only the atlas rows that changed since the previous one.
-pub fn Painter.lend(mut p: Painter, ui: gui.Ui)
+pub fn Painter.lend(mut p: Painter, ui: gui.Ui) needs { gpu.Driver }
 
 /// Image paths of the lent picture, in the order that `draw` takes their textures.
 pub fn Painter.images(p: Painter) -> Vec<str>

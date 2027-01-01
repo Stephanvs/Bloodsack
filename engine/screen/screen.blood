@@ -23,9 +23,8 @@ pub layer Screen: render.Passes, render.Prepares, Easel needs { render.Passes, r
     }
 
     fn lend(ui: gui.Ui) {
-        std.sync.Shared.with_mutex(held) { mut s => s.letters.follow(ui.fonts())
-            Reading.lend(mut s.reading, ui) }
-        lent.lend(ui.picture.clone())
+        let picture = std.sync.Shared.with_mutex(held) { mut s => lend_picture(mut s, ui) }
+        lent.lend(move picture)
     }
 
     fn list(mut plan: render.Plan) {
@@ -86,9 +85,8 @@ pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver } {
     defer let_go(move held);
 
     fn lay(ui: gui.Ui) {
-        std.sync.Shared.with_mutex(held) { mut s => s.letters.follow(ui.fonts())
-            Reading.lend(mut s.reading, ui) }
-        lent.lend(ui.picture.clone())
+        let picture = std.sync.Shared.with_mutex(held) { mut s => lend_picture(mut s, ui) }
+        lent.lend(move picture)
     }
 
     fn sizes(scene: sack.Scene) -> Sizes {
@@ -132,20 +130,27 @@ priv struct Letters {
     /// From this row up to that one the card has something else.
     first: u32 = 0
     end: u32 = 0
+    /// Rows that can contain a field, including the empty border. Fresh textures need only these.
+    used: u32 = 0
 }
 
 /// Takes over what is new in the atlas of a UI.
-fn Letters.follow(mut l: Letters, fonts: gui.Fonts) {
-    let .Some(new) = fonts.rows_since(l.stamp, l.height) else { return }
-    l.stamp = fonts.stamp()
+fn Letters.follow<F: gui.AtlasPages>(mut l: Letters, fonts: F) {
+    l.follow_page(fonts, 0)
+}
+
+fn Letters.follow_page<F: gui.AtlasPages>(mut l: Letters, fonts: F, page: u32) {
+    let .Some(new) = fonts.page_rows_since(page, l.stamp, l.height) else { return }
+    l.stamp = fonts.page_stamp(page)
     if new.whole && (l.width != new.width || l.height != new.height) {
         l.width = new.width
         l.height = new.height
         l.texels = Vec.filled((new.width * new.height * 4).to_u64(), 0)
     }
     let at = (new.first * new.width * 4).to_u64()
-    for k in 0..new.texels.len() { l.texels[at + k] = new.texels[k] }
+    l.texels.copy_from_slice(at, new.texels, 0, new.texels.len())
     let end = new.first + (new.texels.len() / (new.width * 4).to_u64()).to_u32()
+    l.used = if new.whole { end } else { std.num.max(l.used, end) }
     if l.end > l.first {
         l.first = std.num.min(l.first, new.first)
         l.end = std.num.max(l.end, end)
@@ -157,17 +162,20 @@ fn Letters.follow(mut l: Letters, fonts: gui.Fonts) {
 
 /// What the pass keeps on the card.
 @derive(Copy)
-priv struct Card { atlas: gpu.Texture, quads: gpu.Buffer, sampler: gpu.Sampler }
+priv struct Card { atlas: gpu.Texture, quads: gpu.Buffer, sampler: gpu.Sampler, others: [Option<gpu.Texture>; 15] = [.None; 15] }
 
 /// Quads next to each other that share at most eight images.
 @derive(Copy)
-priv struct Batch { images: [gpu.Texture; 8], used: u64, first: u32, count: u32 }
+priv struct Batch { images: [gpu.Texture; 8], used: u64, first: u32, count: u32, page: u32 = 0 }
 
 priv struct State {
     /// The host's handle named nothing of this layer, so its menus are refused in words.
     lapsed: bool = false
     reading: Reading = Reading {}
     letters: Letters = Letters {}
+    other_letters: Vec<Letters> = []
+    glyphs: gui.Glyphs = gui.Glyphs.new()
+    glyphs_full: bool = false
     /// The device that `card` and `staging` belong to.
     device: u64 = 0
     card: Option<Card> = .None
@@ -188,6 +196,43 @@ priv fn State.measure(mut s: State, mut f: render.Frame) {
 
 fn State.new() -> State { State {} }
 
+/// A live UI lends requests; the clock and all field generation stay outside its game hooks.
+fn lend_picture(mut s: State, ui: gui.Ui) -> gui.Picture needs { gpu.Driver } {
+    Reading.lend(mut s.reading, ui)
+    if !ui.picture.letters.any({ letter => letter.glyph.is_some() }) {
+        s.follow_fonts(ui.fonts())
+        return ui.picture.clone()
+    }
+    let glyphs = std.mem.replace(mut s.glyphs, gui.Glyphs.new())
+    let begun = gpu.Driver.now_ns()
+    let wanted = glyphs.ask(ui)
+    let i: u64 = 0
+    let worked = false
+    loop {
+        // One field may finish beyond the deadline. It is never split, so its pixels stay identical.
+        if worked && gpu.Driver.now_ns() - begun >= 3_000_000 { break }
+        if glyphs.promote() { worked = true; continue }
+        if i >= wanted.len() { break }
+        glyphs.make(wanted[i])
+        i += 1
+        worked = true
+    }
+    s.follow_fonts(glyphs)
+    let picture = glyphs.resolve(ui.picture)
+    s.glyphs = move glyphs
+    picture
+}
+
+fn State.follow_fonts<F: gui.AtlasPages>(mut s: State, fonts: F) {
+    s.glyphs_full = fonts.is_full()
+    if s.glyphs_full { return }
+    s.letters.follow(fonts)
+    let count = fonts.page_count().to_u64() - 1
+    while s.other_letters.len() < count { s.other_letters.push(Letters {}) }
+    s.other_letters.truncate(count)
+    for page in 0..count { s.other_letters[page].follow_page(fonts, (page + 1).to_u32()) }
+}
+
 /// Numbers of one quad: six times four, in the order `screen.slang` reads them.
 const FLOATS: u64 = 24
 const IMAGES: u64 = 8
@@ -197,6 +242,7 @@ const LETTER: f32 = 1.0
 const IMAGE: f32 = 2.0
 
 priv fn State.draw(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, p: gui.Picture) needs { gpu.Driver } fails { gpu.Error } {
+    if s.glyphs_full { fail gpu.Error { what: "show the UI", why: "it needs more than sixteen atlas pages in one picture. Show fewer different letters at once" } }
     if p.width == 0.0 { fail gpu.Error { what: "show the UI", why: "it has no picture yet. Call `w.ui.show(mut cx) { mut v => .. }` in the hook `update`, on the UI that `screen.show` lends" } }
     if s.device != g.id() {
         // Another device has none of what is here.
@@ -224,7 +270,8 @@ fn State.draw_batches(s: State, mut pass: gpu.RenderPass, card: Card, x: gpu.Pip
     pass.bind(x)
     pass.vertices([card.quads])
     for b in s.batches {
-        let all: [gpu.Sampled; 9] = [gpu.Sampled { texture: card.atlas, sampler: card.sampler }; 9]
+        let atlas = if b.page == 0 { card.atlas } else { card.others[b.page.to_u64() - 1] ?? card.atlas }
+        let all: [gpu.Sampled; 9] = [gpu.Sampled { texture: atlas, sampler: card.sampler }; 9]
         for i in 0..b.used { all[i].texture = b.images[i] }
         pass.textures(all)
         pass.draw(6, instances: b.count, first_instance: b.first)
@@ -244,7 +291,18 @@ fn State.gather_images(mut s: State, p: gui.Picture, blank: gpu.Texture, images:
                 let clip = p.clips[l.clip.to_u64()].rect
                 for i in l.first.to_u64()..(l.first + l.count).to_u64() {
                     let x = p.letters[i]
-                    s.quad(x.rect, [x.texels.x, x.texels.y, x.texels.w, x.texels.h], x.color, none, [LETTER, x.reach, x.halo, 0.0], clip)
+                    if x.rect.w <= 0.0 || x.rect.h <= 0.0 { continue }
+                    s.letter_page(x.page, blank)
+                    // The shader keeps one size uniform for the pass. Atlas sizes are powers of two,
+                    // so scaling another page into that size is exact, with page zero unchanged.
+                    let part = [x.texels.x, x.texels.y, x.texels.w, x.texels.h]
+                    if x.page > 0 {
+                        let page = s.other_letters[x.page.to_u64() - 1]
+                        let sx = s.letters.width.to_f32() / page.width.to_f32()
+                        let sy = s.letters.height.to_f32() / page.height.to_f32()
+                        part[0] *= sx; part[2] *= sx; part[1] *= sy; part[3] *= sy
+                    }
+                    s.quad(x.rect, part, x.color, none, [LETTER, x.reach, x.halo, if x.glyph.is_some() { 1.0 } else { 0.0 }], clip)
                 }
             }
             .Image(i) => {
@@ -260,12 +318,19 @@ fn State.gather_images(mut s: State, p: gui.Picture, blank: gpu.Texture, images:
 
 priv fn color4(c: sack.Color) -> [f32; 4] { [c.r, c.g, c.b, c.a] }
 
+fn State.letter_page(mut s: State, page: u32, blank: gpu.Texture) {
+    let last = s.batches.len() - 1
+    if s.batches[last].page == page { return }
+    if s.batches[last].count == 0 { s.batches[last].page = page; return }
+    s.batches.push(Batch { images: [blank; 8], used: 0, first: (s.numbers.len() / FLOATS).to_u32(), count: 0, page })
+}
+
 /// The place of an image in the open batch. A new one opens when there is none left.
 priv fn State.slot_of(mut s: State, t: gpu.Texture, blank: gpu.Texture) -> u64 {
     let last = s.batches.len() - 1
     for k in 0..s.batches[last].used { if s.batches[last].images[k] == t { return k } }
     if s.batches[last].used == IMAGES {
-        s.batches.push(Batch { images: [blank; 8], used: 0, first: (s.numbers.len() / FLOATS).to_u32(), count: 0 })
+        s.batches.push(Batch { images: [blank; 8], used: 0, first: (s.numbers.len() / FLOATS).to_u32(), count: 0, page: s.batches[last].page })
         last += 1
     }
     let k = s.batches[last].used
@@ -285,20 +350,35 @@ priv fn State.quad(mut s: State, r: gui.Rect, part: [f32; 4], color: sack.Color,
 
 /// Copies the quads, and the letters that are new, to the card. What is too small is made again, larger.
 fn State.send(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands) -> Card needs { gpu.Driver } fails { gpu.Error } {
+    if s.glyphs_full { fail gpu.Error { what: "show the UI", why: "it needs more than sixteen atlas pages in one picture. Show fewer different letters at once" } }
     let bytes = (s.numbers.len() * 4).to_u32()
+    s.letters.used = std.num.max(s.letters.used, s.letters.end)
     let old = s.card
     let card = old ?? {
         let atlas = make_atlas(mut g, s.letters)?
         Card { atlas, quads: g.buffer(std.num.max(bytes * 2, 65536), vertex: true)?, sampler: g.sampler(smooth: false)? }
     }
+    if old.is_none() { s.letters.first = 0; s.letters.end = s.letters.used }
     if card.atlas.height != s.letters.height {
         g.release_texture(card.atlas)
         card.atlas = make_atlas(mut g, s.letters)?
-        old = .None
-    }
-    if old is .None {
         s.letters.first = 0
-        s.letters.end = s.letters.height
+        s.letters.end = s.letters.used
+    }
+    for i in 0..15u64 {
+        if i >= s.other_letters.len() {
+            if card.others[i] is .Some(t) { g.release_texture(t); card.others[i] = .None }
+            continue
+        }
+        let page = s.other_letters[i]
+        let used = std.num.max(page.used, page.end)
+        let replaced = card.others[i].is_none() || card.others[i] is .Some(t) && (t.width != page.width || t.height != page.height)
+        if replaced {
+            if card.others[i] is .Some(t) { g.release_texture(t) }
+            card.others[i] = .Some(make_atlas(mut g, page)?)
+        }
+        if replaced || old.is_none() { s.other_letters[i].first = 0; s.other_letters[i].end = used }
+        s.other_letters[i].used = used
     }
     if card.quads.bytes < bytes {
         g.release_buffer(card.quads)
@@ -307,6 +387,7 @@ fn State.send(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands) -> Card needs {
     s.card = .Some(card)
     let row = s.letters.width * 4
     let need = bytes + (s.letters.end - s.letters.first) * row + 1024
+    for page in s.other_letters { need += (page.end - page.first) * page.width * 4 }
     let staging = match std.mem.take(mut s.staging) {
         .Some(x) => {
             if x.bytes >= need.to_u64() { move x } else {
@@ -321,6 +402,16 @@ fn State.send(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands) -> Card needs {
         staging.rows(g, card.atlas, s.letters.first, s.letters.texels.view_of()[(s.letters.first * row).to_u64()..(s.letters.end * row).to_u64()])
         s.letters.first = 0
         s.letters.end = 0
+    }
+    for i in 0..s.other_letters.len() {
+        let page = s.other_letters[i]
+        if page.end <= page.first { continue }
+        if card.others[i] is .Some(texture) {
+            let row = page.width * 4
+            staging.rows(g, texture, page.first, page.texels.view_of()[(page.first * row).to_u64()..(page.end * row).to_u64()])
+        }
+        s.other_letters[i].first = 0
+        s.other_letters[i].end = 0
     }
     staging.flush(g, mut c)
     s.staging = .Some(move staging)

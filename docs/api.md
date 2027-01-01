@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 192 types and 512 functions, in the namespace `sack`.
+Every game has it. These are its 192 types and 513 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1454,6 +1454,9 @@ pub trait Game {
 
 /// The engine's resources. A system takes the ones it needs: `time: sack.Time`, `mut rng: sack.Rng`.
 pub struct Ctx {
+    /// The host may prepare new letter fields over several pictures. Presentation only: omitted
+    /// from snapshots and recordings. Public so existing `Ctx {}` construction remains valid.
+    pub live_picture: bool = false
     pub time: Time = Time {}
     pub input: Input = Input {}
     pub audio: Audio = Audio {}
@@ -1499,6 +1502,10 @@ pub struct Spare {
     // private state
 }
 
+/// Whether only the picture's new letters may arrive in later frames. This is a painter's policy;
+/// measurement and input stay exact, and recordings and state dumps do not contain it.
+pub fn Ctx.is_live_picture(cx: Ctx) -> bool
+
 /// Hands back a picture that is no longer shown, and leaves it empty. The next frame draws into its
 /// memory, so a warm frame allocates nothing. Whoever calls `advance` may do this before the call.
 /// Nothing in a game depends on it.
@@ -1506,6 +1513,9 @@ pub fn Ctx.recycle(mut cx: Ctx, mut old: Scene)
 
 /// What the outside world did since the last frame.
 pub struct FrameIn {
+    /// Presentation only. Live hosts prepare new letters gradually. It is not recorded, and never
+    /// changes text measurement, UI input, or the state that is saved. Exact runs leave it false.
+    pub live_picture: bool = false
     pub elapsed_ns: u64 = TICK_NS
     pub events: Vec<InputEvent> = []
     /// The size of the picture in pixels.

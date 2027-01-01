@@ -83,6 +83,17 @@ or late pipeline error rebuilds graphics while keeping the world. Physical gamep
 hardware is unproven; its mapping is tested with simulated browser devices.
 
 `screen.show` menus use the same `screen.Screen` pass, font atlas and shaders.
+The animation loop prepares new glyph fields for about three milliseconds per
+frame, newest text first, without changing widths, input or saved state. A
+temporary atlas shows ready ink while fields move into their original slots.
+Once complete, the picture has the same slots and pixels as synchronous drawing.
+Manual replay leaves this policy off; `sack_web_live_picture(id,1)` enables it
+explicitly for a live proof. Saved pictures prepare every requested field.
+Large menus use additional atlas pages instead of clearing earlier letters.
+All live pages together are limited to sixteen; exhaustion is named rather than
+overwriting the picture. A game still supplies fonts beyond the built-in coverage
+as its own `.ttf` or `.otf` assets.
+
 The generated entry retains its layer state across exported frame calls.
 Menus and enabled captions put their shared painter in First preparation;
 unused painters remain in Last. The inventory reads a lent menu without
@@ -516,3 +527,23 @@ cannot pass as this proof. Private trace messages use 60013/60014 and are consum
 before the production host; typing and rumble messages 13/14 pass through.
 The [recorded result](../../docs/design/webgpu-progressive.json) keeps the limits
 and negative-control evidence.
+
+To repeat the large-glyph proof with a font asset of your own:
+
+```
+blood run sack_tool.main -- new .scratch/glyph_check
+python tools/web/glyph_fixture.py .scratch/glyph_check PATH_TO_CJK_FONT.otf
+```
+
+In that disposable project, build its normal web delivery with
+`blood run sack_tool.main -- build --web --out build/web`, and build
+`glyph_reference.main` as a native executable. Then run
+`node tools/web/glyph-prove.mjs DELIVERY NATIVE_EXE FONT.otf OUTPUT` from the
+engine checkout. `--force-exact` is a deliberate failure control: it must fail
+the gradual-preparation guard. `blood run --release glyph_cost.main -- FONT.otf`
+measures exact Latin and Han field cost without a card. See
+[`glyph-results.md`](../../docs/design/glyph-results.md) for the method, exact
+picture results and the remaining growth-copy hitch. The fixture takes an asset;
+it fetches no font and installs nothing. `menu-prove.mjs --live-glyphs` uses
+preparation-only redraws and requires zero native pixel differences for ordinary
+starter menus.

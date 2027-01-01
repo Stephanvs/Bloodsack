@@ -1,0 +1,199 @@
+/// Live glyphs are an asset cache, outside the game's saved state and clock.
+namespace gui
+
+/// A glyph's place before its distance field is ready. Widths and caret positions are already known.
+@derive(Copy, Eq)
+pub struct Glyph {
+    priv file: u64
+    priv epoch: u64
+    priv glyph: u32
+    priv x: f32
+    priv y: f32
+    priv size: f32
+    priv source: u64
+    /// New texts have larger numbers. A host prepares them first.
+    pub priority: u64
+}
+
+/// The host prepares newest text first, then copies fields into their original atlas order.
+pub struct Glyphs {
+    priv ready: Fonts = blank_fonts()
+    priv temporary: Fonts = blank_fonts()
+    priv ready_by_key: Map<(u64, u64), Slot> = Map.new()
+    priv temporary_by_key: Map<(u64, u64), Slot> = Map.new()
+    priv files: Vec<Font> = []
+    priv file_indices: Map<u64, u64> = Map.new()
+    priv history: Vec<Glyph> = []
+    priv known: Set<(u64, u64)> = Set.new()
+    priv cursor: u64 = 0
+    priv source: Option<u64> = .None
+    priv frame: Option<u64> = .None
+}
+
+/// An empty cache, which owns no font bytes or atlas pixels.
+pub fn Glyphs.new() -> Glyphs { Glyphs {} }
+
+fn field_key(glyph: Glyph) -> (u64, u64) { (glyph.file, glyph.epoch * 65536 + glyph.glyph.to_u64()) }
+
+/// Missing glyphs of the current picture, newest text first. An abandoned earlier request gets a
+/// little work too: it must not prevent the completed picture from keeping its original atlas slots.
+pub fn Glyphs.ask(mut g: Glyphs, ui: Ui) -> Vec<Glyph> {
+    if g.ready.atlas.width == 0 { g.ready = fonts_of([]) }
+    // Completed entries no longer take part in FIFO ordering. Keep the queue bounded when a game
+    // cycles through more letters than the atlas can retain.
+    if g.cursor == g.history.len() { g.history.clear(); g.cursor = 0 }
+    else if g.cursor >= 1024 { g.history.drop_front(g.cursor); g.cursor = 0 }
+    let source = ui.fonts()
+    if g.source != .Some(source.salt) {
+        for i in 0..source.keys.len() {
+            let key = source.keys[i]
+            if g.file_indices.contains(key) { continue }
+            g.file_indices.insert(key, g.files.len())
+            g.files.push(source.list[i].clone())
+        }
+        g.source = .Some(source.salt)
+    }
+    if g.frame != .Some(ui.core.state.frame) {
+        g.frame = .Some(ui.core.state.frame)
+        let before = [g.ready.page_stamp(page) for page in 0..g.ready.page_count()]
+        g.ready.page_limit = ATLAS_PAGES
+        fonts_begin_picture(mut g.ready)
+        for page in 0..g.ready.page_count() {
+            if before[page.to_u64()] == g.ready.page_stamp(page) { continue }
+            let discarded = [key for key in g.ready_by_key.keys_view() if (g.ready_by_key.lookup(key) is .Some(s) && s.page == page)]
+            for key in discarded { let _ = g.ready_by_key.remove(key); let _ = g.known.remove(key) }
+        }
+        // Temporary fields still waiting for their turn remain alive if their text vanished.
+        for s in g.temporary_by_key.values_view() { touch_glyph_page(mut g.temporary, s.page) }
+        fonts_begin_picture(mut g.temporary)
+    }
+    let wanted: Map<(u64, u64), Glyph> = Map.new()
+    for letter in ui.picture.letters {
+        let .Some(glyph) = letter.glyph else { continue }
+        let key = field_key(glyph)
+        if g.known.insert(key) { g.history.push(glyph) }
+        if g.ready_by_key.lookup(key) is .Some(s) { touch_glyph_page(mut g.ready, s.page); continue }
+        if g.temporary_by_key.lookup(key) is .Some(s) { touch_glyph_page(mut g.temporary, s.page); continue }
+        if wanted.lookup(key) is .Some(old) && old.priority > glyph.priority { continue }
+        wanted.insert(key, glyph)
+    }
+    let todo = [glyph.clone() for glyph in wanted.values_view()]
+    todo.sort_by { a, b => b.priority.cmp(a.priority).then(a.file.cmp(b.file)).then(a.glyph.cmp(b.glyph)) }
+    if g.cursor < g.history.len() {
+        let old = g.history[g.cursor]
+        let key = field_key(old)
+        if !wanted.contains(key) && !g.temporary_by_key.contains(key) {
+            old.source = source.salt
+            // The first job is always the newest text. The next can finish the abandoned prefix.
+            let result: Vec<Glyph> = []
+            for i in 0..todo.len() { result.push(todo[i]); if i == 0 { result.push(old) } }
+            if todo.is_empty() { result.push(old) }
+            return result
+        }
+    }
+    todo
+}
+
+/// Makes one requested field. A field that was ready already costs no work.
+pub fn Glyphs.make(mut g: Glyphs, glyph: Glyph) {
+    if g.source != .Some(glyph.source) { return }
+    let key = field_key(glyph)
+    if g.ready_by_key.contains(key) || g.temporary_by_key.contains(key) { return }
+    let .Some(file) = g.file_indices.lookup(glyph.file) else { return }
+    let field = make_field(g.files[file].outline(glyph.glyph))
+    let first = g.cursor < g.history.len() && field_key(g.history[g.cursor]) == key
+    g.ready.page_limit = ATLAS_PAGES - if g.temporary_by_key.is_empty() { 0 } else { g.temporary.page_count().to_u64() }
+    g.temporary.page_limit = ATLAS_PAGES - g.ready.page_count().to_u64()
+    let slot = if first { pack_field(mut g.ready, key.1, field) } else { pack_field(mut g.temporary, key.1, field) }
+    if field.width > 0 && slot.w == 0 { return }
+    if first { g.ready_by_key.insert(key, slot); g.cursor += 1 }
+    else { g.temporary_by_key.insert(key, slot) }
+}
+
+/// Copies one completed field into its original slot, without making it again. A host interleaves
+/// these cheap copies with `make` under the same deadline. False when the oldest field is not ready.
+pub fn Glyphs.promote(mut g: Glyphs) -> bool {
+    if g.cursor >= g.history.len() { return false }
+    let key = field_key(g.history[g.cursor])
+    let .Some(old) = g.temporary_by_key.lookup(key) else { return false }
+    let a = g.temporary.page(old.page)
+    let bytes = (old.w * 4).to_u64()
+    let field = DistanceField { width: old.w, height: old.h }
+    for y in old.y..old.y + old.h {
+        let at = ((y * a.width + old.x) * 4).to_u64()
+        for value in a.texels.view_of()[at..at + bytes] { field.texels.push(value) }
+    }
+    g.ready.page_limit = ATLAS_PAGES - g.temporary.page_count().to_u64()
+    let s = pack_field(mut g.ready, key.1, field)
+    if old.w > 0 && s.w == 0 { return false }
+    // Keep the original division by FIELD_EM. A multiply/divide round trip changes small letters.
+    s.left = old.left
+    s.top = old.top
+    g.ready_by_key.insert(key, s)
+    let _ = g.temporary_by_key.remove(key)
+    g.cursor += 1
+    if g.temporary_by_key.is_empty() { g.temporary = blank_fonts() }
+    true
+}
+
+/// Prepares all fields synchronously, including older requests whose slots precede this picture.
+/// Tests and saved pictures use this instead of a time budget.
+pub fn Glyphs.finish(mut g: Glyphs, ui: Ui) {
+    loop {
+        let todo = g.ask(ui)
+        let promoted = false
+        while g.promote() { promoted = true }
+        if todo.is_empty() && !promoted { break }
+        for glyph in todo { g.make(glyph) }
+        if g.ready.is_full() || g.temporary.is_full() { break }
+    }
+}
+
+impl AtlasPages for Glyphs {
+    fn page_count(g: Glyphs) -> u32 { g.ready.page_count() + if g.temporary_by_key.is_empty() { 0 } else { g.temporary.page_count() } }
+    fn page_stamp(g: Glyphs, page: u32) -> u64 {
+        if page < g.ready.page_count() { g.ready.page_stamp(page) } else { g.temporary.page_stamp(page - g.ready.page_count()) }
+    }
+    fn page_rows_since(g: Glyphs, page: u32, stamp: u64, height: u32) -> Option<AtlasRows> {
+        if page < g.ready.page_count() { font_rows_since(g.ready, page, stamp, height) }
+        else { font_rows_since(g.temporary, page - g.ready.page_count(), stamp, height) }
+    }
+    fn is_full(g: Glyphs) -> bool { g.ready.is_full() || g.temporary.is_full() || g.page_count() > 16 }
+}
+
+/// Resolves each ready field. A pending letter keeps its measured place, but emits no ink.
+pub fn Glyphs.resolve(g: Glyphs, picture: Picture) -> Picture {
+    let p = picture.clone()
+    if g.source.is_none() { return p }
+    for i in 0..p.letters.len() {
+        let l = p.letters[i]
+        let .Some(glyph) = l.glyph else { continue }
+        if g.source != .Some(glyph.source) { continue }
+        let key = field_key(glyph)
+        let permanent = g.ready_by_key.lookup(key)
+        let slot = permanent ?? (g.temporary_by_key.lookup(key) ?? { continue })
+        let k = glyph.size / FIELD_EM
+        l.page = slot.page + if permanent.is_some() { 0 } else { g.ready.page_count() }
+        l.rect = Rect { x: glyph.x + slot.left * glyph.size, y: glyph.y + slot.top * glyph.size, w: slot.w.to_f32() * k, h: slot.h.to_f32() * k }
+        l.texels = Rect { x: slot.x.to_f32(), y: slot.y.to_f32(), w: slot.w.to_f32(), h: slot.h.to_f32() }
+        if permanent.is_some() { l.glyph = .None }
+        p.letters[i] = l
+    }
+    // The synchronous painter omits a space's empty field. Keep pending letters while they wait,
+    // then give every draw the same letter range that a synchronous picture would have had.
+    let first: Vec<u32> = []
+    let letters: Vec<Letter> = []
+    for l in p.letters {
+        first.push(letters.len().to_u32())
+        if l.glyph.is_some() || l.rect.w > 0.0 { letters.push(l) }
+    }
+    first.push(letters.len().to_u32())
+    for i in 0..p.draws.len() {
+        if p.draws[i] is .Letters(d) {
+            let at = first[d.first.to_u64()]
+            p.draws[i] = .Letters(LettersDraw { first: at, count: first[(d.first + d.count).to_u64()] - at, ..d })
+        }
+    }
+    p.letters = move letters
+    p
+}

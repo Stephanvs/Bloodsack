@@ -11,6 +11,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **Large menus keep earlier letters when their atlas fills.** Letters carry a page number; the shared GPU painter and saved pictures support up to sixteen pages and report exhaustion. Custom painters follow `gui.AtlasPages` and `Letter.page`. Desktop and browser live loops prepare new glyphs automatically for about three milliseconds per frame, newest text first, with exact layout while ink arrives. Completed pictures retain their synchronous atlas slots and pixels. Tests, exact replays and saved pictures still finish every glyph at once; no scheduling policy or cache enters a recording or snapshot.
+
 - **Browser drawing callback errors point to the game.** Bare helper calls and captured values from `main` are refused with the original file, line and what to write. Public qualified helpers, world fields and callback-local values keep their usual drawing loan.
 
 - **Browser games draw and keep terrain materials.** `ground.Show` is retained across browser frame exports, and the game's original `platform.play_with` loan also runs after graphics recovery. Four materials, a dig, a paint stroke and a recovered picture match native in [the terrain proof](design/ground-results.md#browser-terrain-and-device-recovery).

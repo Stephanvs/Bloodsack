@@ -446,6 +446,7 @@ export class Host {
   }
   inspect() { if(!this.stopped)this.exports.sack_web_inspect(this.id); return this.snapshot; }
   start() {
+    this.exports.sack_web_live_picture?.(this.id,1);
     let before;
     const frame = async now => {
       try {if(this.resetTime){before=undefined;this.resetTime=false;}const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now;const alive=this.step(ns);await this.settled();if(alive && !this.stopped)this.animation=requestAnimationFrame(frame);}

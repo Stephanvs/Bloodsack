@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 67 types and 161
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 172
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
 |---|---|
 | `part` | The part of a split window that belongs to one player: a score, a map or a health bar for each |
+| `atlas_pages` | Atlas pages of exact fonts or a live host's prepared glyphs |
 | `badge` | Buttons as pictures: a round one with a letter for a pad, and a key cap for a keyboard |
 | `breaks` | Where a line of text may end: the Unicode line breaking algorithm (UAX #14, revision for 16.0) |
 | `controls` | The page where players choose their own buttons |
@@ -16,6 +17,7 @@ functions of the package, in the namespace `gui`.
 | `field` | Distance fields: small pictures of letters that stay sharp at any size |
 | `font` | Reads TrueType and OpenType fonts: which glyph shows a character, how wide it is, kerning, where marks sit, and outlines |
 | `fonts` | The fonts of a UI, and the picture that holds the letters in use |
+| `glyphs` | Live glyphs are an asset cache, outside the game's saved state and clock |
 | `lang` | Texts in several languages: looked up by a key, with plurals and numbers the way each language writes them, and a check for what is missing |
 | `layout` | Turns a tree of boxes into rectangles |
 | `measure` | Numbers that say how good the focus map is |
@@ -46,6 +48,23 @@ pub fn View.free_area<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ())
 /// The 2D camera of the picture behind this place: `cx.camera`, and in a `v.part` that of the player. For a label over a thing in the game:
 /// `v.over(gui.over2(v.camera(), at))`.
 pub fn View.camera<Msg>(v: View<Msg>) -> sack.Camera2
+```
+
+## `atlas_pages.blood`: Atlas pages of exact fonts or a live host's prepared glyphs
+
+```blood
+/// A painter copies each page's changed rows. A live cache may include temporary pages while older
+/// letters are still being prepared; no letter moves in a completed picture.
+pub trait AtlasPages {
+    /// Pages that this picture uses, starting at zero.
+    fn page_count(p: Self) -> u32
+    /// Names a page's pixels. Keep it with a copy.
+    fn page_stamp(p: Self, page: u32) -> u64
+    /// Rows the copy lacks, or none when it already has every pixel.
+    fn page_rows_since(p: Self, page: u32, stamp: u64, height: u32) -> Option<AtlasRows>
+    /// The bounded cache could not fit this picture. It never overwrites a ready letter.
+    fn is_full(p: Self) -> bool
+}
 ```
 
 ## `badge.blood`: Buttons as pictures: a round one with a letter for a pad, and a key cap for a keyboard
@@ -142,6 +161,9 @@ pub struct Move { pub from_grid: u32, pub from: u64, pub to_grid: u32, pub to: u
 /// The screen a UI is drawn on.
 @derive(Copy, Eq)
 pub struct Screen {
+    /// Live hosts may prepare new glyph fields between pictures. Text measurement stays exact.
+    /// Tools, tests and saved pictures leave this false.
+    pub live: bool = false
     /// In pixels.
     pub width: f32 = 1280.0
     pub height: f32 = 720.0
@@ -287,6 +309,8 @@ pub enum Face { Text, Title }
 /// Where a letter is in the atlas.
 @derive(Copy, Eq)
 pub struct Slot {
+    /// Which atlas page holds it. Page zero is `Fonts.atlas`.
+    pub page: u32 = 0
     /// Its corner and its size in texels. The size is 0 for a letter without ink, such as a space.
     pub x: u32 = 0
     pub y: u32 = 0
@@ -312,8 +336,9 @@ pub fn Atlas.of(f: DistanceField) -> Atlas
 /// The fonts and the atlas. Texts look for a letter in their own face first, then in the fallbacks,
 /// in the order they were added.
 pub struct Fonts {
+    /// The first page. Small menus need no other one.
     pub atlas: Atlas
-    /// Goes up when the atlas was emptied, because it was full.
+    /// Goes up when a font was added or replaced, so texts are measured again.
     pub round: u64
     // private state
 }
@@ -333,9 +358,24 @@ pub struct AtlasRows {
 /// Names this state of the atlas. A copy keeps it, and `rows_since` then says what the copy lacks.
 pub fn Fonts.stamp(f: Fonts) -> u64
 
+/// How many atlas pages are in use. Page zero is `atlas`; the others exist only when it filled up.
+pub fn Fonts.page_count(f: Fonts) -> u32
+
+/// Whether one picture asked for more than sixteen atlas pages. Ready letters are never overwritten.
+pub fn Fonts.is_full(f: Fonts) -> bool
+
+/// A page's pixels. A letter's `page` chooses it.
+pub fn Fonts.page(f: Fonts, page: u32) -> view Atlas
+
+/// Names the current pixels of a page. Keep it with a copy and ask `page_rows_since` for changes.
+pub fn Fonts.page_stamp(f: Fonts, page: u32) -> u64
+
 /// The rows that a copy of the atlas lacks, when the copy was made at `stamp`: only the new ones, or all of
 /// them when the copy is of another atlas. `.None` when it lacks nothing.
 pub fn Fonts.rows_since(f: Fonts, stamp: u64, height: u32) -> Option<AtlasRows>
+
+/// Changed rows of one page, with the same rules as `rows_since` for the first page.
+pub fn Fonts.page_rows_since(f: Fonts, page: u32, stamp: u64, height: u32) -> Option<AtlasRows>
 
 /// The built-in fonts. They cover Latin, Greek, Cyrillic and Hebrew.
 pub fn Fonts.new() -> Fonts
@@ -354,6 +394,44 @@ pub fn Fonts.has(f: Fonts, cp: u32) -> bool
 
 /// Finds a letter in the atlas, and draws it there when it is new.
 pub fn Fonts.slot(mut f: Fonts, font: u32, glyph: u32) -> Slot
+```
+
+## `glyphs.blood`: Live glyphs are an asset cache, outside the game's saved state and clock
+
+```blood
+/// A glyph's place before its distance field is ready. Widths and caret positions are already known.
+@derive(Copy, Eq)
+pub struct Glyph {
+    /// New texts have larger numbers. A host prepares them first.
+    pub priority: u64
+    // private state
+}
+
+/// The host prepares newest text first, then copies fields into their original atlas order.
+pub struct Glyphs {
+    // private state
+}
+
+/// An empty cache, which owns no font bytes or atlas pixels.
+pub fn Glyphs.new() -> Glyphs
+
+/// Missing glyphs of the current picture, newest text first. An abandoned earlier request gets a
+/// little work too: it must not prevent the completed picture from keeping its original atlas slots.
+pub fn Glyphs.ask(mut g: Glyphs, ui: Ui) -> Vec<Glyph>
+
+/// Makes one requested field. A field that was ready already costs no work.
+pub fn Glyphs.make(mut g: Glyphs, glyph: Glyph)
+
+/// Copies one completed field into its original slot, without making it again. A host interleaves
+/// these cheap copies with `make` under the same deadline. False when the oldest field is not ready.
+pub fn Glyphs.promote(mut g: Glyphs) -> bool
+
+/// Prepares all fields synchronously, including older requests whose slots precede this picture.
+/// Tests and saved pictures use this instead of a time budget.
+pub fn Glyphs.finish(mut g: Glyphs, ui: Ui)
+
+/// Resolves each ready field. A pending letter keeps its measured place, but emits no ink.
+pub fn Glyphs.resolve(g: Glyphs, picture: Picture) -> Picture
 ```
 
 ## `lang.blood`: Texts in several languages: looked up by a key, with plurals and numbers the way each language writes them, and a check for what is missing
@@ -645,6 +723,10 @@ pub struct LettersDraw { pub first: u32, pub count: u32, pub clip: u32 = 0 }
 /// One letter: a box on the screen and a box in the atlas.
 @derive(Copy, Eq)
 pub struct Letter {
+    /// Atlas page. Zero is `Fonts.atlas`.
+    pub page: u32 = 0
+    /// A live painter resolves this request outside the game hooks. Exact pictures have none.
+    pub glyph: Option<Glyph> = .None
     pub rect: Rect
     /// In texels of `Fonts.atlas`.
     pub texels: Rect

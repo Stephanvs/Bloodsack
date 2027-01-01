@@ -8,6 +8,8 @@ pub enum Face { Text, Title }
 /// Where a letter is in the atlas.
 @derive(Copy, Eq)
 pub struct Slot {
+    /// Which atlas page holds it. Page zero is `Fonts.atlas`.
+    pub page: u32 = 0
     /// Its corner and its size in texels. The size is 0 for a letter without ink, such as a space.
     pub x: u32 = 0
     pub y: u32 = 0
@@ -27,10 +29,15 @@ pub struct Atlas {
     priv shelf_y: u32
     priv shelf_h: u32
     priv next_x: u32
+    priv stamp: u64 = 0
+    priv history: Vec<Added> = []
+    priv used: u64 = 0
+    priv full: bool = false
 }
 
 priv const ATLAS_WIDTH: u32 = 1024
 priv const ATLAS_MOST: u32 = 4096
+priv const ATLAS_PAGES: u64 = 16
 
 /// An atlas of one field, to draw or to measure it alone.
 pub fn Atlas.of(f: DistanceField) -> Atlas {
@@ -40,15 +47,23 @@ pub fn Atlas.of(f: DistanceField) -> Atlas {
 /// The fonts and the atlas. Texts look for a letter in their own face first, then in the fallbacks,
 /// in the order they were added.
 pub struct Fonts {
+    /// The first page. Small menus need no other one.
     pub atlas: Atlas
+    priv pages: Vec<Atlas> = []
     priv list: Vec<Font>
+    priv keys: Vec<u64> = []
+    priv epochs: Vec<u64> = []
+    priv next_epoch: u64 = 0
     priv slots: Vec<Vec<u32>>
     priv placed: Vec<Slot>
-    /// Tells one atlas from another: it changes with every letter, and depends on all letters before it.
-    priv stamp: u64
-    /// The stamp after each letter with ink, and the letter's rows.
-    priv history: Vec<Added>
-    /// Goes up when the atlas was emptied, because it was full.
+    priv salt: u64 = 0
+    priv free_slots: Vec<u32> = []
+    priv picture: u64 = 0
+    priv deferred: bool = false
+    priv priority: u64 = 0
+    priv exhausted: bool = false
+    priv page_limit: u64 = ATLAS_PAGES
+    /// Goes up when a font was added or replaced, so texts are measured again.
     pub round: u64
 }
 
@@ -68,29 +83,53 @@ pub struct AtlasRows {
 }
 
 /// Names this state of the atlas. A copy keeps it, and `rows_since` then says what the copy lacks.
-pub fn Fonts.stamp(f: Fonts) -> u64 { f.stamp }
+pub fn Fonts.stamp(f: Fonts) -> u64 { f.atlas.stamp }
+
+/// How many atlas pages are in use. Page zero is `atlas`; the others exist only when it filled up.
+pub fn Fonts.page_count(f: Fonts) -> u32 { (f.pages.len() + 1).to_u32() }
+
+/// Whether one picture asked for more than sixteen atlas pages. Ready letters are never overwritten.
+pub fn Fonts.is_full(f: Fonts) -> bool { f.exhausted }
+
+/// A page's pixels. A letter's `page` chooses it.
+pub fn Fonts.page(f: Fonts, page: u32) -> view Atlas { if page == 0 { f.atlas } else { f.pages[page.to_u64() - 1] } }
+
+priv fn Fonts.with_page(mut f: Fonts, page: u32, body: (mut Atlas) -> ()) { if page == 0 { body(mut f.atlas) } else { body(mut f.pages[page.to_u64() - 1]) } }
+
+/// Names the current pixels of a page. Keep it with a copy and ask `page_rows_since` for changes.
+pub fn Fonts.page_stamp(f: Fonts, page: u32) -> u64 { f.page(page).stamp }
 
 /// The rows that a copy of the atlas lacks, when the copy was made at `stamp`: only the new ones, or all of
 /// them when the copy is of another atlas. `.None` when it lacks nothing.
 pub fn Fonts.rows_since(f: Fonts, stamp: u64, height: u32) -> Option<AtlasRows> {
-    if stamp == f.stamp && height == f.atlas.height { return .None }
+    f.page_rows_since(0, stamp, height)
+}
+
+/// Changed rows of one page, with the same rules as `rows_since` for the first page.
+pub fn Fonts.page_rows_since(f: Fonts, page: u32, stamp: u64, height: u32) -> Option<AtlasRows> {
+    font_rows_since(f, page, stamp, height)
+}
+
+fn font_rows_since(f: Fonts, page: u32, stamp: u64, height: u32) -> Option<AtlasRows> {
+    let a = f.page(page)
+    if stamp == a.stamp && height == a.height { return .None }
     let first: u32 = 0
-    let end = std.num.min(f.atlas.shelf_y + f.atlas.shelf_h + 1, f.atlas.height)
+    let end = std.num.min(a.shelf_y + a.shelf_h + 1, a.height)
     let whole = true
-    let known: u64 = for k in 0..f.history.len() { if f.history[f.history.len() - 1 - k].stamp == stamp { break f.history.len() - k } } else { 0 }
-    if known > 0 && height == f.atlas.height {
+    let known: u64 = for k in 0..a.history.len() { if a.history[a.history.len() - 1 - k].stamp == stamp { break a.history.len() - k } } else { 0 }
+    if known > 0 && height == a.height {
         whole = false
         first = end
         end = 0
-        for a in f.history.view_of()[known..] {
-            first = std.num.min(first, a.top)
-            end = std.num.max(end, a.end)
+        for added in a.history.view_of()[known..] {
+            first = std.num.min(first, added.top)
+            end = std.num.max(end, added.end)
         }
     }
     if end <= first { return .None }
-    let row = (f.atlas.width * 4).to_u64()
-    let texels: Vec<u8> = f.atlas.texels.view_of()[first.to_u64() * row..end.to_u64() * row].to_vec()
-    .Some(AtlasRows { width: f.atlas.width, height: f.atlas.height, first, texels, whole })
+    let row = (a.width * 4).to_u64()
+    let texels: Vec<u8> = a.texels.view_of()[first.to_u64() * row..end.to_u64() * row].to_vec()
+    .Some(AtlasRows { width: a.width, height: a.height, first, texels, whole })
 }
 
 /// The built-in fonts. They cover Latin, Greek, Cyrillic and Hebrew.
@@ -100,12 +139,15 @@ pub fn Fonts.new() -> Fonts {
         // The files are part of the engine, and a test reads each of them. Without them nothing works.
         try { list.push(Font.read(file)?) } catch { FontError.NotAFont | FontError.Incomplete => assert false }
     }
-    Fonts.of(move list)
+    fonts_of(move list)
 }
 
-priv fn Fonts.of(move list: Vec<Font>) -> Fonts {
+fn fonts_of(move list: Vec<Font>) -> Fonts {
     let slots = [Vec.filled(f.count.to_u64(), NONE) for f in list]
-    Fonts { atlas: empty_atlas(), list, slots, placed: [], stamp: 0, history: [], round: 0 }
+    let keys = [i for i in 0..list.len()]
+    let epochs = keys.clone()
+    let next_epoch = list.len()
+    Fonts { atlas: empty_atlas(), list, keys, epochs, next_epoch, slots, placed: [], round: 0 }
 }
 
 priv fn empty_atlas() -> Atlas {
@@ -121,21 +163,32 @@ pub fn Fonts.set(mut f: Fonts, face: Face, file: [u8]) fails { FontError } {
     let font = Font.read(file)?
     let at = face_index(face)
     let count = font.count.to_u64()
+    let old_key = f.keys[at]
+    let key = hash_bytes(3, file)
     let old = std.mem.replace(mut f.list[at], move font)
     f.slots[at] = Vec.filled(count, NONE)
     f.slots.push(Vec.filled(old.count.to_u64(), NONE))
     f.list.push(move old)
+    f.keys[at] = key
+    f.keys.push(old_key)
+    f.epochs[at] = f.next_epoch
+    f.epochs.push(f.next_epoch + 1)
+    f.next_epoch += 2
     f.round += 1
-    f.stamp = hash_mix(f.stamp, hash_bytes(3, file))
+    f.salt = hash_mix(f.salt, key)
 }
 
 /// Adds a font for characters that the others lack.
 pub fn Fonts.add(mut f: Fonts, file: [u8]) fails { FontError } {
     let font = Font.read(file)?
+    let key = hash_bytes(5, file)
     f.slots.push(Vec.filled(font.count.to_u64(), NONE))
     f.list.push(move font)
+    f.keys.push(key)
+    f.epochs.push(f.next_epoch)
+    f.next_epoch += 1
     f.round += 1
-    f.stamp = hash_mix(f.stamp, hash_bytes(5, file))
+    f.salt = hash_mix(f.salt, key)
 }
 
 priv fn face_index(face: Face) -> u64 {
@@ -170,32 +223,88 @@ pub fn Fonts.has(f: Fonts, cp: u32) -> bool {
 /// Finds a letter in the atlas, and draws it there when it is new.
 pub fn Fonts.slot(mut f: Fonts, font: u32, glyph: u32) -> Slot {
     let known = f.slots[font.to_u64()][glyph.to_u64()]
-    if known != NONE { return f.placed[known.to_u64()] }
+    if known != NONE {
+        let s = f.placed[known.to_u64()]
+        let picture = f.picture
+        f.with_page(s.page) { mut a => a.used = picture }
+        return s
+    }
     let field = make_field(f.list[font.to_u64()].outline(glyph))
+    place_glyph(mut f, font, glyph, field)
+}
+
+priv fn glyph_key(font: u32, glyph: u32) -> u64 { font.to_u64() * 4294967296 + glyph.to_u64() }
+
+fn fonts_begin_picture(mut f: Fonts) {
+    f.picture += 1
+    f.exhausted = false
+    if f.page_count().to_u64() < f.page_limit { return }
+    let oldest: Option<u32> = .None
+    for page in 0..f.page_count() {
+        if f.page(page).used + 1 >= f.picture { continue }
+        if oldest is .None || oldest is .Some(before) && f.page(page).used < f.page(before).used { oldest = .Some(page) }
+    }
+    let .Some(page) = oldest else { return }
+    for font in 0..f.slots.len() {
+        for glyph in 0..f.slots[font].len() {
+            let at = f.slots[font][glyph]
+            if at != NONE && f.placed[at.to_u64()].page == page {
+                f.free_slots.push(at)
+                f.slots[font][glyph] = NONE
+            }
+        }
+    }
+    let stamp = hash_mix(f.page(page).stamp, f.picture)
+    f.with_page(page) { mut a => a = empty_atlas(); a.stamp = stamp }
+}
+
+fn touch_glyph_page(mut f: Fonts, page: u32) {
+    let picture = f.picture
+    f.with_page(page) { mut a => a.used = picture }
+}
+
+fn place_glyph(mut f: Fonts, font: u32, glyph: u32, field: DistanceField) -> Slot {
+    let s = pack_field(mut f, glyph_key(font, glyph), field)
+    if field.width > 0 && s.w == 0 { return s }
+    let at = if !f.free_slots.is_empty() { let at = f.free_slots.pop() ?? 0; f.placed[at.to_u64()] = s; at } else { f.placed.push(s); (f.placed.len() - 1).to_u32() }
+    f.slots[font.to_u64()][glyph.to_u64()] = at
+    s
+}
+
+fn pack_field(mut f: Fonts, identity: u64, field: DistanceField) -> Slot {
+    if f.atlas.width == 0 { f.atlas = empty_atlas() }
     let s = Slot { left: field.left / FIELD_EM, top: -field.top / FIELD_EM }
     if field.width > 0 {
-        if !place(mut f.atlas, field, mut s) {
-            // Full. Everything starts again, and the letters still in use come back one by one.
-            f.atlas = empty_atlas()
-            f.round += 1
-            f.placed.clear()
-            f.stamp = hash_mix(f.stamp, 1)
-            f.history.clear()
-            for k in 0..f.slots.len() { for g in 0..f.slots[k].len() { f.slots[k][g] = NONE } }
-            let _ = place(mut f.atlas, field, mut s)
+        let found = false
+        for page in 0..f.page_count() {
+            let fits = false
+            f.with_page(page) { mut a => fits = place(mut a, field, mut s) }
+            if fits { s.page = page; found = true; break }
+        }
+        if !found {
+            // A picture never loses a letter to a newer one. Idle pages can be reclaimed only before
+            // the next picture starts. A pathological live set is reported instead of overwriting it.
+            if f.pages.len() + 1 >= f.page_limit { f.exhausted = true; return Slot {} }
+            f.pages.push(empty_atlas())
+            s.page = f.pages.len().to_u32()
+            f.with_page(s.page) { mut a => let _ = place(mut a, field, mut s) }
         }
     }
     if s.w > 0 {
-        f.stamp = hash_mix(hash_mix(f.stamp, f.round * 4294967296 + font.to_u64() + 1), glyph.to_u64())
-        f.history.push(Added { stamp: f.stamp, top: s.y, end: s.y + s.h })
+        let salt = f.salt
+        let picture = f.picture
+        f.with_page(s.page) { mut a =>
+            a.stamp = hash_mix(hash_mix(a.stamp, salt), identity + 1)
+            a.history.push(Added { stamp: a.stamp, top: s.y, end: s.y + s.h })
+            a.used = picture
+        }
     }
-    f.slots[font.to_u64()][glyph.to_u64()] = f.placed.len().to_u32()
-    f.placed.push(s)
     s
 }
 
 /// Puts a field on the current shelf or on a new one. False when there is no room.
 priv fn place(mut a: Atlas, field: DistanceField, mut s: Slot) -> bool {
+    if a.full { return false }
     if a.next_x + field.width + 1 > a.width {
         a.shelf_y += a.shelf_h + 1
         a.shelf_h = 0
@@ -203,7 +312,7 @@ priv fn place(mut a: Atlas, field: DistanceField, mut s: Slot) -> bool {
     }
     if field.width + 2 > a.width { return false }
     while a.shelf_y + field.height + 1 > a.height {
-        if a.height * 2 > ATLAS_MOST { return false }
+        if a.height * 2 > ATLAS_MOST { a.full = true; return false }
         a.texels.append_move(move Vec.filled((a.width * a.height * 4).to_u64(), 0u8))
         a.height *= 2
     }
@@ -215,7 +324,7 @@ priv fn place(mut a: Atlas, field: DistanceField, mut s: Slot) -> bool {
     for row in 0..field.height {
         let to = (((s.y + row) * a.width + s.x) * 4).to_u64()
         let from = row.to_u64() * bytes
-        for k in 0..bytes { a.texels[to + k] = field.texels[from + k] }
+        a.texels.copy_from_slice(to, field.texels, from, bytes)
     }
     a.next_x += field.width + 1
     a.shelf_h = std.num.max(a.shelf_h, field.height)
