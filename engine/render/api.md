@@ -1357,6 +1357,8 @@ pub struct Renderer {
     /// Bytes of models and images that one frame copies to the GPU, of what `bring_model` and
     /// `bring_image` took in. 8 MB, unless whoever draws changes it.
     pub copy_per_frame: u64 = 8388608
+    /// Maximum side of a near sun-shadow map. Zero keeps the normal per-view size. Smaller maps keep every cascade.
+    pub shadow_limit: u32 = 0
     // private state
 }
 

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 22
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 23
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -68,6 +68,9 @@ pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], dr
 
 /// The kept driver state for an export to provide before it calls this host.
 pub fn driver<G: sack.Game + sack.World + std.Storable>(id: u64) -> u64
+
+/// Caps near sun-shadow maps for a host detail choice. Zero restores the renderer's normal size.
+pub fn shadow_limit<G: sack.Game + sack.World + std.Storable>(id: u64, side: u32) -> u32
 
 /// Attaches a kept layer handle owned and dropped by the generated entry. A name can be attached only once.
 pub fn keep_layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str, kept: u64) -> bool

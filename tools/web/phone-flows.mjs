@@ -16,7 +16,8 @@ export async function provePhone(c,{entry,base,output,inspect,screenshot}){
     const state=await read();assert(!state.stopped,JSON.stringify(state));assert.deepEqual(state.problems,[]);assert.deepEqual(state.gpu,[]);assert.deepEqual(c.errors,[]);return state;
   };
   async function until(predicate,label,{zero=false,batch=1}={}){
-    let state;for(let i=0;i<180;i++){
+    const deadline=Date.now()+(process.argv.includes('--software')?90000:15000);
+    let state;for(let i=0;i<1800&&Date.now()<deadline;i++){
       state=await advance(batch,zero?'0':'16666667');if(predicate(state))return state;
       await new Promise(r=>setTimeout(r,20));
     }
