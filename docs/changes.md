@@ -25,6 +25,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 - **Hyphenated game folders keep their name.** `sack new my-game` creates `my-game`, derives the package name `my_game` and explains it. Uppercase names are still refused. `sack pack` no longer queries the ambiguous `sack.Debug.text` caller list, so GUI text produces no false debug note. Packed debug drawing is still removed.
 
 - **First commands fetch missing Blood packages automatically.** Compiler metadata queries can now fetch the versions in `package.lock` before retrying once, so a first `sack build --web` does not stop at a missing cache receipt. Fetch progress uses the normal stderr and log. If fetching fails, the message names `blood pkg fetch` as the recovery command.
+- **A terrain-only game prepares before its first picture.** Desktop and browser hosts ask provided frame layers whether they need 3D before choosing the opening inventory. This includes terrain, water and custom geometry without an ordinary model. Flat games keep their on-demand opening path.
 
 - **Frame layers use one service, `render.Passes`.** It now owns `list`, `run`, `prepare` and `draw_loading`. This removes the compiler cost that multiplied with each atmosphere, lighting, water or menu layer. The removed `render.Prepares` and `render.Loading` services have no adapters. Change both the provided and needs rows, and rename their calls:
 

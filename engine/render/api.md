@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 232
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 233
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -1299,6 +1299,9 @@ pub struct Preparation {
     pub solid_first: Vec<u64> = [0,1,2,3,4,5,6,7]
     pub wants: Vec<PipelineWant> = []
 }
+
+/// Whether the scene or a provided frame layer needs 3D, before the host chooses its loading path.
+pub fn has_space(scene: sack.Scene) -> bool needs { Passes }
 
 /// Adds a drawing specification once. Distinct names for the same complete specification still share one request.
 pub fn Preparation.draw(mut p: Preparation, name: str, spec: gpu.GraphicsSpec, order: LoadOrder)
