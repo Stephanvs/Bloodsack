@@ -93,6 +93,27 @@ function compilerHost() {
   return { host, modules, compiles, shader, graphics };
 }
 
+test('exact draw and compute programs compile synchronously even beside pending background work', async () => {
+  const {host,compiles,shader,graphics}=compilerHost(),calls=[];
+  const v=shader('v','@vertex fn v() {}'),f=shader('f','@fragment fn f() {}'),cs=shader('c','@compute @workgroup_size(1) fn c() {}');
+  const words=graphics(v,f);
+  assert.equal(host.guard(()=>host.create(5,words,[])),0);
+  host.device.createRenderPipeline=spec=>{calls.push(['draw',spec]);return {exactDraw:true};};
+  host.device.createComputePipeline=spec=>{calls.push(['compute',spec]);return {exactCompute:true};};
+  host.setPreparation(false,true);
+  const draw=host.guard(()=>host.create(5,words,[])),compute=host.guard(()=>host.create(6,[cs],[]));
+  assert(draw>0&&compute>0,'an exact picture must receive its programs now');
+  assert.equal(host.object(draw,5).pipeline.exactDraw,true);
+  assert.equal(host.object(compute,6).pipeline.exactCompute,true);
+  assert.deepEqual(calls.map(x=>x[0]),['draw','compute']);
+  assert.equal(compiles.length,1,'exact work must not start another asynchronous request');
+  compiles[0].reject(Error('obsolete background result'));
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(host.guard(()=>host.create(5,words,[]))>0,true);
+  assert.equal(calls.length,2,'a completed exact request remains shared');
+  assert.deepEqual(host.errors,[]);
+});
+
 test('a depth-only cutout pipeline keeps its fragment discard and bindings',()=>{
   const {host,compiles,shader,graphics}=compilerHost();
   const v=shader('shadow_vs','@vertex fn shadow_vs() {}'),f=shader('cut_shadow_fs','@fragment fn cut_shadow_fs() { discard; }');

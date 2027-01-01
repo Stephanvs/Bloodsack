@@ -1,0 +1,104 @@
+/// Late programs leave the rest of a picture drawing and use the same exact path in tools.
+namespace render
+
+fn late_drawing() -> gpu.GraphicsSpec {
+    cover_spec(gpu.Shader { name: "late_test_fs", stage: .Fragment, dxil: [], spirv: [], uniforms: 1 }, [.Rgba16Float])
+}
+fn late_computing() -> gpu.Shader { gpu.Shader { name: "late_test_cs", stage: .Compute, dxil: [], spirv: [] } }
+
+fn release_exact_attempts(move held: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move held) }
+layer WaitingExactLate: gpu.Driver needs { gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64);
+    defer release_exact_attempts(move held);
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        if spec.fragment.name == "late_test_fs" {
+            let n = held.with_mutex { mut n => n += 1; n }
+            if n <= 2 { fail gpu.Error { what: "prepare the exact late program", why: gpu.PIPELINE_WAIT } }
+        }
+        gpu.Driver.make_pipeline(device, spec)?
+    }
+    ..
+}
+
+layer LatePiece: Passes needs { Passes, gpu.Driver } {
+    fn list(mut p: Plan) { p.pass("late piece", at: .Lens, writes: ["hdr"]); Passes.list(mut p) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } {
+        if f.name != "late piece" { return Passes.run(mut g, mut c, mut f)? }
+        if f.view.frame < 2 { return }
+        let drawing = f.pipeline_when_ready(mut g, "late piece") { => late_drawing() }?
+        let alias = f.pipeline_when_ready(mut g, "same late piece") { => late_drawing() }?
+        let computing = f.compute_pipeline_when_ready(mut g, "late compute") { => late_computing() }?
+        if drawing is .Some(pipeline) && alias.is_some() && computing.is_some() {
+            let pass = f.render(mut c, ["hdr"], "")
+            pass.bind(pipeline)
+            pass.draw(3)
+            pass.end()
+        }
+    }
+    ..
+}
+
+test "late draw and compute programs are requested once while complete pictures continue" {
+    provide { gpu.Sim, Engine, LatePiece } {
+        let g = gpu.simulated(); defer g.close()
+        let r = Renderer.open(mut g)?; defer r.close(g)
+        let scene = sack.Scene.new(); scene.model(sack.BOX, sack.Transform3 {})
+        let _ = r.snapshot(mut g, scene, 64, 36)?
+        r.scheduled(true)
+        g.defer_pipelines(true)
+        g.count_pipeline_misses(true)
+        let target = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        draw_once(mut r, mut g, scene, target)?
+        assert r.frame.view.frame == 2 && r.problems().is_empty()
+        let jobs = r.take_pipeline_requests()
+        assert jobs.len() == 2
+        draw_once(mut r, mut g, scene, target)?
+        assert r.frame.view.frame == 3 && r.take_pipeline_requests().is_empty()
+        for job in jobs { assert g.prepare_job(job) }
+        draw_once(mut r, mut g, scene, target)?
+        assert r.frame.view.frame == 4 && r.problems().is_empty()
+        assert r.frame.pipelines.get_view("late piece").is_some() && r.frame.computes.get_view("late compute").is_some()
+        assert g.pipeline_misses() == 0 && g.take_unprepared().is_empty()
+    }
+}
+
+test "an exact late program and a snapshot are ready in their first affected picture" {
+    for snapshot in [false, true] {
+        provide { gpu.Sim, Engine, LatePiece } {
+            let g = gpu.simulated(); defer g.close()
+            let r = Renderer.open(mut g)?; defer r.close(g)
+            let scene = sack.Scene.new(); scene.model(sack.BOX, sack.Transform3 {})
+            let _ = r.snapshot(mut g, scene, 64, 36)?
+            r.scheduled(true)
+            g.defer_pipelines(true)
+            g.count_pipeline_misses(true)
+            if snapshot { let _ = r.snapshot(mut g, scene, 64, 36)? }
+            else {
+                r.exact = true
+                let target = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+                draw_once(mut r, mut g, scene, target)?
+            }
+            assert r.frame.view.frame == 2 && r.take_pipeline_requests().is_empty()
+            assert r.frame.pipelines.get_view("late piece").is_some() && r.frame.computes.get_view("late compute").is_some()
+            assert r.problems().is_empty() && g.pipeline_misses() == 0
+        }
+    }
+}
+
+test "an exact host whose driver still waits is refused by name" {
+    provide { gpu.Sim, WaitingExactLate, Engine, LatePiece } {
+        let g = gpu.simulated(); defer g.close()
+        let r = Renderer.open(mut g)?; defer r.close(g)
+        let scene = sack.Scene.new(); scene.model(sack.BOX, sack.Transform3 {})
+        let _ = r.snapshot(mut g, scene, 64, 36)?
+        r.exact = true
+        r.scheduled(true)
+        g.defer_pipelines(true)
+        g.count_pipeline_misses(true)
+        let target = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let result = try draw_once(mut r, mut g, scene, target)
+        assert result is .Err(e) && e.why.contains("synchronous pipeline path")
+        assert !r.problems().any { problem => problem.contains("active preparation inventory") }
+        assert r.take_pipeline_requests().is_empty() && g.pipeline_misses() == 0
+    }
+}

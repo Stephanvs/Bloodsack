@@ -237,7 +237,7 @@ export class WebGPUHost {
     if (kind === 7) return this.keep(kind, { current: 0 });
     throw Error(`unknown create kind ${kind}`);
   }
-  setPreparation(on) { this.preparing = on; if (on) this.preparationSeen = true; }
+  setPreparation(on,exact=false) { this.preparing = on;this.exactPipelines=exact;if (on) this.preparationSeen = true; }
   preparedPipeline(kind, state, shaders, descriptor, words) {
     // The opening painter is needed before the wasm session exists. Its one pipeline keeps the opening path.
     if (!this.preparationSeen) {
@@ -247,6 +247,14 @@ export class WebGPUHost {
     this.pipelineCache ||= new Map();
     const key = JSON.stringify([kind, state, shaders.map(s => [s.moduleKey, s.entry, s.words.slice(0, 7)])]);
     let ticket = this.pipelineCache.get(key);
+    if(this.exactPipelines&&!this.preparing){
+      if(ticket?.state!=='ready'){
+        const pipeline=this.checked(shaders.map(s=>s.entry).join('/'),()=>kind===5?this.device.createRenderPipeline(descriptor):this.device.createComputePipeline(descriptor));
+        if(!ticket){ticket={demanded:true};this.pipelineCache.set(key,ticket);}
+        Object.assign(ticket,{state:'ready',pipeline,synchronous:true,finished:Promise.resolve()});
+      }
+      return this.keep(kind,{pipeline:ticket.pipeline,vs:shaders[0],...(kind===5?{fs:shaders[1]}:{}),words:words.slice(),validated:false});
+    }
     if (!ticket) {
       ticket = { state: 'pending', demanded: !this.preparing };
       this.pipelineCache.set(key, ticket);
@@ -256,8 +264,9 @@ export class WebGPUHost {
       try { promise = kind === 5 ? this.device.createRenderPipelineAsync(descriptor) : this.device.createComputePipelineAsync(descriptor); }
       catch (error) { promise = Promise.reject(error); }
       const finished = promise.then(pipeline => {
-        if (!this.closed && !this.lost) { ticket.state = 'ready'; ticket.pipeline = pipeline; }
+        if (!this.closed && !this.lost && !ticket.synchronous) { ticket.state = 'ready'; ticket.pipeline = pipeline; }
       }, async error => {
+        if(ticket.synchronous)return;
         const diagnostics = await Promise.all(shaders.map(async shader => {
           const words = await shader.compilation;
           return words ? `${shader.entry}:${words}` : '';

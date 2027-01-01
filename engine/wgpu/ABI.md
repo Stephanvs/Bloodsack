@@ -102,12 +102,16 @@ textures after the submission. `address` and `put` touch CPU staging only.
 `yield` is a CPU yield, and is never called for a browser device.
 
 Browser preparation uses `Browser.message` kind 11, one byte: 1 while the shared
-inventory requests or polls work, 0 before ordinary drawing. Kind 10 remains
+inventory requests or polls work, 0 before ordinary drawing, and 2 for an exact
+picture's synchronous requests. Kind 10 remains
 the window request. Prepared kinds 5 and 6 start the asynchronous WebGPU pipeline
 methods and return 0 with exactly `gpu.PIPELINE_WAIT` until their result exists.
 This status is not a developer problem. A real preparation failure is retained
 for the drawing site that requests that full specification. The opening flat
 painter keeps its synchronous creation path before the wasm session exists.
+Exact mode also uses synchronous creation after startup, sharing ready requests
+and superseding an unfinished asynchronous result for the same specification.
+An obsolete asynchronous failure cannot replace that exact result.
 
 The host shares shader modules by exact copied WGSL and pending pipelines by
 their full shader identity, entry, resource layout and fixed state. Every

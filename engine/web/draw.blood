@@ -40,6 +40,7 @@ priv linear struct Display {
     custom_models: bool = false
     band: u64 = 0
     jobs: Vec<gpu.PipelineJob> = []
+    late: Vec<gpu.PipelineJob> = []
     space: i32 = -1
     total: u64 = 0
     ready: Vec<gpu.PipelineJob> = []
@@ -93,6 +94,13 @@ priv struct LastPreparation {
     running: bool = false
 }
 
+fn queue_late_jobs(mut late: Vec<gpu.PipelineJob>, known: Vec<gpu.PipelineJob>, jobs: Vec<gpu.PipelineJob>, g: gpu.Gpu) {
+    for job in jobs {
+        if job.is_ready(g) || known.any({ old => old.same(job) }) || late.any({ old => old.same(job) }) { continue }
+        late.push(job.clone())
+    }
+}
+
 fn last_due(p: LastPreparation, now: u64) -> bool {
     p.settled > 0 && now >= p.settled && now - p.settled >= 2_000_000_000 &&
     p.quiet > 0 && now >= p.quiet && now - p.quiet >= 1_000_000_000
@@ -109,14 +117,15 @@ fn pause_last(mut p: LastPreparation, now: u64) {
     if p.frame > 0 && now >= p.frame && now - p.frame > 100_000_000 { p.quiet = now }
 }
 
-// Browser.message 11 brackets preparation. Drawing demand keeps mode 0.
+// Browser.message 11 brackets preparation; ordinary drawing uses 0 and exact drawing uses 2.
 fn prepare_display_jobs(mut p: Display) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, Browser } fails { gpu.Error } {
-    if p.jobs.is_empty() { return 0 }
+    if p.jobs.is_empty() && p.late.is_empty() { return 0 }
     let now = gpu.Driver.now_ns()
     // A resumed or stalled page first earns another second of quiet drawing.
     pause_last(mut p.optional, now)
     Browser.message(11, [1])
     defer Browser.message(11, [0])
+    if p.first.is_empty() && !p.late.is_empty() { return render.prepare_turn(mut p.late, mut p.card)? }
     prepare_in_order(mut p.first, mut p.ready, mut p.jobs, mut p.card, mut p.optional, now)?
 }
 
@@ -139,7 +148,7 @@ fn prepare_in_order(mut first: Vec<gpu.PipelineJob>, mut ready: Vec<gpu.Pipeline
 
 priv struct Drawn { reading: sack.OnScreen = sack.OnScreen {}, words: Vec<(str, str)> = [], language: str = "en" }
 
-fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Captions.new(), density: f32 = 1.0, reads: bool = false, previous_words: [(str, str)] = [], previous_language: str = "", awaits: sack.Awaits = .Nobody) -> Drawn needs { CaptionPainter, gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Passes, Drawing, Browser } fails { gpu.Error } {
+fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Captions.new(), density: f32 = 1.0, reads: bool = false, previous_words: [(str, str)] = [], previous_language: str = "", awaits: sack.Awaits = .Nobody, exact: bool = false) -> Drawn needs { CaptionPainter, gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Passes, Drawing, Browser } fails { gpu.Error } {
     let .Some(p) = std.hot.try_box_take<Display>(id) else { fail gpu.Error { what: "draw the browser frame", why: "the renderer is closed" } }
     let drawn=false
     let words: Vec<(str, str)> = []
@@ -174,10 +183,13 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
         let c = p.card.commands()?
         if c.next_picture(p.surface) is .Some(target) {
             p.renderer.time = scene.now.to_f32()
+            p.renderer.exact = exact
             p.renderer.caption_keys = captions.keys()
             p.renderer.read_aloud = reads
             let picture = try {
                 if !models_ready || model_programs { fail gpu.Error { what: "load browser models", why: gpu.PIPELINE_WAIT } }
+                Browser.message(11, [if exact { 2u8 } else { 0u8 }])
+                defer Browser.message(11, [0])
                 let game = CaptionPainter.prepare(p.band, mut p.card, target, scene.wishes, density)?
                 Drawing.draw(mut p.renderer, mut p.card, mut c, scene, game)?
                 words = p.renderer.take_caption_words()
@@ -199,6 +211,8 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
             }
         } else { Browser.message(15, std.bytes.of_str("a canvas with a nonzero drawing size")) }
         c.submit()?
+        let late = p.renderer.take_pipeline_requests()
+        queue_late_jobs(mut p.late, p.jobs, late, p.card)
         let finished = gpu.Driver.now_ns()
         note_last(mut p.optional, finished, drawn && p.ready.is_empty(), finished - begun > 33_000_000)
         let paths = p.renderer.take_wanted()

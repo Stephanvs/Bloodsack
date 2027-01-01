@@ -218,8 +218,8 @@ export class Host {
         else if (kind === 10) this.followWindow(JSON.parse(text));
         else if (kind === 11) {
           const bytes = this.bytes(p, n);
-          if (bytes.length !== 1 || bytes[0] > 1) throw Error('invalid pipeline preparation mode');
-          this.renderer.setPreparation(bytes[0] === 1);
+          if (bytes.length !== 1 || bytes[0] > 2) throw Error('invalid pipeline preparation mode');
+          this.renderer.setPreparation(bytes[0] === 1, bytes[0] === 2);
         }
         else if (kind === 12) this.onRead?.(JSON.parse(text));
         else if (kind === 13) this.textInput?.place(JSON.parse(text));

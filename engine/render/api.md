@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 234
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 237
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -513,6 +513,14 @@ pub fn Frame.pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.
 
 /// A compute pipeline that is built the first time and kept under `name`.
 pub fn Frame.compute_pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.Shader) -> gpu.ComputePipeline needs { gpu.Driver } fails { gpu.Error }
+
+/// A pipeline that may arrive after play starts. A scheduled host takes new jobs through `Renderer.take_pipeline_requests`.
+/// While it prepares, the answer is None and the rest of the picture goes on. Ask for every program in a family first,
+/// then draw it only when all are Some. Exact pictures and callers without a scheduled host prepare at once.
+pub fn Frame.pipeline_when_ready(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.GraphicsSpec) -> Option<gpu.Pipeline> needs { gpu.Driver } fails { gpu.Error }
+
+/// The compute form of `pipeline_when_ready`.
+pub fn Frame.compute_pipeline_when_ready(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.Shader) -> Option<gpu.ComputePipeline> needs { gpu.Driver } fails { gpu.Error }
 
 /// How `Frame.cover` draws.
 pub struct CoverSpec {
@@ -1469,6 +1477,9 @@ pub fn Renderer.prepare(mut r: Renderer, mut g: gpu.Gpu, space: bool) needs { gp
 /// The host owns the inventory now. Cache misses wait while it prepares, instead of compiling in a draw.
 /// First jobs are checked before planning a frame, so waiting advances no picture or layer clock.
 pub fn Renderer.scheduled(mut r: Renderer, space: bool, first: Vec<gpu.PipelineJob> = [])
+
+/// Takes programs first requested by a layer after the current picture. Add these to the host's late work.
+pub fn Renderer.take_pipeline_requests(mut r: Renderer) -> Vec<gpu.PipelineJob>
 
 /// A small loading picture using only the painter opened with this renderer.
 pub fn Renderer.loading(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture) needs { gpu.Driver } fails { gpu.Error }

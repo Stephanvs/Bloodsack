@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 62 types and 134
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 62 types and 136
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -79,6 +79,12 @@ pub linear struct BuiltPipeline {
 
 /// Takes a request for the device. Preparing its C inputs stays on the owner thread.
 pub fn Gpu.pipeline_job(g: Gpu, code: PipelineCode) -> PipelineJob
+
+/// Whether two jobs request the same complete program on the same device, regardless of a layer's name for it.
+pub fn PipelineJob.same(j: PipelineJob, other: PipelineJob) -> bool
+
+/// Whether this device already has a worker plan for the exact request.
+pub fn PipelineJob.is_planned(j: PipelineJob, g: Gpu) -> bool
 
 /// A prepared handle or a retained drawing-site diagnostic both finish a loading request.
 pub fn PipelineJob.is_ready(j: PipelineJob, g: Gpu) -> bool
