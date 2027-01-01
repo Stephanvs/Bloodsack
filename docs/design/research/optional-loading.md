@@ -1,4 +1,4 @@
-ISSUES
+PASS
 
 # Optional drawing inventories
 
@@ -24,4 +24,4 @@ The changed packages passed 432 tests: air 31, liquid 33, paths and rays 92, sce
 
 The requested wider preparation-user checks also passed: light2/glazes 26, ground/screen 32, web/vfx_check 51, sum_check/views_check 12, and first_use/gallery 30. These 151 test executions include the screen package already counted above. They run on joined base `13ac1879f95c973532169622ecc04af9d21ba1a611d8f3f521624200629ea7c5`, which includes the diagnostic-count and impossible-effect expectation corrections.
 
-These are simulator consequence tests and source guards, not native timing or picture evidence. The earlier outdoor starter's nineteen on-demand gaps were eighteen atmosphere specifications and Dynamic's fog-lighting program; all nineteen now have chosen requests. A native run must still verify that no other gap appears. Full CI verification remains pending.
+Most layer coverage above is simulator consequence testing and source guards. The later [native loading-UI proof](loading-ui.md#native-evidence) also checks the outdoor starter on SDL/D3D12: all nineteen old gaps are gone, both ordinary and fresh shader runs reach Play, and eight complete outdoor pictures are byte-identical to replay with exact final state. The fresh run uses 74 chosen creations and none after its first complete picture. That is functional evidence under load, not accepted timing. Other optional effects have not been independently remeasured natively in this follow-up. Full CI verification remains pending.

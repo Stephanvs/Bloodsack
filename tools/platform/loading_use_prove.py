@@ -8,11 +8,12 @@ from games import png
 
 ROOT = Path(__file__).resolve().parents[2]
 DEST = ROOT / '.scratch/sdl-loading'
+BODY = 'base'
 
 
 def run(case, tag, mode, tape=None):
     report = DEST / (tag + '.json')
-    args = [str(DEST / 'probe.exe'), case, str(report), '720', 'base', mode]
+    args = [str(DEST / 'probe.exe'), case, str(report), '720', BODY if mode == 'capture' else 'base', mode]
     if tape:
         args.append(str(tape))
     got = subprocess.run(args, cwd=ROOT, text=True, capture_output=True, timeout=90)
@@ -43,11 +44,19 @@ def compare(original, replay):
 
 
 def main():
-    global DEST
+    global DEST, BODY
     case = sys.argv[1]
     assert case in {'starter3', 'fx3d', 'outdoor3'}
     if '--ui' in sys.argv:
         DEST = ROOT / '.scratch/sdl-ui'
+    if '--body' in sys.argv:
+        BODY = sys.argv[sys.argv.index('--body') + 1]
+        marker = Path(BODY) / 'submitted-to-driver.txt'
+        try:
+            with marker.open('x', encoding='utf-8') as file:
+                file.write('functional loading UI capture, not accepted timing\n')
+        except FileExistsError:
+            pass
     if '--trimmed' in sys.argv:
         DEST = ROOT / '.scratch/sdl-trimmed'
     original, data = run(case, 'proof-' + case, 'capture')
