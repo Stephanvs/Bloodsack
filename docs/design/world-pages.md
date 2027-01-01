@@ -96,7 +96,14 @@ walking. This is not a quiet elapsed-frame or GPU-time result. The exact timing 
 with the later collision walk. Independently, 100 settled upload preparations make zero driver
 calls and heap allocations; movement within one unchanged selection writes eight bytes per player
 and preserves every other GPU table word. The engine-package gate passed all 124 tests, and
-the edit-check gate passed all three tests.
+the edit-check gate passed all three tests. The two example packages passed all 16 tests, including
+the landscape game trial with in-memory files and restore. Both pairs of affected packages passed
+`sack check --quick`. A newly built development `sack` passed the inspector and new-3D-game proofs.
+Sixteen deliberate faults were caught and restored, including raw root-only casters, premature
+atlas retirement, lost ordinary loans, erased model shadow depth, idle uploads, abandoned pages,
+foot admission, metadata identity, directory admission, walking uploads and the subtexel warning.
+The quick checker also caught a capacity-dependent lookup guard; it now uses directory length.
+Full verification remains with CI.
 
 The earlier measurements below describe the previous implementation at their named commits.
 
