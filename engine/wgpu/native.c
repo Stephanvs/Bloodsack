@@ -237,7 +237,10 @@ int32_t sack_wgpu_info(uint32_t id, uint32_t *out, size_t count) {
                     c->limits.maxColorAttachments,
                     c->limits.maxColorAttachmentBytesPerSample,
                     c->limits.minUniformBufferOffsetAlignment,
-                    c->errors};
+                    c->errors,
+                    c->device ? (wgpuDeviceHasFeature(c->device, WGPUFeatureName_RG11B10UfloatRenderable) ? 1u : 0u) |
+                                (wgpuDeviceHasFeature(c->device, WGPUFeatureName_TextureCompressionBC) ? 2u : 0u) |
+                                (wgpuDeviceHasFeature(c->device, WGPUFeatureName_Depth32FloatStencil8) ? 4u : 0u) : 0u};
     if (count > sizeof a / sizeof *a)
         count = sizeof a / sizeof *a;
     if (count)

@@ -28,14 +28,15 @@ export class WebGPUHost {
     this.background=new Set();this.backgroundSet=this.background;this.closedSignal=new Promise(resolve=>{this.finishClosing=resolve;});
     this.forceValidation=false;this.steadyDirect=true;this.guardedFrames=0;this.ordinaryFrames=0;
   }
-  static async open(canvas, memory) {
+  static async open(canvas, memory, {baseline=false} = {}) {
     if (!navigator.gpu) throw Error('This game needs WebGPU');
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw Error('No WebGPU adapter is available');
     const optional = ['shader-f16','float32-filterable','texture-compression-bc','depth32float-stencil8','indirect-first-instance','rg11b10ufloat-renderable'];
-    const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)), requiredLimits: { maxStorageTexturesPerShaderStage: Math.min(8, adapter.limits.maxStorageTexturesPerShaderStage), maxColorAttachmentBytesPerSample: Math.min(128, adapter.limits.maxColorAttachmentBytesPerSample) } });
+    const request = baseline ? {requiredFeatures:[],requiredLimits:{}} : { requiredFeatures: optional.filter(f => adapter.features.has(f)), requiredLimits: { maxStorageTexturesPerShaderStage: Math.min(8, adapter.limits.maxStorageTexturesPerShaderStage), maxColorAttachmentBytesPerSample: Math.min(128, adapter.limits.maxColorAttachmentBytesPerSample) } };
+    const device = await adapter.requestDevice(request);
     const host = new WebGPUHost();
-    Object.assign(host, { canvas, adapter, device, memory, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
+    Object.assign(host, { canvas, adapter, device, memory, baseline, deviceRequest:request, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
     host.context = canvas.getContext('webgpu'); const format = 'rgba8unorm'; host.format = `${format}-srgb`;
     host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
     device.addEventListener('uncapturederror', e => host.fail(e.error.message));
@@ -137,7 +138,7 @@ export class WebGPUHost {
   imports() {
     return {
       sack_wgpu_open: () => { if (this.closed || this.opened) return 0; this.opened = true; return 1; },
-      sack_wgpu_info: (_, p, n) => { const l = this.device.limits; this.words(p, Math.min(n, 10)).set([0, this.lost ? 1 : 0, l.maxSamplersPerShaderStage, l.maxStorageTexturesPerShaderStage, l.maxStorageBuffersPerShaderStage, l.maxUniformBuffersPerShaderStage, l.maxColorAttachments, l.maxColorAttachmentBytesPerSample || 32, l.minUniformBufferOffsetAlignment, this.errors.length].slice(0, n)); return this.closed || this.lost ? -1 : 1; },
+      sack_wgpu_info: (_, p, n) => { const l = this.device.limits, f=this.device.features;const formats=(f.has('rg11b10ufloat-renderable')?1:0)|(f.has('texture-compression-bc')?2:0)|(f.has('depth32float-stencil8')?4:0); this.words(p, Math.min(n, 11)).set([0, this.lost ? 1 : 0, l.maxSamplersPerShaderStage, l.maxStorageTexturesPerShaderStage, l.maxStorageBuffersPerShaderStage, l.maxUniformBuffersPerShaderStage, l.maxColorAttachments, l.maxColorAttachmentBytesPerSample || 32, l.minUniformBufferOffsetAlignment, this.errors.length,formats].slice(0, n)); return this.closed || this.lost ? -1 : 1; },
       sack_wgpu_error: (_, p, n) => { const b = encoder.encode(this.returnError ?? this.errors.at(-1) ?? ''); this.bytes(p, Math.min(n, b.length)).set(b.subarray(0, n)); return BigInt(b.length); },
       sack_wgpu_create: (_, kind, p, n, data, count) => this.guard(() => this.create(kind, this.words(p, n), this.bytes(data, count)), 0, this.preparationSeen && kind >= 4 && kind <= 6),
       sack_wgpu_drop: (_, kind, id) => this.guard(() => this.drop(kind, id)),

@@ -14,6 +14,9 @@ The browser must request a device asynchronously before entering Blood.
 `info(device,out)` returns -1 failed, 0 pending, 1 ready, and writes these words:
 may_wait, lost, samplers, storage_textures, storage_buffers, uniforms,
 color_targets, color_bytes_per_sample, uniform_offset_alignment, error_count.
+An optional eleventh word reports enabled format features: packed RG11B10Float
+colour targets (bit 0), BC textures (bit 1), Depth32FloatStencil8 (bit 2).
+Hosts continue to accept a ten-word caller; an absent feature word means none.
 Browser may_wait is 0; native is 1. `error` copies the newest error message and
 returns its full length. `drop(device,0,0)` closes the device; other kinds drop
 one object. Release submitted references only when the implementation permits.

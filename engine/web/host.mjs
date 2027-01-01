@@ -70,8 +70,8 @@ export function readSaveFile(text, game) {
 }
 
 export class Host {
-  constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow, onStatus, onRead } = {}) {
-    this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
+  constructor(canvas, { name = 'game', renderer = null, muted = false, baseline = false, storage, onEnd, onError, onWindow, onStatus, onRead } = {}) {
+    this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.baseline = baseline; this.storage = storage;
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
     this.images = new Map();
@@ -145,7 +145,7 @@ export class Host {
     finally { if (!this.failed) for (const [p, n] of allocated) this.exports.blood_free(p, n); }
   }
   async load(url = './game.wasm', seed = 1n) {
-    this.renderer ||= await WebGPUHost.open(this.canvas, () => this.exports.memory);
+    this.renderer ||= await WebGPUHost.open(this.canvas, () => this.exports.memory, {baseline:this.baseline});
     this.watchRenderer(this.renderer);
     const response = await fetch(url, { signal: this.abort.signal });
     if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
@@ -184,7 +184,7 @@ export class Host {
     let last;
     for(let attempt=1;attempt<=3 && !this.stopped;attempt++){
       try{
-        const next=await WebGPUHost.open(this.canvas,()=>this.exports.memory);
+        const next=await WebGPUHost.open(this.canvas,()=>this.exports.memory,{baseline:this.baseline});
         if(this.stopped){next.close();return false;}
         this.renderer=next;this.watchRenderer(next);
         if(!this.exports.sack_web_resume(this.id,3))throw Error(next.errors.at(-1)||'the browser could not rebuild its renderer');
