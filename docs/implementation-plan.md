@@ -47,7 +47,7 @@ These are under way side by side on 2027-01-01:
 1. **No stop at the first use of anything on the desktop.** A 3D game prepares its programs behind a loading page. On a computer that has never seen them, the first effect no longer stops the game for two seconds, and the 3D starter can be played after 2.9 seconds instead of 3.3. Sky, water and the other optional layers take part too. The game's own loading page in place of a plain bar is next. [`design/research/sdl-loading.md`](design/research/sdl-loading.md) has the measurements.
 2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. [`design/world-pages.md`](design/world-pages.md) has the proposal.
 3. **A newcomer who writes a 3D game with the guide alone,** after the one who wrote a browser game.
-4. **What stopped the last newcomer,** who wrote a browser game with the guide alone in three quarters of an hour. [`design/trials/newcomer-web.md`](design/trials/newcomer-web.md) has the list.
+4. **A browser game on a phone,** as far as a computer can prove it: the smaller limits of its graphics card, the touch controls, the turning of the screen and the return from another app. What stopped the newcomer who wrote a browser game is repaired: [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) has the list.
 
 Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
