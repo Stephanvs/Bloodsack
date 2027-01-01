@@ -407,7 +407,9 @@ pub struct GpuOptions {
     /// Waits for the card after every pass, where the backend can. `debug` does it too. It is slow, and a pass that loses
     /// the card is then known by its name.
     pub step: bool = false
-    /// Where `.NativeVulkan` cannot run, SDL draws, and `Platform.gpu_note` says why. Without this, opening fails.
+    /// Where `.NativeVulkan` cannot run on hardware, SDL draws, and `Platform.gpu_note` says why.
+    /// False also permits software or virtual cards, for an explicit Vulkan request or a test.
+    /// `--gpu vulkan` and `BLOODSACK_GPU=vulkan` turn this off.
     pub or_sdl: bool = true
 }
 ```

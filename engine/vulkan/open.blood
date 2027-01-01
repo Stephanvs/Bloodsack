@@ -27,10 +27,15 @@ const VALIDATION: str = "VK_LAYER_KHRONOS_validation"
 /// Vulkan 1.3, as it packs versions.
 const NEEDED: u32 = 0x403000
 
-/// Opens the first card that has Vulkan 1.3 and a queue that draws and computes, best a real graphics
-/// card. `welcome` takes the result, which is an address. The error says why this computer cannot, so a caller
+/// Opens the best card that has the required Vulkan version, queue and shader features, preferring hardware.
+/// `welcome` takes the result, which is an address. The error says why this computer cannot, so a caller
 /// can use SDL instead.
 pub fn open(messages: Messages, how: Options) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+    open_allowed(messages, how, true)?
+}
+
+/// Software cards are useful for an explicit Vulkan request, but SDL may find hardware when fallback is allowed.
+priv fn open_allowed(messages: Messages, how: Options, software: bool) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
     if !Vk.load() { fail gpu.Error { what: "start Vulkan", why: "this computer has no Vulkan driver" } }
     // A loader of version 1.0 has no function that gives its version, and calling it would end the program.
     if instance_address(0, "vkEnumerateInstanceVersion") == 0 { fail gpu.Error { what: "start Vulkan", why: "the driver has version 1.0, and the engine needs 1.3. A newer driver may have it" } }
@@ -43,7 +48,7 @@ pub fn open(messages: Messages, how: Options) -> u64 needs { System, Vk, Guarded
     let o = Opened { messages: messages.at, step: yes(how.step) }
     open_instance(mut o, mut pad, messages, how)?
     errdefer close_instance(o)
-    open_device(mut o, mut pad, how.debug || how.trace)?
+    open_device(mut o, mut pad, how.debug || how.trace, software)?
     errdefer Vk.destroy_device(o.device, 0)
     let bytes = std.mem.size_of<Opened>()
     let .Some(at) = System.malloc(size(bytes + 32)) else { fail gpu.Error { what: "allocate", why: "the computer is out of memory" } }
@@ -122,50 +127,58 @@ priv fn has_layer(name: str) -> bool needs { Vk } {
 /// vertex and fragment shaders, more storage formats, storage without a format, and 64 and 16-bit numbers.
 const BASIC: [u64; 17] = [0, 2, 3, 6, 9, 10, 12, 13, 19, 22, 25, 26, 29, 31, 32, 40, 41]
 
-priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk } fails { gpu.Error } {
+priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool, software: bool) needs { System, Vk } fails { gpu.Error } {
     let what = "open a graphics card with Vulkan"
     let cards: [u64; 16] = [0; 16]
     let count: u32 = 16
     check(Vk.list_cards(o.instance, mut count, mut cards), what)?
     let about = Properties {}
     let best: u32 = 0
+    let refused: u32 = 0
+    let why = "there are no graphics cards"
+    let has = Features2 {}
+    let has11 = Features11 {}
+    let has12 = Features12 {}
+    let has13 = Features13 {}
+    let there: Vec<str> = []
     for i in 0..count.to_u64() {
         let p = Properties {}
         Vk.card_properties(cards[i], mut p)
-        let .Some(family) = work_family(cards[i]) else { continue }
-        if p.api < NEEDED || !device_extensions(cards[i]).contains("VK_KHR_swapchain") { continue }
         // A graphics card of its own, then one inside the processor, then a virtual one.
         let rank: u32 = match p.kind { 2 => 4, 1 => 3, 3 => 2, _ => 1 }
+        let family = work_family(cards[i])
+        let extensions = device_extensions(cards[i])
+        let features = card_features(cards[i], mut pad)
+        let missing = if p.api < NEEDED { "its driver has version ${version_text(p.api)}, and the engine needs 1.3" }
+            else if family is .None { "it has no queue that draws and computes" }
+            else if !extensions.contains("VK_KHR_swapchain") { "it has no way to show pictures in a window" }
+            else { missing_features(features.0, features.1, features.2, features.3) }
+        // Check the whole contract before ranking. A stronger, incomplete card must not hide a usable one.
+        let missing = if missing == "" && !software && !(p.kind == 1 || p.kind == 2) { "it is a software or virtual graphics card; SDL may find a hardware card" } else { missing }
+        if missing != "" {
+            if rank > refused {
+                refused = rank
+                let name = fixed_text(p.name)
+                why = if name == "" { missing.clone() } else { "$name: $missing" }
+            }
+            continue
+        }
         if rank > best {
             best = rank
             about = p
             o.card = cards[i]
-            o.family = family.0
-            o.clock_bits = family.1
+            let work = family ?? (0, 0)
+            o.family = work.0
+            o.clock_bits = work.1
+            has = features.0
+            has11 = features.1
+            has12 = features.2
+            has13 = features.3
+            there = extensions.clone()
         }
     }
-    if best == 0 { fail gpu.Error { what, why: "none of the $count cards has Vulkan 1.3, a queue that draws and computes, and a way to show pictures in a window" } }
+    if best == 0 { fail gpu.Error { what, why } }
 
-    let at13 = System.put_features13(room(mut pad, 80), Features13 {}, size(80))
-    let at12 = System.put_features12(room(mut pad, 208), Features12 { next: at13.raw }, size(208))
-    let at11 = System.put_features11(room(mut pad, 64), Features11 { next: at12.raw }, size(64))
-    let has = Features2 { next: at11.raw }
-    Vk.card_features(o.card, mut has)
-    let has11 = Features11 {}
-    let has12 = Features12 {}
-    let has13 = Features13 {}
-    let _ = System.get_features11(mut has11, at11, size(64))
-    let _ = System.get_features12(mut has12, at12, size(208))
-    let _ = System.get_features13(mut has13, at13, size(80))
-    // Synchronization2, dynamic rendering and timeline semaphores. Vulkan 1.3 promises them.
-    if has13.on[9] == 0 || has13.on[12] == 0 || has12.on[37] == 0 { fail gpu.Error { what, why: "its driver lacks a part of Vulkan 1.3 that the engine needs" } }
-
-    // The renderer's own shaders need all of these, so without one of them the first picture would end the game.
-    if has12.on[7] == 0 || has.on[41] == 0 { fail gpu.Error { what, why: "its driver has no 16-bit numbers in shaders" } }
-    if has.on[31] == 0 || has.on[32] == 0 { fail gpu.Error { what, why: "its shaders cannot read and write textures without naming their format" } }
-    if has11.on[11] == 0 { fail gpu.Error { what, why: "its shaders do not learn the first instance of a draw" } }
-
-    let there = device_extensions(o.card)
     let extensions: Vec<str> = ["VK_KHR_swapchain"]
     let more = robust_chain(o.card, mut pad, there, has.on[0] != 0, mut extensions)
     more = fault_chain(o.card, mut pad, there, more, mut extensions)
@@ -225,6 +238,37 @@ priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk
         o.set_mark = device_address(o.device, "vkCmdSetCheckpointNV")
         o.read_marks = device_address(o.device, "vkGetQueueCheckpointData2NV")
     }
+}
+
+/// Ask each card separately, keeping feature values rather than pointers into scratch memory.
+priv fn card_features(card: u64, mut pad: Pad) -> (Features2, Features11, Features12, Features13) needs { System, Vk } {
+    let before = pad.used
+    let at13 = System.put_features13(room(mut pad, 80), Features13 {}, size(80))
+    let at12 = System.put_features12(room(mut pad, 208), Features12 { next: at13.raw }, size(208))
+    let at11 = System.put_features11(room(mut pad, 64), Features11 { next: at12.raw }, size(64))
+    let has = Features2 { next: at11.raw }
+    Vk.card_features(card, mut has)
+    let has11 = Features11 {}
+    let has12 = Features12 {}
+    let has13 = Features13 {}
+    let _ = System.get_features11(mut has11, at11, size(64))
+    let _ = System.get_features12(mut has12, at12, size(208))
+    let _ = System.get_features13(mut has13, at13, size(80))
+    has.next = 0
+    has11.next = 0
+    has12.next = 0
+    has13.next = 0
+    pad.used = before
+    (has, has11, has12, has13)
+}
+
+/// The renderer's own shaders need all of these before they can draw the first picture.
+priv fn missing_features(has: Features2, has11: Features11, has12: Features12, has13: Features13) -> str {
+    if has13.on[9] == 0 || has13.on[12] == 0 || has12.on[37] == 0 { return "its driver lacks a part of Vulkan 1.3 that the engine needs" }
+    if has12.on[7] == 0 || has.on[41] == 0 { return "its driver has no 16-bit numbers in shaders" }
+    if has.on[31] == 0 || has.on[32] == 0 { return "its shaders cannot read and write textures without naming their format" }
+    if has11.on[11] == 0 { return "its shaders do not learn the first instance of a draw" }
+    ""
 }
 
 /// What a shader may declare that it needs, by its number in SPIR-V, and the feature that must be on for it: the struct,

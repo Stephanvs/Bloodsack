@@ -249,8 +249,8 @@ pub struct Options {
 /// Whether a number of the contract belongs to this backend.
 pub fn is_ours(id: u64) -> bool
 
-/// Opens the first card that has Vulkan 1.3 and a queue that draws and computes, best a real graphics
-/// card. `welcome` takes the result, which is an address. The error says why this computer cannot, so a caller
+/// Opens the best card that has the required Vulkan version, queue and shader features, preferring hardware.
+/// `welcome` takes the result, which is an address. The error says why this computer cannot, so a caller
 /// can use SDL instead.
 pub fn open(messages: Messages, how: Options) -> u64 needs { System, Vk, Guarded } fails { gpu.Error }
 ```
