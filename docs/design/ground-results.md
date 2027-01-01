@@ -265,5 +265,35 @@ The current host meter allows 400 settling pictures, warms 400 successfully comp
 recorded positions must cross the fine-page boundary.
 Native replaces the standard `tone` pass, so a counter watching `tone` never sees completion.
 Hidden real-time runs use ordinary loading and explicitly disable sound. Earlier unpaced runs
-bypassed inventory preparation and are not accepted as final still or walking costs. Final
-loading-aware cost and page-crossing results remain pending.
+bypassed inventory preparation and are not accepted as final still or walking costs.
+
+The final meter uses one continuous drawing-thread kernel-plus-user interval across all 240
+samples, including host input and pacing. It never sums short processor-clock intervals for the
+headline mean. Thread-cycle counts give individual peak estimates, calibrated against that same
+continuous interval. The processor clock's coarse accounting remains a limit on the estimates.
+Three balanced rounds ran still then walk, in empty/ordinary/paged, paged/ordinary/empty and
+ordinary/empty/paged order. Each mode has 720 measured pictures. All walks run from 8,310 to
+8,341.866 metres across the 8,320-metre fine-page boundary, with zero pipeline misses.
+
+Measured source: `988884fdec5e6e42adf1cbb5d0a1016ddaffde4c94de27ff146f6558a15072c9`.
+[Per-run results and method](ground-drawing-times.json) keep the absolute costs and the paired
+increments. The ordinary terrain is 1,024 cells square; paged terrain covers 16.384 km.
+
+| Terrain | Largest still mean increment, ms | Largest walking mean increment, ms | Largest walking picture estimate above its empty mean, ms |
+|---|---:|---:|---:|
+| Ordinary | 0.261 | 0.586 | 2.655 |
+| Paged | 0.456 | 0.651 | 2.861 |
+
+Every paired mean meets the requested one-ms still and 1.5-ms walking increments. Some still
+pairs subtract to a small negative value as the empty host varies; this is measurement variation,
+not evidence that terrain saves work. The strict two-ms extra crossing-picture wish is not met
+by the conservative peak estimate. The slowest paged host picture is 3.707 ms total. Empty hosts
+also peak: up to 3.467 ms still and 2.689 ms walking. Those empty maxima are reported separately,
+not subtracted to manufacture a peak pass. No further peak tuning is claimed by this piece.
+
+The native suite passes 16 tests. Both backends match the 516,533-texel far-depth oracle exactly;
+the 188,802-texel whole-terrain comparison has zero wrong values, with maximum floating-depth
+difference 1.1641532e-10. Nine saved paged pictures and 18 stable ordinary pictures remain
+byte-identical to their pre-instancing baselines. Both forced-busy native paths also compare
+byte for byte. CPU caching and batching therefore retain the existing pictures, including the
+uniform path when storage upload slots are busy.

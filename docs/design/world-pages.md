@@ -78,32 +78,29 @@ landscape and a twelve-picture crossing belong to the collision and walking proo
 
 ### Drawing-thread processor time
 
-Engine code measured: `7daeaf77dacb0412b94439d7aefe4f1574698f2aa84a0790a7223983c6df7c70`.
-The optimized [meter](../../examples/ground_check/landscape_meter.blood) uses Windows kernel plus
-user processor time of the drawing thread. Descheduled time and driver waits do not count.
-Three pairs ran beside other work, in still/walk, walk/still, still/walk order, under the shared
-card turn. Each run warmed 400 pictures and sampled the next 240 at 1280 by 720. Per-run averages
-are used because individual thread-time readings have a coarse accounting quantum. No PNG is
-written by the meter. These are full game-update, loan and picture costs, not just ground uploads.
+The instance-submission follow-up shares view selections, batches patches by mesh size and merges
+uniform raw caster regions. Its final continuous-clock result and full picture evidence are in
+[ground results](ground-results.md#instance-submission-and-its-busy-ring-path).
 
-| Mode | Before submit, median / smallest ms | Complete host presentation, median / smallest ms |
-|---|---:|---:|
-| Still | 5.924 / 4.557 | 6.055 / 4.622 |
-| Walking at 8 m/s | 6.315 / 5.404 | 6.315 / 5.469 |
+Measured source: `988884fdec5e6e42adf1cbb5d0a1016ddaffde4c94de27ff146f6558a15072c9`.
+Three balanced rounds compare an empty spatial host, ordinary 1,024-cell terrain and the paged
+16.384 km landscape, still and walking at 8 m/s. Each hidden silent real-time run has 400 settling
+pictures, 400 warm-up pictures and 240 samples at 1280 by 720. A continuous drawing-thread
+kernel-plus-user interval supplies the mean; individual peaks are calibrated cycle estimates.
+No on-demand pipeline miss occurs. Every walk crosses 8,320 metres, from 8,310 to 8,341.866.
 
-The complete per-run means were 6.055, 4.622 and 6.576 ms still, and 6.445, 5.469 and 6.315 ms
-walking. This is not a quiet elapsed-frame or GPU-time result. The exact timing interval remains
-with the later collision walk. Independently, 100 settled upload preparations make zero driver
-calls and heap allocations; movement within one unchanged selection writes eight bytes per player
-and preserves every other GPU table word. The engine-package gate passed all 124 tests, and
-the edit-check gate passed all three tests. The two example packages passed all 16 tests, including
-the landscape game trial with in-memory files and restore. Both pairs of affected packages passed
-`sack check --quick`. A newly built development `sack` passed the inspector and new-3D-game proofs.
-Sixteen deliberate faults were caught and restored, including raw root-only casters, premature
-atlas retirement, lost ordinary loans, erased model shadow depth, idle uploads, abandoned pages,
-foot admission, metadata identity, directory admission, walking uploads and the subtexel warning.
-The quick checker also caught a capacity-dependent lookup guard; it now uses directory length.
-Full verification remains with CI.
+The largest paired mean increments are 0.261 ms ordinary and 0.456 ms paged when still, and
+0.586 ms ordinary and 0.651 ms paged when walking. The conservative slowest-picture increment
+is 2.861 ms for paged terrain against the matching empty mean, above the two-ms wish. Empty
+hosts also have large individual peaks; their maxima are retained separately. The accepted
+improvement does not claim that the strict peak target is met. [Per-run measurements](ground-drawing-times.json)
+retain the method, full source SHA, absolute costs and paired increments.
+
+The loading gate now asks the provided layers' spatial inventory before it chooses the opening
+path, so terrain without ordinary models prepares both storage and uniform families behind
+loading. A real hidden native-host regression checks this with forced-busy instance slots, and
+refuses any on-demand gap after the first completed game picture. A flat game retains its
+existing opening path.
 
 The earlier measurements below describe the previous implementation at their named commits.
 
