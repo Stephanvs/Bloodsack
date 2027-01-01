@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Rough floors with `light.Dynamic` keep their light.** Full Native floors can be about a third brighter than with the old screen filter, as they should be against the path tracer. Scenes tuned by eye may need another look. Screen reflection ownership fades to Dynamic over roughness 0.3 to 0.5; its implementation is unchanged. The `light_check` room/floor, `lens_check` lamp and `whole_check` day-room captures are affected; gallery goldens use Plain without these layers. [Measurements](design/research/mirrors-sheen.md#dynamic-ownership-and-brightness).
+
 - **The 3D starter keeps its dark desktop ground.** Only narrow windows darken the sky to match the sunlit lower background, with a small fill light for shaded objects. `Eye3.fit(corner, opposite, aspect)` now frames a box given by two opposite corners.
 - **First commands fetch missing Blood packages automatically.** Compiler metadata queries can now fetch the versions in `package.lock` before retrying once, so a first `sack build --web` does not stop at a missing cache receipt. Fetch progress uses the normal stderr and log. If fetching fails, the message names `blood pkg fetch` as the recovery command.
 
@@ -21,6 +23,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 - **A recording preserves narrow-window picking.** Changes to `FrameIn.fit_window` are written and replayed; older recordings retain their authored projection.
 
 - **A browser run can continue after the tab is reloaded.** The browser checkpoints through the shared engine snapshot writer on pause, hidden-page and game-save events. Raw runs and saved entries each have a 2 MiB allowance in a separate IndexedDB database per game and address; periodic in-play snapshots are removed. Former localStorage saves migrate after a successful database write. Returning pauses for a continuation gesture, restores sound afterwards, and can request an optional screen wake lock. A changed build, damaged run or unavailable storage gets a save status. Game menu appears on title and paused pages when the game supplies its own Pause.
+- **Screen reflections retain bright sheen.** The lens filters incident light linearly, keeps moments and surface guides, and checks reflected hits locally when their light changes. Rough doors retain their sheen while the camera moves. Tiny bulbs remain noisy, with more visible absolute flicker now that their light is present. The measured packed cost is roughly 0.20 to 0.25 ms more at 720p, with 14 MB more frame memory. Reflections disabled keep the same pictures and allocate none of these histories. [Measurements and pictures](design/research/mirrors-sheen.md).
 
 - **Long builds, checks and tests show their progress.** Every ten seconds `sack` reports the task and elapsed time on stderr. `build/sack-progress.log` keeps those lines and the exact commands, with a final status when the task ends. Steps under ten seconds stay quiet. `sack run` builds first and announces the launch once, then stays quiet while you play. Captured compiler answers keep their original stdout.
 

@@ -1,94 +1,114 @@
+// Reflection history validates every tap before interpolating. The surface response is applied later by reflect_fs.
 #include "depth.slangh"
 #include "output.slangh"
-// Makes one steady picture of the rays: those of the neighbours that lie on the same surface, and those of the
-// last frames.
 #include "pass.slangh"
 #include "color.slangh"
 COMPUTE_FRAME;
-COMPUTE_SAMPLED(Sampler2D, rays, 0);
+#include "reflection.slangh"
+REFLECTION_DATA(rays, 0);
 COMPUTE_SAMPLED(DEPTH_MAP, depth, 1);
-COMPUTE_SAMPLED(Sampler2D, surface, 2);
-COMPUTE_SAMPLED(Sampler2D, motion, 3);
-COMPUTE_SAMPLED(Sampler2D, last, 4);
-COMPUTE_SAMPLED(Sampler2D, past, 5);        // the depth of the last frame in its first number: `steady.slang`
-COMPUTE_OUTPUT_2D(float4, mirror, 0, "rgba16f");
-struct Mine { float4 seen; };                // the frames in a row that have shown this place
+REFLECTION_DATA(surface, 2);
+REFLECTION_DATA(motion, 3);
+REFLECTION_DATA(last, 4);
+REFLECTION_DATA(past_geometry, 5);
+REFLECTION_DATA(past_moments, 6);
+REFLECTION_DATA(ambient, 7);
+REFLECTION_DATA(raw_witness, 8);
+REFLECTION_DATA(past_witness, 9);
+COMPUTE_SAMPLED(Sampler2D, incident, 10);
+COMPUTE_OUTPUT_2D(float4, temporal, 0, "rgba16f");
+COMPUTE_OUTPUT_2D(float4, moments, 1, "rgba16f");
+COMPUTE_OUTPUT_2D(float4, geometry, 2, "rgba16f");
+COMPUTE_OUTPUT_2D(float4, witness, 3, "rgba16f");
+struct Mine { float4 history; }; // seen, previous jitter in texture places, spare
 COMPUTE_UNIFORM(Mine, mine, 1);
-
-// Light is squeezed before the mean and let go after it, so that one very bright ray does not decide for all. The mean loses light by
-// that, the more the fewer rays meet the bright thing: with the same squeeze for all, a door lost two thirds of its sheen on a rough floor.
-// A smooth floor needs the most of it, because few rays meet a bulb there and each is a spark. A rough one spreads its rays so far that
-// neighbours meet the same, so only light far beyond white is squeezed. `lens_check.main -- sparks` has the numbers.
-float squeeze_of(float roughness) { return lerp(0.25, 1.0 / 16, saturate((roughness - 0.15) * 5)); }
-
-static const int2 AROUND[9] = { int2(0, 0), int2(1, 0), int2(-1, 1), int2(0, -1), int2(-2, 0), int2(1, 2), int2(2, -1), int2(-1, -2), int2(-2, 2) };
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void mirror_cs(uint3 id : SV_DispatchThreadID)
 {
-    float2 size;
-    mirror.GetDimensions(size.x, size.y);
-    if (any(id.xy >= uint2(size))) return;
-    int2 p = min(int2(id.xy) * 2, int2(frame.size.xy) - 1);
+    int2 size = int2(ceil(frame.size.xy * 0.5)), pixel = int2(id.xy);
+    if (any(pixel >= size)) return;
+    int2 p = min(pixel * 2, int2(frame.size.xy) - 1);
+    float2 uv = (p + 0.5) * frame.size.zw, inv = 1.0 / float2(size);
     float d = DEPTH_FETCH(depth, p, frame.size.zw).r;
-    float4 s = TEXEL(surface, p, frame.size.zw);
-    COMPUTE_STORE(mirror, id.xy, 0);
+    float4 s = REFLECTION_FETCH(surface, p, frame.size.zw);
+    COMPUTE_STORE(temporal, pixel, 0);
+    COMPUTE_STORE(moments, pixel, 0);
+    COMPUTE_STORE(geometry, pixel, 0);
+    COMPUTE_STORE(witness, pixel, 0);
     if (d <= 0 || s.z > 0.8) return;
-    float3 n = unfold(s.xy);
-    // A smooth mirror needs no neighbours, and would only lose its edges to them.
-    float wide = saturate((s.z - 0.07) * 7) * 2;
-    float squeeze = squeeze_of(s.z);
-    float4 sum = 0, low = 1e9, high = -1e9;
-    float weights = 0;
-    for (int i = 0; i < 9; i++) {
-        int2 q = clamp(int2(id.xy) + int2(round(AROUND[i] * wide)), 0, int2(size) - 1);
-        int2 full = min(q * 2, int2(frame.size.xy) - 1);
-        float4 r = TEXEL(rays, q, 1 / size);
-        r.rgb /= 1 + luminance(r.rgb) * squeeze;
+    float far = view_distance(frame, d), identity = REFLECTION_FETCH(ambient, p, frame.size.zw).a;
+    float3 normal = unfold(s.xy);
+    float4 now = reflection_positive(REFLECTION_FETCH(rays, pixel, inv));
+    float y = luminance(now.rgb), mean = 0, second = 0, samples = 0, high = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++) [unroll] for (int dx = -1; dx <= 1; dx++) {
+        int2 q = pixel + int2(dx, dy), full = min(q * 2, int2(frame.size.xy) - 1);
+        if (any(q < 0) || any(q >= size)) continue;
         float qd = DEPTH_FETCH(depth, full, frame.size.zw).r;
-        float4 qs = TEXEL(surface, full, frame.size.zw);
-        float w = wide * exp(-abs(qd - d) / d * 40) * pow(saturate(dot(unfold(qs.xy), n)), 32) * exp(-abs(qs.z - s.z) * 20);
-        w = i == 0 ? 1 : w;
-        sum += r * w;
-        weights += w;
-        low = min(low, r);
-        high = max(high, r);
+        float4 qs = REFLECTION_FETCH(surface, full, frame.size.zw);
+        if (qd <= 0 || REFLECTION_FETCH(ambient, full, frame.size.zw).a != identity || dot(normal, unfold(qs.xy)) < 0.95 || abs(qs.z - s.z) > 0.1) continue;
+        if (abs(view_distance(frame, qd) - far) > max(0.02, far * 0.04)) continue;
+        float l = luminance(reflection_positive(REFLECTION_FETCH(rays, q, inv)).rgb);
+        mean += l; second += l * l; samples += 1; high = max(high, l);
     }
-    float4 now = sum / weights;
-    // The frame before the first one with rays had none, and after a cut the first rays count in full.
-    if (mine.seen.x > 1) {
-        float2 then = (id.xy + 0.5) / size + TEXEL(motion, p, frame.size.zw).xy;
-        if (all(then > 0) && all(then < 1)) {
-            float4 was = last.SampleLevel(then, 0);
-            was.rgb *= frame.expose.x / frame.expose.y;
-            was.rgb /= 1 + luminance(was.rgb) * squeeze;
-            // The past must fit to what the rays around find now, or things that move would leave trails. On a rough floor most frames have
-            // no ray among the nearest that meets a door, and its sheen would be cut off again and again. So before that a rough surface
-            // asks more rays, farther out on it: while the door is bright one of them sees it, and when it goes dark none does. That holds
-            // only where the depth of the last frame says that this is the same place.
-            float4 room = (high - low) * 0.5 + 0.01;
-            if (s.z > 0.25 && (any(was < low - room) || any(was > high + room))) {
-                float4 before = mul(frame.to_clip_last, float4(world_at(frame, (p + 0.5) * frame.size.zw, d), 1));
-                float expected = frame.lens.x / max(before.w, frame.lens.x);
-                bool same = abs(past.SampleLevel(then, 0).r - expected) < 0.03 * expected;
-                float turn = frame.expose.z * 0.7;
-                for (int k = 0; k < 16 && same; k++) {
-                    float a = k * 2.39996 + turn, far = 2.5 + k * 0.8;
-                    int2 q = clamp(int2(id.xy) + int2(round(float2(cos(a), sin(a)) * far)), 0, int2(size) - 1);
-                    float4 qs = TEXEL(surface, min(q * 2, int2(frame.size.xy) - 1), frame.size.zw);
-                    if (dot(unfold(qs.xy), n) < 0.95 || abs(qs.z - s.z) > 0.1) continue;
-                    float4 r = TEXEL(rays, q, 1 / size);
-                    r.rgb /= 1 + luminance(r.rgb) * squeeze;
-                    low = min(low, r);
-                    high = max(high, r);
-                }
-                room = (high - low) * 0.5 + 0.01;
-            }
-            was = clamp(was, low - room, high + room);
-            now = lerp(was, now, max(0.08, 1 / mine.seen.x));
+    mean /= max(samples, 1); second /= max(samples, 1);
+    float local_variance = max(second - mean * mean, 0);
+    // A half texel represents full pixel 2*q, not the centre of its two-by-two square.
+    float2 then = uv + REFLECTION_FETCH(motion, p, frame.size.zw).xy + mine.history.yz - frame.lens.zw;
+    float2 previous = then * frame.size.xy * 0.5 - 0.25;
+    int2 base = int2(floor(previous));
+    float2 f = frac(previous);
+    float4 old = 0, strongest = 0;
+    float2 stats = 0;
+    float count = 0, weights = 0;
+    float expected = abs(mul(frame.to_clip_last, float4(world_at(frame, uv, d), 1)).w);
+    float exposure = frame.expose.x / max(frame.expose.y, 1e-9);
+    if (mine.history.x > 1 && frame.expose.w > 0) [unroll] for (int ty = 0; ty < 2; ty++) [unroll] for (int tx = 0; tx < 2; tx++) {
+        int2 q = base + int2(tx, ty);
+        if (any(q < 0) || any(q >= size)) continue;
+        float4 g = REFLECTION_FETCH(past_geometry, q, inv), m = reflection_stats(REFLECTION_FETCH(past_moments, q, inv));
+        if (m.z < 1 || m.w != identity || dot(normal, unfold(g.xy)) < 0.95 || abs(g.w - s.z) > 0.1) continue;
+        if (abs(exp2(g.z) - 1 - expected) > max(0.015, expected * 0.015)) continue;
+        float w = (tx == 0 ? 1 - f.x : f.x) * (ty == 0 ? 1 - f.y : f.y);
+        float4 before = REFLECTION_FETCH(last, q, inv); before.rgb *= exposure;
+        old += before * w; stats += m.xy * float2(exposure, exposure * exposure) * w;
+        float4 hit = reflection_hit_read(REFLECTION_FETCH(past_witness, q, inv));
+        hit.zw *= exposure;
+        if (hit.w * w > strongest.w) strongest = float4(hit.xyz, hit.w * w);
+        count += m.z * w; weights += w;
+    }
+    float2 result_moments = float2(y, y * y + local_variance);
+    float length = 1;
+    float4 new_hit = reflection_hit_read(REFLECTION_FETCH(raw_witness, pixel, inv));
+    if (weights > 0.05) {
+        old /= weights; stats /= weights; count /= weights;
+        float cap = s.z < 0.12 ? 3 : (s.z < 0.25 ? 8 : 24);
+        count = min(count, cap);
+        float alpha = 1 / (count + 1);
+        // Re-read the dominant incident sample, rather than mistaking a noisy new ray for a change.
+        // Its place is in the preceding, unjittered picture. Surface motion at the hit carries it forward.
+        float reactive = 0;
+        if (strongest.w > 0) {
+            float3 checked = incident.SampleLevel(strongest.xy, 0).rgb * exposure;
+            float value = luminance(checked);
+            float difference = abs(value - strongest.z) / max(max(value, strongest.z), 0.01);
+            reactive = smoothstep(0.1, 0.6, difference);
+            if (strongest.z > 0.01 && value < strongest.z * 0.05) reactive = 1;
+            if (any(strongest.xy <= 0) || any(strongest.xy >= 1)) reactive = 1;
+            int2 at = clamp(int2((strongest.xy + frame.lens.zw) * frame.size.xy), 0, int2(frame.size.xy) - 1);
+            strongest.xy -= REFLECTION_FETCH(motion, at, frame.size.zw).xy;
+            strongest.z = value;
+            strongest.w *= (1 - alpha) * (1 - reactive);
         }
+        alpha = max(alpha, reactive);
+        now = lerp(old, now, alpha);
+        result_moments = lerp(stats, result_moments, alpha);
+        length = min(count + 1, 1 / alpha);
     }
-    now.rgb /= max(1 - luminance(now.rgb) * squeeze, 0.001);
-    COMPUTE_STORE(mirror, id.xy, now);
+    if (strongest.w > new_hit.w) new_hit = strongest;
+    COMPUTE_STORE(witness, pixel, reflection_hit_pack(new_hit));
+    COMPUTE_STORE(temporal, pixel, reflection_half(reflection_positive(now)));
+    COMPUTE_STORE(moments, pixel, reflection_pack(result_moments, length, identity));
+    COMPUTE_STORE(geometry, pixel, float4(s.xy, reflection_half(log2(1 + far)), s.z));
 }

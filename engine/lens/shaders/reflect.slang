@@ -20,6 +20,10 @@ float4 reflect_fs(Cover i) : SV_Target
     float d = DEPTH_LEVEL(depth, i.uv, 0).r;
     float4 g = surface.SampleLevel(i.uv, 0);
     if (d <= 0 || g.z > 0.8) return 0;
+    // A layer's rough reflection already has a smoothed estimate. Hand the light to it over the same
+    // roughness interval as light.Dynamic, instead of replacing it with one screen sample per frame.
+    float share = mine.strength.y > 0 ? 1 - smoothstep(0.3, 0.5, g.z) : 1;
+    if (share <= 0) return 0;
     // The four rays around, each as far as it lies on the same surface.
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = i.pos.xy * 0.5 - 0.25;
@@ -44,7 +48,7 @@ float4 reflect_fs(Cover i) : SV_Target
     // What smooth things mirror in `ambient` now: the sky, or in a room what a layer found there. To take out the whole sky in a
     // room would leave less than no light.
     float3 there = mine.strength.y > 0 ? mirrored.SampleLevel(i.uv, 0).rgb : sharp_light(environment, toward, s.roughness) * frame.expose.x * surface_occlusion(g);
-    float3 change = reflect_around(s, 0, 1) * (seen.rgb * surface_occlusion(g) - there * seen.a) * mine.strength.x;
+    float3 change = reflect_around(s, 0, 1) * (seen.rgb * surface_occlusion(g) - there * seen.a) * mine.strength.x * share;
     // Adding multiplies by the alpha here, and leaves the key of the thing in `ambient.a` alone.
     return float4(clamp(change, -60000, 60000), 1);
 }

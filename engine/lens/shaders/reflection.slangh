@@ -1,0 +1,73 @@
+// Private storage for reflection history. Light and coverage stay linear; moments use logarithms.
+#ifndef LENS_REFLECTION
+#define LENS_REFLECTION
+// WGSL numeric maps are sampler-free loads, so R32 maps need no optional float32 filtering.
+#ifdef SACK_WGSL
+#define REFLECTION_MAP Texture2D<float4>
+#define REFLECTION_DATA(name, n) COMPUTE_READ(Texture2D<float4>, name, n)
+#define REFLECTION_FETCH(t, p, one) t.Load(int3(p, 0))
+#else
+#define REFLECTION_MAP Sampler2D
+#define REFLECTION_DATA(name, n) COMPUTE_SAMPLED(Sampler2D, name, n)
+#define REFLECTION_FETCH(t, p, one) TEXEL(t, p, one)
+#endif
+float reflection_half(float v)
+{
+    float a = abs(v);
+    if (a < 0.00006103515625) return sign(v) * floor(a * 16777216 + 0.5) / 16777216;
+    uint bits = asuint(a);
+    return sign(v) * asfloat((bits + 0xfffu + ((bits >> 13) & 1u)) & 0xffffe000u);
+}
+float4 reflection_half(float4 v) { return float4(reflection_half(v.x), reflection_half(v.y), reflection_half(v.z), reflection_half(v.w)); }
+float4 reflection_stats(float4 v) { return float4(max(exp2(v.xy) - 1, 0), v.zw); }
+float4 reflection_pack(float2 moments, float count, float identity)
+{
+    return float4(reflection_half(log2(1 + max(moments.x, 0))), reflection_half(log2(1 + max(moments.y, 0))), reflection_half(count), identity);
+}
+// Two intervals of finite normal half bit patterns give 60,001 exact codes for each packed digit.
+// The value is an opaque code, never a coordinate until decoded. Whole-texel sampling is required.
+float reflection_word(uint n) { return f16tof32(n <= 30000 ? 1024 + n : 0x8400 + n - 30001); }
+uint reflection_word_read(float value)
+{
+    uint bits = f32tof16(value), magnitude = bits & 0x7fffu;
+    if (magnitude < 1024 || magnitude > 31024) return 0;
+    return magnitude - 1024 + ((bits & 0x8000u) != 0 ? 30001u : 0u);
+}
+// Pack 62 bits as four base-60,001 digits. Each digit is one finite normal half code.
+// This gives 19 bits per screen axis and 12 bits per logarithmic luminance without 64-bit shader arithmetic.
+uint reflection_light_code(float value) { return value <= 0 ? 0u : 1u + uint(round(saturate((log2(value) + 24) / 40) * 4094)); }
+float reflection_light_read(uint value) { return value == 0 ? 0 : exp2((value - 1) * (40.0 / 4094) - 24); }
+float4 reflection_hit_pack(float4 value)
+{
+    uint x = uint(round(saturate(value.x) * 524287)), y = uint(round(saturate(value.y) * 524287));
+    uint lo = x | (y << 19);
+    uint hi = (y >> 13) | (reflection_light_code(value.z) << 6) | (reflection_light_code(value.w) << 18);
+    uint4 limbs = uint4(lo & 65535u, lo >> 16, hi & 65535u, hi >> 16);
+    float4 result = 0;
+    [unroll] for (int digit = 0; digit < 4; digit++) {
+        uint remainder = 0;
+        [unroll] for (int k = 3; k >= 0; k--) {
+            uint part = (remainder << 16) | limbs[k], quotient = part / 60001u;
+            remainder = part - quotient * 60001u;
+            limbs[k] = quotient;
+        }
+        result[digit] = reflection_word(remainder);
+    }
+    return result;
+}
+float4 reflection_hit_read(float4 value)
+{
+    uint4 limbs = 0;
+    [unroll] for (int digit = 3; digit >= 0; digit--) {
+        uint carry = reflection_word_read(value[digit]);
+        [unroll] for (int k = 0; k < 4; k++) {
+            uint product = limbs[k] * 60001u + carry;
+            limbs[k] = product & 65535u;
+            carry = product >> 16;
+        }
+    }
+    uint lo = limbs.x | (limbs.y << 16), hi = limbs.z | (limbs.w << 16);
+    return float4((lo & 524287u) / 524287.0, ((lo >> 19) | ((hi & 63u) << 13)) / 524287.0, reflection_light_read((hi >> 6) & 4095u), reflection_light_read((hi >> 18) & 4095u));
+}
+float4 reflection_positive(float4 v) { return all(isfinite(v)) ? clamp(v, 0, float4(1000, 1000, 1000, 1)) : 0; }
+#endif

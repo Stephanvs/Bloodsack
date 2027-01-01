@@ -1,0 +1,58 @@
+/// The real texture conversion, not a CPU approximation of the metadata codec.
+namespace lens_check.sheen
+
+fn float_at(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(bytes[at].to_u32() | bytes[at + 1].to_u32() << 8 | bytes[at + 2].to_u32() << 16 | bytes[at + 3].to_u32() << 24)
+}
+
+fn check_codec(mut s: lens_check.Studio) -> str needs { gpu.Driver } fails { gpu.Error } {
+    let source = s.g.texture(gpu.TextureSpec { width: 1024, height: 512, format: .Rgba32Float, uses: gpu.TextureUse { sampled: true } })?
+    let packed = s.g.texture(gpu.TextureSpec { width: 1024, height: 512, format: .Rgba16Float, uses: gpu.TextureUse { sampled: true, compute_write: true } })?
+    let result = s.g.texture(gpu.TextureSpec { width: 1024, height: 512, format: .Rgba32Float, uses: gpu.TextureUse { compute_write: true } })?
+    let point = s.g.sampler(gpu.SamplerSpec { smooth: false })?
+    let encode = s.g.compute(lens_check.reflection_encode_cs())?
+    let decode = s.g.compute(lens_check.reflection_decode_cs())?
+    let bytes = std.bytes.Bytes.new()
+    let expected: Vec<f32> = []
+    for i in 0..524288u32 {
+        let n = i % 524288
+        for value in [n.to_f32() / 524287.0, (524287 - n).to_f32() / 524287.0, std.num.min(60000.0, std.f32.pow(10.0, (i % 101).to_f32() * 0.1 - 3.0)), std.f32.pow(10.0, (i % 67).to_f32() * 0.1 - 4.0)] {
+            expected.push(value)
+            bytes.push_u32_le(value.to_bits())
+        }
+    }
+    let staging = s.g.staging(8388608)?
+    let c = s.g.commands()?
+    staging.image(s.g, source, std.bytes.Bytes.into_vec(move bytes))
+    staging.flush(s.g, mut c)
+    s.g.release_staging(move staging)
+    let p = c.compute([gpu.TextureWrite { texture: packed }], [])
+    p.bind(encode)
+    p.textures([gpu.Sampled { texture: source, sampler: point }])
+    p.dispatch(128, 64)
+    p.end()
+    let p = c.compute([gpu.TextureWrite { texture: result }], [])
+    p.bind(decode)
+    p.textures([gpu.Sampled { texture: packed, sampler: point }])
+    p.dispatch(128, 64)
+    p.end()
+    c.submit_and_wait(s.g)?
+    let actual = s.g.read_texture(result)?
+    let position_error = 0.0f32
+    let light_error = 0.0f32
+    let good = true
+    for i in 0..expected.len() {
+        let value = float_at(actual, i * 4)
+        good = good && value.is_finite()
+        if i % 4 < 2 { position_error = std.num.max(position_error, (value - expected[i]).abs()) }
+        else { light_error = std.num.max(light_error, (value - expected[i]).abs() / std.num.max(expected[i], 0.00001)) }
+    }
+    good = good && position_error < 0.000001 && light_error < 0.0035
+    s.g.release_texture(source)
+    s.g.release_texture(packed)
+    s.g.release_texture(result)
+    s.g.release_sampler(point)
+    let report = "${if good { "PASS" } else { "FAIL" }} packed witness: all 524,288 coordinates and HDR pairs, uv=$position_error light=$light_error\n"
+    if !good { fail gpu.Error { what: "reflection metadata codec", why: report } }
+    report
+}
