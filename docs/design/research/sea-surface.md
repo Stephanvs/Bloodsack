@@ -29,7 +29,9 @@ Three separately acquired and released card turns on the shared Windows machine.
 
 Per-turn sea medians are 0.611328, 0.611328, 0.611328 ms. Five-second CPU samples are 86.41%, 72.27%, 64.07%. The 0.8 ms target still has to cover the final optics; this checkpoint is not a final budget claim. Two earlier turns before the CPU readiness guard found sea medians 0.617472 and 0.609280 ms, with a retained busy-machine maximum of 1.558528 ms. They are not mixed into the final table.
 
-![The 1440p timing view](sea-surface-pictures/half-sea.png)
+![The 1440p timing view, reduced to 1280 x 720 for the report](sea-surface-pictures/half-sea.png)
+
+The report figure is reduced to 1280 x 720; the measured workload remains 2560 x 1440.
 
 ## Correctness and preparation
 
