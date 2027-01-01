@@ -4,6 +4,8 @@ VERTEX_STORAGE(StructuredBuffer<float4>, patches, 1);
 
 Ground instance_ground(uint which)
 {
+    // SV_InstanceID is relative to the draw on every backend. The common block owns the record base.
+    which += uint(ground.patch.z);
     Ground choice = ground;
     choice.patch = patches[which * 3];
     float4 extra = patches[which * 3 + 1];

@@ -77,7 +77,7 @@ fn page_batch_room(build: assets.GroundBuild) -> u64 {
     let near = page_patch_capacity(build); let far = (build.pages * build.pages).to_u64()
     // Twenty view/map caches and four shared far layers. Each owns exact CPU records,
     // one GPU buffer and three fenced staging allocations. Plans allow twice Vec's live length.
-    (20 * near + 4 * far) * 48 * 5 + 4 * near * 80 + 64 * 1024
+    (20 * near + 4 * far) * 48 * 5 + 4 * near * 80 + 20 * near + 64 * 1024
 }
 
 struct PatchUpload { staging: gpu.Staging, fence: gpu.Readback, state: u32 = 0, ticket: u64 = 0, receipt: Option<gpu.Submission> = .None }
@@ -89,6 +89,7 @@ struct PatchBatch {
     clip: math.Mat4 = math.Mat4.IDENTITY
     buffer: Option<gpu.Buffer> = .None
     words: Vec<f32> = []
+    included: Vec<u8> = []
     counts: [u32; 8] = [0; 8]
     firsts: [u32; 8] = [0; 8]
     uploads: Vec<PatchUpload> = []
@@ -99,8 +100,12 @@ struct PatchDraw { buffer: gpu.Buffer, counts: [u32; 8], firsts: [u32; 8] }
 struct PatchBatches { entries: Vec<PatchBatch> = [], fallbacks: u64 = 0 }
 fn patch_group(cells: u32) -> u64 { (31 - cells.leading_zeros()).to_u64() }
 fn PatchBatch.draw(b: PatchBatch) -> Option<PatchDraw> { if b.buffer is .Some(buffer) { .Some(PatchDraw { buffer, counts: b.counts, firsts: b.firsts }) } else { .None } }
-fn PatchDraw.send(d: PatchDraw, mut pass: gpu.RenderPass) needs { gpu.Driver } {
-    for n in 0..8u32 { if d.counts[n.to_u64()] != 0 { pass.draw((1u32 << n) * (1u32 << n) * 6, instances: d.counts[n.to_u64()], first_instance: d.firsts[n.to_u64()]) } }
+fn PatchDraw.send(d: PatchDraw, mut c: gpu.Commands, mut pass: gpu.RenderPass, header: [f32]) needs { gpu.Driver } {
+    let nums = header.to_vec()
+    for n in 0..8u32 { if d.counts[n.to_u64()] != 0 {
+        nums[30] = d.firsts[n.to_u64()].to_f32(); c.vertex_uniform(1, nums)
+        pass.draw((1u32 << n) * (1u32 << n) * 6, instances: d.counts[n.to_u64()])
+    } }
 }
 fn PatchBatch.close(mut b: PatchBatch, mut g: gpu.Gpu) needs { gpu.Driver } {
     while b.uploads.try_pop() is .Some(upload) { if upload.receipt is .Some(receipt) { receipt.close() }; upload.fence.close(g); g.release_staging(move upload.staging) }
@@ -115,7 +120,7 @@ fn PatchBatches.close(mut batches: PatchBatches, mut g: gpu.Gpu) needs { gpu.Dri
 }
 fn PatchBatches.room(batches: PatchBatches) -> u64 {
     let bytes: u64 = 0
-    for batch in batches.entries { if batch.buffer is .Some(buffer) { bytes += buffer.bytes.to_u64() }; for upload in batch.uploads { bytes += upload.staging.bytes }; bytes += batch.words.len() * 4 }
+    for batch in batches.entries { if batch.buffer is .Some(buffer) { bytes += buffer.bytes.to_u64() }; for upload in batch.uploads { bytes += upload.staging.bytes }; bytes += batch.words.len() * 4 + batch.included.len() }
     bytes
 }
 fn PatchBatches.slot(mut batches: PatchBatches, view: u64, map: u32) -> u64 {
@@ -147,6 +152,7 @@ fn PatchBatch.free(mut b: PatchBatch, mut g: gpu.Gpu, capacity: u64) -> Option<u
     if b.buffer.is_none() {
         b.buffer = .Some(g.buffer(bytes.to_u32(), gpu.BufferUse { storage: true })?)
         b.words = Vec.filled(capacity * 12, 0.0)
+        b.included = Vec.filled(capacity, 0)
         for _ in 0..3 { b.uploads.push(PatchUpload { staging: g.staging(bytes.to_u32())?, fence: gpu.Readback.new() }) }
     }
     for n in 0..b.uploads.len() {
@@ -185,15 +191,22 @@ fn PatchBatches.prepare(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Co
     let slot = batches.slot(plan.view, map)
     let batch = std.mem.replace(mut batches.entries[slot], PatchBatch { view: plan.view, map })
     let result = try {
-        if batch.valid && batch.serial == plan.serial && batch.clip == clip { batch.draw() }
+        let planes = render.Planes.of(clip)
+        let same = batch.valid && batch.serial == plan.serial
+        if same { for n in 0..plan.patches.len() { if batch.included[n] == 0 && planes.touch(plan.spheres[n].centre, plan.spheres[n].radius) { same = false; break } } }
+        if same { batch.draw() }
         else if batch.free(mut g, capacity)? is .Some(free) {
-            let planes = render.Planes.of(clip); batch.counts = [0; 8]
-            for n in 0..plan.patches.len() { let sphere = plan.spheres[n]; if planes.touch(sphere.centre, sphere.radius) { batch.counts[patch_group(plan.patches[n].cells)] += 1 } }
+            if !batch.valid || batch.serial != plan.serial { for value in mut batch.included { value = 0 } }
+            batch.counts = [0; 8]
+            for n in 0..plan.patches.len() {
+                let sphere = plan.spheres[n]
+                if batch.included[n] != 0 || planes.touch(sphere.centre, sphere.radius) { batch.included[n] = 1; batch.counts[patch_group(plan.patches[n].cells)] += 1 }
+            }
             let count = batch.starts()
             if count > capacity { fail gpu.Error { what: "batch ground patches", why: "patch planning exceeded its reserved instance capacity" } }
             let next = batch.firsts
             for n in 0..plan.patches.len() {
-                let sphere = plan.spheres[n]; if !planes.touch(sphere.centre, sphere.radius) { continue }
+                if batch.included[n] == 0 { continue }
                 let p = plan.patches[n]; let group = patch_group(p.cells)
                 patch_record(mut batch.words, next[group].to_u64(), p, size); next[group] += 1
             }

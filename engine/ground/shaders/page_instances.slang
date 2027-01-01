@@ -4,6 +4,7 @@ VERTEX_STORAGE(StructuredBuffer<float4>, patches, 2);
 
 Ground page_instance_ground(uint which)
 {
+    which += uint(ground.patch.z);
     Ground choice = ground;
     choice.patch = patches[which * 3];
     choice.morph.xy = patches[which * 3 + 1].xy;
@@ -17,6 +18,7 @@ Ground page_instance_ground(uint which)
 }
 PageField page_instance_field(uint which)
 {
+    which += uint(ground.patch.z);
     PageField selected = field;
     float slot = patches[which * 3 + 1].z;
     if (slot > 0) selected.range.w = -slot;
