@@ -91,6 +91,12 @@ ground meshes, before it reads the compact saved samples. The encoded checkpoint
 meshes, but this short-lived old-world copy is additional memory during restore. Replay duplication
 also retains its existing full-world copy semantics. A reload-specific copy seam remains future work.
 
+Another unresolved corner is total workspace refusal: preflight currently admits actor collection
+across all sources together. If one source refuses even the base workspace, that call also skips
+refreshing other sources. Existing actors over the refused source are held; continued multi-source
+refresh and a body introduced during total refusal are not proven by this piece. This differs from
+a crowded valid source, where individual admission and continued player movement are tested.
+
 Admission gives followed player centres and nearby moving bodies priority, then awake bodies and
 sleepers by distance with stable ties. Unserved ranges wait individually. An oversized requirement
 union cannot freeze served players. Sleeping bodies retain their sleeping groups through eviction
@@ -111,6 +117,39 @@ than the former 768 KiB physics cap and continues byte for byte after restore. T
 stand_on refusal passes. Disabling the solver mask or writing expanded checkpoint meshes makes the
 intended focused test fail; both deliberate faults were restored. Final package counts and repeated
 CPU times are recorded with their measured source below. No finished-walk claim is made yet.
+
+### Collision processor cost and repair checks
+
+Measured source: `8419655fc44747943ef9f9e6e9ac20391ae6b6676d9daa07dc32a4d0f782bec7`.
+The CPU-only `ground_check.collision_time.main` fixture compares identical 128-cell flat geometry
+and Body/Collider components. Every mesh is ready before bodies are added. It measures one continuous
+calling-thread kernel-plus-user interval, divided by fixed steps, with other swarm work continuing.
+Three paired rounds use ordinary/paged, paged/ordinary and ordinary/paged order. Sleeping runs settle
+for 300 steps then measure 8,192; forced-awake runs warm 64 then measure 2,048 (8,192 for zero bodies).
+The earlier short 256-step awake samples are retained as preliminary data, outside these summaries.
+
+![Collision processor increments, with ranges](ground-collision-times.svg)
+
+| State | Bodies | Median extra ms per step | Smallest | Largest |
+|---|---:|---:|---:|---:|
+| Sleeping | 0 | 0.002 | 0.000 | 0.004 |
+| Sleeping | 200 | 0.046 | 0.040 | 0.050 |
+| Sleeping | 2,000 | 0.374 | 0.355 | 0.414 |
+| Forced awake | 0 | 0.000 | 0.000 | 0.004 |
+| Forced awake | 200 | 0.023 | 0.023 | 0.046 |
+| Forced awake | 2,000 | 0.847 | 0.435 | 1.648 |
+
+Every run has zero warm heap allocations; contact counts and complete physics digests agree exactly
+between ordinary and paged pairs. Sleeping 2,000-body steps meet the revised 0.5-ms ceiling and miss
+the original 0.3-ms wish. The forced-awake median misses both, with substantial variation between
+pairs. No stronger processor-time claim is made. The [raw samples and method](ground-collision-times.json)
+include absolute costs, all paired increments and every preliminary short awake interval.
+
+Final repaired packages pass: phys3 269/269, sack 464/464 and worlds 100/100. Those include the 300-crate
+walking case, exact 2,000-body checkpoint continuation and one updating diagnostic. Reintroducing
+the global crowd hold, the former whole-physics cap or accumulating wait diagnostics makes each
+corresponding focused test fail; all three deliberate faults were restored. Edit-check passes 3/3.
+Full verification remains with CI.
 
 ## Follow-up to the read-only drawing piece
 
