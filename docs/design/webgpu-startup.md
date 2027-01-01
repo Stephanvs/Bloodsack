@@ -143,6 +143,11 @@ Dynamic on a following frame only when they have finished, with one cut passed
 to other temporal layers. Hosts that do not request preparation keep the old
 drawing path. The default low-storage fallback still uses basic lighting.
 
+While basic lighting is visible, the same readiness pass takes the arriving CPU
+model geometry for the existing incremental tree builder. Opening the full GPU
+kit preserves those trees. This avoids a synchronous GPU readback when Dynamic
+starts; the transition regression runs with such readbacks refused.
+
 All 206 light/render package tests pass. The transition regression also observes
 the cut from another provided layer, independently of texture reallocation.
 Four deliberate faults are caught: missing basic fallback, missing lighting
