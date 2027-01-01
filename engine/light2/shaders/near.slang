@@ -3,13 +3,23 @@
 // where all of it is nearer, in full shadow. Only between them has a shader to look closer.
 #include "cells.slangh"
 #include "row.slangh"
+#ifdef SACK_WGSL
+COMPUTE_READ(Texture2D<float2>, ways, 0);
+#else
 COMPUTE_SAMPLED(Sampler2D, ways, 0);
+#endif
 COMPUTE_READ(StructuredBuffer<Row>, rows, 1);
 COMPUTE_OUTPUT_2D(float4, around, 0, "rgba16f");
 COMPUTE_FRAME;
 COMPUTE_UNIFORM(Space, space, 1);
 
-float way_of(uint k, uint row) { return ways.SampleLevel((float2(k % WAYS, row) + 0.5) / float2(WAYS, MOST_ROWS), 0).r; }
+float way_of(uint k, uint row) {
+#ifdef SACK_WGSL
+    return ways.Load(int3(k % WAYS, row, 0)).r;
+#else
+    return ways.SampleLevel((float2(k % WAYS, row) + 0.5) / float2(WAYS, MOST_ROWS), 0).r;
+#endif
+}
 
 // Each group reads its 64 ways and those beside them, in blocks of 8.
 static const uint BLOCKS = 8 + 2 * WINDOW / 8;

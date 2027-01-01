@@ -50,7 +50,14 @@ Out lamp_vs(Lamp l, uint id : SV_VertexID)
 }
 
 FRAGMENT_SAMPLED(Sampler2D, casters, 0);
+#ifdef SACK_WGSL
+FRAGMENT_STORAGE(Texture2D<float2>, ways, 1);
+// Every caller addresses a texel centre. Numeric RG32Float needs no filtering feature.
+#define WAY_SAMPLE(at) ways.Load(int3(int2((at) * float2(WAYS, MOST_ROWS)), 0))
+#else
 FRAGMENT_SAMPLED(Sampler2D, ways, 1);
+#define WAY_SAMPLE(at) ways.SampleLevel(at, 0)
+#endif
 FRAGMENT_SAMPLED(Sampler2D, around, 2);
 FRAGMENT_STORAGE(StructuredBuffer<Row>, rows, 3);
 
@@ -72,7 +79,7 @@ float beside(uint row, float a, float side, float d, float gap, float own, float
 {
     float in_ = 0, out_ = -1, at = own;
     for (uint k = 1; k <= LOOKS; k++) {
-        float b = wide * k / LOOKS, way = ways.SampleLevel(table_at(row, a + side * b), 0).r;
+        float b = wide * k / LOOKS, way = WAY_SAMPLE(table_at(row, a + side * b)).r;
         bool dark = d > way + 0.5;
         if (dark) at = way;
         if (dark != hidden) { out_ = b; break; }
@@ -80,7 +87,7 @@ float beside(uint row, float a, float side, float d, float gap, float own, float
     }
     if (out_ < 0) return hidden ? 0 : 1;
     for (uint h = 0; h < HALVES; h++) {
-        float b = 0.5 * (in_ + out_), way = ways.SampleLevel(table_at(row, a + side * b), 0).r;
+        float b = 0.5 * (in_ + out_), way = WAY_SAMPLE(table_at(row, a + side * b)).r;
         bool dark = d > way + 0.5;
         if (dark) at = way;
         if (dark != hidden) out_ = b; else in_ = b;
@@ -118,7 +125,7 @@ float4 lamp_fs(Out i) : SV_Target
         if (solid) {
             // Into what stops it, light fades within a short way. And a lamp hangs a little before the picture, so it lights the front of
             // what is close to it, unless another thing is between the two.
-            float2 way = ways.SampleLevel(here, 0).rg;
+            float2 way = WAY_SAMPLE(here).rg;
             seen += max(saturate(1 - (d - way.r - 1) / sheet.into), d <= way.g + 1 ? before : 0);
             continue;
         }
@@ -132,7 +139,7 @@ float4 lamp_fs(Out i) : SV_Target
             wide = min(wide, edge(gap, near.z, d));
         }
         if (d > near.y + 1) continue;
-        float own = ways.SampleLevel(here, 0).r;
+        float own = WAY_SAMPLE(here).r;
         bool hidden = d > own + 0.5;
         seen += 0.5 * (beside(first + n, a, 1, d, gap, own, wide, hidden) + beside(first + n, a, -1, d, gap, own, wide, hidden));
     }
