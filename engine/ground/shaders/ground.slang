@@ -41,24 +41,26 @@ float3 turn(float4 rows[3], float3 p) { return float3(dot(rows[0].xyz, p), dot(r
 
 
 // The same vertex rule as worlds.Terrain.vertex: odd grid points approach the next coarser triangle.
-float3 point(uint id, out bool open, out float2 uv)
+float3 point_with(uint id, Ground choice, out bool open, out float2 uv)
 {
-    uint cells = uint(ground.patch.w), step = uint(ground.patch.z);
+    uint cells = uint(choice.patch.w), step = uint(choice.patch.z);
     uint quad = id / 6, corner = id % 6;
     uint2 offset = corner == 0 || corner == 3 ? uint2(0, 0) : corner == 1 || corner == 5 ? uint2(1, 1) : corner == 2 ? uint2(1, 0) : uint2(0, 1);
-    uint2 base = uint2(ground.patch.xy) + uint2(quad % cells, quad / cells) * step;
-    float count = heights[asuint(ground.grid.z) + (base.y / step) * uint(ground.grid.w) + base.x / step];
+    uint2 base = uint2(choice.patch.xy) + uint2(quad % cells, quad / cells) * step;
+    float count = heights[asuint(choice.grid.z) + (base.y / step) * uint(choice.grid.w) + base.x / step];
     open = count > 0 && count * 2 >= step * step;
     uint2 grid = base + offset * step;
-    float distance = max(length(float2(grid) * ground.grid.y - ground.eye.xy), ground.morph.z);
-    float k = saturate((distance - ground.morph.x) / max(ground.morph.y - ground.morph.x, 1e-8));
+    float distance = max(length(float2(grid) * choice.grid.y - choice.eye.xy), choice.morph.z);
+    float k = saturate((distance - choice.morph.x) / max(choice.morph.y - choice.morph.x, 1e-8));
     uv = float2(grid) - float2((grid / step) & 1) * (step * k);
     float2 low = floor(uv / step) * step, f = (uv - low) / step;
     float a = sample_height(low), d = sample_height(low + step);
     float h = f.x >= f.y ? a + (sample_height(low + float2(step, 0)) - a) * f.x + (d - sample_height(low + float2(step, 0))) * f.y
                         : a + (sample_height(low + float2(0, step)) - a) * f.y + (d - sample_height(low + float2(0, step))) * f.x;
-    return float3(uv.x * ground.grid.y, h, uv.y * ground.grid.y);
+    return float3(uv.x * choice.grid.y, h, uv.y * choice.grid.y);
 }
+
+float3 point(uint id, out bool open, out float2 uv) { return point_with(id, ground, open, uv); }
 
 [shader("vertex")]
 Seen ground_vs(uint id : SV_VertexID)

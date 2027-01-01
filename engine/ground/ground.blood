@@ -77,6 +77,8 @@ struct Land {
     full: bool = true
     painted: bool = false
     style: Style = Style {}
+    plans: Vec<PatchPlan> = []
+    batches: PatchBatches = PatchBatches {}
 }
 
 struct Picture {
@@ -92,7 +94,7 @@ struct Picture {
 
 struct GroundImage { source: gpu.Texture, texture: gpu.Texture, numbers: bool, used: bool = true }
 struct MaterialImages { images: Vec<GroundImage> = [], blank: Option<gpu.Texture> = .None, tiled: Option<gpu.Sampler> = .None }
-struct SurfaceMaterial { pipeline: Option<gpu.Pipeline> = .None, pictures: Vec<gpu.Sampled> = [], available: Vec<f32> = [] }
+struct SurfaceMaterial { pipeline: Option<gpu.Pipeline> = .None, pictures: Vec<gpu.Sampled> = [], available: Vec<f32> = [], batch: Option<PatchDraw> = .None }
 
 fn same_appearance(a: Style, b: Style) -> bool {
     a.layers == b.layers && a.high == b.high && a.height_fade == b.height_fade && a.steep == b.steep && a.slope_fade == b.slope_fade && a.blend == b.blend && a.color == b.color && a.roughness == b.roughness
@@ -146,6 +148,7 @@ fn history_at(n: u32) -> u64 {
 fn Land.refresh(mut land: Land, t: worlds.Terrain, painted: bool) {
     land.cut = land.buffer.is_none()
     if land.terrain.size() != t.size() || land.terrain.spacing() != t.spacing() || land.painted != painted {
+        land.plans.clear(); for batch in mut land.batches.entries { batch.valid = false }
         land.terrain = t.clone(); land.data.clear(); land.rows.clear(); land.cuts.clear()
         land.painted = painted
         land.full = true; land.dirty = true; land.cut = true; land.mark = mark_of(t)
@@ -248,11 +251,19 @@ pub layer Show: render.Passes, Shelf needs { render.Passes, gpu.Driver, render.L
         p.draw("ground shadow", shadow_spec(), order)
         p.draw("ground far", far_spec(), order)
         p.draw("ground numeric image", numeric_spec(), order)
+        p.draw("ground instances surface", surface_spec(false, true), order)
+        p.draw("ground instances layers", surface_spec(true, true), order)
+        p.draw("ground instances shadow", shadow_spec(true), order)
+        p.draw("ground instances far", far_spec(true), order)
         if paged {
             p.draw("ground pages surface", page_surface_spec(), .First)
             p.draw("ground pages layers", page_surface_spec(true), .First)
             p.draw("ground pages shadow", page_shadow_spec(), .First)
             p.draw("ground pages far", page_shadow_spec(true), .First)
+            p.draw("ground page instances surface", page_surface_spec(false, true), .First)
+            p.draw("ground page instances layers", page_surface_spec(true, true), .First)
+            p.draw("ground page instances shadow", page_shadow_spec(false, true), .First)
+            p.draw("ground page instances far", page_shadow_spec(true, true), .First)
         }
     }
 
@@ -326,14 +337,14 @@ fn hold_ground() -> std.sync.Shared<std.sync.Mutex<Picture>> needs { render.Laye
 
 fn Picture.prepare(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
     s.borrowing = false
-    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.dirty = true; land.full = true; land.cut = true }; for land in mut s.pages { land.forgot_device() }; s.materials.images.clear(); s.materials.blank = .None; s.materials.tiled = .None; s.device = g.id() }
+    if s.device != g.id() { for land in mut s.lands { land.buffer = .None; land.batches = PatchBatches {}; land.plans.clear(); land.dirty = true; land.full = true; land.cut = true }; for land in mut s.pages { land.forgot_device() }; s.materials.images.clear(); s.materials.blank = .None; s.materials.tiled = .None; s.device = g.id() }
     for land in mut s.pages {
         if !land.active { if land.retired(g)? { land.close(mut g, false) }; continue }
         land.upload(mut g, mut c, s.exact)?
     }
     s.pages.retain { land => land.active || land.buffer.is_some() }
     for land in mut s.lands {
-        if !land.active { if land.buffer is .Some(b) { g.release_buffer(b) }; land.buffer = .None; continue }
+        if !land.active { if land.buffer is .Some(b) { g.release_buffer(b) }; land.batches.close(mut g); land.buffer = .None; continue }
         if !land.dirty { continue }
         if land.data.is_empty() {
             land.data = ground_data(land.terrain)
@@ -477,10 +488,10 @@ fn MaterialImages.image(mut s: MaterialImages, mut g: gpu.Gpu, mut c: gpu.Comman
     .Some(texture)
 }
 
-fn MaterialImages.for_style(mut s: MaterialImages, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, style: Style, paged: bool) -> SurfaceMaterial needs { gpu.Driver } fails { gpu.Error } {
+fn MaterialImages.for_style(mut s: MaterialImages, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, style: Style, paged: bool, instances: bool = false) -> SurfaceMaterial needs { gpu.Driver } fails { gpu.Error } {
     let layered = !style.layers.is_empty()
-    let pipeline = if paged { f.pipeline(mut g, if layered { "ground pages layers" } else { "ground pages surface" }) { => page_surface_spec(layered) }? }
-        else { f.pipeline(mut g, if layered { "ground layers" } else { "ground surface" }) { => surface_spec(layered) }? }
+    let pipeline = if paged { f.pipeline(mut g, if instances { if layered { "ground page instances layers" } else { "ground page instances surface" } } else { if layered { "ground pages layers" } else { "ground pages surface" } }) { => page_surface_spec(layered, instances) }? }
+        else { f.pipeline(mut g, if instances { if layered { "ground instances layers" } else { "ground instances surface" } } else { if layered { "ground layers" } else { "ground surface" } }) { => surface_spec(layered, instances) }? }
     let out = SurfaceMaterial { pipeline: .Some(pipeline) }
     if layered {
         if s.tiled is .None { s.tiled = .Some(g.sampler(gpu.SamplerSpec { repeat: true, anisotropy: 16.0 })?) }
@@ -512,8 +523,16 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
     for land in s.pages { if land.active && !land.ready() { f.unfinished = if land.reset { "paged ground waits for its last submitted picture before replacing the source atlas" } else { "paged ground waits for its root page to finish uploading" } } }
     for image in mut s.materials.images { image.used = false }
     let ordinary: Vec<SurfaceMaterial> = []; let paged: Vec<SurfaceMaterial> = []
-    for land in s.lands { ordinary.push(if land.active { s.materials.for_style(mut g, mut c, mut f, land.style, false)? } else { SurfaceMaterial {} }) }
-    for land in s.pages { paged.push(if land.active && land.ready() { s.materials.for_style(mut g, mut c, mut f, land.style, true)? } else { SurfaceMaterial {} }) }
+    for land in mut s.lands {
+        if !land.active { ordinary.push(SurfaceMaterial {}); continue }
+        let batch = land.prepare_batch(mut g, mut c, f.view, f.view.to_clip_now, 0)?
+        let material = s.materials.for_style(mut g, mut c, mut f, land.style, false, batch.is_some())?; material.batch = batch; ordinary.push(move material)
+    }
+    for land in mut s.pages {
+        if !land.active || !land.ready() { paged.push(SurfaceMaterial {}); continue }
+        let batch = land.prepare_batch(mut g, mut c, f.view, f.view.to_clip_now, 0)?
+        let material = s.materials.for_style(mut g, mut c, mut f, land.style, true, batch.is_some())?; material.batch = batch; paged.push(move material)
+    }
     for image in s.materials.images { if !image.used { g.release_texture(image.texture) } }
     s.materials.images.retain { image => image.used }
     if !s.lands.any({ land => land.active && !land.style.layers.is_empty() }) && !s.pages.any({ land => land.active && !land.style.layers.is_empty() }) { s.materials.close(mut g) }
@@ -526,8 +545,14 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
         let .Some(pipeline) = material.pipeline else { continue }; pass.bind(pipeline)
         let layered = !land.style.layers.is_empty(); if layered { pass.textures(material.pictures) }
         let eye = land.at.to_local(f.view.eye)
-        pass.vertex_buffers([buffer])
         pass.buffers([buffer])
+        if material.batch is .Some(batch) {
+            pass.vertex_buffers([buffer, batch.buffer])
+            let nums = numbers(land, worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 0.0, morph_to: 1.0 }, eye, land.style)
+            if layered { for k in 0..4 { for map in 0..3 { nums[56 + k * 8 + map + 1] = material.available[k * 3 + map] } } }
+            c.vertex_uniform(1, nums); c.fragment_uniform(1, nums); batch.send(mut pass); continue
+        }
+        pass.vertex_buffers([buffer])
         for patch in land.terrain.patches(eye, land.style.detail) {
             if !visible(land.terrain, patch, land.at, f.view.to_clip) { continue }
             let nums = numbers(land, patch, eye, land.style)
@@ -541,23 +566,33 @@ fn Picture.surface(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: r
     pass.end()
 }
 
-fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
+fn Picture.shadows(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, far: bool) needs { gpu.Driver } fails { gpu.Error } {
     let pipeline = f.pipeline(mut g, if far { "ground far" } else { "ground shadow" }) { => if far { far_spec() } else { shadow_spec() } }?
+    let instanced = f.pipeline(mut g, if far { "ground instances far" } else { "ground instances shadow" }) { => if far { far_spec(true) } else { shadow_spec(true) } }?
     for look in f.world.looks {
         let other = look.canvas is .Own(_)
         if far != other || (!far && (!(look.canvas is .Shadow) || look.layer >= 4)) || look.idle { continue }
         if far && !look.cleared { continue }
         // Every view has four near maps; this pass draws only those of its own view.
         if !far && look.to_clip != f.view.shadows.to_clip[look.layer.to_u64()] { continue }
+        let batches: Vec<Option<PatchDraw>> = []
+        for land in mut s.lands { batches.push(if land.active { land.prepare_batch(mut g, mut c, f.view, look.to_clip, if far { 5 + look.layer } else { 1 + look.layer }, far)? } else { .None }) }
         let texture = if look.canvas is .Own(t) { t } else { f.texture("shadow") }
         let pass = c.render([], .Some(gpu.DepthTarget { texture, clear: .None, keep: true, layer: look.layer.to_u8() }))
         pass.bind(pipeline)
         c.vertex_uniform(2, gpu.matrix(look.to_clip))
-        for land in s.lands {
+        for n in 0..s.lands.len() {
+            let land = s.lands[n]
             if !land.active { continue }
             let .Some(buffer) = land.buffer else { continue }
             let eye = land.at.to_local(f.view.eye)
             let detail = if far { worlds.Detail { near: land.terrain.width() * 2.0 } } else { land.style.detail }
+            if batches[n] is .Some(batch) {
+                pass.bind(instanced); pass.vertex_buffers([buffer, batch.buffer])
+                c.vertex_uniform(1, numbers(land, worlds.Patch { x: 0, z: 0, step: 1, cells: 16, level: 0, morph_from: 0.0, morph_to: 1.0 }, eye, land.style))
+                batch.send(mut pass); continue
+            }
+            pass.bind(pipeline)
             pass.vertex_buffers([buffer])
             for patch in land.terrain.patches(eye, detail) {
                 if !visible(land.terrain, patch, land.at, look.to_clip) { continue }
@@ -570,9 +605,9 @@ fn Picture.shadows(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     s.page_shadows(mut g, mut c, mut f, far)?
 }
 
-fn surface_spec(layered: bool = false) -> gpu.GraphicsSpec {
-    gpu.GraphicsSpec { vertex: ground_vs(), fragment: if layered { ground_layer_fs() } else { ground_fs() }, outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back }
+fn surface_spec(layered: bool = false, instances: bool = false) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec { vertex: if instances { ground_instances_vs() } else { ground_vs() }, fragment: if layered { ground_layer_fs() } else { ground_fs() }, outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba8 }, gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rg16Float }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: true }), cull: .Back }
 }
 fn numeric_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: ground_data_fs(), outputs: [gpu.Output { format: .Rgba8 }] } }
-fn shadow_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth32, pass: .LessEqual, write: true }), cull: .Back } }
-fn far_spec() -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: ground_shadow_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth16, pass: .LessEqual, write: true }), cull: .Back } }
+fn shadow_spec(instances: bool = false) -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: if instances { ground_instances_shadow_vs() } else { ground_shadow_vs() }, fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth32, pass: .LessEqual, write: true }), cull: .Back } }
+fn far_spec(instances: bool = false) -> gpu.GraphicsSpec { gpu.GraphicsSpec { vertex: if instances { ground_instances_shadow_vs() } else { ground_shadow_vs() }, fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { format: .Depth16, pass: .LessEqual, write: true }), cull: .Back } }

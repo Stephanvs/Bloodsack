@@ -1,0 +1,124 @@
+/// A separate instrumented proof. The ordinary timing entry contains none of these per-call probes.
+namespace ground_check.landscape_profile
+
+@derive(Copy, std.Json)
+struct Sample {
+    cpu_ns: u64 = 0, record_cpu_ns: u64 = 0, cycles: u64 = 0, record_cycles: u64 = 0
+    loan_cycles: u64 = 0, prepare_cycles: u64 = 0, surface_cycles: u64 = 0, near_cycles: u64 = 0, far_cycles: u64 = 0
+    first_cycles: u64 = 0, numbers_cycles: u64 = 0, driver_cycles: u64 = 0
+    draws_surface: u64 = 0, draws_near: u64 = 0, draws_far: u64 = 0, uniforms: u64 = 0
+}
+struct State {
+    frame: u64 = 0, began: u64 = 0, began_cycles: u64 = 0, submitted: u64 = 0, submitted_cycles: u64 = 0
+    group: u32 = 0, anchor: u64 = 0, first: bool = true
+    current: Sample = Sample {}, rows: Vec<Sample> = []
+}
+service Metrics {
+    fn begin(); fn submit(); fn end(); fn rows() -> Vec<Sample>;
+    fn phase(which: u32, cycles: u64); fn group(name: str); fn buffers(at: u64);
+    fn uniform(stage: gpu.Stage, slot: u32, at: u64); fn sent(at: u64, cycles: u64, draw: bool);
+}
+fn ticks() -> u64 needs { ground_check.landscape_time.ThreadTimes } { ground_check.landscape_time.processor_cycles() }
+fn cpu() -> u64 needs { ground_check.landscape_time.ThreadTimes } { ground_check.landscape_time.processor_ns() }
+fn close(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+layer Collect: Metrics needs { ground_check.landscape_time.ThreadTimes } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State {});
+    defer close(move held);
+    fn begin() { std.sync.Shared.with_mutex(held) { mut x => x.frame += 1; x.current = Sample {}; x.submitted = 0; x.submitted_cycles = 0; x.began = cpu(); x.began_cycles = ticks(); x.anchor = 0 } }
+    fn submit() { std.sync.Shared.with_mutex(held) { mut x => if x.began_cycles != 0 && x.submitted_cycles == 0 { x.submitted_cycles = ticks(); x.submitted = cpu() } } }
+    fn end() {
+        let ended = cpu(); let end_cycles = ticks()
+        std.sync.Shared.with_mutex(held) { mut x =>
+            if x.frame > 400 && x.frame <= 640 && x.submitted_cycles >= x.began_cycles {
+                x.current.cpu_ns = ended - x.began; x.current.record_cpu_ns = x.submitted - x.began
+                x.current.cycles = end_cycles - x.began_cycles; x.current.record_cycles = x.submitted_cycles - x.began_cycles
+                x.rows.push(x.current)
+            }
+            x.began_cycles = 0
+        }
+    }
+    fn rows() -> Vec<Sample> { std.sync.Shared.with_mutex(held) { mut x => x.rows.clone() } }
+    fn phase(which: u32, cycles: u64) { std.sync.Shared.with_mutex(held) { mut x =>
+        match which { 0 => x.current.prepare_cycles += cycles, 1 => x.current.surface_cycles += cycles, 2 => x.current.near_cycles += cycles, 3 => x.current.far_cycles += cycles, _ => x.current.loan_cycles += cycles }
+    } }
+    fn group(name: str) { std.sync.Shared.with_mutex(held) { mut x => x.group = match name { "ground surface" => 1, "ground shadows" => 2, "ground far shadows" => 3, _ => 0 }; x.anchor = 0; x.first = true } }
+    fn buffers(at: u64) { std.sync.Shared.with_mutex(held) { mut x => x.anchor = at; x.first = true } }
+    fn uniform(stage: gpu.Stage, slot: u32, at: u64) { std.sync.Shared.with_mutex(held) { mut x =>
+        if x.group == 0 { return }
+        x.current.uniforms += 1
+        if stage == .Vertex && slot == 1 && x.anchor != 0 {
+            if x.first { x.current.first_cycles += at - x.anchor; x.first = false }
+            else { x.current.numbers_cycles += at - x.anchor }
+        }
+    } }
+    fn sent(at: u64, cycles: u64, draw: bool) { std.sync.Shared.with_mutex(held) { mut x =>
+        if x.group == 0 { return }
+        x.current.driver_cycles += cycles; x.anchor = at
+        if draw { match x.group { 1 => x.current.draws_surface += 1, 2 => x.current.draws_near += 1, _ => x.current.draws_far += 1 } }
+    } }
+}
+layer Calls: gpu.Driver needs { gpu.Driver, Metrics, ground_check.landscape_time.ThreadTimes } {
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } { Metrics.submit(); gpu.Driver.submit(device, c, wait)? }
+    fn group(c: u64, name: str) { Metrics.group(name); gpu.Driver.group(c, name) }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) { gpu.Driver.bind_buffers(p, stage, xs); if stage == .Vertex { Metrics.buffers(ticks()) } }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        let before = ticks(); Metrics.uniform(stage, slot, before); let sent = ticks()
+        gpu.Driver.uniform_f32(c, stage, slot, data)
+        let after = ticks(); Metrics.sent(after, after - sent, false)
+    }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) {
+        let before = ticks(); gpu.Driver.draw(p, vertices, how); let after = ticks(); Metrics.sent(after, after - before, true)
+    }
+    ..
+}
+layer SubmitOnly: gpu.Driver needs { gpu.Driver, Metrics } {
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } { Metrics.submit(); gpu.Driver.submit(device, c, wait)? }
+    ..
+}
+layer Passes: render.Passes needs { render.Passes, Metrics, ground_check.landscape_time.ThreadTimes } {
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        let which: u32 = match f.name { "ground prepare" => 0, "ground surface" => 1, "ground shadows" => 2, "ground far shadows" => 3, _ => 9 }
+        if which == 9 { return render.Passes.run(mut g, mut c, mut f)? }
+        let before = ticks(); let result = try render.Passes.run(mut g, mut c, mut f)
+        Metrics.phase(which, ticks() - before); result?
+    }
+    ..
+}
+layer Shelf: ground.Shelf needs { ground.Shelf, Metrics, ground_check.landscape_time.ThreadTimes } {
+    fn lend(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Transform3>, style: ground.Style) { let before = ticks(); ground.Shelf.lend(terrain, transform, style); Metrics.phase(4, ticks() - before) }
+    fn lend_pages(terrain: sack.Store<worlds.GroundStream>, transform: sack.Store<sack.Transform3>, style: ground.Style) { let before = ticks(); ground.Shelf.lend_pages(terrain, transform, style); Metrics.phase(4, ticks() - before) }
+}
+layer Host: sack.Host needs { sack.Host, Metrics } {
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } { let input = sack.Host.next_frame(window)?; Metrics.begin(); input }
+    fn present(out: sack.FrameOut) fails { sack.HostError } { sack.Host.present(out)?; Metrics.end() }
+    ..
+}
+
+/// Writes 240 instrumented CPU/cycle samples after 400 warm-up pictures. Arguments: ASSETS [still|walk] [none|ordinary|paged].
+/// First-patch gaps include planning, initial culling and one uniform construction; later gaps include culling and uniform construction.
+/// Driver intervals cover uniform and draw calls. Fine probes add overhead, so use landscape_time for uninstrumented totals.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.is_empty() || !(std.os.target() is .Windows) { std.sys.Stdio.eprintln("landscape-profile ASSETS [still|walk] [none|ordinary|paged], on Windows"); return 2 }
+    let site: u32 = if args.len() > 1 && args[1] == "walk" { 5 } else { 1 }
+    let kind: u32 = if args.len() > 2 && args[2] == "none" { 0 } else if args.len() > 2 && args[2] == "ordinary" { 1 } else { 2 }
+    let detailed = args.len() > 3 && args[3] == "fine"
+    try {
+        std.sys.write_text("${args[0]}/landscape-site.txt", "$site$kind")?
+        let how = platform.DesktopOptions { assets: args[0].clone(), frames: 642, hidden: true, silent: true, gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }, problems: true }
+        let rows = provide { ground_check.landscape_time.ThreadTimes, Collect, platform.Native, vulkan.Backend, std.sys.Threads.Live } {
+            if detailed {
+                provide { Calls, ground_check.landscape_time.SameSpace, ground.Show, Shelf, Passes, platform.Desktop(how), Host } {
+                    sack.run_with<ground_check.landscape.Valley> { w => if w.kind == 2 { ground.show(w.land, w.transform, ground_check.landscape.style()) } else { ground.show(w.ordinary, w.transform, ground_check.landscape.style()) } }?
+                }
+            } else {
+                provide { SubmitOnly, ground_check.landscape_time.SameSpace, ground.Show, Shelf, Passes, platform.Desktop(how), Host } {
+                    sack.run_with<ground_check.landscape.Valley> { w => if w.kind == 2 { ground.show(w.land, w.transform, ground_check.landscape.style()) } else { ground.show(w.ordinary, w.transform, ground_check.landscape.style()) } }?
+                }
+            }
+            Metrics.rows()
+        }
+        if rows.len() != 240 { std.sys.Stdio.eprintln("profile did not collect 240 complete pictures"); return 1 }
+        std.sys.Stdio.write_out("{\"site\":$site,\"kind\":$kind,\"fine\":$detailed,\"rows\":${std.json.encode(rows)}}\n")?; 0
+    } catch { platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }, sack.HostError { why } => { std.sys.Stdio.eprintln(why); 1 }, _ => { std.sys.Stdio.eprintln("profile files could not be read or written"); 1 } }
+}

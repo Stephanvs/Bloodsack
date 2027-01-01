@@ -1,0 +1,37 @@
+#include "ground.slang"
+
+VERTEX_STORAGE(StructuredBuffer<float4>, patches, 1);
+
+Ground instance_ground(uint which)
+{
+    Ground choice = ground;
+    choice.patch = patches[which * 3];
+    float4 extra = patches[which * 3 + 1];
+    choice.morph.xy = extra.xy;
+    choice.grid.zw = patches[which * 3 + 2].xy;
+    return choice;
+}
+
+[shader("vertex")]
+Seen ground_instances_vs(uint id : SV_VertexID, uint which : SV_InstanceID)
+{
+    Ground choice = instance_ground(which);
+    bool open; float2 uv;
+    float3 local = point_with(id, choice, open, uv), world = move(ground.now, local);
+    float3 n = normal(uv);
+    Seen o;
+    o.pos = open ? float4(0, 0, 0, 1) : mul(vframe.to_clip, float4(world, 1));
+    o.normal = turn(ground.now, n);
+    o.now = mul(vframe.to_clip_now, float4(world, 1)).xyw;
+    o.last = mul(vframe.to_clip_last, float4(move(ground.last, local), 1)).xyw;
+    o.grid = float4(uv, local.y, n.y);
+    return o;
+}
+
+[shader("vertex")]
+float4 ground_instances_shadow_vs(uint id : SV_VertexID, uint which : SV_InstanceID) : SV_Position
+{
+    bool open; float2 uv;
+    float3 local = point_with(id, instance_ground(which), open, uv);
+    return open ? float4(0, 0, 0, 1) : mul(shadow_clip, float4(move(ground.now, local), 1));
+}

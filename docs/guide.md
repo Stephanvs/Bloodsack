@@ -1331,6 +1331,12 @@ smaller bounds need no warning within the map's filtered footprint. Better arriv
 the next normal map round; they do not restart it every picture. Ordinary and paged terrain can
 both be shown in one picture, each with its own style.
 
+Both kinds draw patches as instances, grouped by mesh size. Selection is shared by the surface
+and four near maps of each view. Cached records and three fenced upload slots stay within the
+paged source's limit. A busy upload ring keeps the ordinary patch draws for that picture without
+waiting. Recorded file answers enter the source at most one per update, so simultaneous arrivals
+spread their validation and drawing copies over successive updates.
+
 The default 384 slots support the four players of a split picture. One player gets the complete
 three-page prefetch ring at every level. Four widely separated players keep the pages under their
 feet; if complete rings exceed the slots, shadow pages go first and distant player rings shrink

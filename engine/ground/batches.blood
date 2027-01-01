@@ -1,0 +1,245 @@
+/// Patch selection belongs to a view; GPU completion only governs reuse of its upload memory.
+namespace ground
+
+@derive(Copy)
+struct PatchSphere { centre: math.Vec3 = math.Vec3.ZERO, radius: f32 = 0.0 }
+struct PatchPlan {
+    view: u64 = 0
+    valid: bool = false
+    eye: math.Vec3 = math.Vec3.ZERO
+    height: f32 = 0.0
+    at: sack.Transform3 = sack.Transform3 {}
+    detail: worlds.Detail = worlds.Detail {}
+    mark: u64 = 0
+    serial: u64 = 0
+    patches: Vec<worlds.Patch> = []
+    spheres: Vec<PatchSphere> = []
+}
+fn same_detail(a: worlds.Detail, b: worlds.Detail) -> bool { a.patch == b.patch && a.near == b.near }
+fn same_place(a: sack.Transform3, b: sack.Transform3) -> bool { a.pos == b.pos && a.rotation == b.rotation && a.scale == b.scale }
+fn PatchPlan.matches(p: PatchPlan, eye: math.Vec3, at: sack.Transform3, detail: worlds.Detail, mark: u64, height: f32 = 0.0) -> bool {
+    p.valid && p.eye == eye && p.height == height && same_place(p.at, at) && same_detail(p.detail, detail) && p.mark == mark
+}
+fn plan_slot(mut plans: Vec<PatchPlan>, view: u64) -> u64 {
+    for n in 0..plans.len() { if plans[n].view == view { return n } }
+    if plans.len() < 4 { plans.push(PatchPlan { view }); return plans.len() - 1 }
+    plans[0].view = view; plans[0].valid = false; 0
+}
+@overflow(wrap)
+fn PatchPlan.replace(mut p: PatchPlan, eye: math.Vec3, at: sack.Transform3, detail: worlds.Detail, mark: u64, move patches: Vec<worlds.Patch>, sphere: worlds.Patch -> PatchSphere) {
+    if !p.valid || p.patches != patches || !same_place(p.at, at) || p.mark != mark {
+        p.serial += 1
+        p.spheres = Vec.filled(patches.len(), PatchSphere {})
+        for n in 0..patches.len() { p.spheres[n] = sphere(patches[n]) }
+        p.patches = move patches
+    }
+    p.valid = true; p.eye = eye; p.at = at; p.detail = detail; p.mark = mark
+}
+fn Land.plan(mut land: Land, view: u64, eye: math.Vec3) -> u64 {
+    let slot = plan_slot(mut land.plans, view)
+    if land.plans[slot].matches(eye, land.at, land.style.detail, land.mark) { return slot }
+    let plan = std.mem.replace(mut land.plans[slot], PatchPlan { view })
+    let patches = land.terrain.patches(eye, land.style.detail)
+    plan.replace(eye, land.at, land.style.detail, land.mark, move patches) { patch =>
+        let (centre, radius) = bounds(land.terrain, patch, land.at); PatchSphere { centre, radius }
+    }
+    land.plans[slot] = move plan; slot
+}
+fn PagedLand.plan(mut land: PagedLand, view: u64, eye: math.Vec3, height: f32) -> u64 {
+    let slot = plan_slot(mut land.plans, view)
+    if land.plans[slot].matches(eye, land.at, land.style.detail, land.source.revision(), height) { return slot }
+    let plan = std.mem.replace(mut land.plans[slot], PatchPlan { view })
+    let patches = land.patches(eye, land.style.detail, height)
+    let .Some(index) = land.source.index() else { return slot }
+    let root = index.entry(assets.GroundKey { level: (index.build.levels() ?? 1) - 1 }) ?? { return slot }
+    plan.replace(eye, land.at, land.style.detail, land.source.revision(), move patches) { patch =>
+        let side = (patch.cells * patch.step).to_f32() * index.build.spacing
+        let middle = math.Vec3.new(patch.x.to_f32() * index.build.spacing + side * 0.5, (root.low + root.high) * 0.5, patch.z.to_f32() * index.build.spacing + side * 0.5)
+        PatchSphere { centre: land.at.to_world(middle), radius: math.Vec3.new(side, root.high - root.low, side).length() * 0.5 * land.at.scale }
+    }
+    plan.height = height; land.plans[slot] = move plan; slot
+}
+
+// Every output patch covers at least one smallest-patch square. At a level, a divided
+// square meets the near circle inside a (2r+2)-wide grid; at most four children follow it.
+fn patch_capacity(size: u32, spacing: f32, detail: worlds.Detail) -> u64 {
+    let cells: u32 = if detail.patch <= 8 { 8 } else if detail.patch <= 16 { 16 } else { 32 }
+    let full = (size / cells).to_u64() * (size / cells).to_u64()
+    let levels: u64 = 1; let side = size / cells
+    while side > 1 { levels += 1; side /= 2 }
+    let ratio = std.num.max(detail.near / (cells.to_f32() * spacing), 4.0)
+    if !ratio.is_finite() || ratio > size.to_f32() { return full }
+    let ring = std.f32.ceil(ratio * 2.0 + 2.0).to_u64()
+    std.num.min(full, 4 * ring * ring * levels)
+}
+fn page_patch_capacity(build: assets.GroundBuild) -> u64 { patch_capacity(build.pages * 128, build.spacing, worlds.Detail { patch: 8, near: build.spacing * 64.0 }) }
+fn page_batch_room(build: assets.GroundBuild) -> u64 {
+    let near = page_patch_capacity(build); let far = (build.pages * build.pages).to_u64()
+    // Twenty view/map caches and four shared far layers. Each owns exact CPU records,
+    // one GPU buffer and three fenced staging allocations. Plans allow twice Vec's live length.
+    (20 * near + 4 * far) * 48 * 5 + 4 * near * 80 + 64 * 1024
+}
+
+struct PatchUpload { staging: gpu.Staging, fence: gpu.Readback, state: u32 = 0, command: u64 = 0 }
+struct PatchBatch {
+    view: u64
+    map: u32
+    valid: bool = false
+    serial: u64 = 0
+    clip: math.Mat4 = math.Mat4.IDENTITY
+    buffer: Option<gpu.Buffer> = .None
+    words: Vec<f32> = []
+    counts: [u32; 8] = [0; 8]
+    firsts: [u32; 8] = [0; 8]
+    uploads: Vec<PatchUpload> = []
+}
+@derive(Copy)
+struct PatchDraw { buffer: gpu.Buffer, counts: [u32; 8], firsts: [u32; 8] }
+struct PatchBatches { entries: Vec<PatchBatch> = [], fallbacks: u64 = 0 }
+fn patch_group(cells: u32) -> u64 { (31 - cells.leading_zeros()).to_u64() }
+fn PatchBatch.draw(b: PatchBatch) -> Option<PatchDraw> { if b.buffer is .Some(buffer) { .Some(PatchDraw { buffer, counts: b.counts, firsts: b.firsts }) } else { .None } }
+fn PatchDraw.send(d: PatchDraw, mut pass: gpu.RenderPass) needs { gpu.Driver } {
+    for n in 0..8u32 { if d.counts[n.to_u64()] != 0 { pass.draw((1u32 << n) * (1u32 << n) * 6, instances: d.counts[n.to_u64()], first_instance: d.firsts[n.to_u64()]) } }
+}
+fn PatchBatch.close(mut b: PatchBatch, mut g: gpu.Gpu) needs { gpu.Driver } {
+    while b.uploads.try_pop() is .Some(upload) { upload.fence.close(g); g.release_staging(move upload.staging) }
+    if b.buffer is .Some(buffer) { g.release_buffer(buffer) }
+    b.buffer = .None; b.words.clear(); b.valid = false
+}
+fn PatchBatches.close(mut batches: PatchBatches, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for batch in mut batches.entries { batch.close(mut g) }; batches.entries.clear()
+}
+fn PatchBatches.room(batches: PatchBatches) -> u64 {
+    let bytes: u64 = 0
+    for batch in batches.entries { if batch.buffer is .Some(buffer) { bytes += buffer.bytes.to_u64() }; for upload in batch.uploads { bytes += upload.staging.bytes }; bytes += batch.words.len() * 4 }
+    bytes
+}
+fn PatchBatches.slot(mut batches: PatchBatches, view: u64, map: u32) -> u64 {
+    for n in 0..batches.entries.len() { if batches.entries[n].view == view && batches.entries[n].map == map { return n } }
+    let far = map >= 5
+    if !far {
+        let views: [u64; 4] = [0; 4]; let seen: u64 = 0; let known = false
+        for batch in batches.entries {
+            if batch.map >= 5 { continue }
+            if batch.view == view { known = true }
+            let found = false; for n in 0..seen { if views[n] == batch.view { found = true } }
+            if !found && seen < 4 { views[seen] = batch.view; seen += 1 }
+        }
+        if !known && seen == 4 {
+            // Replace one view's whole family, so old inactive views cannot leave only
+            // a single cache slot for all five maps of a newly arrived player.
+            for batch in mut batches.entries { if batch.map < 5 && batch.view == views[0] { batch.view = view; batch.valid = false } }
+            for n in 0..batches.entries.len() { if batches.entries[n].view == view && batches.entries[n].map == map { return n } }
+        }
+    }
+    let count: u64 = 0; let first: u64 = 0
+    for n in 0..batches.entries.len() { if (batches.entries[n].map >= 5) == far { if count == 0 { first = n }; count += 1 } }
+    if count < if far { 4 } else { 20 } { batches.entries.push(PatchBatch { view, map }); return batches.entries.len() - 1 }
+    batches.entries[first].view = view; batches.entries[first].map = map; batches.entries[first].valid = false; first
+}
+fn PatchBatch.free(mut b: PatchBatch, mut g: gpu.Gpu, c: gpu.Commands, capacity: u64) -> Option<u64> needs { gpu.Driver } fails { gpu.Error } {
+    let bytes = capacity * 48
+    if b.buffer is .Some(buffer) && buffer.bytes.to_u64() < bytes { b.close(mut g) }
+    if b.buffer.is_none() {
+        b.buffer = .Some(g.buffer(bytes.to_u32(), gpu.BufferUse { storage: true })?)
+        b.words = Vec.filled(capacity * 12, 0.0)
+        for _ in 0..3 { b.uploads.push(PatchUpload { staging: g.staging(bytes.to_u32())?, fence: gpu.Readback.new() }) }
+    }
+    for n in 0..b.uploads.len() {
+        // Never put a completion marker before this command list's upload has been submitted.
+        if b.uploads[n].state == 1 && b.uploads[n].command != c.id() && b.buffer is .Some(buffer) { b.uploads[n].fence.ask(g, buffer, 0, 1)?; b.uploads[n].state = 2 }
+        if b.uploads[n].state == 2 && b.uploads[n].fence.take(g)?.is_some() { b.uploads[n].state = 0 }
+        if b.uploads[n].state == 0 { return .Some(n) }
+    }
+    .None
+}
+fn patch_record(mut words: [f32], at: u64, p: worlds.Patch, size: u32, slot: u32 = 0, edges: [u32; 4] = [1; 4]) {
+    let holes = (size + 1) * (size + 1); let side = size; let step: u32 = 1
+    while step < p.step { holes += side * side; side /= 2; step *= 2 }
+    let values = [p.x.to_f32(), p.z.to_f32(), p.step.to_f32(), p.cells.to_f32(), p.morph_from, p.morph_to, slot.to_f32(), 0.0,
+        if slot == 0 { std.f32.from_bits(holes) } else { edges[0].to_f32() }, if slot == 0 { side.to_f32() } else { edges[1].to_f32() }, edges[2].to_f32(), edges[3].to_f32()]
+    for n in 0..12u64 { words[at * 12 + n] = values[n] }
+}
+fn PatchBatch.starts(mut b: PatchBatch) -> u64 {
+    let count: u32 = 0
+    for n in 0..8u64 { b.firsts[n] = count; count += b.counts[n] }
+    count.to_u64()
+}
+fn PatchBatch.upload(mut b: PatchBatch, g: gpu.Gpu, mut c: gpu.Commands, free: u64, count: u64, serial: u64, clip: math.Mat4) needs { gpu.Driver } {
+    if b.buffer is .Some(buffer) {
+        b.uploads[free].staging.f32s(g, buffer, 0, b.words.view_of()[0..std.num.max(count, 1) * 12]); b.uploads[free].staging.flush(g, mut c)
+        b.uploads[free].state = 1; b.uploads[free].command = c.id()
+    }
+    b.serial = serial; b.clip = clip; b.valid = true
+}
+fn PatchBatches.prepare(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Commands, plan: PatchPlan, clip: math.Mat4, map: u32, size: u32, capacity: u64) -> Option<PatchDraw> needs { gpu.Driver } fails { gpu.Error } {
+    let slot = batches.slot(plan.view, map)
+    let batch = std.mem.replace(mut batches.entries[slot], PatchBatch { view: plan.view, map })
+    let result = try {
+        if batch.valid && batch.serial == plan.serial && batch.clip == clip { batch.draw() }
+        else if batch.free(mut g, c, capacity)? is .Some(free) {
+            let planes = render.Planes.of(clip); batch.counts = [0; 8]
+            for n in 0..plan.patches.len() { let sphere = plan.spheres[n]; if planes.touch(sphere.centre, sphere.radius) { batch.counts[patch_group(plan.patches[n].cells)] += 1 } }
+            let count = batch.starts()
+            if count > capacity { fail gpu.Error { what: "batch ground patches", why: "patch planning exceeded its reserved instance capacity" } }
+            let next = batch.firsts
+            for n in 0..plan.patches.len() {
+                let sphere = plan.spheres[n]; if !planes.touch(sphere.centre, sphere.radius) { continue }
+                let p = plan.patches[n]; let group = patch_group(p.cells)
+                patch_record(mut batch.words, next[group].to_u64(), p, size); next[group] += 1
+            }
+            batch.upload(g, mut c, free, count, plan.serial, clip); batch.draw()
+        } else { batches.fallbacks += 1; let missing: Option<PatchDraw> = .None; missing }
+    }
+    batches.entries[slot] = move batch; result?
+}
+fn PatchBatches.prepare_far(mut batches: PatchBatches, mut g: gpu.Gpu, mut c: gpu.Commands, land: PagedLand, clip: math.Mat4, layer: u32) -> Option<PatchDraw> needs { gpu.Driver } fails { gpu.Error } {
+    let slot = batches.slot(0, 5 + layer)
+    let batch = std.mem.replace(mut batches.entries[slot], PatchBatch { view: 0, map: 5 + layer })
+    let result = try {
+        // Raw slot records are rebuilt only when the renderer has cleared this exact far map.
+        let build = (land.source.index() ?? { fail gpu.Error { what: "batch ground casters", why: "the ground index is missing" } }).build
+        if batch.free(mut g, c, (build.pages * build.pages).to_u64())? is .Some(free) {
+            let patches = land.caster_patches(clip); batch.counts = [0; 8]
+            for (p, _, _) in patches { batch.counts[patch_group(p.cells)] += 1 }
+            let count = batch.starts(); let next = batch.firsts
+            for (p, raw, edges) in patches { let group = patch_group(p.cells); patch_record(mut batch.words, next[group].to_u64(), p, build.pages * 128, raw, edges); next[group] += 1 }
+            batch.upload(g, mut c, free, count, land.owner_mark, clip); batch.draw()
+        } else { batches.fallbacks += 1; let missing: Option<PatchDraw> = .None; missing }
+    }
+    batches.entries[slot] = move batch; result?
+}
+
+fn Land.prepare_batch(mut land: Land, mut g: gpu.Gpu, mut c: gpu.Commands, view: render.View, clip: math.Mat4, map: u32, far: bool = false) -> Option<PatchDraw> needs { gpu.Driver } fails { gpu.Error } {
+    let eye = land.at.to_local(view.eye)
+    let batches = std.mem.replace(mut land.batches, PatchBatches {})
+    let result = try {
+        if far {
+            let detail = worlds.Detail { near: land.terrain.width() * 2.0 }
+            let plan = PatchPlan { view: 0, serial: land.mark, patches: land.terrain.patches(eye, detail) }
+            plan.spheres = Vec.filled(plan.patches.len(), PatchSphere {})
+            for n in 0..plan.patches.len() { let (centre, radius) = bounds(land.terrain, plan.patches[n], land.at); plan.spheres[n] = PatchSphere { centre, radius } }
+            // Far maps clear when placement changes too, even with the same geometry mark.
+            let slot = batches.slot(0, map); batches.entries[slot].valid = false
+            batches.prepare(mut g, mut c, plan, clip, map, land.terrain.size(), patch_capacity(land.terrain.size(), land.terrain.spacing(), detail))?
+        } else {
+            let slot = land.plan(view.number, eye)
+            batches.prepare(mut g, mut c, land.plans[slot], clip, map, land.terrain.size(), patch_capacity(land.terrain.size(), land.terrain.spacing(), land.style.detail))?
+        }
+    }
+    land.batches = move batches; result?
+}
+fn PagedLand.prepare_batch(mut land: PagedLand, mut g: gpu.Gpu, mut c: gpu.Commands, view: render.View, clip: math.Mat4, map: u32, far: bool = false) -> Option<PatchDraw> needs { gpu.Driver } fails { gpu.Error } {
+    if !land.ready() { return .None }
+    let batches = std.mem.replace(mut land.batches, PatchBatches {})
+    let result = try {
+        if far { batches.prepare_far(mut g, mut c, land, clip, map - 5)? }
+        else {
+            let eye = land.at.to_local(view.eye); let height = land.eye_height(eye)
+            let slot = land.plan(view.number, eye, height)
+            let build = (land.source.index() ?? { fail gpu.Error { what: "batch ground patches", why: "the ground index is missing" } }).build
+            batches.prepare(mut g, mut c, land.plans[slot], clip, map, build.pages * 128, page_patch_capacity(build))?
+        }
+    }
+    land.batches = move batches; result?
+}

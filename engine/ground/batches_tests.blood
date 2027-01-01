@@ -1,0 +1,90 @@
+namespace ground
+
+test "instance records preserve every varying ordinary and raw-page patch number" {
+    let (terrain, transform, _) = land(); let picture = Picture {}; picture.keep(terrain, transform, Style {})
+    let land = picture.lands[0]
+    for level in 0..4u32 {
+        let p = worlds.Patch { x: 16, z: 32, step: 1 << level, cells: 8, level, morph_from: 123.0, morph_to: 140.0 }
+        let words: Vec<f32> = Vec.filled(12, 0.0); patch_record(mut words, 0, p, land.terrain.size())
+        let nums = numbers(land, p, math.Vec3.ZERO, Style {})
+        assert words[0..4] == nums.view_of()[28..32] && words[4..6] == nums.view_of()[32..34]
+        assert words[8].to_bits() == nums[26].to_bits() && words[9] == nums[27]
+        patch_record(mut words, 0, p, 16384, 37, [2, 4, 8, 16])
+        assert words[6] == 37.0 && words[8..12] == [2.0, 4.0, 8.0, 16.0]
+    }
+}
+
+test "batches cull and group exactly the selected patches and reuse an unchanged upload" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let batches = PatchBatches {}; defer batches.close(mut g)
+        let plan = PatchPlan { view: 23, serial: 1 }
+        for (cells, x) in [(16u32, 0u32), (8, 16), (16, 24), (8, 32)] {
+            plan.patches.push(worlds.Patch { x, z: 0, step: 2, cells, level: 1, morph_from: 80.0, morph_to: 100.0 })
+            plan.spheres.push(PatchSphere { centre: if x == 24 { math.Vec3.new(10.0, 0.0, 0.0) } else { math.Vec3.new(0.0, 0.0, 0.5) } })
+        }
+        let c = g.commands()?
+        let made = try batches.prepare(mut g, mut c, plan, math.Mat4.IDENTITY, 0, 64, 4)
+        let sent = try c.submit(); let draw = made? ?? { assert false; return }; sent?
+        assert draw.counts[3] == 2 && draw.counts[4] == 1 && draw.firsts[3] == 0 && draw.firsts[4] == 2
+        let data = g.read_f32(draw.buffer, 0, 36)?
+        assert data[0] == 16.0 && data[12] == 32.0 && data[24] == 0.0
+        let next = g.commands()?
+        let allocs = std.perf.heap_allocs()
+        let reused = try batches.prepare(mut g, mut next, plan, math.Mat4.IDENTITY, 0, 64, 4)
+        assert std.perf.heap_allocs() == allocs && reused is .Ok(.Some(d)) && d.buffer == draw.buffer
+        let sent = try next.submit(); let _ = reused?; sent?
+        assert batches.fallbacks == 0
+    }
+}
+
+test "busy staging falls back without putting a fence before an unsubmitted upload" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
+        let batches = PatchBatches {}; defer batches.close(mut g)
+        let plan = PatchPlan { view: 23, patches: [worlds.Patch { x: 0, z: 0, step: 1, cells: 8, level: 0, morph_from: 80.0, morph_to: 100.0 }], spheres: [PatchSphere { centre: math.Vec3.new(0.0, 0.0, 0.5) }] }
+        let c = g.commands()?
+        let made = try { for serial in 1..5u64 {
+            plan.serial = serial
+            let draw = batches.prepare(mut g, mut c, plan, math.Mat4.IDENTITY, 0, 64, 1)?
+            assert draw.is_some() == (serial <= 3)
+        } }
+        assert batches.fallbacks == 1 && batches.entries[0].serial == 3
+        for upload in batches.entries[0].uploads { assert upload.state == 1 && upload.command == c.id() }
+        let sent = try c.submit(); made?; sent?
+    }
+}
+
+test "four view plans and twenty near plus four far batches are hard cache limits" {
+    let plans: Vec<PatchPlan> = []; let batches = PatchBatches {}
+    for view in 1..20u64 {
+        let _ = plan_slot(mut plans, view)
+        for map in 0..5u32 { let _ = batches.slot(view, map) }
+        for map in 0..5u32 { assert batches.entries.any { batch => batch.view == view && batch.map == map } }
+        for layer in 0..4u32 { let _ = batches.slot(0, 5 + layer) }
+        assert plans.len() <= 4 && batches.entries.len() <= 24
+    }
+    assert plans.len() == 4 && batches.entries.len() == 24
+    let build = assets.GroundBuild { pages: 128 }
+    assert page_patch_capacity(build) == 15552
+    let source = worlds.GroundStream.open("land.ground-index")
+    assert page_room(source, build) <= source.limit()
+    for cells in [8u32, 16, 32] { for near in [0.0f32, 4.0, 8.0] { for size in [128u32, 1024, 16384] {
+        let detail = worlds.Detail { patch: cells, near: cells.to_f32() * near }
+        for eye in [math.Vec3.ZERO, math.Vec3.new(size.to_f32() * 0.5, 0.0, size.to_f32() * 0.5), math.Vec3.new(133.0, 0.0, 197.0)] {
+            let view = worlds.page_patches(assets.GroundBuild { pages: size / 128 }, eye, 0.0, { _ => true }, detail)?
+            assert view.patches.len() <= patch_capacity(size, 1.0, detail)
+        }
+    } } }
+}
+
+test "selection invalidates when late heights arrive or the ordinary grid changes" {
+    let plan = PatchPlan { valid: true, height: 7.0, mark: 31 }
+    assert plan.matches(math.Vec3.ZERO, sack.Transform3 {}, worlds.Detail {}, 31, 7.0)
+    assert !plan.matches(math.Vec3.ZERO, sack.Transform3 {}, worlds.Detail {}, 31, 8.0)
+    let (terrain, transform, e) = land(); let picture = Picture {}; picture.keep(terrain, transform, Style {})
+    let _ = picture.lands[0].plan(1, math.Vec3.ZERO)
+    picture.lands[0].batches.entries.push(PatchBatch { view: 1, map: 0, valid: true })
+    terrain.add(e, worlds.Terrain.new(64, 2.0)); picture.keep(terrain, transform, Style {})
+    assert picture.lands[0].plans.is_empty() && !picture.lands[0].batches.entries[0].valid
+}

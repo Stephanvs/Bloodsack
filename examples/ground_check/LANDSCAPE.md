@@ -50,3 +50,11 @@ are isolated in `landscape_windows.blood`; other systems name the unavailable pr
 Use the shared graphics-card turn when measuring. Picture writing is absent from this run.
 Aggregate all 240 pictures in a run before comparing the median and minimum of repeated runs,
 because individual thread-time readings can have a coarser accounting quantum.
+
+The meter also accepts a third argument, `none`, `ordinary` or `paged`, for the same spatial host
+and view with no terrain, a 1024-cell ordinary terrain, or the complete paged source. The separate
+`ground_check.landscape_profile.main` entry reports per-pass drawing-thread cycles and complete
+processor time. Its optional fourth argument `fine` adds per-call probes and draw counts; those
+probes have substantial overhead, so their absolute times are not production costs. Pass-only
+measurements calibrate cycle totals against the run's aggregate processor time. Individual peaks
+remain calibrated estimates rather than a finer operating-system processor-clock resolution.
