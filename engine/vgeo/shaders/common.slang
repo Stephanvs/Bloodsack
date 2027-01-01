@@ -449,7 +449,9 @@ float3 steps_of(StructuredBuffer<uint> pages, StructuredBuffer<float4> joints, S
     if (s.blend == 0) return here;
     uint end = end_of(pages, s, vertex);
     if (end == vertex) return here; // it stays in the coarser level
-    return here + (bent_steps(pages, joints, s, end, rows, step) - here) * s.blend;
+    float3 there = bent_steps(pages, joints, s, end, rows, step);
+    if (s.blend == 1) return there; // a collapsed corner is exactly its coarser endpoint
+    return here + (there - here) * s.blend;
 }
 
 // The texture coordinate of a vertex, blended like its position.

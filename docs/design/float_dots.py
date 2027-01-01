@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard solver f32 dot products; --write migrates calls and checks their receiver types."""
+"""Guard solver and shader-facing f32 dots; --write checks migrated receiver types."""
 import argparse
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ WIDE_FUNCTIONS = {
     "hull.blood": {b"facet", b"hull_within", b"first_facets", b"add_point", b"merge_facets", b"facet_size", b"bulk_of"},
     "gjk_tests.blood": {b"point_triangle", b"point_segment", b"distance_by_trying_all"},
 }
+FIXED_FILES = {"clusters": {"view.blood"}, "vgeo": {"camera.blood"}}
 
 
 def explicit_wide(path, source):
@@ -31,15 +32,15 @@ def explicit_wide(path, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true")
-    parser.add_argument("--package", action="append", choices=["phys3", "phys2", "soft"], help="default: all three solvers")
+    parser.add_argument("--package", action="append", choices=["phys3", "phys2", "soft", "clusters", "vgeo"], help="default: the solvers and shader-facing geometry modules")
     parser.add_argument("--blood", default=os.environ.get("BLOOD", "blood"))
     parser.add_argument("--db", help="optional absolute path to this checkout's private store")
     args = parser.parse_args()
-    packages = args.package or ["phys3", "phys2", "soft"]
+    packages = args.package or ["phys3", "phys2", "soft", "clusters", "vgeo"]
     originals = {}
     replacements = {}
     count = 0
-    paths = [p for name in packages for p in (ROOT / "engine" / name).glob("*.blood")]
+    paths = [p for name in packages for p in (ROOT / "engine" / name).glob("*.blood") if name not in FIXED_FILES or p.name in FIXED_FILES[name]]
     for path in sorted(paths):
         source = path.read_bytes()
         # This existing approximate rotation comparison has a Quat receiver,
@@ -60,9 +61,9 @@ def main():
             if not args.write:
                 for match in matches:
                     line = source.count(b"\n", 0, match.start()) + 1
-                    print(f"{path.relative_to(ROOT).as_posix()}:{line}: use the solver's f32 dot32", file=sys.stderr)
+                    print(f"{path.relative_to(ROOT).as_posix()}:{line}: use this package's f32 dot32", file=sys.stderr)
     if not originals:
-        print("solvers: all dot calls preserve their written precision")
+        print("engine math: all guarded dot calls preserve their written precision")
         return 0
     if not args.write:
         return 1
@@ -70,7 +71,7 @@ def main():
     if args.db:
         command += ["--db", args.db]
     command += ["check"] + [f"engine/{name}" for name in packages]
-    # Dot32 has Vec3 receivers in phys3/soft, Vec2 in phys2, and soft's existing
+    # Dot32 has Vec3 receivers in phys3/soft/clusters/vgeo, Vec2 in phys2, and soft's existing
     # f32 Vecs implementation. Dot64 exists only for D3. The package check proves
     # these classifications and restores edits on an unexpected receiver.
     passed = False
@@ -84,9 +85,9 @@ def main():
             for path, source in originals.items():
                 path.write_bytes(source)
     if not passed:
-        print("solvers: receiver check failed; restored every source byte", file=sys.stderr)
+        print("engine math: receiver check failed; restored every source byte", file=sys.stderr)
         return 1
-    print(f"solvers: migrated {count} calls in {len(originals)} files; receiver check passed")
+    print(f"engine math: migrated {count} calls in {len(originals)} files; receiver check passed")
     return 0
 
 

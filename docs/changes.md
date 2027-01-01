@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Cluster cuts keep the shader's f32 view contract on Blood 0.0.30.** Cluster view predicates and the companion clip matrix use explicit f32 dots. Fully blended corners return their exact coarser endpoint, including after posing, so collapsed triangles leave no rounding slivers. The bake format and bytes are unchanged. [Diagnosis and controls](design/research/cluster-precision.md).
 **Stopped things have placement handles in the inspector.** Run `sack run --inspect`,
 Stop, and choose a thing. Move works in 2D and 3D; Turn works in 2D. Shift snaps,
 arrows nudge, and each gesture has Undo/Redo. Go or Step keeps the edits as recorded

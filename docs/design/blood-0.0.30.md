@@ -25,6 +25,11 @@ use `Plan.replace` and draw its own name instead. The [small reproductions and
 native comparisons](research/bundle-order.md) retain both compiler outputs,
 any-order regressions and the controls for small cross-release picture changes.
 
+The cluster view and its companion clip matrix also preserve the shader's f32
+dot arithmetic. A changed cut exposed a pre-existing full-blend rounding sliver
+after posing; CPU and GPU positions now return the coarser endpoint directly.
+The packed bake is unchanged. [Diagnosis and controls](research/cluster-precision.md).
+
 The mechanical patterns are:
 
 1. Change `toolchain: "0.0.27"` to `toolchain: "0.0.30"` in workspace manifests
