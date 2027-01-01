@@ -80,3 +80,14 @@ cases passed: missing host, wrong MIME, invalid module syntax, missing transitiv
 module and stalled response. Refusals show an actionable panel; the stalled
 response names the modules after five seconds. The guide gives explicit module
 and wasm MIME types and a Python static-server command that sets them.
+
+## Reading tests and creation help
+
+`body_at` stopped at an unindented line inside a multiline string. The new
+regression failed at line four of that fixture before repair. It now finds the
+body's closing brace through the shared `bones` and `closed_at` helpers, keeping
+normal, triple, raw and character text masked across lines. Capability and
+failure rows before a function body are skipped. Blood's line comments retain
+their existing syntax; unsupported block-comment text remains visible to
+callers that must refuse it. All 144 sack_tool tests passed on Windows; one
+additional Linux-only case was skipped.
