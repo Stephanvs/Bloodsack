@@ -66,6 +66,7 @@ test('prepared pipelines share exact modules and full requests across released s
 
 test('async compute requests run together and retain failures for their demanded request', async () => {
   const { host, compiles, shader } = compilerHost();
+  host.track = () => { throw Error('background preparation blocked foreground presentation'); };
   const a = shader('a', '@compute @workgroup_size(1) fn a() {}'), b = shader('b', '@compute @workgroup_size(1) fn b() {}');
   for (const id of [a,b,a]) assert.equal(host.guard(() => host.create(6, [id], [])), 0);
   assert.equal(compiles.length, 2, 'both distinct requests start before either completes');

@@ -148,8 +148,8 @@ export class WebGPUHost {
       }, error => {
         if (!this.closed && !this.lost) { ticket.state = 'failed'; ticket.error = `${shaders.at(-1).entry}: ${error.message}`; }
       });
-      if (this.track) this.track(finished);
-      else void finished.catch(e => { if (!this.closed && !this.lost) this.fail(e.message); });
+      // These background tickets must not hold validation or presentation of an already-ready basic frame.
+      ticket.finished = finished;
     }
     if (!this.preparing) ticket.demanded = true;
     if (ticket.state === 'failed') throw Error(ticket.error);
