@@ -40,7 +40,7 @@ test('fetch stays in the asset folder, including encoded traversal', () => {
   for (const path of ['../secret', '%2e%2e/secret', 'a/%2e%2e/secret', '/secret', 'https://other/a', 'a\\b', 'a?b']) assert.throws(() => assetURL(path, base), path);
 });
 test('pad axes use up-positive game coordinates and held buttons have only edges', () => {
-  const fake = { pads: new Map(), queue: [], inputCount: 0, send: Host.prototype.send };
+  const fake = { pads: new Map(), queue: [], inputCount: 0, send: Host.prototype.send, stopRumbles: Host.prototype.stopRumbles };
   const pad = { index: 1, axes: [.4, -.7, 0, 0], buttons: [{ pressed: true }] };
   Host.prototype.pollPads.call(fake, [pad]);
   assert.deepEqual(fake.queue.find(x => x.kind === 'left'), { kind: 'left', x: .4, y: .7, pad: 2 });
@@ -73,7 +73,7 @@ test('resize reports points and density while the render target uses real pixels
 });
 
 test('leaving the canvas releases held input and pauses until it regains focus', () => {
-  const fake={keys:new Set(['KeyD']),touches:new Map([[1,{}]]),queue:[],inputCount:0,send:Host.prototype.send};
+  const fake={keys:new Set(['KeyD']),touches:new Map([[1,{}]]),queue:[],inputCount:0,send:Host.prototype.send,stopRumbles:Host.prototype.stopRumbles};
   Host.prototype.pauseForPage.call(fake);
   assert.equal(fake.keys.size,0);assert.equal(fake.touches.size,0);assert.equal(fake.pagePaused,true);
   assert.deepEqual(fake.queue,[{kind:'blur'}]);

@@ -14,6 +14,14 @@ to the page and game. Web Audio starts on the first key or pointer press and
 drops samples until then, so it cannot build a backlog before a gesture.
 File requests use fetch inside `assets/` and arrive as later-frame input.
 
+Existing `cx.haptics.rumble` output reaches the matching browser gamepad, or all
+connected pads when no player is named. Dual actuators keep the two motors;
+legacy pulse actuators get their larger value. Each request is capped at five
+seconds. Zero duration stops an effect, as do page controls, hidden pages,
+focus loss, unplugging a pad, graphics recovery and closing. A missing actuator
+or a rejected request does not interrupt play. Physical hardware is unproven;
+the tests below use only simulated actuators.
+
 The canvas fills the available window, at the display's real pixels. Point size
 and display density go through `FrameIn.resized` and `FrameIn.scale`, as on the
 desktop. The game's own camera fit still chooses how much world it shows.
@@ -225,6 +233,23 @@ the Dutch comparison: 106,706 pixels over 6/255, maximum 255.
 `--omit-reading` disconnects the page callback and fails the game speech check
 (`One bell`). Both alter only served test code. Physical screen-reader audio
 remains unproven.
+
+## Browser rumble proof
+
+```
+blood run sack_tool.main -- build examples/web_rumble_check --web
+node --test tools/web/host.test.mjs tools/web/rumble.test.mjs
+node tools/web/rumble-prove.mjs build/web/web_rumble_check
+```
+
+The ordinary game's five requests produce six effects and five resets on two
+simulated actuators in a fresh headless Edge profile. This checks both motors,
+player-to-pad ownership, the five-second cap, explicit stop, disconnection,
+page pause and close. No physical gamepad is used. Node also checks single
+legacy actuators, rejected promises and a replaced effect's late completion.
+`--omit-rumble`, `--swap-motors` and `--omit-stop` each fail an independent
+assertion in the Edge proof. Native tests check the same fixture's resolved
+pad requests; physical vibration remains unproven.
 
 ## Browser text proof
 

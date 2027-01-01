@@ -62,6 +62,7 @@ export class Host {
         }
         else if (kind === 12) this.onRead?.(JSON.parse(text));
         else if (kind === 13) this.textInput?.place(JSON.parse(text));
+        else if (kind === 14) this.rumble(JSON.parse(text));
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...gpu,
@@ -105,6 +106,7 @@ export class Host {
   beginRecovery(reason) {
     if(this.recovery)return this.recovery;
     if(this.stopped || this.failed || !this.id)return Promise.resolve(false);
+    this.stopRumbles();
     const task=Promise.resolve().then(()=>this.recover(reason)).catch(error=>{
       if(!this.stopped){this.problem(error.message);this.close();this.onError?.(error);}return false;
     }).finally(()=>{if(this.recovery===task)this.recovery=null;});
@@ -221,6 +223,7 @@ export class Host {
     this.onWindow?.(this);
   }
   pauseForPage() {
+    this.stopRumbles();
     this.textInput?.cancel();
     this.keys.clear();this.touches.clear();this.send({kind:'blur'});this.pagePaused=true;
   }
@@ -246,11 +249,11 @@ export class Host {
       const button = keyButton(e.code); this.keys.delete(e.code);
       if (button && ![...this.keys].some(code => keyButton(code) === button)) this.send({ kind: 'up', button });
     });
-    on(window, 'blur', () => { this.textInput.cancel();this.keys.clear(); this.touches.clear(); this.send({ kind: 'blur' }); });
+    on(window, 'blur', () => { this.stopRumbles();this.textInput.cancel();this.keys.clear(); this.touches.clear(); this.send({ kind: 'blur' }); });
     on(window, 'focus', () => this.send({ kind: 'focus' }));
     on(this.canvas,'focus',()=>{if(this.pagePaused){this.pagePaused=false;this.send({kind:'focus'});}if(this.windowRequest?.typing)queueMicrotask(()=>this.textInput.typing(true));});
     on(document, 'visibilitychange', () => {
-      if(document.hidden){this.textInput.cancel();this.keys.clear();this.touches.clear();}
+      if(document.hidden){this.stopRumbles();this.textInput.cancel();this.keys.clear();this.touches.clear();}
       this.send({ kind: document.hidden ? 'blur' : 'focus' });
     });
     on(this.canvas, 'pointerdown', e => {
@@ -298,7 +301,44 @@ export class Host {
       for (const [kind, offset] of [['left', 0], ['right', 2]]) if (!old || axes[offset] !== old.axes[offset] || axes[offset + 1] !== old.axes[offset + 1]) this.send({ kind, x: axes[offset], y: -axes[offset + 1], pad: number });
       this.pads.set(number, { buttons, axes });
     }
-    for (const number of this.pads.keys()) if (!now.has(number)) { this.send({ kind: 'padremoved', pad: number }); this.pads.delete(number); }
+    for (const number of this.pads.keys()) if (!now.has(number)) { this.stopRumbles(number);this.send({ kind: 'padremoved', pad: number }); this.pads.delete(number); }
+  }
+  rumble(commands, pads = navigator.getGamepads?.() || []) {
+    if(this.stopped || this.pagePaused || globalThis.document?.hidden)return;
+    this.rumbling ||= new Map();
+    const unit=value=>Number.isFinite(value)?Math.max(0,Math.min(1,value)):0;
+    for(const command of commands){
+      // Browser actuators accept at most five seconds for one request.
+      const low=unit(command.low),high=unit(command.high),duration=Number.isFinite(command.seconds)?Math.max(0,Math.min(5000,Math.round(command.seconds*1000))):0;
+      for(const pad of pads){
+        if(!pad || pad.connected===false || pad.index<0 || pad.index>=8 || command.pad && pad.index+1!==command.pad)continue;
+        const number=pad.index+1,actuator=pad.vibrationActuator || pad.hapticActuators?.find(x=>typeof x.pulse==='function');
+        if(!actuator)continue;
+        if(!duration || !low && !high){this.stopRumbles(number);continue;}
+        const playing={actuator};
+        try{
+          let effect;
+          if(typeof actuator.playEffect==='function' && (!actuator.effects || actuator.effects.includes('dual-rumble'))){
+            effect=actuator.playEffect('dual-rumble',{startDelay:0,duration,strongMagnitude:low,weakMagnitude:high});
+          }else if(typeof actuator.pulse==='function')effect=actuator.pulse(Math.max(low,high),duration);
+          else continue;
+          this.rumbling.set(number,playing);
+          void Promise.resolve(effect).catch(()=>{}).finally(()=>{if(this.rumbling.get(number)===playing)this.rumbling.delete(number);});
+        }catch{}
+      }
+    }
+  }
+  stopRumbles(number) {
+    if(!this.rumbling)return;
+    for(const [pad,playing] of this.rumbling){
+      if(number && number!==pad)continue;
+      this.rumbling.delete(pad);
+      try{
+        const a=playing.actuator;
+        const stopped=typeof a.reset==='function'?a.reset():typeof a.playEffect==='function'?a.playEffect('dual-rumble',{startDelay:0,duration:0,strongMagnitude:0,weakMagnitude:0}):a.pulse?.(0,0);
+        void Promise.resolve(stopped).catch(()=>{});
+      }catch{}
+    }
   }
   async wake() {
     if (!globalThis.AudioContext) return;
@@ -361,6 +401,7 @@ export class Host {
   }
   close() {
     if (this.stopped) return;
+    this.stopRumbles();
     this.stopped = true; cancelAnimationFrame(this.animation); this.abort.abort();
     if(document.pointerLockElement===this.canvas)document.exitPointerLock();
     if(document.fullscreenElement===(this.canvas.parentElement || this.canvas))void document.exitFullscreen().catch(()=>{});
