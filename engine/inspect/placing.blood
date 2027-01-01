@@ -17,6 +17,9 @@ pub struct PlacementBoard {
     pub redo: u64 = 0
     pub level: bool = false
     pub why: str = ""
+    pub drafts: Map<u64, str> = Map.new()
+    pub wrong: str = ""
+    pub size: str = ""
 }
 
 priv struct PlacementBefore { entity: sack.Id, what: str, queued: Option<str> }
@@ -33,7 +36,7 @@ priv struct PlacementDrag {
 
 priv enum PlacementEvent {
     Begin(HandleFrame, Handle, math.Vec2), Move(math.Vec2, bool), End, Cancel
-    Nudge(math.Vec3), Turn(f32), Undo, Redo, Discard
+    Nudge(math.Vec3), Turn(f32), Scale(f32), Numbers, Undo, Redo, Discard
 }
 
 priv struct Placing {
@@ -57,6 +60,8 @@ priv struct Placing {
     /// Selection cycling is local to the same click position and player view.
     pick_at: Option<math.Vec2> = .None
     pick_part: u64 = std.u64.MAX
+    drafts: Map<u64, str> = Map.new()
+    wrong: str = ""
 }
 
 priv fn placement_before(queued: Vec<sack.Edit>, after: Vec<sack.Edit>) -> Vec<PlacementBefore> {
@@ -93,15 +98,13 @@ priv fn placing_end(mut i: Inspector) {
     i.placing.capture = false
     i.placing.events.clear()
     i.placing.frames.clear()
+    i.placing.drafts.clear()
+    i.placing.wrong = ""
 }
 
 priv fn placing_ask(mut i: Inspector, a: Ask) -> bool {
     match a {
-        .PlaceTool(tool) => {
-            if tool == .Turn && i.board.placement.ready && !i.board.placement.flat {
-                i.board.said = "3D turning is unavailable. Move and Copy preserve the current rotation."
-            } else { i.placing.tool = tool }
-        }
+        .PlaceTool(tool) => { i.placing.tool = tool }
         .PlaceAxis(axis) => { i.placing.axis = std.num.min(axis, 2) }
         .PlaceLocal(on) => { i.placing.local = on }
         .PlaceGrid(text) => {
@@ -114,9 +117,11 @@ priv fn placing_ask(mut i: Inspector, a: Ask) -> bool {
             let n = (std.num.parse_f64(text) ?? 0.0).to_f32()
             if n > 0.0 && n <= 180.0 && n.is_finite() { i.placing.angle = n * std.f32.PI / 180.0 } else { i.board.said = "Angle needs degrees above zero and at most 180." }
         }
+        .PlaceNumber(field, text) => { i.placing.drafts.insert(field, text.clone()); i.placing.wrong = "" }
+        .PlaceApply => i.placing.events.push(.Numbers)
         .PlaceUndo => i.placing.events.push(.Undo)
         .PlaceRedo => i.placing.events.push(.Redo)
-        .PlaceDiscard => i.placing.events.push(.Discard)
+        .PlaceDiscard => { i.placing.drafts.clear(); i.placing.wrong = ""; i.placing.events.push(.Discard) }
         .CopyPlacement(level) => { i.placing.copy = .Some(level) }
         _ => return false
     }
@@ -172,7 +177,8 @@ priv fn placing_event(mut i: Inspector, event: sack.InputEvent, over: bool, typi
         else if button == .Escape && i.placing.capture { i.placing.events.push(.Cancel); i.placing.capture = false }
         else if button is .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown {
             let sign: f32 = if button == .ArrowLeft || button == .ArrowDown { -1.0 } else { 1.0 }
-            if i.placing.tool == .Turn { i.placing.events.push(.Turn(sign * i.placing.angle)) } else {
+            if i.placing.tool == .Turn { i.placing.events.push(.Turn(sign * i.placing.angle)) }
+            else if i.placing.tool == .Scale { i.placing.events.push(.Scale(if sign > 0.0 { 1.1 } else { 1.0 / 1.1 })) } else {
                 let axis: u64 = if button == .ArrowLeft || button == .ArrowRight { 0 } else if i.board.placement.flat { 1 } else { 2 }
                 i.placing.events.push(.Nudge(handle_axis(axis).scale((if axis == 2 { -sign } else { sign }) * i.placing.grid)))
             }
@@ -223,7 +229,14 @@ priv fn placing_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector
                 if !d.moved && pixel.distance(d.start) < 3.0 * d.frame.density { continue }
                 let pose = d.frame.pose.clone()
                 let changed = false
-                if d.handle == .Turn {
+                if d.handle == .Scale {
+                    let delta = pixel.sub(d.start)
+                    let factor = std.num.max(0.001, 1.0 + (delta.x - delta.y) / (108.0 * d.frame.density))
+                    if snap { factor = std.num.max(0.001, std.f32.round(factor / i.placing.grid) * i.placing.grid) }
+                    pose.scale *= factor
+                    if pose.picture_scale is .Some(size) { pose.picture_scale = .Some(size.scale(factor)) }
+                    changed = (factor - 1.0).abs() > 0.000001
+                } else if d.handle == .Turn {
                     let .Some(angle) = d.frame.angle(d.start, pixel, snap, i.placing.angle) else { continue }
                     pose.rotation = math.Quat.from_axis_angle(d.frame.directions[d.frame.turn_axis], angle).mul(pose.rotation).normalize_or_identity()
                     pose.flat_turn += angle
@@ -234,7 +247,7 @@ priv fn placing_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector
                     pose.pos = pose.pos.add(delta)
                     changed = delta.length() > 0.000001
                 }
-                let edits = placement_edits(preview, pose, i.docs, d.handle == .Turn)
+                let edits = if d.handle == .Scale { placement_size_edits(preview, pose, i.docs) } else { placement_edits(preview, pose, i.docs, d.handle == .Turn) }
                 if edits.is_empty() { continue }
                 let before = if d.after.is_empty() { placement_before(i.late.edits, edits) } else { d.before.clone() }
                 if placing_commit(mut i, mut preview, edits, false) {
@@ -284,6 +297,41 @@ priv fn placing_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector
                 let edits = placement_edits(preview, pose, i.docs, true)
                 let _ = placing_commit(mut i, mut preview, edits, true)
             }
+            .Numbers => if i.picked is .Some(e) && placement_pose(preview, e, i.docs) is .Some(p) {
+                let pose = p.clone()
+                let edits: Vec<sack.Edit> = []
+                let good = true
+                for field in 0..3u64 {
+                    let .Some(text) = i.placing.drafts.lookup(field) else { continue }
+                    let many: u64 = if field == 0 { if p.flat { 2 } else { 3 } } else if field == 1 { if p.flat { 1 } else { 3 } } else { if p.flat { 2 } else { 1 } }
+                    let .Some(v) = placement_numbers(text, many) else {
+                        i.placing.wrong = "${if field == 0 { "Position" } else if field == 1 { "Turn" } else { "Scale" }} needs $many ${if many == 1 { "number" } else { "numbers with commas between them" }}."
+                        good = false; break
+                    }
+                    if field == 0 { pose.pos = math.Vec3.new(v[0], v[1], if p.flat { 0.0 } else { v[2] }) }
+                    else if field == 1 {
+                        if p.flat { pose.flat_turn = v[0] * std.f32.PI / 180.0; pose.rotation = math.Quat.from_rotation_z(pose.flat_turn) }
+                        else { pose.rotation = math.Quat.from_euler(.Yxz, v[1] * std.f32.PI / 180.0, v[0] * std.f32.PI / 180.0, v[2] * std.f32.PI / 180.0).normalize_or_identity() }
+                    } else if p.flat { pose.picture_scale = .Some(math.Vec2.new(v[0], v[1])) }
+                    else {
+                        if v[0] <= 0.0 { i.placing.wrong = "Scale needs a number above zero."; good = false; break }
+                        pose.scale = v[0]
+                    }
+                }
+                if good {
+                    for field in 0..3u64 {
+                        if !i.placing.drafts.contains(field) { continue }
+                        let changed = if field == 2 { placement_size_edits(preview, pose, i.docs) } else { placement_edits(preview, pose, i.docs, field == 1) }
+                        for edit in changed { edits.push(edit.clone()) }
+                    }
+                    if !edits.is_empty() && placing_commit(mut i, mut preview, edits, true) { i.placing.drafts.clear(); i.placing.wrong = "" }
+                }
+            }
+            .Scale(factor) => if i.picked is .Some(e) && placement_pose(preview, e, i.docs) is .Some(p) {
+                let pose = PlacementPose { scale: p.scale * factor, picture_scale: if p.picture_scale is .Some(size) { .Some(size.scale(factor)) } else { .None }, ..p.clone() }
+                let edits = placement_size_edits(preview, pose, i.docs)
+                let _ = placing_commit(mut i, mut preview, edits, true)
+            }
         }
     }
 }
@@ -294,12 +342,14 @@ priv fn placing_look<G: sack.World>(mut i: Inspector, world: G, scene: sack.Scen
     if !i.open || !i.board.held || i.steps > 0 { return }
     let .Some(e) = i.picked else { return }
     let .Some(p) = placement_pose(world, e, i.docs) else { return }
-    if !p.flat && i.placing.tool == .Turn { i.placing.tool = .Move }
+    if i.placing.tool == .Scale && p.flat && p.picture_scale.is_none() { i.placing.tool = .Move }
     let text = placement_text(world, p, i.docs, i.kinds)
     i.board.placement = PlacementBoard {
         ready: true, flat: p.flat, chain: placement_parents(world, e, i.docs)
-        position: placement_position(p, p.pos), turn: placement_rotation(p)
+        position: placement_readable(p.pos, p.flat), turn: if p.flat { short_number(p.flat_turn * 180.0 / std.f32.PI) } else { placement_readable(placement_euler(p.rotation), false) }
         tool: i.placing.tool, axis: if p.flat { 2 } else { i.placing.axis }, local: i.placing.local
+        drafts: i.placing.drafts.clone(), wrong: i.placing.wrong.clone()
+        size: if p.flat { if p.picture_scale is .Some(size) { "[${short_number(size.x)}, ${short_number(size.y)}]" } else { "" } } else { short_number(p.scale) }
         grid: i.placing.grid_text.clone(), angle: i.placing.angle_text.clone(), undo: i.placing.undo.len(), redo: i.placing.redo.len(), level: !text.level.is_empty(), why: text.why.clone()
     }
     if std.mem.take(mut i.placing.copy) is .Some(level) {
@@ -329,22 +379,30 @@ priv fn placement_panel(b: PlacementBoard, mut v: gui.View<Ask>) {
         v.plain(b.chain, tone: .Accent, lines: 2)
         v.row(gap: 5.0) { mut v =>
             v.button("Move", .PlaceTool(.Move), weight: if b.tool == .Move { .Main } else { .Quiet })
-            if b.flat { v.button("Turn", .PlaceTool(.Turn), weight: if b.tool == .Turn { .Main } else { .Quiet }) }
-            v.button("Copy Blood", .CopyPlacement(false))
+            v.button("Turn", .PlaceTool(.Turn), weight: if b.tool == .Turn { .Main } else { .Quiet })
+            if !b.size.is_empty() { v.button(if b.flat { "Picture scale" } else { "Scale" }, .PlaceTool(.Scale), weight: if b.tool == .Scale { .Main } else { .Quiet }) }
+            v.button("Copy code", .CopyPlacement(false))
             if b.level { v.button("Copy level", .CopyPlacement(true)) }
         }
-        v.plain("Position ${b.position}", size: 12.5)
-        v.plain("Turn ${b.turn}", size: 12.5)
-        if !b.flat { v.plain("3D turning is unavailable; Copy preserves the current rotation.", size: 12.5, tone: .Dim, lines: 2) }
+        v.plain("Position", size: 12.5, tone: .Dim)
+        v.input("Position", b.drafts.lookup(0) ?? b.position.clone(), { move text => Ask.PlaceNumber(0, text) }, w: .Fill)
+        v.plain("Turn (degrees)", size: 12.5, tone: .Dim)
+        v.input("Turn (degrees)", b.drafts.lookup(1) ?? b.turn.clone(), { move text => Ask.PlaceNumber(1, text) }, w: .Fill)
+        if !b.size.is_empty() {
+            v.plain(if b.flat { "Picture scale (colliders keep their size)" } else { "Uniform scale (colliders keep their size)" }, size: 12.5, tone: .Dim)
+            v.input("Scale", b.drafts.lookup(2) ?? b.size.clone(), { move text => Ask.PlaceNumber(2, text) }, w: .Fill)
+        }
+        if !b.drafts.is_empty() { v.button("Apply numbers", .PlaceApply) }
+        if !b.wrong.is_empty() { v.plain(b.wrong, size: 12.5, tone: .Bad, lines: 2) }
         v.row(gap: 5.0) { mut v =>
             v.col(w: .Share(1.0), gap: 2.0) { mut v =>
                 v.plain("Grid", size: 12.5, tone: .Dim)
                 v.input("Grid", b.grid, Ask.PlaceGrid, w: .Fill)
             }
-            if b.flat { v.col(w: .Share(1.0), gap: 2.0) { mut v =>
+            v.col(w: .Share(1.0), gap: 2.0) { mut v =>
                 v.plain("Degrees", size: 12.5, tone: .Dim)
                 v.input("Degrees", b.angle, Ask.PlaceAngle, w: .Fill)
-            } }
+            }
         }
         if !b.flat {
             v.row(gap: 5.0) { mut v =>

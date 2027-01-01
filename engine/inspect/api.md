@@ -42,9 +42,9 @@ pub fn effect_snippet(name: str, emitters: Vec<fx.EffectEmitter>) -> str
 
 ```blood
 @derive(Copy, Eq)
-pub enum Handle { X, Y, Z, XY, XZ, YZ, View, Turn }
+pub enum Handle { X, Y, Z, XY, XZ, YZ, View, Turn, Scale }
 @derive(Copy, Eq)
-pub enum PlacementTool { Move, Turn }
+pub enum PlacementTool { Move, Turn, Scale }
 
 /// A stopped entity's supported transform. Component names are the world's dump names.
 pub struct PlacementPose {
@@ -55,6 +55,7 @@ pub struct PlacementPose {
     pub rotation: math.Quat = math.Quat.IDENTITY
     pub flat_turn: f32 = 0.0
     pub scale: f32 = 1.0
+    pub picture_scale: Option<math.Vec2> = .None
 }
 
 /// The same geometry is drawn and hit-tested. Coordinates are pixels of one player's view.
@@ -145,6 +146,7 @@ pub enum Ask {
     EffectStage(u64), Effect(u64), Emitter(u64), Loop(bool), RevertNumbers(Vec<str>), RevertEffect, CopyEffect, SaveEffect
     PlaceTool(PlacementTool), PlaceAxis(u64), PlaceLocal(bool), PlaceGrid(str), PlaceAngle(str)
     PlaceUndo, PlaceRedo, PlaceDiscard, CopyPlacement(bool)
+    PlaceNumber(u64, str), PlaceApply
 }
 
 /// More fields than any component has.
@@ -367,6 +369,9 @@ pub struct PlacementBoard {
     pub redo: u64 = 0
     pub level: bool = false
     pub why: str = ""
+    pub drafts: Map<u64, str> = Map.new()
+    pub wrong: str = ""
+    pub size: str = ""
 }
 ```
 
