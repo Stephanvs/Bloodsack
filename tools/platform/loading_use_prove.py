@@ -41,8 +41,11 @@ def compare(original, replay):
 
 
 def main():
+    global DEST
     case = sys.argv[1]
     assert case in {'starter3', 'fx3d'}
+    if '--trimmed' in sys.argv:
+        DEST = ROOT / '.scratch/sdl-trimmed'
     original, data = run(case, 'proof-' + case, 'capture')
     prefix = next(p['frame'] for p in data['pictures'] if not p['loading']) - 1
     tape = DEST / ('proof-' + case + '.txt')

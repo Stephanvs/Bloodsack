@@ -19,7 +19,7 @@ def scope(text, function, label):
     return text
 
 
-def instrument(loading=False):
+def instrument(loading=False, usage=False):
     changes = {
         'platform': {
             'desktop.blood': [('unpack', 'asset arrivals'), ('find_all', 'request assets'), ('draw_picture', 'draw picture'), ('sound', 'sound'), ('save_picture', 'save picture')],
@@ -37,6 +37,10 @@ def instrument(loading=False):
             if file.name.endswith('_tests.blood'):
                 continue
             text = file.read_text(encoding='utf-8')
+            if usage and package == 'render' and file.name == 'renderer.blood':
+                before = 'f.name = f.own.order.passes[i].name.clone()'
+                assert text.count(before) == 1
+                text = text.replace(before, before + '\n    gpu.Driver.group(0, "probe/pass ${f.name}")\n    defer gpu.Driver.end_group(0)')
             for function, label in files.get(file.name, []):
                 text = scope(text, function, label)
             if package == 'render' and file.name == 'renderer.blood':
@@ -111,17 +115,45 @@ fn probe_variant(spec: gpu.GraphicsSpec) -> str {
 
 def main():
     global DEST
-    loading = '--loading' in sys.argv
+    pass_only = '--passes' in sys.argv
+    usage = '--usage' in sys.argv or pass_only
+    loading = '--loading' in sys.argv or usage
     if loading:
-        DEST = ROOT / '.scratch/sdl-loading'
+        DEST = ROOT / ('.scratch/sdl-passes' if pass_only else '.scratch/sdl-usage' if usage else '.scratch/sdl-trimmed' if '--trimmed' in sys.argv else '.scratch/sdl-loading')
     relative = DEST.relative_to(ROOT).as_posix()
     project = ROOT / '.scratch/wgpu/web3d_async1'
     name = re.search(r'name:\s*"([^"]+)"', (project / 'game/package.blood').read_text(encoding='utf-8'))[1]
-    instrument(loading)
+    instrument(loading, usage)
     probe = DEST / 'probe'
     probe.mkdir(exist_ok=True)
     fixture = ROOT / ('tools/platform/loading-use.blood.in' if loading else 'tools/platform/fresh-use.blood.in')
     text = fixture.read_text(encoding='utf-8').replace('STARTER', name)
+    if usage and not pass_only:
+        text = text.replace('tape: str, optional_ns: u64 }', 'tape: str, optional_ns: u64, used: Vec<u64> }', 1)
+        text = text.replace('optional_total: u64 = 0 }', 'optional_total: u64 = 0, handles: Vec<(u64,u64)> = [], used: Vec<u64> = [] }')
+        text = text.replace('fn text() -> str;', 'fn text() -> str;\n    fn made(raw: u64);\n    fn used(raw: u64);')
+        text = text.replace('    fn text() -> str {', '''    fn made(raw: u64) { held.with_mutex { mut s => s.handles.push((raw, s.creations.len() - 1)) } }
+    fn used(raw: u64) { held.with_mutex { mut s => for pair in s.handles { if pair.0 == raw { if !s.used.contains(pair.1) { s.used.push(pair.1) }; break } } } }
+    fn text() -> str {''')
+        text = text.replace('optional_ns: s.optional_total })', 'optional_ns: s.optional_total, used: s.used.clone() })')
+        text = text.replace('        made?\n', '        if made is .Ok(raw) { Records.made(raw) }\n        made?\n')
+        text = text.replace('layer TimedDriver: gpu.Driver needs { gpu.Driver, Records } {', '''layer TimedDriver: gpu.Driver needs { gpu.Driver, Records } {
+    fn bind(p: u64, x: gpu.Pipeline) { Records.used(x.id()); gpu.Driver.bind(p, x) }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) { Records.used(x.id()); gpu.Driver.bind_compute(p, x) }''')
+    if pass_only:
+        text = text.replace('layer TimedDriver: gpu.Driver needs { gpu.Driver, Records } {', '''layer TimedDriver: gpu.Driver needs { gpu.Driver, Records } {
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 { Records.start("driver start render pass"); defer Records.stop(); gpu.Driver.begin_render(c, colors, depth) }
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 { Records.start("driver start compute pass"); defer Records.stop(); gpu.Driver.begin_compute(c, textures, buffers) }
+    fn bind(p: u64, x: gpu.Pipeline) { Records.start("driver bind program"); defer Records.stop(); gpu.Driver.bind(p, x) }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) { Records.start("driver bind compute program"); defer Records.stop(); gpu.Driver.bind_compute(p, x) }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) { Records.start("driver bind buffers"); defer Records.stop(); gpu.Driver.bind_buffers(p, stage, xs) }
+    fn bind_textures(p: u64, stage: gpu.Stage, xs: [gpu.Sampled]) { Records.start("driver bind textures"); defer Records.stop(); gpu.Driver.bind_textures(p, stage, xs) }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) { Records.start("driver uniform floats"); defer Records.stop(); gpu.Driver.uniform_f32(c, stage, slot, data) }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) { Records.start("driver uniform words"); defer Records.stop(); gpu.Driver.uniform_u32(c, stage, slot, data) }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) { Records.start("driver record draw"); defer Records.stop(); gpu.Driver.draw(p, vertices, how) }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { Records.start("driver record dispatch"); defer Records.stop(); gpu.Driver.dispatch(p, x, y, z) }
+    fn end_render(p: u64) { Records.start("driver end render pass"); defer Records.stop(); gpu.Driver.end_render(p) }
+    fn end_compute(p: u64) { Records.start("driver end compute pass"); defer Records.stop(); gpu.Driver.end_compute(p) }''')
     # Keep the demand-only control independent of the current production default.
     text = text.replace('hidden: true, real_time:', ('prepare_pipelines: true, hidden: true, real_time:' if loading else 'prepare_pipelines: false, hidden: true, real_time:'))
     (probe / 'probe.blood').write_text(text, encoding='utf-8', newline='\n')

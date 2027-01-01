@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 222
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 223
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -1245,6 +1245,14 @@ pub enum PipelineWant {
 /// A flat game leaves `space` false, so no layer prepares 3D for it. No textures, loans or simulated frames are needed.
 pub struct Preparation {
     pub space: bool = false
+    /// Loaded model metadata is available. Model-only states not found there can stay Last.
+    pub models_known: bool = false
+    /// A loaded model bends, including one not yet drawn by the scene.
+    pub bends: bool = true
+    /// A loaded model has a clustered form, including one not yet drawn by the scene.
+    pub dense: bool = true
+    /// A diagnostic texture view can replace the game picture.
+    pub inspection: bool = true
     /// The first picture gets deferred surfaces from a layer, so their shared lighting is First too.
     pub surfaces: bool = false
     /// Loaded models have glass, so their lighting programs belong to the chosen inventory too.
@@ -1264,7 +1272,7 @@ pub struct Preparation {
     pub flat_bounce: bool = false
     /// Generated sprite programs used by the first scene. Other catalog programs prepare last.
     pub glazes: Vec<u64> = []
-    /// Solid kinds needed by the first scene. A caller without scene hints conservatively prepares the usual eight.
+    /// Solid kinds of all loaded models, also those not drawn yet. A caller without model hints prepares the usual eight.
     pub solid_first: Vec<u64> = [0,1,2,3,4,5,6,7]
     pub wants: Vec<PipelineWant> = []
 }
@@ -2039,6 +2047,9 @@ pub fn World.models(w: World) -> u64
 
 /// A model that the last scene shows and that is still on its way, from the disk or to the card, or `.None`.
 pub fn World.awaits(w: World) -> Option<str>
+
+/// Solid shader kinds of every loaded model, including its levels, whether or not a scene shows it yet.
+pub fn World.solid_kinds(w: World, mirrored: bool = false) -> Vec<u64>
 
 /// A thing in words by which an author finds it: "the model `crate` of the entity 3v0". `words` are the `INSTANCE_WORDS` that
 /// `World.words` has for it, or had in a frame before.
