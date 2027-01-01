@@ -14,6 +14,8 @@ from motion_faults import changed, run
 
 MIRROR = 'engine/lens/shaders/mirror.slang'
 FAULTS = {
+    'low-conservation': ('engine/lens/shaders/mirror_low.slang', ' * 20) / 9;', ' * 20) / 2;', 'low total light'),
+    'low-identity': ('engine/lens/shaders/mirror_low.slang', ' || TEXEL(ambient, fq, frame.size.zw).a != identity', '', 'low identity'),
     'ownership': ('engine/lens/shaders/reflect.slang', 'float share = mine.strength.y > 0 ? 1 - smoothstep(0.3, 0.5, g.z) : 1;', 'float share = 1;', 'reflection ownership'),
     'replacement': ('engine/lens/shaders/reflect.slang', ' - there * seen.a', '', 'reflection ownership'),
     'packing': ('engine/lens/shaders/reflection.slangh', 'saturate(value.x) * 524287', 'saturate(value.x) * 32767', 'packed witness'),

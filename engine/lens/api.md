@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 46
+The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 14 types and 48
 functions of the package, in the namespace `lens`.
 
 | File | What it holds |
@@ -293,9 +293,31 @@ pub fn Antialiasing.scale(a: Antialiasing) -> f32
 /// Whether it uses the frames before.
 pub fn Antialiasing.is_temporal(a: Antialiasing) -> bool
 
+/// Where mirror images come from. A game still sets their strength with `Look.reflections`.
+@derive(Copy, Eq, Show)
+pub enum Reflections {
+    Off
+    Screen
+    /// Adds the shared ray scene when it is provided and the device and quality allow it.
+    ScreenAndRays
+}
+
+/// The memory and filtering of mirror images, in drawn pixels before any temporal upscale.
+@derive(Copy, Eq, Show)
+pub enum ReflectionQuality {
+    /// A small spatial filter, no kept history and no scene rays: four bytes a drawn pixel before allocation reuse.
+    Low
+    /// Moments, surface guides and local hit checks: 23 bytes a drawn pixel before allocation reuse, shared by screen and scene rays.
+    High
+}
+
 /// What a player sets in a menu. It has the last word over a game's `Look`.
 @derive(Copy, Eq, Show)
 pub struct Player {
+    /// Off, the screen, or the screen and optional scene rays. Without the adapter the last is screen-only.
+    pub reflections: Reflections = Reflections.Screen
+    /// Low needs less memory; High retains and validates the light of preceding frames.
+    pub reflection_quality: ReflectionQuality = ReflectionQuality.High
     pub antialiasing: Antialiasing = Antialiasing.Temporal(.Native)
     /// Frames a second to hold by drawing fewer pixels when the picture gets heavy. 0 keeps the quality. It needs
     /// `.Temporal`, which brings back what the smaller picture leaves out.
@@ -375,6 +397,9 @@ pub fn meter_count_cs() -> gpu.Shader
 /// `mirror_cs` of `shaders/mirror.slang`.
 pub fn mirror_cs() -> gpu.Shader
 
+/// `mirror_low_cs` of `shaders/mirror_low.slang`.
+pub fn mirror_low_cs() -> gpu.Shader
+
 /// `mirror_smooth_cs` of `shaders/mirror_smooth.slang`.
 pub fn mirror_smooth_cs() -> gpu.Shader
 
@@ -383,6 +408,9 @@ pub fn mirror_weights_cs() -> gpu.Shader
 
 /// `rays_cs` of `shaders/rays.slang`.
 pub fn rays_cs() -> gpu.Shader
+
+/// `rays_low_cs` of `shaders/rays_low.slang`.
+pub fn rays_low_cs() -> gpu.Shader
 
 /// `reflect_fs` of `shaders/reflect.slang`.
 pub fn reflect_fs() -> gpu.Shader

@@ -23,6 +23,8 @@ def main():
     p.add_argument('--after', type=Path, required=True)
     p.add_argument('--round', type=int, required=True)
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--before-quality', choices=('high', 'low'), default='high')
+    p.add_argument('--after-quality', choices=('high', 'low'), default='high')
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     order = [('before', a.before), ('after', a.after)]
@@ -32,7 +34,8 @@ def main():
     for scene in ('door', 'floor'):
         for width, height in ((1280, 720), (2560, 1440)):
             for label, binary in order:
-                result = json.loads(invoke(binary, scene, 'time', a.out, 24, 35, width, height, 'beauty'))
+                quality = a.before_quality if label == 'before' else a.after_quality
+                result = json.loads(invoke(binary, scene, 'time', a.out, 24, 35, width, height, 'beauty', quality))
                 result.update(label=label, round=a.round, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
                 result['median'] = {key: statistics.median(f[key] for f in result['frames']) for key in ('search', 'filter', 'resolve', 'all')}
                 results.append(result)
