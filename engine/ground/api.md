@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 7
+Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 9
 functions of the package, in the namespace `ground`.
 
 | File | What it holds |
@@ -41,7 +41,7 @@ pub struct Layer {
     pub height: str = ""
     pub color: sack.Color = sack.Color.WHITE
     pub roughness: f32 = 0.9
-    /// Width of one repetition in world metres. A rotated second scale breaks repeating landmarks.
+    /// Width of one repetition in world metres. Turned samples grow with the pixel footprint.
     pub size: f32 = 4.0
 }
 
@@ -54,7 +54,13 @@ pub fn show(terrain: sack.Store<worlds.Terrain>, transform: sack.Store<sack.Tran
 
 /// Adds terrain to the normal deferred surfaces and the sun's maps, with separate culling for every view.
 /// A game without terrain keeps the ordinary drawing plan and no terrain buffers; its pipeline inventory goes last.
-pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver }
+pub layer Show: render.Passes, render.Prepares, Shelf needs { render.Passes, render.Prepares, gpu.Driver, render.LayerState }
+
+/// Keeps ground.Show uploads and material images across separate host frame calls.
+pub fn keep_ground() -> u64 fails { gpu.Error }
+
+/// Releases kept ground.Show state after its GPU and provide scopes have closed.
+pub fn drop_ground(kept: u64)
 ```
 
 ## `shaders.blood`: `shaders`

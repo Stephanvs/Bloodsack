@@ -17,6 +17,7 @@ class BrowserInventory(unittest.TestCase):
             'light2.Lamps': ('engine/light2/lamps.blood', 'Lamps'),
             'light.Dynamic': ('engine/light/light.blood', 'Dynamic'),
             'lens.Film': ('engine/lens/passes.blood', 'Lens'),
+            'ground.Show': ('engine/ground/ground.blood', 'Show'),
             'screen.Screen': ('engine/screen/screen.blood', 'Screen'),
             '_glazes.Ready': ('engine/glazes/sprites.blood', 'Prepared'),
             'sack_probe.Captioned': ('engine/web/captions.blood.in', 'CaptionPrograms'),

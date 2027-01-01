@@ -447,6 +447,7 @@ working-effect claim.
 | Smoke crossing a wall and foreground box, engine puffs | Yes for the exercised pipelines | Windows exact first frame at time 0 and 480x270; zero pixels over 6/255, maximum difference 1 against Direct3D 12 |
 | A pool over submerged models, including its depth colour copy | Thirteen liquid entries are included in the expanded audit | Windows exact first frame at time 0 and 480x270; zero pixels over 6/255, maximum difference 1 against Direct3D 12 |
 | Dynamic light at Low tier with default film, solid and evening galleries | Yes for the exercised pipelines | Windows, three exact 480x270 frames at 0, 1/60 and 2/60 across separate scopes with retained handles; zero pixels over 6/255, maximum differences 1 and 2 against Direct3D 12 |
+| Four terrain materials, dig, paint and retained uploads | Yes for the exercised entries | Windows Direct3D12 against headless Edge: six 480x270 frames and a device-recovery redraw all byte-identical; [method and limits](ground-results.md#browser-terrain-and-device-recovery) |
 | Other light tiers, longer history, panes and ray-shadow cases | Yes in the module audit | Not yet |
 | Other lens choices: mirrors, focus, motion blur and streaks | Yes in the module audit | Not yet |
 | Atmosphere, fog and clouds | Yes in the module audit | Not yet |

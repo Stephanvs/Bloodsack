@@ -1241,6 +1241,8 @@ pub enum PipelineWant {
 /// A flat game leaves `space` false, so no layer prepares 3D for it. No textures, loans or simulated frames are needed.
 pub struct Preparation {
     pub space: bool = false
+    /// The first picture gets deferred surfaces from a layer, so their shared lighting is First too.
+    pub surfaces: bool = false
     pub samples: Vec<u32> = []
     pub output: gpu.Format = .Rgba8Srgb
     /// Settings of the first picture, used only to order work. Other choices still prepare afterwards.

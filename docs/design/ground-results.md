@@ -143,11 +143,13 @@ Deliberate faults remove the soft rim, stroke accumulation, uncovered automatic 
 growth, normal relief attenuation, and colour retention; each relevant regression fails. Final
 worlds59, ground14 and native6 tests cover saved coverage, painting without geometry rebuilds,
 numeric normal/height filtering, roughness, seam detail and per-tile history. Full repository
-verification remains for CI. No browser material image or Linux graphics result is claimed here.
+verification remains for CI. Browser material results follow below; no Linux graphics result is claimed here.
 
 The straight shadow boundaries in the far-evening hill are also present with every engine file
 restored to `d4e2167e109836858ca126990355b8160017ed2aff4aa6786a7b7d6bf568c1ed`, using the same
-scene and camera. They predate this material refinement and are being investigated separately.
+scene and camera. Exact terrain rays toward the sun reproduce the same contour, and an ordinary full-detail model
+and near maps extended from 80 to 800 metres agree. Eight native edge scans stay within four pixels
+of the ray mask sampled in eight-pixel blocks: this is the low-sun silhouette, not map clipping.
 
 ## Deterministic cell choices
 
@@ -180,3 +182,45 @@ not available through SDL, so the exact GitHub software-card result remains pend
 Near-noon and far-noon were visually inspected after the hash change. Material transitions and
 the rock face remain readable in both views. The earlier GPU
 timing table describes the preceding hash implementation; this repair adds no new timing claim.
+
+## Browser terrain and device recovery
+
+The generated browser entry now selects ground.Show from the same retained-layer table as Film
+and menus. ground.keep_ground/drop_ground keep its CPU copy, uploads, material images and sampler
+across frame exports. A stale or wrong-type handle is refused by name. Without ground.Show the
+browser keeps no ground handle or package dependency. The entry carries the original
+platform.play_with world callback to both normal frames and recovery redraws, so ground.show is
+lent exactly as in the desktop main rather than being replaced by a menu-only callback.
+Active ground also marks the first picture's supplied surfaces in the inventory. Their shared
+`given` lighting pass joins First, so waiting finishes before a real picture can advance Film.
+
+examples/web_ground_check is an ordinary game with four materials, twelve original 64-square
+colour/normal/height maps, a single B dig and a single P paint stroke. Repeated presses leave
+those edits alone. Its native reference draws every frame through Direct3D12, default Film and
+the actual ground layer. tools/web/ground-prove.mjs drives the same inputs in a private muted,
+headless Edge process and checks the complete native state at six frames.
+
+All six 480-by-270 pictures are byte-identical: initial, retained, dig, retained dig, paint and
+retained paint. There are 777,600 compared pixels, zero channels differ. The allowed tolerance
+stays at most one pixel in a thousand over 6/255 in any channel. Digging and painting must each
+change more than 100 pixels, and the proof checks the actual ground_layer_fs pipeline, so an
+absent terrain or ignored edit cannot pass.
+The recorded dig changes 1,358 pixels over 6/255, and the paint changes 1,372.
+
+The proof then destroys the real Edge GPUDevice. The complete world and game clock stay the
+same; a new device recreates the material pipeline and shows the edited terrain. The recovered
+picture is byte-identical to a fresh native renderer of that exact unchanged scene, another
+129,600 pixels. It intentionally compares equal renderer lifetimes: the old accumulated Film
+history is discarded on device reset and differs from this fresh picture at 870 pixels over 6.
+No extra game update, shader change, host patch, tolerance increase or rendering downgrade is
+used for the recovery comparison.
+
+The ordinary web delivery is 2.3 MB and has 60 reachable shader entries. This is a functional proof,
+not a startup or GPU timing result. Windows/Edge is proven here; Linux browser materials and
+full repository CI remain pending. The example README gives the three reproduction commands.
+
+On the joined inventory-test base, ground passes 18 tests, render 150, the browser builder 128
+with one Linux-only skip, and the game fixture one. The browser layer audit includes ground.Show.
+The terrain inventory regression prepares only First, refuses on-demand pipelines and draws both
+plain and layered terrain. Leaving shared surface lighting in Later fails both its terrain and
+renderer regressions; removing ground's preparation declaration fails the layer audit.

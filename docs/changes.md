@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **Browser games draw and keep terrain materials.** `ground.Show` is retained across browser frame exports, and the game's original `platform.play_with` loan also runs after graphics recovery. Four materials, a dig, a paint stroke and a recovered picture match native in [the terrain proof](design/ground-results.md#browser-terrain-and-device-recovery).
+
 - **Menus and captions join pipeline preparation.** A lent `screen.Screen` menu puts its shared painter in First; enabled browser captions do the same. Unused painters stay in Last, and identical menu/caption specifications share one request. The browser layer table has a regression guard for missing preparation declarations.
 - **The browser page can export and import the game's saved data.** Its plain menu downloads a JSON file of the existing save keys and text values. Import checks the format and game name before replacing that game's saves and restarting it. A malformed, oversized or unrelated file, or refused browser storage, leaves the current save and game in place. The file is limited to 2 MiB and 4,096 entries; it contains saved data rather than an unsaved live world.
 - **A browser game can shake its gamepads.** Existing `cx.haptics.rumble` commands use the engine's resolved player and pad, with separate slow and fast motors where the browser has them. A single legacy actuator gets the stronger motor; each request is limited to five seconds. Zero duration, page controls, focus loss, disconnection, recovery and closing stop the effect. Unsupported or refused actuators leave the game running.
