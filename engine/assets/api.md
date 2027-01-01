@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 80 types and 148
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 80 types and 146
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -1431,9 +1431,6 @@ pub fn GroundPage.read(move bytes: Vec<u8>, p: GroundBuild, key: GroundKey) -> G
 /// The complete wire bytes, without copying them.
 pub fn GroundPage.bytes(p: GroundPage) -> [u8]
 
-/// Real retained array capacity, for telemetry outside simulation decisions.
-pub fn GroundPage.capacity(p: GroundPage) -> u64
-
 /// The checksum of the complete file, including its header.
 pub fn GroundPage.checksum(p: GroundPage) -> u64
 
@@ -1471,9 +1468,6 @@ pub fn GroundIndex.new(build: GroundBuild) -> GroundIndex fails { BadGround }
 
 /// All entries as borrowed metadata, in level, row and column order.
 pub fn GroundIndex.entries(i: GroundIndex) -> [GroundEntry]
-
-/// Real directory array capacity, for telemetry outside simulation decisions.
-pub fn GroundIndex.capacity(i: GroundIndex) -> u64
 
 /// Metadata of one key, found directly without scanning the world.
 pub fn GroundIndex.entry(i: GroundIndex, key: GroundKey) -> Option<GroundEntry>
