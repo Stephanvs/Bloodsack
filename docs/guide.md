@@ -1997,14 +1997,32 @@ to the game's `THIRD_PARTY.md`. The built-in fonts cover Latin, Greek,
 Cyrillic and Hebrew; CJK coverage is a game asset. A `.woff2` must be
 unpacked first. Desktop and browser use the same file and game code.
 
+<!-- program: menu_font -->
 ```blood
+namespace guide.menu_font
+
 const MENU_FONT: sack.Asset = sack.Asset { path: "fonts/menu.otf" }
 
-// In update, before front.show or ui.show, also while the game is paused:
-let font_ready = w.front.ui.load_font(mut cx.files, MENU_FONT)
+@derive(sack.World)
+pub struct Menu { pub ids: sack.Entities = sack.Entities.new(), pub ui: gui.Ui = gui.Ui.new() }
+
+impl sack.Game for Menu {
+    fn start(mut _cx: sack.Ctx) -> Menu { Menu {} }
+    fn update(mut w: Menu, mut cx: sack.Ctx) {
+        // Before the menu is shown, and also while the game is paused.
+        let ready = w.ui.load_font(mut cx.files, MENU_FONT)
+        let _ = w.ui.show<()>(mut cx) { mut v => v.plain(if ready { "开始游戏" } else { "Loading the font" }) }
+    }
+}
+
+test "the menu shows its own letters until the font is there" {
+    let t = sack.headless<Menu>()
+    t.step(3)
+    assert t.world.ui.problems().is_empty()
+}
 ```
 
-For a UI without pages, call `w.ui.load_font` instead. The call adds a fallback
+In a game with the finished pages, call `w.front.ui.load_font` before `w.front.show`. The call adds a fallback
 for characters the other fonts lack. To replace a face, use
 `ui.load_font(mut cx.files, MENU_FONT, .Some(.Title))` or `.Some(.Text)`.
 Keep calling it in `update`: an unchanged file is neither parsed nor hashed

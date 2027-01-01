@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Usage: python3 docs/guide.py [NAME...]
+"""Usage: python3 docs/guide.py [--marks] [NAME...]
 
 Takes the programs out of docs/guide.md and runs them. A block of code after `<!-- program: NAME -->` is
 a file that must pass `blood check` and `blood test`, and must have a test. A block after
 `<!-- refused: TEXT -->` is a file that `blood check` must refuse with TEXT. Any other block of Blood in
 the guide is an error, because nothing would run it. A block after `<!-- window: NAME -->` is the `main` of
 that program, and must pass `blood check` in a workspace that also has `platform`. A block after `<!-- file: PATH -->` must be that file, which the
-tests of its own package run. With names it runs only those programs.
+tests of its own package run. With names it runs only those programs. `--marks` looks at the markers only and runs nothing.
 
 The programs are checked together, in one package. Each mistake has a package of its own. Three lanes
 work side by side, or as many as JOBS says. Needs `blood` on PATH.
@@ -127,7 +127,7 @@ def main():
         return
     with open(f"{ROOT}/docs/guide.md", encoding="utf-8") as f:
         page = f.read()
-    only = set(sys.argv[1:])
+    only = set(sys.argv[1:]) - {"--marks"}
     files, mains, cases, wrong = {}, {}, [], []
     for kind, what, text in BLOCK.findall(page):
         if kind == "program":
@@ -148,6 +148,13 @@ def main():
             wrong.append(f"no marker says how to run this block:\n{text[:200]}")
     if only - set(files):
         wrong.append(f"the guide has no program {', '.join(sorted(only - set(files)))}")
+    # A mistake in the page itself is said at once, and not after minutes of running programs.
+    if wrong or "--marks" in sys.argv:
+        for w in wrong:
+            print(f"guide: {w}")
+        if not wrong:
+            print("guide: every block has its marker")
+        sys.exit(1 if wrong else 0)
     jobs = max(int(os.environ.get("JOBS", "3")), 2)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(jobs) as pool:
         runs = [pool.submit(programs, tmp, files)]
