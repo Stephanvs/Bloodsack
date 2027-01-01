@@ -23,7 +23,7 @@ const url = `http://127.0.0.1:${server.address().port}/?mute&seed=1`;
 
 function instrument() {
   const trace = window.liveTrace = { spans: [], modules: [], submissions: [], longTasks: [] }, now = () => performance.now();
-  const codes = new Map(), pipelines = new WeakMap(), encoders = new WeakMap(), passes = new WeakMap(), buffers = new WeakMap();
+  const codes = new Map(), pipelines = new WeakMap(), encoders = new WeakMap(), passes = new WeakMap(), buffers = new WeakMap(), canvasCopies = new WeakMap();
   const wrap = (owner, key, details, returned) => {
     if (!owner?.[key]) return;
     const original = owner[key];
@@ -61,10 +61,10 @@ function instrument() {
     };
   }
   const finish = GPUCommandEncoder.prototype.finish;
-  GPUCommandEncoder.prototype.finish = function (...args) { const result = Reflect.apply(finish, this, args); buffers.set(result, encoders.get(this) || []); return result; };
+  GPUCommandEncoder.prototype.finish = function (...args) { const result = Reflect.apply(finish, this, args); buffers.set(result, encoders.get(this) || []); if (canvasCopies.has(this)) canvasCopies.set(result, canvasCopies.get(this)); return result; };
   const submit = GPUQueue.prototype.submit;
   GPUQueue.prototype.submit = function (commands) {
-    trace.submissions.push({ start: now(), entries: commands.flatMap(c => buffers.get(c) || []), game: false });
+    trace.submissions.push({ start: now(), entries: commands.flatMap(c => buffers.get(c) || []), game: commands.some(c => canvasCopies.get(c)?.game), canvasCopy: commands.some(c => canvasCopies.has(c)) });
     return Reflect.apply(submit, this, [commands]);
   };
   const completed = GPUQueue.prototype.onSubmittedWorkDone;
@@ -72,6 +72,7 @@ function instrument() {
     const frame = trace.submissions.at(-1), promise = Reflect.apply(completed, this, args);
     promise.then(() => {
       if (!frame || frame.finished) return; frame.finished = now();
+      if (frame.offscreen) return;
       if (!frame.game && frame.entries.includes('flat_fs')) trace.loadingMs ??= frame.finished;
       if (frame.game) {
         trace.firstGameMs ??= frame.finished;
@@ -89,8 +90,20 @@ function instrument() {
     const imports = host.imports;
     host.imports = function (...args) {
       const result = Reflect.apply(imports, this, args), message = result.env.sack_web_message;
+      const renderer = this.renderer;
+      if (renderer.copyToCanvas && !renderer.profiledCanvasCopy) {
+        renderer.profiledCanvasCopy = true;
+        const copy = renderer.copyToCanvas;
+        renderer.copyToCanvas = function (encoder, target) {
+          // Guarded presentation copies a completed offscreen frame in a separate command list.
+          // Carry its actual draw entries into the canvas submit; keep ordinary same-list copies intact.
+          if (!encoders.has(encoder)) encoders.set(encoder, [...(trace.submissions.at(-1)?.entries || [])]);
+          canvasCopies.set(encoder, { game: !!this.lastSubmittedFrame?.basic });
+          return Reflect.apply(copy, this, [encoder, target]);
+        };
+      }
       result.env.sack_web_message = (kind, p, n) => {
-        if (kind === 7 && n === 1 && this.bytes(p, n)[0] === 1) { const frame = trace.submissions.at(-1); if (frame) frame.game = true; }
+        if (kind === 7 && n === 1) { const frame = trace.submissions.at(-1); if (frame) { frame.game = this.bytes(p, n)[0] === 1; frame.offscreen = !!this.renderer.lastSubmittedFrame?.guarded; } }
         return message(kind, p, n);
       };
       return result;
@@ -125,17 +138,20 @@ try {
       }
       await cdp.call('Page.stopScreencast'); cdp.onEvent = null;
       const report = await cdp.evaluate(`({pair:${pair},closeDelayMs:${closeDelayMs},cache:${JSON.stringify(cache)},...liveTrace,timeOrigin:performance.timeOrigin,wasmBytes:sack.wasmBytes,resources:performance.getEntriesByType('resource').map(e=>({name:new URL(e.name).pathname,start:e.startTime,duration:e.duration,responseEnd:e.responseEnd,transfer:e.transferSize,body:e.encodedBodySize}))})`);
+      const presentedGames = report.submissions.filter(s => s.game && !s.offscreen && s.finished);
+      assert(presentedGames.length && report.firstGameMs === Math.min(...presentedGames.map(s => s.finished)), 'first game must finish on the canvas submit');
+      if (report.submissions.some(s => s.offscreen)) assert(presentedGames[0].canvasCopy, 'the first guarded game must include its canvas copy');
       report.compositor = screenshots.map(t => t-report.timeOrigin).filter(t => t>=0);
       const gaps = times => times.slice(1).map((t,i) => ({ at: t, gap: t-times[i] })).filter(x=>x.at>=report.fullMs-1000 && x.at<=report.fullMs+1000);
       report.compositorGaps = gaps(report.compositor);
-      report.gpuGaps = gaps(report.submissions.filter(s=>s.game && s.finished).map(s=>s.finished));
+      report.gpuGaps = gaps(report.submissions.filter(s=>s.game && !s.offscreen && s.finished).map(s=>s.finished));
       // Loading may sit inside the wide +/-one-second full-light window on a fast warm visit.
       // A transition gap starts at an observed basic game picture; retain all wider raw gaps separately.
       report.firstBasicCompositorMs = report.basicMs === undefined ? undefined : report.compositor.find(t => t >= report.basicMs && t < report.fullMs);
       report.transitionCompositorGaps = report.firstBasicCompositorMs === undefined ? [] : report.compositorGaps.filter(x => x.at-x.gap >= report.firstBasicCompositorMs-0.01);
       report.maxTransitionCompositorGapMs = report.firstBasicCompositorMs === undefined ? null : Math.max(0,...report.transitionCompositorGaps.map(x=>x.gap));
       samples.push(report);
-      writeFileSync(destination, JSON.stringify({ method: 'Fresh muted Edge profiles, each cold then same-profile warm. Ordinary requestAnimationFrame player loop at 480x270. HTTP identity with max-age=3600 on localhost. No system or driver cache clearing. Loading and game timings are GPU completion; message7 excludes partial/loading pictures, actual direct-light draw identifies full Dynamic. Compositor cadence comes separately from CDP screencast frames. Transition gaps start at the first observed basic game compositor frame; wide raw gaps retain loading intervals too. Closing delay is recorded per visit; mixed alternates immediate close after detected full light and one second of full light. All timing through card.py.', samples }, null, 2));
+      writeFileSync(destination, JSON.stringify({ method: 'Fresh muted Edge profiles, each cold then same-profile warm. Ordinary requestAnimationFrame player loop at 480x270. HTTP identity with max-age=3600 on localhost. No system or driver cache clearing. Loading and game timings are canvas-submit GPU completion, with guarded offscreen draws excluded and their actual draw entries carried into the later canvas copy; message7 excludes partial/loading pictures, actual direct-light draw identifies full Dynamic. Compositor cadence comes separately from CDP screencast frames. Transition gaps start at the first observed basic game compositor frame; wide raw gaps retain loading intervals too. Closing delay is recorded per visit; mixed alternates immediate close after detected full light and one second of full light. All timing through card.py.', samples }, null, 2));
       console.log(JSON.stringify({ pair, cache, loadingMs: report.loadingMs, firstGameMs: report.firstGameMs, basicMs: report.basicMs, fullMs: report.fullMs, maxTransitionCompositorGapMs: report.maxTransitionCompositorGapMs, maxAroundFullCompositorGapMs: Math.max(0,...report.compositorGaps.map(x=>x.gap)), maxGpuGapMs: Math.max(0,...report.gpuGaps.map(x=>x.gap)), modules: report.modules.length, unique: new Set(report.modules.map(m=>m.identity)).size, submits: report.submissions.length }));
       await cdp.evaluate('sack.close()');
     }

@@ -341,3 +341,9 @@ reserving the card.
 async/recovery regression: lose a real device with pipeline tickets pending,
 redraw the unchanged cached scene to full light, guard its first async use, then
 exercise Dynamic's still-world path after its 120-frame boundary, then require zero guarded of 200 ordinary redraws. Raw state text must stay identical.
+
+The live startup observer follows guarded offscreen draws through their later
+canvas-copy submit. Its game and full-light timestamps end at canvas-submit GPU
+completion; the earlier offscreen submissions remain in the trace and are
+excluded from those headline times. It asserts this boundary for the first game
+picture in each visit.

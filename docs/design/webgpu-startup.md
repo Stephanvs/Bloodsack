@@ -307,4 +307,45 @@ The merged JS suites pass 21 tests. Three explicit controls reject skipping
 async first-use validation, putting compilation into foreground pending work,
 and publishing an old-device result. The web and tool package run passes 133
 tests with one Linux-only case skipped. Native full CI remains pending.
-Merged first-picture timings and the complete Edge shader audit are next.
+Merged first-picture timings follow below. The complete Edge shader audit remains next.
+
+
+### Combined renderer, measured through canvas presentation
+
+Measured engine source: `48c7761d57517bff456dc6f176c10a96360185a6c3c8d7c1e90817d433890baa`.
+The recovery renderer first validates a new picture offscreen, then submits a
+canvas copy. The observer now carries the actual draw entries into that copy
+and times its GPU completion. An earlier three-pair and six-pair offscreen
+trace remain diagnostic evidence; they are not the final presentation numbers.
+A separate one-pair observer check preceded the six final pairs below. Every
+first-game timestamp in the final data is verified against a canvas-copy submit.
+
+The first five-second CPU sample averaged 17.65% but rose to 22.68%, so the run
+waited. The accepted five-second sample averaged 13.92%, with maximum 18.19%.
+After the complete interval it averaged 4.97%, with maximum 10.21%. Other workers
+held new CPU jobs; each browser run held the shared GPU turn. Sampling, identity
+HTTP cache, viewport and fresh-profile order match the previous six-pair run.
+
+| Profile | Cache | Close after full, ms | Loading, ms | First game, ms | Full light, ms | Basic to full compositor gap, ms |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | cold | 0 | 1090.6 | 2354.2 | 4556.1 | 66.6 |
+| 1 | warm | 0 | 384.2 | 447.4 | 543.8 | 33.3 |
+| 2 | cold | 1000 | 1146.3 | 2545.4 | 4684.8 | 33.3 |
+| 2 | warm | 1000 | 296.0 | 383.5 | 482.3 | 33.3 |
+| 3 | cold | 0 | 897.9 | 2096.6 | 4162.3 | 33.3 |
+| 3 | warm | 0 | 284.7 | 357.7 | 453.7 | 33.4 |
+| 4 | cold | 1000 | 1116.6 | 2433.0 | 4437.1 | 50.0 |
+| 4 | warm | 1000 | 304.3 | 381.0 | 481.6 | 33.3 |
+| 5 | cold | 0 | 984.3 | 2276.7 | 4564.7 | 66.7 |
+| 5 | warm | 0 | 313.1 | 403.7 | 501.4 | 33.2 |
+| 6 | cold | 1000 | 1083.7 | 2415.7 | 4509.8 | 66.7 |
+| 6 | warm | 1000 | 229.3 | 316.4 | 443.7 | 33.4 |
+
+The combined cold medians are 2384.95 ms for the game and 4532.95 ms for full
+light. Warm medians are 382.25 ms and 481.95 ms. Immediate-close warm visits have
+a 403.70 ms game median, ranging from 357.7 to 447.4 ms; full-plus-one-second
+visits have a 381.00 ms median, ranging from 316.4 to 383.5 ms. The largest
+basic-to-full compositor gap across twelve visits is 66.667 ms. All requested
+startup and transition targets still pass after recovery and captions. This
+remains one unchanged starter on the measured adapter/browser, with compositor
+cadence used as a presentation proxy and no physical-display timing claim.
