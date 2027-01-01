@@ -1,0 +1,348 @@
+/// Read-only ground pages. The wire format is little endian, versioned and checked before adoption.
+namespace worlds
+
+/// Cells on one side of a ground page. The outer cell and height rings belong to its neighbours.
+pub const PAGE_CELLS: u32 = 128
+/// Bytes in a version-one ground page, including its 64-byte header and one-cell halo.
+pub const GROUND_PAGE_BYTES: u64 = 187008
+priv const PAGE_HEIGHTS: u64 = 131 * 131
+priv const PAGE_VALUES: u64 = 130 * 130
+priv const PAGE_MAGIC: u64 = 0x3145474150474b53
+priv const INDEX_MAGIC: u64 = 0x3158444e49474b53
+
+/// A page's coordinates at one level. Level zero has the finest heights; each parent doubles spacing.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundKey { pub level: u32 = 0, pub x: i32 = 0, pub z: i32 = 0 }
+
+/// The dimensions of a page source. Fine pages per side are a power of two from 1 through 128.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundBuild { pub pages: u32 = 8, pub spacing: f32 = 1.0 }
+
+/// Why a ground page or index was refused. `at` is its path or page key.
+@derive(Eq, Show, sack.Saved)
+pub struct BadGround { pub at: str, pub why: str }
+
+/// The complete diagnostic, including the source that needs correction.
+pub fn BadGround.text(e: BadGround) -> str { "${e.at}: ${e.why}" }
+
+priv fn ground_bad(at: str, why: str) -> BadGround { BadGround { at: at.clone(), why: why.clone() } }
+
+/// The file name of a page within the folder of its index.
+pub fn GroundKey.path(k: GroundKey) -> str { "${k.level}/${k.x}_${k.z}.ground-page" }
+
+/// Levels in this source, including the root. Refuses dimensions before any allocation.
+pub fn GroundBuild.levels(p: GroundBuild) -> u32 fails { BadGround } {
+    if p.pages == 0 || p.pages > 128 || (p.pages & (p.pages - 1)) != 0 {
+        fail ground_bad("ground pages", "`pages` must be a power of two from 1 through 128")
+    }
+    if !(p.spacing > 0.0 && p.spacing.is_finite()) || !(p.spacing * (128 * p.pages).to_f32()).is_finite() {
+        fail ground_bad("ground pages", "`spacing` must be positive and finite, with a finite world width")
+    }
+    let n: u32 = 1
+    let side = p.pages
+    while side > 1 { side /= 2; n += 1 }
+    n
+}
+
+/// Whether this key belongs to the source.
+pub fn GroundBuild.contains(p: GroundBuild, k: GroundKey) -> bool {
+    let levels = p.levels() catch { _ => return false }
+    k.level < levels && k.x >= 0 && k.z >= 0 && k.x.to_u32() < (p.pages >> k.level) && k.z.to_u32() < (p.pages >> k.level)
+}
+
+/// Fine or coarse cell spacing, in metres.
+pub fn GroundBuild.step(p: GroundBuild, k: GroundKey) -> f32 { p.spacing * (1u32 << std.num.min(k.level, 7)).to_f32() }
+
+/// A height and a cell's material and hole count, as an offline source supplies them.
+/// At level zero `open` is 0 or 1. At level L it counts open finest cells in the 2^L square.
+@derive(Copy, Eq, Show)
+pub struct GroundValue { pub height: f32 = 0.0, pub open: u16 = 0, pub paint: u8 = 0, pub weights: u32 = 0 }
+
+/// A complete, validated page. Its packed bytes are owned; drawing and physics may borrow samples.
+@derive(sack.Saved)
+pub struct GroundPage {
+    priv data: Vec<u8>
+    pub key: GroundKey
+    pub spacing: f32
+    pub low: f32
+    pub high: f32
+    pub error: f32
+}
+
+/// Generates one page, including its halo. The callback takes fine-grid coordinates, clamped to the source.
+/// For coarse pages its cell values must already summarize the covered finest cells; `sack terrain` builds these from children.
+pub fn GroundPage.generate(p: GroundBuild, key: GroundKey, sample: (i32, i32) -> GroundValue) -> GroundPage fails { BadGround } {
+    let _ = p.levels()?
+    if !p.contains(key) { fail ground_bad(key.path(), "the key is outside the ground source") }
+    let step = (1u32 << key.level).to_i32()
+    let end = (p.pages * PAGE_CELLS).to_i32()
+    let payload = std.bytes.Bytes.with_capacity(GROUND_PAGE_BYTES - 64)
+    let low = std.f32.INFINITY
+    let high = -std.f32.INFINITY
+    for z in -1i32..130 { for x in -1i32..130 {
+        let value = sample(std.num.clamp((key.x * 128 + x) * step, 0, end), std.num.clamp((key.z * 128 + z) * step, 0, end))
+        if !value.height.is_finite() { fail ground_bad(key.path(), "a height is not finite. Correct the source function or height picture") }
+        low = std.num.min(low, value.height); high = std.num.max(high, value.height)
+        payload.push_u32_le(value.height.to_bits())
+    } }
+    for z in -1i32..129 { for x in -1i32..129 {
+        let v = sample(std.num.clamp((key.x * 128 + x) * step, 0, end - step), std.num.clamp((key.z * 128 + z) * step, 0, end - step))
+        if v.open.to_u32() > (1u32 << (2 * key.level)) { fail ground_bad(key.path(), "an open-cell count exceeds the finest cells it covers") }
+        payload.push_u16_le(v.open)
+    } }
+    for z in -1i32..129 { for x in -1i32..129 {
+        let v = sample(std.num.clamp((key.x * 128 + x) * step, 0, end - step), std.num.clamp((key.z * 128 + z) * step, 0, end - step))
+        if v.paint > 4 { fail ground_bad(key.path(), "paint must be 0 through 4") }
+        payload.push_byte(v.paint)
+    } }
+    for z in -1i32..129 { for x in -1i32..129 {
+        let v = sample(std.num.clamp((key.x * 128 + x) * step, 0, end - step), std.num.clamp((key.z * 128 + z) * step, 0, end - step))
+        if !ground_weights_ok(v.weights) { fail ground_bad(key.path(), "painted weights must total at most 255") }
+        payload.push_u32_le(v.weights)
+    } }
+    let out = page_header(key, p.spacing, low, high, 0.0, std.hash.xxh64(payload.view_of(), 0))
+    out.push_bytes(payload.view_of())
+    GroundPage { data: out.into_vec(), key, spacing: p.step(key), low, high, error: 0.0 }
+}
+
+priv fn page_header(key: GroundKey, spacing: f32, low: f32, high: f32, error: f32, sum: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(GROUND_PAGE_BYTES)
+    out.push_u64_le(PAGE_MAGIC); out.push_u32_le(1); out.push_u32_le(key.level)
+    out.push_u32_le(key.x.to_u32()); out.push_u32_le(key.z.to_u32())
+    out.push_u32_le(spacing.to_bits()); out.push_u32_le(0)
+    out.push_u64_le(GROUND_PAGE_BYTES); out.push_u64_le(sum)
+    out.push_u32_le(low.to_bits()); out.push_u32_le(high.to_bits()); out.push_u32_le(error.to_bits()); out.push_u32_le(0)
+    out
+}
+
+priv fn ground_weights_ok(w: u32) -> bool { (w & 255) + ((w >> 8) & 255) + ((w >> 16) & 255) + (w >> 24) <= 255 }
+
+/// Validates the complete wire bytes before taking ownership. The expected key and source prevent misplaced pages.
+pub fn GroundPage.read(move bytes: Vec<u8>, p: GroundBuild, key: GroundKey) -> GroundPage fails { BadGround } {
+    let at = key.path()
+    if !p.contains(key) { fail ground_bad(at, "the key is outside the ground source") }
+    if bytes.len() != GROUND_PAGE_BYTES { fail ground_bad(at, "needs exactly $GROUND_PAGE_BYTES bytes, got ${bytes.len()}. Rebuild the ground source") }
+    if std.bytes.load_u64_le(bytes, 0) != PAGE_MAGIC || std.bytes.load_u32_le(bytes, 8) != 1 { fail ground_bad(at, "is not a version-one ground page. Rebuild the ground source") }
+    let found = GroundKey { level: std.bytes.load_u32_le(bytes, 12), x: std.bytes.load_u32_le(bytes, 16).to_i32(), z: std.bytes.load_u32_le(bytes, 20).to_i32() }
+    if found != key || std.bytes.load_u32_le(bytes, 24) != p.spacing.to_bits() { fail ground_bad(at, "belongs to another key or spacing. Rebuild the ground source") }
+    if std.bytes.load_u32_le(bytes, 28) != 0 || std.bytes.load_u32_le(bytes, 60) != 0 || std.bytes.load_u64_le(bytes, 32) != bytes.len() { fail ground_bad(at, "has an invalid length or reserved field") }
+    if std.hash.xxh64(bytes.view_of()[64..], 0) != std.bytes.load_u64_le(bytes, 40) { fail ground_bad(at, "has damaged content. Rebuild the ground source") }
+    let low = std.f32.from_bits(std.bytes.load_u32_le(bytes, 48))
+    let high = std.f32.from_bits(std.bytes.load_u32_le(bytes, 52))
+    let error = std.f32.from_bits(std.bytes.load_u32_le(bytes, 56))
+    if !low.is_finite() || !high.is_finite() || low > high || !(error >= 0.0 && error.is_finite()) { fail ground_bad(at, "has invalid height bounds or geometric error") }
+    for i in 0..PAGE_HEIGHTS {
+        let h = std.f32.from_bits(std.bytes.load_u32_le(bytes, 64 + i * 4))
+        if !h.is_finite() || h < low || h > high { fail ground_bad(at, "a height is not finite or is outside its bounds") }
+    }
+    for i in 0..PAGE_VALUES {
+        if std.bytes.load_u16_le(bytes, 64 + PAGE_HEIGHTS * 4 + i * 2).to_u32() > (1u32 << (key.level * 2)) { fail ground_bad(at, "an open-cell count exceeds the finest cells it covers") }
+        if bytes[64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 2 + i] > 4 { fail ground_bad(at, "paint is outside 0 through 4") }
+        if !ground_weights_ok(std.bytes.load_u32_le(bytes, 64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 3 + i * 4)) { fail ground_bad(at, "painted weights total more than 255") }
+    }
+    // Normalize capacity as well as length. A supplied view of a much larger allocation cannot hide it in the cache.
+    let data: Vec<u8> = Vec.filled(GROUND_PAGE_BYTES, 0)
+    for i in 0..GROUND_PAGE_BYTES { data[i] = bytes[i] }
+    GroundPage { data, key, spacing: p.step(key), low, high, error }
+}
+
+/// The complete wire bytes, without copying them.
+pub fn GroundPage.bytes(p: GroundPage) -> [u8] { p.data }
+/// Real retained array capacity, for telemetry outside simulation decisions.
+pub fn GroundPage.capacity(p: GroundPage) -> u64 { p.data.cap() }
+/// The checksum of the complete file, including its header.
+pub fn GroundPage.checksum(p: GroundPage) -> u64 { std.hash.xxh64(p.data, 0) }
+/// One height, including the halo at -1 and 129. Refuses an out-of-page query by name.
+pub fn GroundPage.at(p: GroundPage, x: i32, z: i32) -> f32 fails { BadGround } {
+    if x < -1 || x > 129 || z < -1 || z > 129 { fail ground_bad(p.key.path(), "height coordinates must be -1 through 129, including the halo") }
+    std.f32.from_bits(std.bytes.load_u32_le(p.data, 64 + ((z + 1) * 131 + x + 1).to_u64() * 4))
+}
+/// One cell's count and materials, including the halo at -1 and 128.
+pub fn GroundPage.cell(p: GroundPage, x: i32, z: i32) -> GroundValue fails { BadGround } {
+    if x < -1 || x > 128 || z < -1 || z > 128 { fail ground_bad(p.key.path(), "cell coordinates must be -1 through 128, including the halo") }
+    let i = ((z + 1) * 130 + x + 1).to_u64()
+    GroundValue { height: p.at(x, z)?, open: std.bytes.load_u16_le(p.data, 64 + PAGE_HEIGHTS * 4 + i * 2), paint: p.data[64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 2 + i], weights: std.bytes.load_u32_le(p.data, 64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 3 + i * 4) }
+}
+
+/// Sets conservative bounds and an error measured by the offline builder. Keeps the payload unchanged.
+pub fn GroundPage.bounded(p: GroundPage, low: f32, high: f32, error: f32) -> GroundPage fails { BadGround } {
+    if !(low <= p.low && high >= p.high && low.is_finite() && high.is_finite() && error >= 0.0 && error.is_finite()) { fail ground_bad(p.key.path(), "new bounds must contain the page and error must be finite and nonnegative") }
+    let out = page_header(p.key, p.spacing / (1u32 << p.key.level).to_f32(), low, high, error, std.bytes.load_u64_le(p.data, 40))
+    out.push_bytes(p.data.view_of()[64..])
+    GroundPage { data: out.into_vec(), low, high, error, key: p.key, spacing: p.spacing }
+}
+
+/// Builds a parent from at most sixteen child pages, including its halo neighbours. Fine samples remain exact;
+/// open-cell counts add, weights average, and error bounds include each child's accumulated error.
+pub fn GroundPage.parent(plan: GroundBuild, key: GroundKey, children: [GroundPage]) -> GroundPage fails { BadGround } {
+    if key.level == 0 || !plan.contains(key) { fail ground_bad(key.path(), "a parent needs a valid level above zero") }
+    if children.len() > 16 { fail ground_bad(key.path(), "a parent needs at most sixteen child pages, including halo neighbours") }
+    let side = (plan.pages >> (key.level - 1)).to_i32()
+    for c in children {
+        if c.key.level + 1 != key.level || !plan.contains(c.key) || c.spacing != plan.step(c.key) || c.key.x < key.x * 2 - 1 || c.key.x >= key.x * 2 + 3 || c.key.z < key.z * 2 - 1 || c.key.z >= key.z * 2 + 3 {
+            fail ground_bad(key.path(), "a supplied child is not one of this parent's core or halo neighbours")
+        }
+    }
+    for z in std.num.max(0, key.z * 2 - 1)..std.num.min(side, key.z * 2 + 3) {
+        for x in std.num.max(0, key.x * 2 - 1)..std.num.min(side, key.x * 2 + 3) {
+            let child = GroundKey { level: key.level - 1, x, z }
+            let count: u32 = 0
+            for c in children { if c.key == child && c.spacing == plan.step(child) { count += 1 } }
+            if count != 1 { fail ground_bad(key.path(), "needs exactly one child `${child.path()}` for its core and halo") }
+        }
+    }
+    let page = GroundPage.generate(plan, key) { x, z => parent_value(plan, key, children, x, z) }?
+    let low = page.low
+    let high = page.high
+    let error: f32 = 0.0
+    for c in children {
+        if c.key.x < key.x * 2 || c.key.x >= key.x * 2 + 2 || c.key.z < key.z * 2 || c.key.z >= key.z * 2 + 2 { continue }
+        low = std.num.min(low, c.low); high = std.num.max(high, c.high)
+        let difference: f32 = 0.0
+        for z in 0..129i32 { for x in 0..129i32 {
+            let u = (c.key.x * 128 + x - key.x * 256).to_f32() * 0.5
+            let v = (c.key.z * 128 + z - key.z * 256).to_f32() * 0.5
+            difference = std.num.max(difference, (c.at(x, z)? - ground_page_height(page, u, v)).abs())
+        } }
+        error = std.num.max(error, c.error + difference)
+    }
+    page.bounded(low, high, error)?
+}
+
+priv fn parent_value(plan: GroundBuild, key: GroundKey, children: [GroundPage], x: i32, z: i32) -> GroundValue {
+    let half = (1u32 << (key.level - 1)).to_i32()
+    let end = (plan.pages * 128).to_i32()
+    let h = child_value(plan, key.level - 1, children, x, z).height
+    let cx = std.num.clamp(x, 0, end - half * 2)
+    let cz = std.num.clamp(z, 0, end - half * 2)
+    let open: u32 = 0
+    let weights: [u32; 4] = [0, 0, 0, 0]
+    let votes: [u32; 5] = [0, 0, 0, 0, 0]
+    for dz in [0i32, half] { for dx in [0i32, half] {
+        let v = child_value(plan, key.level - 1, children, cx + dx, cz + dz)
+        open += v.open.to_u32()
+        votes[v.paint.to_u64()] += 1
+        for n in 0..4u32 { weights[n.to_u64()] += (v.weights >> (n * 8)) & 255 }
+    } }
+    let paint: u8 = 0
+    for n in 1..5u64 { if votes[n] > votes[paint.to_u64()] { paint = n.to_u8() } }
+    let word: u32 = 0
+    for n in 0..4u32 { word = word | ((weights[n.to_u64()] / 4) << (n * 8)) }
+    GroundValue { height: h, open: open.to_u16(), paint, weights: word }
+}
+
+priv fn child_value(plan: GroundBuild, level: u32, children: [GroundPage], x: i32, z: i32) -> GroundValue {
+    let step = (1u32 << level).to_i32()
+    let side = (plan.pages >> level).to_i32()
+    let (u, v) = (x / step, z / step)
+    let (px, pz) = (std.num.min(u / 128, side - 1), std.num.min(v / 128, side - 1))
+    for p in children {
+        if p.key != (GroundKey { level, x: px, z: pz }) { continue }
+        return p.cell(u - px * 128, v - pz * 128) ?? GroundValue { height: std.f32.from_bits(0x7fc00000) }
+    }
+    GroundValue { height: std.f32.from_bits(0x7fc00000) }
+}
+
+/// The same fixed diagonal as Terrain.height and the ground shader, in local cell coordinates.
+fn ground_page_height(p: GroundPage, x: f32, z: f32) -> f32 {
+    let i = std.num.min(x.to_i32(), 127)
+    let j = std.num.min(z.to_i32(), 127)
+    let (u, v) = (x - i.to_f32(), z - j.to_f32())
+    let a = p.at(i, j) ?? 0.0
+    let d = p.at(i + 1, j + 1) ?? 0.0
+    if u >= v { let b = p.at(i + 1, j) ?? 0.0; a + (b - a) * u + (d - b) * v }
+    else { let b = p.at(i, j + 1) ?? 0.0; a + (b - a) * v + (d - b) * u }
+}
+
+/// One page's immutable identity and conservative bounds in a ground index.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundEntry { pub key: GroundKey, pub low: f32, pub high: f32, pub error: f32, pub sum: u64 }
+
+/// Immutable page file name. A changed build cannot answer an older request at the same path.
+pub fn GroundEntry.path(e: GroundEntry) -> str { "${e.key.level}/${e.key.x}_${e.key.z}_${e.sum}.ground-page" }
+
+/// A checked directory of all page files, without their heights or materials.
+@derive(sack.Saved)
+pub struct GroundIndex { pub build: GroundBuild, priv entries: Vec<GroundEntry> }
+
+/// An empty directory, filled in level, row and column order by an offline builder.
+pub fn GroundIndex.new(build: GroundBuild) -> GroundIndex fails { BadGround } {
+    let _ = build.levels()?
+    GroundIndex { build, entries: [] }
+}
+/// All entries as borrowed metadata, in level, row and column order.
+pub fn GroundIndex.entries(i: GroundIndex) -> [GroundEntry] { i.entries }
+/// Real directory array capacity, for telemetry outside simulation decisions.
+pub fn GroundIndex.capacity(i: GroundIndex) -> u64 { i.entries.cap() * std.mem.size_of<GroundEntry>() }
+/// Metadata of one key, found directly without scanning the world.
+pub fn GroundIndex.entry(i: GroundIndex, key: GroundKey) -> Option<GroundEntry> {
+    if !i.build.contains(key) { return .None }
+    let at: u64 = 0
+    for level in 0..key.level { let side = (i.build.pages >> level).to_u64(); at += side * side }
+    at += (key.z.to_u32() * (i.build.pages >> key.level) + key.x.to_u32()).to_u64()
+    i.entries.get_cloned(at)
+}
+/// Adds a page's metadata in canonical order, refusing duplicates and incomplete directories.
+pub fn GroundIndex.add(mut i: GroundIndex, p: GroundPage) fails { BadGround } {
+    let expected = next_ground_key(i.build, i.entries.len()) ?? { fail ground_bad("ground index", "already has every page") }
+    if expected != p.key || p.spacing != i.build.step(p.key) { fail ground_bad(p.key.path(), "index pages must arrive in level, row and column order with the source spacing") }
+    i.entries.push(GroundEntry { key: p.key, low: p.low, high: p.high, error: p.error, sum: p.checksum() })
+}
+
+priv fn next_ground_key(p: GroundBuild, count: u64) -> Option<GroundKey> {
+    let at = count
+    let levels = p.levels() catch { _ => return .None }
+    for level in 0..levels {
+        let side = (p.pages >> level).to_u64()
+        if at < side * side { return .Some(GroundKey { level, x: (at % side).to_i32(), z: (at / side).to_i32() }) }
+        at -= side * side
+    }
+    .None
+}
+
+/// Encodes a complete index with a checksum of its entry table.
+pub fn GroundIndex.bytes(i: GroundIndex) -> Vec<u8> fails { BadGround } {
+    if next_ground_key(i.build, i.entries.len()).is_some() { fail ground_bad("ground index", "is missing pages. Finish the offline build before publishing it") }
+    let table = std.bytes.Bytes.with_capacity(i.entries.len() * 32)
+    for e in i.entries {
+        table.push_u32_le(e.key.level); table.push_u32_le(e.key.x.to_u32()); table.push_u32_le(e.key.z.to_u32())
+        table.push_u32_le(e.low.to_bits()); table.push_u32_le(e.high.to_bits()); table.push_u32_le(e.error.to_bits()); table.push_u64_le(e.sum)
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + table.len())
+    out.push_u64_le(INDEX_MAGIC); out.push_u32_le(1); out.push_u32_le(i.build.pages)
+    out.push_u32_le(i.build.spacing.to_bits()); out.push_u32_le(i.entries.len().to_u32())
+    out.push_u64_le(std.hash.xxh64(table.view_of(), 0))
+    for _ in 0..4 { out.push_u64_le(0) }
+    out.push_bytes(table.view_of())
+    out.into_vec()
+}
+
+/// Reads and validates the entire small directory before allocating entries.
+pub fn GroundIndex.read(bytes: [u8]) -> GroundIndex fails { BadGround } {
+    if bytes.len() < 64 || std.bytes.load_u64_le(bytes, 0) != INDEX_MAGIC || std.bytes.load_u32_le(bytes, 8) != 1 { fail ground_bad("ground index", "is not a version-one ground index") }
+    let build = GroundBuild { pages: std.bytes.load_u32_le(bytes, 12), spacing: std.f32.from_bits(std.bytes.load_u32_le(bytes, 16)) }
+    let levels = build.levels()?
+    let count: u64 = 0
+    for level in 0..levels { let side = (build.pages >> level).to_u64(); count += side * side }
+    if std.bytes.load_u32_le(bytes, 20).to_u64() != count || bytes.len() != 64 + count * 32 { fail ground_bad("ground index", "has an invalid page count or length") }
+    for at in [32u64, 40, 48, 56] { if std.bytes.load_u64_le(bytes, at) != 0 { fail ground_bad("ground index", "has a nonzero reserved field") } }
+    if std.hash.xxh64(bytes[64..], 0) != std.bytes.load_u64_le(bytes, 24) { fail ground_bad("ground index", "has a damaged entry table") }
+    let entries: Vec<GroundEntry> = Vec.with_capacity(count)
+    for n in 0..count {
+        let at = 64 + n * 32
+        let key = GroundKey { level: std.bytes.load_u32_le(bytes, at), x: std.bytes.load_u32_le(bytes, at + 4).to_i32(), z: std.bytes.load_u32_le(bytes, at + 8).to_i32() }
+        if next_ground_key(build, n) != .Some(key) { fail ground_bad(key.path(), "is out of order or duplicated in the index") }
+        let low = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 12))
+        let high = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 16))
+        let error = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 20))
+        if !low.is_finite() || !high.is_finite() || low > high || !(error >= 0.0 && error.is_finite()) { fail ground_bad(key.path(), "has invalid bounds or geometric error in the index") }
+        entries.push(GroundEntry { key, low, high, error, sum: std.bytes.load_u64_le(bytes, at + 24) })
+    }
+    GroundIndex { build, entries }
+}
+
+/// Checks a page's immutable bytes and bounds against its directory entry.
+pub fn GroundIndex.accepts(i: GroundIndex, p: GroundPage) -> bool {
+    let .Some(e) = i.entry(p.key) else { return false }
+    p.spacing == i.build.step(p.key) && p.low == e.low && p.high == e.high && p.error == e.error && p.checksum() == e.sum
+}

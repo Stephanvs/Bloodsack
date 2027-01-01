@@ -1,0 +1,96 @@
+namespace worlds
+
+priv fn ground_plane(x: i32, z: i32) -> GroundValue { GroundValue { height: x.to_f32() * 0.125 + z.to_f32() * 0.25, paint: 2, weights: 0x0000ff00 } }
+
+test "ground page wire bytes preserve halos, materials, keys and complete index identity" {
+    let plan = GroundBuild { pages: 2 }
+    let index = GroundIndex.new(plan)?
+    for level in 0..2u32 {
+        let side = plan.pages >> level
+        for z in 0..side { for x in 0..side {
+            let key = GroundKey { level, x: x.to_i32(), z: z.to_i32() }
+            let p = GroundPage.generate(plan, key, ground_plane)?
+            assert p.bytes().len() == GROUND_PAGE_BYTES
+            assert p.capacity() == GROUND_PAGE_BYTES
+            let read = GroundPage.read(p.bytes().to_vec(), plan, key)?
+            assert read.at(0, 0)? == ground_plane((x * 128 * (1 << level)).to_i32(), (z * 128 * (1 << level)).to_i32()).height
+            assert read.cell(3, 5)?.paint == 2 && read.cell(3, 5)?.weights == 0x0000ff00
+            assert read.bytes() == p.bytes()
+            index.add(read)?
+        } }
+    }
+    let wire = index.bytes()?
+    assert wire.len() == 64 + 5 * 32
+    let back = GroundIndex.read(wire)?
+    assert back.entries() == index.entries()
+    let key = GroundKey { x: 1 }
+    let page = GroundPage.generate(plan, key, ground_plane)?
+    assert back.accepts(page)
+    assert page.at(-1, 0)? == ground_plane(127, 0).height
+    assert page.at(129, 0)? == ground_plane(256, 0).height
+    assert (try page.at(130, 0)).is_err()
+}
+
+test "ground pages refuse content changes before adopting otherwise valid samples" {
+    let plan = GroundBuild { pages: 1 }
+    let key = GroundKey {}
+    let page = GroundPage.generate(plan, key, ground_plane)?
+    let changed = page.bytes().to_vec()
+    // Both paints are valid. Only checking the actual bytes detects this change.
+    changed[64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 2 + 200] = 3
+    let read = try GroundPage.read(changed, plan, key)
+    assert read is .Err(e) && e.why.contains("damaged content")
+    let short = page.bytes().to_vec(); short.truncate(GROUND_PAGE_BYTES - 1)
+    assert (try GroundPage.read(short, plan, key)).is_err()
+    let long = page.bytes().to_vec(); long.push(0)
+    assert (try GroundPage.read(long, plan, key)).is_err()
+    assert (try GroundPage.read(page.bytes().to_vec(), GroundBuild { pages: 1, spacing: 2.0 }, key)).is_err()
+    assert (try GroundPage.read(page.bytes().to_vec(), GroundBuild { pages: 2 }, GroundKey { x: 1 })).is_err()
+    let other = GroundPage.generate(plan, key, { _, _ => GroundValue { height: 7.0 } })?
+    let index = GroundIndex.new(plan)?; index.add(page)?
+    assert !index.accepts(other)
+}
+
+test "ground indexes reject missing pages, damaged tables and impossible dimensions" {
+    assert (try GroundIndex.new(GroundBuild { pages: 0 })).is_err()
+    assert (try GroundIndex.new(GroundBuild { pages: 3 })).is_err()
+    assert (try GroundIndex.new(GroundBuild { pages: 256 })).is_err()
+    assert (try GroundIndex.new(GroundBuild { spacing: std.f32.INFINITY })).is_err()
+    let p = GroundPage.generate(GroundBuild { pages: 2 }, GroundKey {}, ground_plane)?
+    let partial = GroundIndex.new(GroundBuild { pages: 2 })?; partial.add(p)?
+    assert (try partial.bytes()).is_err()
+    assert (try partial.add(p)).is_err()
+    let index = GroundIndex.new(GroundBuild { pages: 1 })?
+    index.add(GroundPage.generate(GroundBuild { pages: 1 }, GroundKey {}, ground_plane)?)?
+    let wire = index.bytes()?; wire[90] = wire[90] ^ 1
+    assert (try GroundIndex.read(wire)) is .Err(e) && e.why.contains("damaged entry table")
+}
+
+test "ground source refuses invalid heights, cell counts and painted coverage" {
+    let p = GroundBuild { pages: 1 }
+    let k = GroundKey {}
+    assert (try GroundPage.generate(p, k, { _, _ => GroundValue { height: std.f32.INFINITY } })).is_err()
+    assert (try GroundPage.generate(p, k, { _, _ => GroundValue { open: 2 } })).is_err()
+    assert (try GroundPage.generate(p, k, { _, _ => GroundValue { paint: 5 } })).is_err()
+    assert (try GroundPage.generate(p, k, { _, _ => GroundValue { weights: 0xffffffff } })).is_err()
+}
+
+priv fn ground_spike(x: i32, z: i32) -> GroundValue {
+    GroundValue { height: if x == 127 && z == 127 { 50.0 } else { 0.0 }, open: ((x + z) & 1).to_u16(), weights: 0x0000ff00 }
+}
+
+test "ground parents preserve nested heights, count fine holes and bound an unsampled spike" {
+    let plan = GroundBuild { pages: 2 }
+    let children: Vec<GroundPage> = []
+    for z in 0..2i32 { for x in 0..2i32 { children.push(GroundPage.generate(plan, GroundKey { x, z }, ground_spike)?) } }
+    let root = GroundKey { level: 1 }
+    let p = GroundPage.parent(plan, root, children)?
+    assert p.low == 0.0 && p.high == 50.0 && p.error == 50.0
+    assert p.at(63, 63)? == 0.0
+    assert p.cell(63, 63)?.open == 2 && p.cell(0, 0)?.open == 2
+    assert p.cell(3, 5)?.weights == 0x0000ff00
+    let read = GroundPage.read(p.bytes().to_vec(), plan, root)?
+    assert read.error == 50.0 && read.cell(63, 63)?.open == 2
+    children.truncate(3)
+    assert (try GroundPage.parent(plan, root, children)) is .Err(e) && e.why.contains("exactly one child")
+}

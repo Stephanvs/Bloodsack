@@ -1,0 +1,151 @@
+/// `sack terrain`: an author's page function or height picture, turned into a checked paged source.
+namespace sack_tool
+
+const TERRAIN_HELP: str = "sack terrain --heightmap FILE --low METRES --high METRES [OPTIONS]
+sack terrain --function NAMESPACE.FUNCTION [OPTIONS]
+
+  --heightmap FILE     binary 16-bit PGM (big endian), or little-endian .r16/.raw
+  --low N --high N  lowest and highest height in metres; both required for a picture
+  --width N --height N
+                    raw picture dimensions; omitted means an exact square
+  --function NAME   public (worlds.GroundBuild, worlds.GroundKey) -> worlds.GroundPage
+                    function, optionally failing with worlds.BadGround; called for finest pages only
+  --pages N         fine pages per side, a power of two 1..128 (8 for functions;
+                    inferred from picture dimensions when omitted)
+  --spacing N       metres between fine samples (1)
+  --out DIR         output folder (assets/terrain). An existing terrain folder may be rebuilt;
+                    old immutable pages are kept, and the new index is committed last
+
+Each page has 128 cells plus its neighbour halo. Parents are derived from children. Pictures
+are resampled over the square world and read in row segments, never as a complete raster.
+Use --height with --width for rectangular raw data. PNG must first be exported as
+binary 16-bit PGM or little-endian .r16/.raw. `sack check` validates all ground indexes in assets.
+"
+
+/// Parsed terrain build options. Zero pages means infer from the height picture.
+@derive(Eq, Show)
+pub struct TerrainCommand {
+    pub picture: str = ""
+    pub function: str = ""
+    pub out: str = "assets/terrain"
+    pub pages: u32 = 0
+    pub spacing: f32 = 1.0
+    pub low: f32 = 0.0
+    pub high: f32 = 0.0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// Refuses unknown, repeated or incomplete terrain options before any file is written.
+pub fn terrain_words(words: Vec<str>) -> TerrainCommand fails { Stop } {
+    let c = TerrainCommand {}
+    let seen: Vec<str> = []
+    let n: u64 = 0
+    while n < words.len() {
+        let word = words[n]
+        if seen.contains(word) { fail Stop { code: USAGE, why: "terrain repeats `$word`. Give it once" } }
+        if n + 1 == words.len() || words[n + 1].starts_with("--") { fail Stop { code: USAGE, why: "terrain needs a value after `$word`" } }
+        seen.push(word.clone())
+        let value = words[n + 1]
+        match word {
+            "--heightmap" => c.picture = value.clone()
+            "--function" => c.function = value.clone()
+            "--out" => c.out = value.clone()
+            "--pages" => c.pages = terrain_u32(word, value)?
+            "--spacing" => c.spacing = terrain_f32(word, value)?
+            "--low" => c.low = terrain_f32(word, value)?
+            "--high" => c.high = terrain_f32(word, value)?
+            "--width" => c.width = terrain_u32(word, value)?
+            "--height" => c.height = terrain_u32(word, value)?
+            _ => fail Stop { code: USAGE, why: "terrain has no option `$word`. `sack terrain --help` lists them" }
+        }
+        n += 2
+    }
+    if c.picture.is_empty() == c.function.is_empty() { fail Stop { code: USAGE, why: "terrain needs exactly one --heightmap FILE or --function NAMESPACE.FUNCTION" } }
+    if !c.picture.is_empty() && (!seen.contains("--low") || !seen.contains("--high")) { fail Stop { code: USAGE, why: "a height picture needs both --low and --high in metres" } }
+    if (c.width == 0) != (c.height == 0) { fail Stop { code: USAGE, why: "raw dimensions need both --width and --height" } }
+    if !c.function.is_empty() {
+        if !valid_ground_function(c.function) { fail Stop { code: USAGE, why: "--function needs a public dotted function name, such as valley.make_page" } }
+        if c.pages == 0 && !seen.contains("--pages") { c.pages = 8 }
+    }
+    if seen.contains("--pages") && c.pages == 0 { fail Stop { code: USAGE, why: "--pages must be a power of two from 1 through 128" } }
+    let _ = (worlds.GroundBuild { pages: if c.pages == 0 { 1 } else { c.pages }, spacing: c.spacing }).levels() catch { e => fail ground_stop(e) }
+    c
+}
+
+priv fn terrain_u32(name: str, value: str) -> u32 fails { Stop } { std.num.parse_u32(value) catch { _ => fail Stop { code: USAGE, why: "`$name` needs a whole nonnegative number, got `$value`" } } }
+priv fn terrain_f32(name: str, value: str) -> f32 fails { Stop } {
+    let n = std.num.parse_f32(value) catch { _ => fail Stop { code: USAGE, why: "`$name` needs a number, got `$value`" } }
+    if !n.is_finite() { fail Stop { code: USAGE, why: "`$name` needs a finite number" } }
+    n
+}
+
+priv fn valid_ground_function(name: str) -> bool {
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 2 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || i > 0 && c >= '0' && c <= '9') { return false }
+        }
+    }
+    true
+}
+
+priv fn terrain_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    if words.contains("--help") || words.contains("-h") { say(TERRAIN_HELP); return DONE }
+    let c = terrain_words(words)?
+    if !c.picture.is_empty() {
+        let index = bake_ground_height(c.picture, c.out, worlds.GroundBuild { pages: c.pages, spacing: c.spacing }, c.low, c.high, c.width, c.height)?
+        say("${index.entries().len()} terrain pages in ${c.out}/$GROUND_INDEX\n")
+        return DONE
+    }
+    terrain_from_function(c)?
+    DONE
+}
+
+/// Entry text for a page function, checked without starting the author's game or its main.
+pub fn terrain_entry(c: TerrainCommand) -> str fails { Stop } {
+    if !valid_ground_function(c.function) { fail Stop { code: USAGE, why: "terrain needs a public dotted function name" } }
+    let out = glaze_quote(c.out)
+    "namespace sack_terrain_builder\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {\n    let done = try {\n        let built = sack_tool.bake_ground($out, worlds.GroundBuild { pages: ${c.pages}, spacing: ${c.spacing} }) { plan, key => try ${c.function}(plan, key) }?\n        std.sys.Stdio.write_out(\"$${built.entries().len()} terrain pages in the requested output folder\\n\")?\n    }\n    match done { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(\"terrain: $$e\"); 1 } }\n}\n"
+}
+
+priv fn terrain_from_function(c: TerrainCommand) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let packages = Packages {}
+    let first = c.function.split(".")[0].clone()
+    let source = packages.named(first)? ?? { fail Stop { code: USAGE, why: "the function namespace `$first` must name a package of this workspace" } }
+    let tool = packages.named("sack_tool")? ?? { fail Stop { code: MISSING, why: "this project needs tools/sack for the offline terrain builder" } }
+    let folders = [p.folder.clone() for p in packages.below([source.clone(), tool], "", { _ => true })?]
+    let copy = Copied.Terrain
+    copy_project(.None, source, folders, copy)?
+    let place = copy.folder(source.name)
+    let members = folders.clone(); members.push("tools/terrain_builder")
+    put_text("$place/$WORKSPACE", with_members(text_of("$place/$WORKSPACE")?, members))?
+    put_text("$place/tools/terrain_builder/package.blood", "Package { name: \"sack_terrain_builder\", entry: \"sack_terrain_builder.main\", caps: [.Fs, .Stdio], deps: [Dep { name: ${glaze_quote(source.name)} }, Dep { name: \"sack_tool\" }, Dep { name: \"worlds\" }] }\n")?
+    put_text("$place/tools/terrain_builder/main.blood", terrain_entry(c)?)?
+    let program = "build/${source.name}-terrain${if std.os.windows() { ".exe" } else { "" }}"
+    build_copy(copy, source.name, "sack_terrain_builder.main", program)?
+    let run = std.sys.command(std.sys.Fs.resolve(program) ?? program.clone())
+    run.stdout = .Inherit; run.stderr = .Inherit
+    if !went_well(start(run)?) { fail Stop { code: FAILED, why: "the author's terrain function failed. The lines above name its source or page" } }
+}
+
+/// Problems in every paged source of these asset folders, checked one source at a time.
+pub fn ground_problems(folders: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let roots: Vec<str> = []
+    for folder in folders {
+        for root in ["$folder/assets", if folder == "game" { "assets" } else { "$folder/assets" }] {
+            if !roots.contains(root) && (std.sys.Fs.exists(root) ?? false) { roots.push(root.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for root in roots { for path in files_below(root)? {
+        if !path.ends_with(".ground-index") { continue }
+        if (try check_ground("$root/$path")) is .Err(e) { out.push(e.why.clone()) }
+    } }
+    out
+}
+
+priv fn is_ground_file(path: str) -> bool { path.ends_with(".ground-page") || path.ends_with(".ground-index") }
