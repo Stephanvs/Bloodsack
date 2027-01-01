@@ -24,9 +24,13 @@ ember. A single four-post lantern model must keep its diagonal shadow; an offset
 glowing ball must keep its shadow; a one-metre closed box must stay dark and
 produce exactly one named problem. All 16 cases must pass.
 
-The nine closure policy tests in `engine/render/lamp_bodies_tests.blood` cover the
+The eleven closure policy tests in `engine/render/lamp_bodies_tests.blood` cover the
 26-direction test, open-bottom shades, empty rooms, moved sources, the
 4097-triangle refusal, retention before a lamp appears, and Basic's empty cache.
+They also hold lamp and transform still while a model arrives two pictures
+later or a closed mesh is replaced by an open mesh under the same name. Both
+use a new renderer model number and are checked with ordinary Sim and a driver
+that forbids blocking readback; no extra invalidation path is needed.
 The cross-backend limit is 4096 triangles: a 32-band sphere has 3968, so a small
 lamp needs no finer shell. One triangle stores three vectors, 36 bytes, for at
 most 144 KiB of payload per mesh, plus vector and allocator overhead. Browser
