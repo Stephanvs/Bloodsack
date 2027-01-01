@@ -106,7 +106,7 @@ end in the complete native state without host or GPU problems.
 
 The joined base `fa93c7ce` plus the WGSL derivative hoists uses the production
 build command for `examples/web_lamps_check`. This small game calls the existing
-`light2_check.bounce_room` scene with no browser-specific game source. Its native
+`two_rooms.bounce_room` scene with no browser-specific game source. Its native
 reference and browser both draw all twenty frames, sending B at frame indices
 4, 12 and 16 and D at index 8. Six checkpoints cover direct light, a later direct
 frame, bounce, quarter-pixel camera movement, direct again and bounce again.
