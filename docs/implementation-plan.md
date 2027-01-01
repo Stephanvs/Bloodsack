@@ -17,10 +17,10 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Graphics card | A contract of the engine's own, a simulator for tests, and a checker that explains mistakes. Direct3D 12 and Vulkan through SDL. `engine/vulkan` on its own, with rays that the card answers. It starts without a Vulkan library on the computer. WebGPU in a browser, and in a window on Windows and Linux | `engine/vulkan` under Vulkan's validation layer. Screens with a high range |
 | 2D | Sprites, shapes, text, particles, tile maps, four ways to blend, lamps with soft shadows and one bounce of their light, paints for sprites, shaders of a game's own for sprites that change while it runs, a part of the window for each of up to four players | Nothing that we know of |
 | 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. Models that are far away have fewer triangles by themselves. A part of the window for each player. A game adds passes with a layer. Very detailed solid models draw as clusters in the same frame | Models that bend, and cut-outs, as clusters |
-| Light | Many lamps with soft shadows, light that bounces, the glow of a door on a rough floor, coloured light through glass, nothing baked | Exact light after the first bounce in small rooms. Mirror images of what is not on the screen |
-| Rays | One scene for rays in compute shaders, on any card. The path tracer uses the card's own rays with native Vulkan | The card's own rays under shadows and mirror images |
+| Light | Many lamps with soft shadows, light that bounces, the glow of a door on a rough floor, coloured light through glass, nothing baked | Exact light after the first bounce in small rooms |
+| Rays | One scene for rays in compute shaders, on any card. The path tracer uses the card's own rays with native Vulkan | The card's own rays under shadows and mirror images. Mirror images of unseen things in a browser |
 | Sky | An hour, a day of the year and a latitude give sun, moon and stars. Clouds, haze, fog with shafts and lamps, smoke with real thickness in it, shadows as far as 800 m | Smoke that casts a shadow on solid things |
-| Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, the broad sheen of rough floors, film colours, focus, blur of motion | Sheen without sparkles while the camera moves |
+| Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, on the desktop also of what is not on the screen when the player or the game asks for it, the broad sheen of rough floors, film colours, focus, blur of motion | Sheen without sparkles while the camera moves |
 | Path tracing | A reference that scores the engine's pictures. In a game, while nothing moves, the picture becomes a traced one: `paths.Traced` | Fog. The filter for a picture in which something moves is an experiment: lamps that move leave soft clouds |
 | Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own, and solid models in the frame of a game | Streaming in the frame of a game |
 | Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file, motion matching with a generated clip collection ([measurements](design/motion-matching/results.md)) | Faces; motion-matching quality on recorded locomotion and replay across machines |
@@ -44,17 +44,19 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-01:
 
-1. **A shorter first start on the desktop.** Nothing stops a game any more when it shows for the first time, and the game's own loading page is there while the drawing programs are made. They are made one after another, because SDL does not promise that they may be made on several cores: [`design/research/sdl-threading.md`](design/research/sdl-threading.md). [`design/research/sdl-loading.md`](design/research/sdl-loading.md) and [`design/research/loading-ui.md`](design/research/loading-ui.md) have the measurements.
-2. **Worlds larger than the memory,** first as terrain that one can walk across and not change. Loading and drawing work. Better shadows far away come next, and then the walk. [`design/world-pages.md`](design/world-pages.md) has the record.
-3. **What stopped the newcomer who wrote a 3D game with the guide,** above all the first build, which took many minutes without a word. [`design/trials/newcomer-3d.md`](design/trials/newcomer-3d.md) has the list.
-4. **A browser game on a phone,** as far as a computer can prove it: the smaller limits of its graphics card, the touch controls, the turning of the screen and the return from another app. What stopped the newcomer who wrote a browser game is repaired: [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) has the list.
-5. **Mirror images of what is not on the screen,** and a sheen on rough floors without sparkles. The filter of the traced picture is the first step.
+1. **The walk across a world larger than the memory.** Loading, drawing and shadows far away work, and the room for solid ground is there. Next is ground that holds a player, a crate and a car while its parts come and go. [`design/world-pages.md`](design/world-pages.md) has the record.
+2. **What stopped the newcomer who wrote a racing game with the guide.** [`design/trials/newcomer-race.md`](design/trials/newcomer-race.md) has the list. Recordings that end as they did are repaired. Terrain without painted materials in a browser, captions as a plate over the picture only while there are words, and a car with fewer lines come next.
+3. **A fire that lights its surroundings** when its lamp stands inside a small glowing model.
+4. **Mirror images of what is not on the screen, in a browser,** for a game that asks for them, without a larger download for the others.
+
+Done on 2027-01-01: the first build of a game takes about a minute instead of many and says what it does, `sack` fetches missing packages by itself, pages of a game open paused, a browser game has thumb controls and saves that stay on a phone, [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) lists what was repaired for the newcomers, and broad sheen is calmer while the camera moves.
 
 Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
 After them:
 
 - **Digging and tiles in worlds larger than the memory,** after the walk across one.
+- **Open water,** such as a lake or a sea, which is larger than a pool.
 - **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 - **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
