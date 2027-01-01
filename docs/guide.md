@@ -1462,6 +1462,10 @@ Whatever loads stands in `update`. On a loading page `fixed_update` stands still
 
 The meshes and the pictures need no line of yours. `draw` goes on behind the page, and the page stays until every model and picture that you draw there is loaded. So draw your game also while a page is open: with `if !w.front.playing() { return }` at the top of `draw` the page has nothing to wait for. It does not know what no picture has named yet, such as an enemy that comes in after a minute.
 
+On SDL, the host first shows a plain progress bar while it prepares the chosen drawing programs. This bar temporarily stands in for the game's own loading page; on a fresh computer that can last several seconds. The window continues taking events between portions. One driver call cannot be divided and can still make an update stutter. Other settings are made when requested, and a program missing from the inventory is made on demand and named once in `problems()`; the gap does not end the game.
+
+Lend an empty GPU effects stage during loading too. When a bank is deliberately hidden until later, declare it with `scenery.Shown { known: .Some(w.fx.stage) }`. That prepares its learned programs and resources without playing its pending steps. A plain 2D game without a loading page keeps its on-demand opening path.
+
 When a game begins anew, give the new world the files of the old one. In the function that makes it, write `people: figure.Part { figure: sack.Store.new(), ..people }`, where `people` is `std.mem.replace(mut w.people, figure.Part {})`. Otherwise the clips load again, and the hero stands stiff for the first few pictures.
 
 While you work on the file, start the game with `--watch`: `blood run stroll.cli.main -- --watch`. The mesh, the pictures and the clips are then new as soon as you save them. A run in which a file changed cannot be played back with `--replay`, because no folder holds both forms of the file.

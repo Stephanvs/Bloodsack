@@ -125,7 +125,7 @@ def main():
     # Keep the demand-only control independent of the current production default.
     text = text.replace('hidden: true, real_time:', ('prepare_pipelines: true, hidden: true, real_time:' if loading else 'prepare_pipelines: false, hidden: true, real_time:'))
     (probe / 'probe.blood').write_text(text, encoding='utf-8', newline='\n')
-    deps = [name, 'harbour', 'sack', 'gpu', 'render', 'light', 'lens', 'fx', 'scenery', 'screen', 'swarm', 'first_light']
+    deps = [name, 'harbour', 'sack', 'gpu', 'render', 'light', 'lens', 'fx', 'scenery', 'screen', 'swarm', 'first_light', 'air']
     packages = ', '.join('Dep { name: "' + p + '"' + (', allow_ffi: true, caps: [.Fs,.Stdio,.Env,.Scheduler]' if p in {name, 'harbour', 'first_light'} else '') + ' }' for p in deps)
     (probe / 'package.blood').write_text('Package { name: "sdl_fresh_use", entry: "sdl_first_use.main", caps: [.Fs,.Stdio,.Env,.Scheduler], deps: [' + packages + ', Dep { name: "platform", allow_ffi: true, caps: [.Fs,.Stdio,.Scheduler] }, Dep { name: "math", source: .Blood }] }\n', encoding='utf-8')
     workspace = ROOT / 'workspace.blood'

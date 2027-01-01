@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 61 types and 130
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 61 types and 131
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -42,6 +42,9 @@ pub fn Gpu.count_pipeline_misses(mut g: Gpu, on: bool)
 
 /// Cache misses since this device began showing completed pictures. A complete inventory keeps this at zero.
 pub fn Gpu.pipeline_misses(g: Gpu) -> u64
+
+/// Names of programs requested by drawing since the last call while miss counting was on. Hosts report each name once.
+pub fn Gpu.take_unprepared(mut g: Gpu) -> Vec<str>
 
 /// Whether a worker is inside the compiler for this exact specification.
 pub fn Gpu.compiling(g: Gpu, code: PipelineCode) -> bool
