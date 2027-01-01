@@ -1,0 +1,132 @@
+/// A component car keeps its last safe wheel sample while fine ground holds its body.
+namespace phys3
+
+@derive(sack.World)
+pub struct PagedCars {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub land: sack.Store<OwnPages> = sack.Store.new()
+    pub phys: Part = Part {}
+    pub cars: Vec<sack.Id> = []
+    pub way: u64 = 0
+    pub meddle: bool = false
+}
+
+impl sack.Game for PagedCars {
+    fn start(mut _cx: sack.Ctx) -> PagedCars {
+        let w = PagedCars {}; let land = w.ids.spawn()
+        w.transform.add(land, sack.Transform3 {})
+        w.land.add(land, OwnPages { ready: true, late_x: 2 })
+        for x in [16.0f32, 48.0] {
+            let e = w.ids.spawn(); w.cars.push(e)
+            w.transform.add(e, sack.Transform3.at(math.Vec3.new(x, 0.7, 16.0)))
+            w.phys.body.add(e, Body {})
+            w.phys.collider.add(e, Collider.of(Shape.box(math.Vec3.new(1.8, 0.6, 4.0))))
+            w.phys.car.add(e, Car.four(half: math.Vec3.new(0.8, 0.1, 1.3)))
+        }
+        w
+    }
+    fn fixed_update(mut w: PagedCars, mut cx: sack.Ctx) {
+        if w.way >= 2 { return }
+        let seconds = if w.way == 0 { cx.time.dt } else { cx.time.dt * 0.5 }
+        car_pages_follow(mut w, cx.time.frame, seconds)
+        if w.way == 0 { step(mut w.phys, mut w.transform, mut cx) }
+        else { step_for(mut w.phys, mut w.transform, mut cx, seconds) }
+    }
+    fn heavy_update(mut w: PagedCars, mut cx: sack.Ctx, _heavy: (mut PagedCars) -> ()) {
+        if w.way < 2 { return }
+        let seconds = if w.way == 2 { cx.time.dt } else { cx.time.dt * 0.5 }
+        car_pages_follow(mut w, cx.time.frame, seconds)
+        if w.way == 2 { begin_step(mut w.phys, w.transform, mut cx) }
+        else { begin_step_for(mut w.phys, w.transform, mut cx, seconds) }
+        if w.meddle { w.transform.edit(w.cars[1]) { mut at => at.pos.x = 80.0 } }
+        end_step(mut w.phys, mut w.transform, mut cx)
+    }
+}
+
+fn car_pages_follow(mut w: PagedCars, frame: u64, seconds: f32) {
+    sack.each(mut w.land) { _e, mut source => source.followed = .Some(frame) }
+    w.phys.stand_on_pages(mut w.land, w.transform, seconds)
+}
+
+fn paged_car_sample(p: Part, e: sack.Id) -> str {
+    let .Some(car) = p.car.get(e) else { assert false; return "" }
+    sack.to_json(car)
+}
+
+fn paged_car_body(p: Part, e: sack.Id) -> BodyId {
+    let .Some(car) = p.car.get(e) else { assert false; return NO_BODY }
+    car.body
+}
+
+test "one component car waits for fine pages while another drives and retained wheels resume after a snapshot" {
+    for way in 0..4 {
+        let t = sack.headless<PagedCars>(); t.world.way = way; t.step(120)
+        sack.each(mut t.world.phys.car) { _e, mut car => car.throttle = 1.0 }
+        t.step(90)
+        let (moving, waiting) = (t.world.cars[0], t.world.cars[1])
+        let body = paged_car_body(t.world.phys, waiting)
+        let safe = t.world.phys.space.pose(body)
+        let first = t.world.phys.space.pose(paged_car_body(t.world.phys, moving))
+        let turned = (t.world.phys.car.get(waiting) ?? Car {}).wheels[0].turned
+        assert turned > 1.0 && (t.world.phys.car.get(waiting) ?? Car {}).speed > 1.0
+        // The new place requires the deliberately missing x=2 column. The old safe pose stays.
+        t.world.transform.edit(waiting) { mut at => at.pos.x = 80.0 }
+        t.world.phys.car.edit(waiting) { mut car => car.throttle = 0.4; car.steer = 0.3 }
+        let frozen = paged_car_sample(t.world.phys, waiting)
+        for _ in 0..12 {
+            t.step(1)
+            assert page_entity_held(t.world.phys.owners, waiting)
+            assert t.world.phys.space.pose(body) == safe && paged_car_sample(t.world.phys, waiting) == frozen
+        }
+        assert t.world.phys.space.pose(paged_car_body(t.world.phys, moving)).pos.z > first.pos.z
+        let back = sack.headless<PagedCars>()
+        sack.restore(mut back.world, mut back.cx, sack.snapshot(t.world, t.cx)?)?
+        for _ in 0..4 { t.step(1); back.step(1); assert t.dump() == back.dump() }
+        sack.each(mut t.world.land) { _e, mut source => source.late_x = std.u32.MAX }
+        sack.each(mut back.world.land) { _e, mut source => source.late_x = std.u32.MAX }
+        for _ in 0..30 { t.step(1); back.step(1); assert t.dump() == back.dump() }
+        assert !page_entity_held(t.world.phys.owners, waiting)
+        assert t.world.phys.space.pose(body).pos.x > 79.0
+        let .Some(car) = t.world.phys.car.get(waiting) else { assert false; return }
+        assert car.wheels[0].turned > turned && car.speed > 0.0 && car.speed < 20.0
+        assert car.wheels.all { wheel => wheel.ground.is_some() }
+        assert car.wheels[0].steering > 0.0
+        assert t.problems().len() == 1 && back.problems().len() == 1
+        assert t.problems().all { line => line.starts_with("phys3: paged ground holds 0 bodies;") }
+        assert back.problems().all { line => line.starts_with("phys3: paged ground holds 0 bodies;") }
+    }
+}
+
+test "rewriting a waiting car's pending target between the step halves is still a named write" {
+    let t = sack.headless<PagedCars>(); t.world.way = 2; t.step(120)
+    let e = t.world.cars[1]
+    t.world.transform.edit(e) { mut at => at.pos.x = 80.0 }
+    t.step(1)
+    assert page_entity_held(t.world.phys.owners, e)
+    assert !t.problem_text().contains("was written between")
+    // The pending target is still 80, but the next begin reads the safe pose at 48.
+    t.world.meddle = true; t.step(1)
+    assert t.problems().filter({ line => line.contains("was written between") }).len() == 1
+    assert t.problem_text().contains("the `sack.Transform3` of entity ${e.label()}")
+}
+
+test "a component car whose first fine pages are missing imports its body but adds no wheel force or turn" {
+    let t = sack.headless<PagedCars>()
+    sack.each(mut t.world.land) { _e, mut source => source.ready = false }
+    sack.each(mut t.world.phys.car) { _e, mut car => car.throttle = 1.0 }
+    t.step(1)
+    let e = t.world.cars[0]; let body = paged_car_body(t.world.phys, e)
+    let pose = t.world.phys.space.pose(body); let sample = paged_car_sample(t.world.phys, e)
+    for _ in 0..12 {
+        t.step(1)
+        assert page_entity_held(t.world.phys.owners, e)
+        assert t.world.phys.space.pose(body) == pose && paged_car_sample(t.world.phys, e) == sample
+        assert t.world.phys.space.bodies[body.index.to_u64()].force == math.Vec3.ZERO
+    }
+    sack.each(mut t.world.land) { _e, mut source => source.ready = true }
+    t.step(90)
+    assert !page_entity_held(t.world.phys.owners, e)
+    assert t.world.phys.space.pose(body).pos.z > pose.pos.z
+    assert (t.world.phys.car.get(e) ?? Car {}).wheels[0].turned > 1.0 && t.problem_text() == ""
+}

@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Cars keep their last safe wheel sample while fine ground waits.** Component cars retain speed, suspension, steering, contact, slip and rolling state while their bodies are held; controls can change and take effect when the required fine chunks arrive. Another car with ready ground keeps driving, and held runs continue exactly from a snapshot. A deferred transform written before `begin_step` no longer causes a false between-halves warning; an actual intervening change is still named.
+
 - **The guide tests Play by page state.** Its bounded helper waits for Title, taps Enter, then waits for `playing()`. It works with immediate and delayed loading, and stops a test whose load never finishes.
 
 - **`sack run` accepts a project root, and `sack check` executes tests once.** Give `run` the folder made by `sack new`, using a relative or absolute path; compilation, assets and build output use that project. Existing package-folder arguments still work. Check prints failed and refused tests from their first JSON results, including captured output and the command for running one again, without repeating any test.

@@ -74,6 +74,19 @@ enabled state, velocity, spin, sleeping groups or joint memory. Existing contact
 copied exactly while other groups solve. Per-step forces do not accumulate through a wait.
 Movers keep their stand-ins; car queries leave held cars alone. A first cold step has no omission
 warning, and a later omitted follow or adapter call is named once with the line to write.
+
+A component car keeps its last safe speed and wheel sample during a hold, including suspension,
+steering, contact, slip and accumulated rotation. Controls remain editable; they take effect when
+the fine chunks arrive. A two-car witness keeps one driving while the other waits for a new place,
+then continues both exactly from a held snapshot in all four step entry points. An initially missing
+source imports the car body without adding wheel force or turn. Removing the drive hold guard makes
+the retained-wheel test fail.
+
+The split step also remembers the actual authored pose read for each paged actor. A pending move
+can differ from its safe physics pose without being a write between `begin_step` and `end_step`.
+Only an intervening change is named, even when it rewrites an earlier pending target. This read
+sample is transient, omitted from snapshots and costs nothing in a game without paged actors.
+
 The optional warning for a source that has never been attached to physics is omitted: scenery
 may share a world with unrelated bodies. Source, drawing and collision comments name the needed call.
 
