@@ -1,0 +1,90 @@
+/// The same asset decoder and model conversion as the desktop, fed by asynchronous browser fetches.
+namespace web
+
+priv struct ModelLoading {
+    store: assets.Assets = assets.Assets.new()
+    handles: Map<str, assets.Handle<assets.Model>> = Map.new()
+    wants: Vec<assets.Want> = []
+    finished: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ModelFile { path: str, baked: str, look: bool = false, max_bytes: u64 = 0 }
+
+@derive(std.Json)
+priv struct ModelReport { path: str, parts: u64, skinned: u64, cutouts: u64, two_sided: u64, glass: u64 }
+
+priv struct ModelTurn { ready: bool = true, requests: Vec<ModelFile> = [], reports: Vec<ModelReport> = [], problems: Vec<str> = [], waiting: str = "" }
+
+fn load_models(id: u64, scene: sack.Scene, mut r: render.Renderer, mut g: gpu.Gpu) -> bool needs { Browser, gpu.Driver } fails { gpu.Error } {
+    let turn = model_turn(id, scene, mut r, mut g)?
+    for request in turn.requests { Browser.message(16, std.bytes.of_str(std.json.encode(request))) }
+    for report in turn.reports { Browser.message(17, std.bytes.of_str(std.json.encode(report))) }
+    for problem in turn.problems { Browser.message(4, std.bytes.of_str(problem)) }
+    if !turn.waiting.is_empty() { Browser.message(15, std.bytes.of_str(turn.waiting)) }
+    turn.ready
+}
+
+fn model_turn(id: u64, scene: sack.Scene, mut r: render.Renderer, mut g: gpu.Gpu) -> ModelTurn needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(m) = std.hot.try_box_take<ModelLoading>(id) else { fail gpu.Error { what: "load browser models", why: "the model loader is closed" } }
+    let turn = ModelTurn {}
+    let done = try {
+        for model in scene.models {
+            let path = model.path
+            if r.has_model(path) || m.handles.contains(path) { continue }
+            r.expect_model(path)
+            m.handles.insert(path.clone(), m.store.load<assets.Model>(path))
+        }
+        let _ = m.store.work(2_000_000)
+        for (path, handle) in m.handles.entries() {
+            if m.finished.contains(path) { continue }
+            match m.store.state(handle) {
+                .Ready => {
+                    let model = platform.model_from(m.store, handle) catch { e => {
+                        turn.problems.push("${e.what}: ${e.why}")
+                        r.give_up_model(path)
+                        m.finished.push(path.clone())
+                        continue
+                    } }
+                    let report = ModelReport { path: path.clone(), parts: model.parts.len(), skinned: model.parts.count({ p => !p.joints.is_empty() }), cutouts: model.materials.count({ p => p.cover is .Cut { .. } }), two_sided: model.materials.count({ p => p.two_sided }), glass: model.materials.count({ p => p.cover is .Glass { .. } }) }
+                    r.add_model(mut g, path, model)?
+                    m.finished.push(path.clone())
+                    turn.reports.push(report)
+                }
+                .Failed { why } => {
+                    turn.problems.push("load browser model `$path`: $why")
+                    r.give_up_model(path)
+                    m.finished.push(path.clone())
+                }
+                _ => { turn.ready = false; turn.waiting = "the model `$path` and its files" }
+            }
+        }
+        for want in m.store.take_wants() {
+            if !m.wants.any({ w => w.path == want.path }) { turn.requests.push(ModelFile { path: want.path.clone(), baked: want.baked.clone() }) }
+            m.wants.push(want.clone())
+        }
+    }
+    let _ = std.hot.try_box_put(id, move m)
+    done?
+    turn
+}
+
+/// Delivers one model file or one of its relative dependencies to the host's pending asset requests.
+/// The generated spatial wrapper exports this; flat games link no model decoder.
+pub fn model_file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8], why: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(path) ?? { return 0 }
+    let reason = std.text.from_utf8_slice(why) ?? { return 0 }
+    let display = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.display } ?? 0
+    let models = std.hot.try_with_box_mut<Display, u64>(display) { mut p => p.models } ?? 0
+    std.hot.try_with_box_mut<ModelLoading, u32>(models) { mut m =>
+        let found: u32 = 0
+        let still: Vec<assets.Want> = []
+        for want in move std.mem.take(mut m.wants) {
+            if want.path != name { still.push(want); continue }
+            if reason.is_empty() { m.store.supply(want, bytes.to_vec()) } else { m.store.refuse(want, reason) }
+            found = 1
+        }
+        m.wants = still
+        found
+    } ?? 0
+}

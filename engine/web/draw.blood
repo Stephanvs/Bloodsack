@@ -5,24 +5,39 @@ namespace web
 pub service Drawing {
     fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error };
     fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error };
+    /// Host-side model loading is linked only by the spatial implementation.
+    fn open_models() -> u64;
+    /// Releases the model loader after graphics are closed.
+    fn close_models(id: u64);
+    /// Requests files, decodes a bounded portion and uploads ready models. False while files are pending.
+    fn models(id: u64, scene: sack.Scene, mut r: render.Renderer, mut g: gpu.Gpu) -> bool fails { gpu.Error };
 }
 
 /// Flat preparation without built-in 3D models. Pair with render.Flat2.
 pub layer FlatDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares } {
     fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error } { render.Renderer.open_flat(mut g)? }
     fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error } { r.draw_flat(mut g, mut c, scene, target)? }
+    fn open_models() -> u64 { 0 }
+    fn close_models(_id: u64) {}
+    fn models(_id: u64, _scene: sack.Scene, mut _r: render.Renderer, mut _g: gpu.Gpu) -> bool fails { gpu.Error } { true }
 }
 
 /// Complete geometry preparation. Pair with render.Engine.
-pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares } {
+pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares, Browser } {
     fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error } { render.Renderer.open(mut g)? }
     fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error } { r.draw(mut g, mut c, scene, target)? }
+    fn open_models() -> u64 { match std.hot.try_box_new(ModelLoading {}) { .Ok(id) => id, .Err(_) => 0 } }
+    fn close_models(id: u64) { let _ = std.hot.try_box_into_inner<ModelLoading>(id) }
+    fn models(id: u64, scene: sack.Scene, mut r: render.Renderer, mut g: gpu.Gpu) -> bool fails { gpu.Error } { load_models(id, scene, mut r, mut g)? }
 }
 
 priv linear struct Display {
     card: gpu.Gpu
     renderer: render.Renderer
     surface: gpu.Surface
+    models: u64 = 0
+    models_ready: bool = true
+    custom_models: bool = false
     band: u64 = 0
     jobs: Vec<gpu.PipelineJob> = []
     space: i32 = -1
@@ -50,23 +65,24 @@ fn display_open(format: u32) -> u64 needs { CaptionPainter, wgpu.Host, gpu.Drive
         .Err(e) => { g.close()
             fail e }
         .Ok((renderer, surface, band)) => match std.hot.try_box_new(Display { card: move g, renderer, surface, band }) {
-            .Ok(id) => id
+            .Ok(id) => { let _ = std.hot.try_with_box_mut<Display, ()>(id) { mut p => p.models = Drawing.open_models() }; id }
             .Err(p) => { display_release(move p)
                 fail gpu.Error { what: "keep the browser renderer", why: "out of memory" } }
         }
     }
 }
 
-fn display_release(move p: Display) needs { CaptionPainter, gpu.Driver } {
-    let Display { card, renderer, band, .. } = move p
+fn display_release(move p: Display) needs { CaptionPainter, gpu.Driver, Drawing } {
+    let Display { card, renderer, band, models, .. } = move p
+    Drawing.close_models(models)
     CaptionPainter.close(band, mut card)
     renderer.close(card)
     card.close()
 }
-fn display_put(id: u64, move p: Display) needs { CaptionPainter, gpu.Driver } {
+fn display_put(id: u64, move p: Display) needs { CaptionPainter, gpu.Driver, Drawing } {
     match std.hot.try_box_put(id, move p) { .None => {}, .Some(left) => display_release(move left) }
 }
-fn display_close(id: u64) needs { CaptionPainter, gpu.Driver } {
+fn display_close(id: u64) needs { CaptionPainter, gpu.Driver, Drawing } {
     match std.hot.try_box_into_inner<Display>(id) { .None => {}, .Some(p) => display_release(move p) }
 }
 
@@ -129,6 +145,10 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
     let words: Vec<(str, str)> = []
     let done = try {
         let begun = gpu.Driver.now_ns()
+        if !p.custom_models && scene.models.any({ model => !p.renderer.has_model(model.path) }) { p.custom_models = true }
+        let models_ready = Drawing.models(p.models, scene, mut p.renderer, mut p.card)?
+        if models_ready && !p.models_ready { p.space = -1 }
+        p.models_ready = models_ready
         let spatial = scene.has_space()
         if p.space < 0 || (spatial && p.space == 0) {
             p.optional = LastPreparation {}
@@ -147,7 +167,8 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
         p.ready.retain { job => !job.is_ready(p.card) }
         p.first.retain { job => !job.is_ready(p.card) }
         if p.first.is_empty() { p.changing_space = false }
-        p.card.defer_pipelines((!p.picture_ready || p.changing_space) && !p.first.is_empty())
+        let model_programs = p.custom_models && !p.picture_ready && !p.ready.is_empty()
+        p.card.defer_pipelines(model_programs || ((!p.picture_ready || p.changing_space) && !p.first.is_empty()))
         p.card.count_pipeline_misses(p.picture_ready && !p.changing_space)
         if p.awaited.wants(awaits) { p.awaited.note(p.renderer.named(scene)) }
         let c = p.card.commands()?
@@ -156,6 +177,7 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
             p.renderer.caption_keys = captions.keys()
             p.renderer.read_aloud = reads
             let picture = try {
+                if !models_ready || model_programs { fail gpu.Error { what: "load browser models", why: gpu.PIPELINE_WAIT } }
                 let game = CaptionPainter.prepare(p.band, mut p.card, target, scene.wishes, density)?
                 Drawing.draw(mut p.renderer, mut p.card, mut c, scene, game)?
                 words = p.renderer.take_caption_words()
@@ -165,7 +187,7 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
                 CaptionPainter.draw(p.band, mut p.card, mut c, target, lines, p.renderer.language, density, scene.pixel_art || p.renderer.pixel_art)?
             }
             match picture {
-                .Ok(_) => { drawn = true; p.picture_ready = true }
+                .Ok(_) => { drawn = models_ready; if drawn { p.picture_ready = true } }
                 .Err(e) => {
                 Browser.message(15, std.bytes.of_str("${e.what}: ${e.why}"))
                 // Return the linear list through submit, but never queue a partial browser picture.
@@ -222,7 +244,7 @@ pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene
 }
 
 /// Adds raw RGBA to the renderer's existing image arrival path.
-pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser } {
+pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser, Drawing } {
     let name = std.text.from_utf8_slice(path) ?? { return 0 }
     let display = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.display } ?? 0
     if width == 0 || height == 0 || width.to_u64() * height.to_u64() * 4 != bytes.len() { return 0 }
@@ -234,7 +256,7 @@ pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], widt
 }
 
 /// Preserves PNG texels exactly as the native host does.
-pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser } {
+pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser, Drawing } {
     let decoded = image.png_decode(bytes, image.Caps.default(), .Libpng) catch { _ => {
         let name = std.text.from_utf8_slice(path) ?? "(invalid UTF-8 path)"
         Browser.message(4, std.bytes.of_str("could not decode the browser PNG `$name`"))

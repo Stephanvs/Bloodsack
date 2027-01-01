@@ -213,7 +213,7 @@ export class WebGPUHost {
       }
       for (let i = 0; i < w[3]; i++) { const format = formats[w[at++]], blend = w[at++]; targets.push({ format, ...(blend ? { blend: this.blend(blend) } : {}) }); }
       if (w[11]) throw Error('WebGPU does not support wireframe');
-      const descriptor = { layout: 'auto', vertex: { module: vs.module, entryPoint: vs.entry, buffers }, ...(targets.length ? { fragment: { module: fs.module, entryPoint: fs.entry, targets } } : {}), primitive: { topology: ['triangle-list','triangle-strip','line-list','line-strip','point-list'][w[7]], cullMode: ['none','front','back'][w[8]], frontFace: w[9] ? 'cw' : 'ccw' }, multisample: { count: w[10] }, ...(w[4] ? { depthStencil: { format: formats[w[4] - 1], depthCompare: compare[w[5]], depthWriteEnabled: !!w[6], depthBias: Math.trunc(f32(w[12])), depthBiasSlopeScale: f32(w[13]) } } : {}) };
+      const descriptor = { layout: 'auto', vertex: { module: vs.module, entryPoint: vs.entry, buffers }, fragment: { module: fs.module, entryPoint: fs.entry, targets }, primitive: { topology: ['triangle-list','triangle-strip','line-list','line-strip','point-list'][w[7]], cullMode: ['none','front','back'][w[8]], frontFace: w[9] ? 'cw' : 'ccw' }, multisample: { count: w[10] }, ...(w[4] ? { depthStencil: { format: formats[w[4] - 1], depthCompare: compare[w[5]], depthWriteEnabled: !!w[6], depthBias: Math.trunc(f32(w[12])), depthBiasSlopeScale: f32(w[13]) } } : {}) };
       return this.preparedPipeline(kind, w.slice(2), [vs, fs], descriptor, w);
     }
     if (kind === 6) { const vs = this.object(w[0], 4); return this.preparedPipeline(kind, [], [vs], { layout: 'auto', compute: { module: vs.module, entryPoint: vs.entry } }, w); }
@@ -369,7 +369,7 @@ export class WebGPUHost {
       if (shader.bindings.has(1)) groups.set(1, shader.bindings.get(1).map(binding => { const resource = resources.get(binding); if (!resource) throw Error(`missing compute output ${binding}`); return { binding, resource }; }));
     } else { stage(p.vs, 0, 0, 1); stage(p.fs, 1, 2, 3); }
     const highest = Math.max(-1, ...p.vs.bindings.keys(), ...(s.compute ? [] : p.fs.bindings.keys()));
-    for (let group = 0; group <= highest; group++) s.pass.setBindGroup(group, this.device.createBindGroup({ layout: p.pipeline.getBindGroupLayout(group), entries: groups.get(group) || [] }));
+    for (let group = 0; group <= highest; group++) s.pass.setBindGroup(group, this.device.createBindGroup({ label:`${p.vs.entry}${s.compute?'':' / '+p.fs.entry}, group ${group}`,layout: p.pipeline.getBindGroupLayout(group), entries: groups.get(group) || [] }));
   }
   read(kind, id, w) {
     const encoder = this.device.createCommandEncoder(); let size, row = 0, pitch = 0, height = 0, source;

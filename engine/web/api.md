@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 19
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 20
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `web`.
 | `web` | The browser drives one frame at a time |
 | `caption_painter` | The build lends the shared Painter only to a game that uses wishes or menus |
 | `draw` | The shared renderer and passes over the browser gpu.Driver |
+| `models` | The same asset decoder and model conversion as the desktop, fed by asynchronous browser fetches |
 
 ## `web.blood`: The browser drives one frame at a time
 
@@ -33,6 +34,8 @@ functions of the package, in the namespace `web`.
 /// | 13 | Text input position and language |
 /// | 14 | Controller rumble request |
 /// | 15 | The named reason a complete game picture could not be submitted |
+/// | 16 | Fetch a model file or relative dependency through the shared asset decoder |
+/// | 17 | A model actually reached the renderer: path and loaded material/skin counts |
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
@@ -70,7 +73,7 @@ pub fn keep_layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str, 
 pub fn layer<G: sack.Game + sack.World + std.Storable>(id: u64, name: str) -> u64
 
 /// Closes only the graphics. The live world, clock, files, saves and queued input remain in this session.
-pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { CaptionPainter, gpu.Driver }
+pub fn suspend<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { CaptionPainter, gpu.Driver, Drawing }
 
 /// Attaches a new device and renderer to a suspended game, before its host attaches new kept layers.
 pub fn resume<G: sack.Game + sack.World + std.Storable>(id: u64, driver: u64, format: u32) -> u32 needs { CaptionPainter, Browser, gpu.Driver, wgpu.Host, Drawing }
@@ -101,7 +104,7 @@ pub fn redraw_with<G: sack.Game + sack.World + std.Storable>(id: u64, shown: (G,
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.
-pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { CaptionPainter, gpu.Driver }
+pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { CaptionPainter, gpu.Driver, Drawing }
 ```
 
 ## `caption_painter.blood`: The build lends the shared Painter only to a game that uses wishes or menus
@@ -134,20 +137,34 @@ pub layer NoCaptionPainter: CaptionPainter
 pub service Drawing {
     fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error };
     fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error };
+    /// Host-side model loading is linked only by the spatial implementation.
+    fn open_models() -> u64;
+    /// Releases the model loader after graphics are closed.
+    fn close_models(id: u64);
+    /// Requests files, decodes a bounded portion and uploads ready models. False while files are pending.
+    fn models(id: u64, scene: sack.Scene, mut r: render.Renderer, mut g: gpu.Gpu) -> bool fails { gpu.Error };
 }
 
 /// Flat preparation without built-in 3D models. Pair with render.Flat2.
 pub layer FlatDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares }
 
 /// Complete geometry preparation. Pair with render.Engine.
-pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares }
+pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes, render.Prepares, Browser }
 
 /// Draws a supplied fixture through the complete engine renderer.
 pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { CaptionPainter, gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, render.Prepares, Drawing, Browser }
 
 /// Adds raw RGBA to the renderer's existing image arrival path.
-pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser }
+pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser, Drawing }
 
 /// Preserves PNG texels exactly as the native host does.
-pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser }
+pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { CaptionPainter, gpu.Driver, Browser, Drawing }
+```
+
+## `models.blood`: The same asset decoder and model conversion as the desktop, fed by asynchronous browser fetches
+
+```blood
+/// Delivers one model file or one of its relative dependencies to the host's pending asset requests.
+/// The generated spatial wrapper exports this; flat games link no model decoder.
+pub fn model_file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8], why: [u8]) -> u32
 ```

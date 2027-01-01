@@ -93,6 +93,15 @@ function compilerHost() {
   return { host, modules, compiles, shader, graphics };
 }
 
+test('a depth-only cutout pipeline keeps its fragment discard and bindings',()=>{
+  const {host,compiles,shader,graphics}=compilerHost();
+  const v=shader('shadow_vs','@vertex fn shadow_vs() {}'),f=shader('cut_shadow_fs','@fragment fn cut_shadow_fs() { discard; }');
+  const words=graphics(v,f);words[3]=0;words[4]=6;words.length=14;
+  host.guard(()=>host.create(5,words,[]));
+  assert.equal(compiles[0].spec.fragment?.entryPoint,'cut_shadow_fs');
+  assert.deepEqual(compiles[0].spec.fragment.targets,[]);
+});
+
 test('a refused pipeline retains the entry and the shader compiler own words', async () => {
   const { host, compiles, shader, graphics } = compilerHost();
   host.device.createShaderModule = () => ({ getCompilationInfo: async () => ({ messages: [{type:'error',lineNum:235,linePos:6,message:"'@location(0)' appears multiple times"}] }) });

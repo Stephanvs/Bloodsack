@@ -75,6 +75,7 @@ export class Host {
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
     this.images = new Map();
+    this.modelFiles=[];this.modelFetches=new Set();this.modelReports=new Map();
     this.sounds = new Map();
     Object.assign(this,{onEnd,onError,onWindow,onStatus,onRead});
     this.generation=0;this.recoveries=[];this.losses=[];
@@ -121,6 +122,8 @@ export class Host {
         else if (kind === 13) this.textInput?.place(JSON.parse(text));
         else if (kind === 14) this.rumble(JSON.parse(text));
         else if (kind === 15) this.waitingFor=text;
+        else if (kind === 16) void this.fetchFile(JSON.parse(text),true);
+        else if (kind === 17) {const report=JSON.parse(text);this.modelReports.set(report.path,report);}
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...gpu,
@@ -173,7 +176,7 @@ export class Host {
   async recover(reason) {
     const now=performance.now();this.losses=this.losses.filter(t=>now-t<60000);this.losses.push(now);
     if(this.losses.length>5)throw Error(`the graphics device failed more than five times in a minute: ${reason}`);
-    const paths=[...this.images.keys()];this.generation++;
+    const paths=[...this.images.keys()];this.generation++;this.modelFiles=[];this.modelFetches.clear();this.modelReports.clear();
     this.onStatus?.('Reconnecting graphics…');
     const old=this.renderer;old.onFailure=null;
     if(!this.exports.sack_web_suspend?.(this.id))throw Error('the browser could not suspend its graphics');
@@ -187,8 +190,14 @@ export class Host {
         if(!this.exports.sack_web_resume(this.id,3))throw Error(next.errors.at(-1)||'the browser could not rebuild its renderer');
         this.images.clear();await Promise.all(paths.map(path=>this.loadImage(path)));
         let drawn=this.exports.sack_web_redraw(this.id);
-        while(!drawn && next.pending.size && !next.errors.length){await next.waitValidation();drawn=this.exports.sack_web_redraw(this.id);}
-        if(!drawn)throw Error(next.errors.at(-1)||'the browser could not redraw its scene');
+        const until=performance.now()+15000;
+        while((!drawn||!next.lastSubmittedFrame?.basic) && !next.errors.length && performance.now()<until){
+          await Promise.all([...this.modelFetches]);this.deliverModelFiles();
+          await next.waitValidation();drawn=this.exports.sack_web_redraw(this.id);await next.flush();
+          // Resolved validation promises alone do not let browser fetch/compiler tasks run.
+          await new Promise(resolve=>setTimeout(resolve,5));
+        }
+        if(!drawn||!next.lastSubmittedFrame?.basic)throw Error(next.errors.at(-1)||'the browser could not redraw its complete scene');
         await next.flush();
         this.recoveries.push({reason,attempts:attempt});this.view=undefined;this.resetTime=true;this.onStatus?.(null);
         return true;
@@ -238,16 +247,25 @@ export class Host {
     catch{throw Error('The browser could not store this save file. The current save is unchanged.');}
     this.saved=new Map(entries.map(({key,text})=>[key,text]));
   }
-  async fetchFile(want) {
+  async fetchFile(want, model=false) {
+    const generation=this.generation;
+    let finish;
+    const pending=model?new Promise(r=>{finish=r;}):null;
+    if(pending)this.modelFetches.add(pending);
     let bytes = new Uint8Array(), why = '';
     try {
       let response;
-      if (want.baked) response = await fetch(assetURL(want.baked, location.href), { signal: this.abort.signal });
-      if (!response?.ok) response = await fetch(assetURL(want.path, location.href), { signal: this.abort.signal });
+      const read=async path=>{const url=assetURL(path,location.href),response=await fetch(url,{signal:this.abort.signal,...(model?{redirect:'error'}:{})});if(response.url&&new URL(response.url).origin!==url.origin)throw Error('asset redirect leaves this host');return response;};
+      if (want.baked) response = await read(want.baked);
+      if (!response?.ok) response = await read(want.path);
       if (!response.ok) throw Error(`HTTP ${response.status}`);
       bytes = await fileResponseBytes(response, want.max_bytes || 0);
     } catch (e) { why = `could not fetch ${want.path}: ${e.message}`; }
-    if (!this.stopped) this.files.push({ ...want, bytes, why });
+    if (!this.stopped && (!model||generation===this.generation)) (model?this.modelFiles:this.files).push({ ...want, bytes, why });
+    if(pending){this.modelFetches.delete(pending);finish();}
+  }
+  deliverModelFiles() {
+    for(const f of this.modelFiles?.splice(0)||[])this.withBytes([f.path,f.bytes,f.why],(...args)=>this.exports.sack_web_model_file(this.id,...args));
   }
   send(event) {
     if (this.queue.length >= 4096) { this.queue = [{ kind: 'blur' }]; this.problem('too much input before a frame'); return; }
@@ -446,6 +464,7 @@ export class Host {
     try {
       this.resize();
       this.pollPads();
+      this.deliverModelFiles();
       for (const f of this.files.splice(0)) this.withBytes([f.path, f.baked || '', f.bytes, f.why], (...args) => this.exports.sack_web_file(this.id, ...args, f.look ? 1 : 0));
       if (this.queue.length) this.withBytes([JSON.stringify(this.queue.splice(0))], (p, n) => { if (!this.exports.sack_web_events(this.id, p, n)) throw Error('game refused input'); });
       this.renderer.lastSubmittedFrame=null;

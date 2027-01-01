@@ -32,6 +32,8 @@ python -c "from http.server import SimpleHTTPRequestHandler as H, test; H.extens
 
 Open `http://localhost:8000/`. Keep the server running while you play; Ctrl+C stops it. A missing or refused module now shows what to check on the page. A startup that has not finished after five seconds names the files or graphics it is waiting for.
 
+Browser games load the same glTF and GLB model files as the desktop. Keep their buffers and images in the served asset folder; relative references can move between its subfolders, but cannot leave it or name another host. Loading waits for their files and programs, and graphics recovery brings them back. A missing or broken model names its path. [The model proof](design/trials/browser-models.md) covers animated skinning, ordinary file models and device loss.
+
 | When | What to type |
 |---|---|
 | To begin | `sack new FOLDER`, `sack run`, `sack check`, `sack add phys3` |
