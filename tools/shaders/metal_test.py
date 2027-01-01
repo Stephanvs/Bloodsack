@@ -1,5 +1,5 @@
 import unittest
-from metal import inject, quoted, remap
+from metal import inject, quoted, remap, shader_file
 
 
 def parameter(name, kind, slot, space=0):
@@ -7,6 +7,19 @@ def parameter(name, kind, slot, space=0):
 
 
 class Metal(unittest.TestCase):
+    def test_shader_functions_follow_their_generated_part_and_test_suffix(self):
+        def function(name):
+            return f'pub fn {name}() -> gpu.Shader {{\n    gpu.Shader {{\n        samplers: 1\n    }}\n}}\n'
+        sources = {'shaders.blood': function('a'), 'shaders_2.blood': function('b'),
+                   'shaders_2_tests.blood': function('c')}
+        self.assertEqual(shader_file(sources, 'b', False)[0], 'shaders_2.blood')
+        self.assertEqual(shader_file(sources, 'c', True)[0], 'shaders_2_tests.blood')
+        with self.assertRaisesRegex(ValueError, 'expected one ordinary shader'):
+            shader_file(sources, 'c', False)
+        sources['shaders_3.blood'] = function('b')
+        with self.assertRaisesRegex(ValueError, 'expected one ordinary shader'):
+            shader_file(sources, 'b', False)
+
     def test_buffers_follow_uniforms_and_textures_keep_their_own_slots(self):
         facts = {'parameters': [parameter('step', 'constantBuffer', 0, 2), parameter('source', 'resource', 2),
                                 parameter('output', 'resource', 1, 1), parameter('picture', 'resource', 0, 1)]}

@@ -72,17 +72,29 @@ def inject(source, entries):
     return source + BEGIN + ''.join(constants)
 
 
+def shader_file(originals, name, tested):
+    found = []
+    for filename, text in originals.items():
+        if filename.endswith('_tests.blood') != tested:
+            continue
+        function = re.search(r'pub fn ' + re.escape(name) + r'\(\) -> gpu\.Shader \{(.*?)\n\}', text, re.S)
+        if function:
+            found.append((filename, function))
+    if len(found) != 1:
+        raise ValueError(f'{name}: expected one ordinary shader; run the normal shader generator first')
+    return found[0]
+
+
 def build(folder, out, slangc, write=False):
     folder = Path(folder)
-    plain, tests, raw_bytes, refused = [], [], 0, []
-    originals = {name: (ROOT / folder / name).read_text(encoding='utf-8') if (ROOT / folder / name).exists() else ''
-                 for name in ('shaders.blood', 'shaders_tests.blood')}
+    raw_bytes, refused = 0, []
+    originals = {path.name: path.read_text(encoding='utf-8')
+                 for path in sorted((ROOT / folder).glob('shaders*.blood'))
+                 if re.fullmatch(r'shaders(?:_[0-9]+)?(?:_tests)?\.blood', path.name)}
+    grouped = {name: [] for name in originals}
     for path in sorted((ROOT / folder / 'shaders').glob('*.slang')):
         for stage, name in ENTRY.findall(path.read_text(encoding='utf-8')):
-            target = 'shaders_tests.blood' if path.name.endswith('_tests.slang') else 'shaders.blood'
-            function = re.search(r'pub fn ' + re.escape(name) + r'\(\) -> gpu\.Shader \{(.*?)\n\}', originals[target], re.S)
-            if not function:
-                raise ValueError(f'{name}: no ordinary shader; run the normal shader generator first')
+            target, function = shader_file(originals, name, path.name.endswith('_tests.slang'))
             counts = {key: int((re.search(r'\b' + key + r': (\d+)', function[1]) or ['', '0'])[1]) for key in FIELDS}
             destination = out / folder / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -102,8 +114,8 @@ def build(folder, out, slangc, write=False):
             raw_bytes += len(code.encode())
             if why:
                 refused.append(name)
-            (tests if target == 'shaders_tests.blood' else plain).append((name, code, why))
-    for filename, entries in (('shaders.blood', plain), ('shaders_tests.blood', tests)):
+            grouped[target].append((name, code, why))
+    for filename, entries in grouped.items():
         if not entries:
             continue
         text = inject(originals[filename], entries)
@@ -112,7 +124,7 @@ def build(folder, out, slangc, write=False):
         destination.write_text(text, encoding='utf-8', newline='\n')
         if write:
             (ROOT / folder / filename).write_text(text, encoding='utf-8', newline='\n')
-    return {'package': folder.as_posix(), 'entries': len(plain) + len(tests), 'metal_bytes': raw_bytes, 'refused': refused}
+    return {'package': folder.as_posix(), 'entries': sum(len(entries) for entries in grouped.values()), 'metal_bytes': raw_bytes, 'refused': refused}
 
 
 def main():
