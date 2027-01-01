@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 46
+The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 44
 functions of the package, in the namespace `lens`.
 
 | File | What it holds |
@@ -28,8 +28,6 @@ pub struct Shot {
     pub scale: f32 = 1.0
     /// Shifts of a drawn pixel.
     pub jitter: math.Vec2 = math.Vec2.ZERO
-    /// The preceding frame's shift, for reflection reprojection.
-    pub previous_jitter: math.Vec2 = math.Vec2.ZERO
     /// Counts the frames that `set_truth` adds up.
     pub index: u32 = 0
     pub truth: Truth = Truth.Off
@@ -374,12 +372,6 @@ pub fn meter_count_cs() -> gpu.Shader
 
 /// `mirror_cs` of `shaders/mirror.slang`.
 pub fn mirror_cs() -> gpu.Shader
-
-/// `mirror_smooth_cs` of `shaders/mirror_smooth.slang`.
-pub fn mirror_smooth_cs() -> gpu.Shader
-
-/// `mirror_weights_cs` of `shaders/mirror_weights.slang`.
-pub fn mirror_weights_cs() -> gpu.Shader
 
 /// `rays_cs` of `shaders/rays.slang`.
 pub fn rays_cs() -> gpu.Shader
