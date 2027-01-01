@@ -3206,6 +3206,8 @@ pub struct FileWant {
     pub baked: str = ""
     /// Only the checksum is asked for. The host answers with what `answer_to` makes of the file.
     pub look: bool = false
+    /// A positive bound refuses the file before allocating its body. Zero keeps ordinary unbounded reads.
+    pub max_bytes: u64 = 0
 }
 
 /// The answer to a request from the file that the host has read for it. It takes the checksum, so call it on the thread that
@@ -3216,6 +3218,8 @@ pub fn answer_to(want: FileWant, move file: File) -> File
 pub struct FileHow {
     /// A second path to try first, such as the baked form of an asset.
     pub baked: str = ""
+    /// A positive maximum for a bounded loader, such as terrain pages. The host enforces it before reading.
+    pub max_bytes: u64 = 0
 }
 
 /// The files a game asked for. Paths use `/` and start at the game's asset folder.

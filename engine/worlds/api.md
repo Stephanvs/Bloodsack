@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 144
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 79 types and 183
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -16,6 +16,8 @@ functions of the package, in the namespace `worlds`.
 | `draw` | Tile pictures, with their image sizes left to the host and their work bounded by the cameras |
 | `erosion` | Rain and landslides that wear ground down |
 | `grid` | The three grids a tile map can have, and the way between cells and places in the world |
+| `ground_page` | Read-only ground pages |
+| `ground_stream` | Read-only ground residency |
 | `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
 | `levels` | The derive that lets a world take levels |
 | `load` | Loading a level into a world, and writing a world as a level |
@@ -456,6 +458,217 @@ pub fn Grid.neighbours(g: Grid, x: i32, y: i32) -> Vec<(i32, i32)>
 
 /// The outline of a cell in the world, anticlockwise.
 pub fn Grid.outline(g: Grid, x: i32, y: i32) -> Vec<math.Vec2>
+```
+
+## `ground_page.blood`: Read-only ground pages
+
+```blood
+/// Cells on one side of a ground page. The outer cell and height rings belong to its neighbours.
+pub const PAGE_CELLS: u32 = 128
+
+/// Bytes in a version-one ground page, including its 64-byte header and one-cell halo.
+pub const GROUND_PAGE_BYTES: u64 = 187008
+
+/// A page's coordinates at one level. Level zero has the finest heights; each parent doubles spacing.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundKey { pub level: u32 = 0, pub x: i32 = 0, pub z: i32 = 0 }
+
+/// The dimensions of a page source. Fine pages per side are a power of two from 1 through 128.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundBuild { pub pages: u32 = 8, pub spacing: f32 = 1.0 }
+
+/// Why a ground page or index was refused. `at` is its path or page key.
+@derive(Eq, Show, sack.Saved)
+pub struct BadGround { pub at: str, pub why: str }
+
+/// The complete diagnostic, including the source that needs correction.
+pub fn BadGround.text(e: BadGround) -> str
+
+/// The file name of a page within the folder of its index.
+pub fn GroundKey.path(k: GroundKey) -> str
+
+/// Levels in this source, including the root. Refuses dimensions before any allocation.
+pub fn GroundBuild.levels(p: GroundBuild) -> u32 fails { BadGround }
+
+/// Whether this key belongs to the source.
+pub fn GroundBuild.contains(p: GroundBuild, k: GroundKey) -> bool
+
+/// Fine or coarse cell spacing, in metres.
+pub fn GroundBuild.step(p: GroundBuild, k: GroundKey) -> f32
+
+/// A height and a cell's material and hole count, as an offline source supplies them.
+/// At level zero `open` is 0 or 1. At level L it counts open finest cells in the 2^L square.
+@derive(Copy, Eq, Show)
+pub struct GroundValue { pub height: f32 = 0.0, pub open: u16 = 0, pub paint: u8 = 0, pub weights: u32 = 0 }
+
+/// A complete, validated page. Its packed bytes are owned; drawing and physics may borrow samples.
+pub struct GroundPage {
+    pub key: GroundKey
+    pub spacing: f32
+    pub low: f32
+    pub high: f32
+    pub error: f32
+    // private state
+}
+
+/// Generates one page, including its halo. The callback takes fine-grid coordinates, clamped to the source.
+/// For coarse pages its cell values must already summarize the covered finest cells; `sack terrain` builds these from children.
+pub fn GroundPage.generate(p: GroundBuild, key: GroundKey, sample: (i32, i32) -> GroundValue) -> GroundPage fails { BadGround }
+
+/// Validates the complete wire bytes before taking ownership. The expected key and source prevent misplaced pages.
+pub fn GroundPage.read(move bytes: Vec<u8>, p: GroundBuild, key: GroundKey) -> GroundPage fails { BadGround }
+
+/// The complete wire bytes, without copying them.
+pub fn GroundPage.bytes(p: GroundPage) -> [u8]
+
+/// Real retained array capacity, for telemetry outside simulation decisions.
+pub fn GroundPage.capacity(p: GroundPage) -> u64
+
+/// The checksum of the complete file, including its header.
+pub fn GroundPage.checksum(p: GroundPage) -> u64
+
+/// One height, including the halo at -1 and 129. Refuses an out-of-page query by name.
+pub fn GroundPage.at(p: GroundPage, x: i32, z: i32) -> f32 fails { BadGround }
+
+/// One cell's count and materials, including the halo at -1 and 128.
+pub fn GroundPage.cell(p: GroundPage, x: i32, z: i32) -> GroundValue fails { BadGround }
+
+/// Sets conservative bounds and an error measured by the offline builder. Keeps the payload unchanged.
+pub fn GroundPage.bounded(p: GroundPage, low: f32, high: f32, error: f32) -> GroundPage fails { BadGround }
+
+/// Builds a parent from at most sixteen child pages, including its halo neighbours. Fine samples remain exact;
+/// open-cell counts add, weights average, and error bounds include each child's accumulated error.
+pub fn GroundPage.parent(plan: GroundBuild, key: GroundKey, children: [GroundPage]) -> GroundPage fails { BadGround }
+
+/// One page's immutable identity and conservative bounds in a ground index.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundEntry { pub key: GroundKey, pub low: f32, pub high: f32, pub error: f32, pub sum: u64 }
+
+/// Immutable page file name. A changed build cannot answer an older request at the same path.
+pub fn GroundEntry.path(e: GroundEntry) -> str
+
+/// A checked directory of all page files, without their heights or materials.
+pub struct GroundIndex {
+    pub build: GroundBuild
+    // private state
+}
+
+/// An empty directory, filled in level, row and column order by an offline builder.
+pub fn GroundIndex.new(build: GroundBuild) -> GroundIndex fails { BadGround }
+
+/// All entries as borrowed metadata, in level, row and column order.
+pub fn GroundIndex.entries(i: GroundIndex) -> [GroundEntry]
+
+/// Real directory array capacity, for telemetry outside simulation decisions.
+pub fn GroundIndex.capacity(i: GroundIndex) -> u64
+
+/// Metadata of one key, found directly without scanning the world.
+pub fn GroundIndex.entry(i: GroundIndex, key: GroundKey) -> Option<GroundEntry>
+
+/// Adds a page's metadata in canonical order, refusing duplicates and incomplete directories.
+pub fn GroundIndex.add(mut i: GroundIndex, p: GroundPage) fails { BadGround }
+
+/// Encodes a complete index with a checksum of its entry table.
+pub fn GroundIndex.bytes(i: GroundIndex) -> Vec<u8> fails { BadGround }
+
+/// Reads and validates the entire small directory before allocating entries.
+pub fn GroundIndex.read(bytes: [u8]) -> GroundIndex fails { BadGround }
+
+/// Checks a page's immutable bytes and bounds against its directory entry.
+pub fn GroundIndex.accepts(i: GroundIndex, p: GroundPage) -> bool
+```
+
+## `ground_stream.blood`: Read-only ground residency
+
+```blood
+/// Default budget for a paged world's source data and the drawing and collision that use it.
+pub const GROUND_MEMORY: u64 = 384 * 1024 * 1024
+
+/// A request owned by one stream and one attempt. Reply with `supply`; a cancelled request still owns its room until answered.
+@derive(Eq, Show, sack.Saved)
+pub struct GroundWant {
+    pub id: u64
+    pub generation: u64
+    pub key: Option<GroundKey>
+    pub path: str
+    pub max_bytes: u64
+    // private state
+}
+
+/// What a fine sample means. Unread ground is never a zero height or an empty cell.
+@derive(Eq, Show)
+pub enum GroundSample { Ready(GroundValue), Waiting, Outside, Failed }
+
+/// Owned source capacities and outstanding reservations. Reservations include both the host's raw answer and adoption scratch.
+@derive(Copy, Eq, Show)
+pub struct GroundMemory { pub resident: u64, pub directory: u64, pub tables: u64, pub arriving: u64, pub total: u64, pub most: u64 }
+
+/// A stream's configurable budget and prefetch ring. The walking default fetches three pages each way.
+@derive(Copy, Eq, Show)
+pub struct GroundStreamOptions { pub limit: u64 = GROUND_MEMORY, pub prefetch: u32 = 3 }
+
+/// Lets a store of paged terrain use the same one-call update form as a single component.
+pub trait GroundFollow {
+    /// Selects nearby pages and exchanges recorded file input once in update.
+    fn follow(mut land: Self, mut cx: sack.Ctx, eyes: [math.Vec3]);
+}
+
+/// One paged terrain component. In update call `land.follow(mut cx, [player_place])`; no separate exchange is needed.
+@derive(sack.Saved)
+pub struct GroundStream {
+    // private state
+}
+
+/// Opens a source with the 384 MiB walking defaults, without reading it yet.
+pub fn GroundStream.open(path: str) -> GroundStream
+
+/// Opens a source with an explicit byte limit and a prefetch ring of 0 through 3 pages each way.
+/// The pause-free walking target uses 3; smaller rings are for constrained or custom hosts.
+pub fn GroundStream.with(path: str, how: GroundStreamOptions) -> GroundStream
+
+/// Named failures and limitations of this source. Nothing in gameplay depends on this diagnostic list.
+pub fn GroundStream.problems(s: GroundStream) -> Vec<str>
+
+/// The configured total byte limit.
+pub fn GroundStream.limit(s: GroundStream) -> u64
+
+/// How many page payloads are currently resident.
+pub fn GroundStream.loaded(s: GroundStream) -> u64
+
+/// Requests still owned by the host, including cancelled ones awaiting their last reply.
+pub fn GroundStream.waiting(s: GroundStream) -> u64
+
+/// Borrowed directory metadata, without loading any page.
+pub fn GroundStream.index(s: GroundStream) -> Option<view GroundIndex> from
+
+/// Borrows a complete page. Pending, failed and absent pages have no payload to borrow.
+pub fn GroundStream.get(s: GroundStream, key: GroundKey) -> Option<view GroundPage> from
+
+/// Capacity accounting is independent of allocator observations: all retained arrays are created at their exact fixed size.
+/// Tests also compare those capacities with the compiler's cap counters outside hooks. A request reserves its maximum before dispatch.
+pub fn GroundStream.memory(s: GroundStream) -> GroundMemory
+
+/// Selects required pages without doing I/O. Custom hosts use this with `take_wants` and `supply`.
+/// Ordinary games use `follow`, which also exchanges recorded file input.
+pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3])
+
+/// Hands unsent requests to a host, after reserving the raw reply and decoding capacity for every one.
+pub fn GroundStream.take_wants(mut s: GroundStream) -> Vec<GroundWant>
+
+/// Adopts exactly the request that was answered. Late cancelled replies release room; stale, duplicate and foreign replies change nothing.
+pub fn GroundStream.supply(mut s: GroundStream, want: GroundWant, move bytes: Vec<u8>, why: str = "") -> bool
+
+/// Retries failed data without accepting replies from an old attempt. Sent old requests retain room until their answer.
+pub fn GroundStream.retry(mut s: GroundStream)
+
+/// Reads a finest-grid height and cell only when the corresponding fine page is resident.
+pub fn GroundStream.sample(s: GroundStream, x: f32, z: f32) -> GroundSample
+
+/// Confirms the update call before physics. The first cold step precedes update, so it holds without a false diagnostic.
+pub fn GroundStream.require_follow(mut s: GroundStream, mut cx: sack.Ctx) -> bool
+
+/// Selects the pages around all players and exchanges file requests in one update call. File arrivals are recorded frame input.
+pub fn GroundStream.follow(mut s: GroundStream, mut cx: sack.Ctx, eyes: [math.Vec3])
 ```
 
 ## `level.blood`: A level as data: named placements, prefabs, groups and settings, read from text or built by code

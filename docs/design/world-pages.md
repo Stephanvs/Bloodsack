@@ -1,7 +1,49 @@
 # Terrain and tiles larger than memory
 
-Proposal, 2027-01-01. Source audit of `31321a2c19656c3894f391d3b530431b3d785199f7373f7dbab52d3f09fec478`.
-Nothing below is an implemented API or a measured performance result.
+Plan and implementation record, 2027-01-01. Initial source audit:
+`31321a2c19656c3894f391d3b530431b3d785199f7373f7dbab52d3f09fec478`.
+The CPU file format, offline builders, validation and source cache are implemented. Drawing,
+collision and the finished walking proof remain separate parts; their numbers below are estimates.
+
+## The CPU piece
+
+`sack terrain` builds finest pages from an author's pure page function or a height picture, then
+derives parents from at most sixteen child pages at a time. Pictures may be 16-bit binary PGM or
+little-endian `.r16`/`.raw`; the latter infer an exact square or accept `--width` and `--height`.
+`--low` and `--high` give metres in either picture format. Row segments are read without a complete
+raster. PNG refusals name both supported exports. The new index is committed after checksum,
+parent and border validation. Immutable page names include their content checksum. Old revisions
+are kept, not deleted. `sack check` validates the sources in assets; `sack bake` copies their files
+one at a time instead of loading the world into the asset store.
+
+`worlds.GroundStream.open(path)` uses 384 MiB by default; `GroundStream.with(path, limit: ..,
+prefetch: ..)` changes it. `land.follow(mut cx, [player_place])` is the one update call, for a
+component or its store. Custom CPU hosts can use `look`, `take_wants` and `supply`. The cache owns
+at most 288 slots and four requests. A cancelled, sent request retains its reservation until its
+answer is drained. Foreign requests are named; stale and duplicate replies cannot adopt data.
+
+Each page has an exact 187,008-byte backing array. Runtime index entries use an exact filled
+array, including after snapshot restore: `with_capacity(85)` actually reserved 96 entries on the
+tested compiler. Fixed, checked table and string reservations keep admission independent of
+32- or 64-bit struct layout. Each request reserves three maximum buffers for host delivery,
+transfer and adoption. Desktop, browser and headless hosts enforce the requested file length
+before taking its complete body. These are source-capacity guarantees; complete rendering and
+collision accounting is for the next parts. No walking or frame-time result is claimed here.
+
+The first fixed step runs before update. It holds cold without an omission error. A missing
+follow is named once at the first step after update had an opportunity to call it; a correct
+game keeps no such diagnostic while its first data arrives late.
+
+The focused CPU acceptance run has 20 passing format, cache, import, validation and bake tests.
+It generates the 85 pages of a logical 1.024 km world only when requested, walks 32 positions
+under a 3 MiB test limit, and answers each batch in reverse order. A separate 37-test reader run
+checks bounded copies and a host that refuses all directory listing. The tests exposed and fixed
+rounding both in restored page buffers (262,144 instead of 187,008 bytes) and in a 1,000-byte
+host read (1,024 bytes). Four deliberate faults each fail their named test: removing cancelled-read
+room, removing the follow warning, skipping a page checksum and reversing raw byte order.
+The actual function command also builds one page through its generated entry without starting
+the game. These are correctness and capacity checks, not timing samples. Browser JavaScript
+fetch checks run in memory; no browser walking result is claimed.
 
 Start with file-backed terrain pages, local collision and one budget for their complete lifetime.
 Keep the present CDLOD patches. Add tile pages through the same file and save seam after the terrain
@@ -20,7 +62,7 @@ everything it has seen. Navigation across unloaded land is a later, separate pie
 | [Navigation](../../engine/nav/level.blood) | Rebuild queues, tiled voxel work, border stitching and stable polygon stamps | The original soup or dense grid and the complete mesh. Grid search scratch alone is 16 bytes per cell; flow fields add another 12 |
 | [Asset streaming example](../../examples/stream_check/flight_tests.blood) | One limit for source, arriving data, GPU data and deferred frees; incremental upload; late-answer checks | This is model/texture streaming in its own rig. Its test prebuilds all fake files in RAM. It does not page terrain or tiles |
 
-`Terrain.holes` uses **one byte per cell**, despite its comment saying one bit. With all painted
+`Terrain.holes` uses **one byte per cell**; the misleading one-bit comment is corrected. With all painted
 weights, a 128-cell terrain has 165,380 bytes of array payload: 66,564 heights, 16,384 holes,
 16,384 paint, 65,536 mixes and 512 tile metadata. Headers, capacities and material descriptions
 are additional. Loading several of these as ordinary terrain entities is a useful oracle, but
@@ -36,13 +78,14 @@ collision and saving edits need their own bounded work and accounting.
 ## First walking world
 
 Use 128 by 128 fine pages, each **128 metres square with one-metre cells**. The resulting world is
-16.384 by 16.384 km. Page coordinates are signed integers; negative coordinates use floor division.
+16.384 by 16.384 km. Keys use signed integers, but a version-one source starts at zero; a negative
+query is `Outside`, not a missing or empty page.
 The offline builder consumes one page or source window at a time, never an oversized `Terrain`.
 
 Build a hierarchy with two-times spacing at each parent: 1, 2, 4, 8, 16, 32, 64 and 128 metres.
 Every parent sample is the same sample as its corresponding child vertex. Keep conservative
-height ranges, hole summaries and geometric error bounds. A compact, proposed 32-byte index entry
-for each of the 21,845 nodes costs 699,040 bytes, plus its header. Paths follow from page keys.
+height ranges, hole summaries and geometric error bounds. A 32-byte index entry
+for each of the 21,845 nodes costs 699,040 bytes, plus its 64-byte header. Paths follow from page keys and checksums.
 There is no full fine height or paint array in the index.
 
 At each level, prefetch at most a 7 by 7 square around the player, clamped to the world. That is
@@ -51,28 +94,29 @@ Use the inner 5 by 5 fine pages for the fine view; parents cover the distance. T
 quadtree and draw each area once. Never draw complete parent and child terrains on top of each other.
 This leaves at least 128 metres between the fine-view boundary and its prefetch boundary.
 
-The page carries a one-cell halo: 131 by 131 heights and 130 by 130 cell values. In the fully painted
-case its proposed uncompressed payload is 170,044 bytes; a 64-byte header makes a **170,108-byte
-file**. Runtime tile metadata makes the source arrays 170,556 bytes. The corresponding packed ground
-buffer is 223,688 bytes: halo heights, the existing core hole pyramid, history flags and halo weights.
-These are format calculations, not an allocator measurement or a compression assumption.
+The page carries a one-cell halo: 131 by 131 heights and 130 by 130 cell values. Each cell has a
+two-byte count of open finest cells, a paint byte and four weight bytes. Exact counts cover all
+eight levels; recursively taking majority booleans would lose information. The uncompressed
+payload is 186,944 bytes; a 64-byte header makes a **187,008-byte file**. That is also the exact
+retained source buffer capacity. The proposed packed ground buffer is 223,688 bytes: halo
+heights, the core hole pyramid, history flags and halo weights. Drawing has not measured it yet.
 
 Initially allow the present renderer's copies rather than make shared mutable storage a prerequisite:
-source arrays, their retained clone, packed CPU data and GPU data total **788,488 bytes per page**.
-The 266-page set is 209,737,808 bytes. A cap of 288 slots, including versions still used by submitted
-frames, is 227,084,544 bytes, about 216.6 MiB. Further requests wait for room; replacing a page reserves
+source data, its retained clone, packed CPU data and GPU data would total **821,392 bytes per page**.
+The 266-page set would be 218,490,272 bytes. A cap of 288 slots, including versions still used by submitted
+frames, would be 236,560,896 bytes, about 225.6 MiB. Further requests wait for room; replacing a page reserves
 both versions first. Extra shadow or body pins compete for this same cap.
 
 Proposed default accounting limit for streamed world data:
 
 | Reserved use | MiB |
 |---|---:|
-| Page payloads, including retained and GPU copies and retiring versions | 217 |
+| Page payloads, including retained and GPU copies and retiring versions | 226 |
 | Terrain collision, its capacities and one mesh builder | 96 |
 | Encoded files, decode scratch, queued writes and all in-flight staging | 32 |
 | Dirty transaction copies | 16 |
 | Index, bounds, queues and other bookkeeping | 8 |
-| Headroom | 15 |
+| Headroom | 6 |
 | **Total** | **384** |
 
 Charge actual allocation capacities and in-flight host bytes, not just live elements. This limit
@@ -87,7 +131,7 @@ or 0.43 MiB; 121 total about 52 MiB. Enum layout, spare capacity, deduplication 
 scratch are unmeasured, hence the larger reservation. Do not run current `stand_on` on all 266 pages.
 
 For the first proof, bound walking speed at 8 m/s, host page delivery at two seconds and throughput
-at 8 MiB/s. A simultaneous diagonal page crossing requests at most 13 fine files, about 2.11 MiB.
+at 8 MiB/s. A simultaneous diagonal page crossing requests at most 13 fine files, about 2.32 MiB.
 The 128-metre fine prefetch guard gives 16 seconds. Start with one decoded page, at most 1 MiB of
 GPU copies and two new collision chunks per frame, with deterministic work counts. Constructing one
 chunk may itself be too long: measure that before choosing the final unit. No elapsed-clock budget
@@ -124,20 +168,20 @@ explicitly exclude a general distant-shadow claim. It is the largest unresolved 
 ## What an author writes
 
 Proposed names, following the current terrain store and `Transform3` pattern. Put one
-`worlds.GroundStream.open("valley/land.index")` component in `w.land` instead of `worlds.Terrain`.
-The normal hooks then add these lines; existing physics and rendering setup stays beside them:
+`worlds.GroundStream.open("valley/land.ground-index")` component in `w.land` instead of `worlds.Terrain`.
+The normal hooks then add these lines; existing physics and rendering setup stays beside them.
+Only `follow` is implemented in the CPU piece; the other two keep the ordinary terrain names:
 
 ```blood
 // update: file work also goes on behind the loading page.
-sack.write(mut w.land) { _, mut land => land.exchange(mut cx) }
-// fixed_update, before the existing phys3.step call:
-sack.write(mut w.land) { _, mut land => land.follow([player_place]) }
-w.phys.stand_on_pages(mut w.land, w.transform, cx.time.dt)
+w.land.follow(mut cx, [player_place])
+// fixed_update, before the existing phys3.step call, in the collision piece:
+w.phys.stand_on(w.land, w.transform)
 // The existing play_with callback:
-ground.show_pages(w.land, w.transform)
+ground.show(w.land, w.transform)
 ```
 
-The mutable physics adapter records body pins and holds before the step. The terrain entity still
+The physics adapter must record body pins and holds before the step. The terrain entity still
 owns its collision, so contact events have an ordinary entity id. Put only the paged-source and
 chunk-query traits needed by physics in `sack`, beside `HeightGround`; keep physics independent of
 `worlds` and both independent of the window. No new Windows call belongs here.

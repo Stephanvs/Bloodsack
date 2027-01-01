@@ -236,30 +236,51 @@ priv fn read_glaze(path: str) -> Delivery needs { std.sys.Fs } {
 /// Reads a file of the folder `root`: the baked form when there is one, else the file itself.
 pub fn read_inside(root: str, want: sack.FileWant) -> sack.File needs { std.sys.Fs } {
     if !want.baked.is_empty() && sack.path_fault(want.baked) is .None {
-        let got = read_one(root, want.baked)
+        let got = read_one_bounded(root, want.baked, want.max_bytes)
         if got.ok() { return sack.File { path: want.path.clone(), baked: want.baked.clone(), bytes: got.bytes } }
     }
-    let got = read_one(root, want.path)
+    let got = read_one_bounded(root, want.path, want.max_bytes)
     sack.File { path: want.path.clone(), baked: want.baked.clone(), bytes: got.bytes, why: got.why }
 }
 
 priv fn read_one(root: str, path: str) -> sack.File needs { std.sys.Fs } {
-    match try open_and_read(root, path) {
+    read_one_bounded(root, path, 0)
+}
+
+priv fn read_one_bounded(root: str, path: str, max_bytes: u64) -> sack.File needs { std.sys.Fs } {
+    match try open_and_read(root, path, max_bytes) {
         .Ok(bytes) => sack.File { path: path.clone(), bytes }
         .Err(e) => sack.File { path: path.clone(), why: e.why }
     }
 }
 
-priv fn open_and_read(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+priv fn open_and_read(root: str, path: str, max_bytes: u64 = 0) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     let what = "read $path"
     if sack.path_fault(path) is .Some(why) { fail Error { what, why } }
     let folder = std.sys.Fs.resolve(root) catch { _ => fail Error { what, why: no_folder(root, path) } }
     if (try std.sys.Fs.stat(folder)) is .Err(_) { fail Error { what, why: no_folder(root, path) } }
-    let names = names_on_the_way(folder, path)
-    if !names.contains(path) { fail Error { what, why: sack.missing_file(path, names) } }
+    // Indexed, bounded reads must not list every neighbour on each page request.
+    let names: Vec<str> = if max_bytes == 0 { names_on_the_way(folder, path) } else { [] }
+    if max_bytes == 0 && !names.contains(path) { fail Error { what, why: sack.missing_file(path, names) } }
     let real = std.sys.Fs.resolve("$folder/$path") catch { _ => fail Error { what, why: sack.missing_file(path, names) } }
     if !is_inside(folder, real) {
         fail Error { what, why: "`$path` is a link that leads out of the asset folder. Put the file itself into the folder" }
+    }
+    if max_bytes > 0 {
+        let length = (std.sys.Fs.stat(real) catch { e => fail Error { what, why: "cannot size `$path` (${e.kind})" } }).len
+        if length > max_bytes { fail Error { what, why: "`$path` exceeds the reserved $max_bytes bytes" } }
+        let fd = std.sys.Fs.open(real, .Read) catch { e => fail Error { what, why: "cannot open `$path` (${e.kind})" } }
+        defer std.sys.Fs.close_quiet(move fd)
+        // Reserve once: read_exact_at starts with an empty buffer and rounds its growing capacity up.
+        let bytes = std.bytes.Bytes.from_vec(Vec.filled<u8>(length, 0))
+        bytes.clear()
+        while bytes.len() < length {
+            let got = std.sys.Fs.read_at(fd, bytes.len(), length - bytes.len(), mut bytes) catch { e => fail Error { what, why: "cannot read the bounded `$path` (${e.kind})" } }
+            if got == 0 { fail Error { what, why: "`$path` ended before its declared length. Try again" } }
+        }
+        let now = std.sys.Fs.stat(real) catch { e => fail Error { what, why: "cannot size `$path` after reading (${e.kind})" } }
+        if now.len != length { fail Error { what, why: "`$path` changed size while being read. Try again" } }
+        return bytes.into_vec()
     }
     std.sys.Fs.read(real) catch {
         std.sys.IoError { kind: .IsDir, .. } => fail Error { what, why: "`$path` is a folder. Name a file in it" }

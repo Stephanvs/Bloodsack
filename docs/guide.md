@@ -1264,6 +1264,26 @@ callback. Keep shared drawing state in the world. Name public helpers with their
 `island.show_all(w)`. A callback that captures a value from `main` or calls a helper without its
 namespace is refused at that place in the game's source, with the replacement to write.
 
+### A terrain source larger than memory
+
+`sack terrain --heightmap hills.r16 --low -20 --high 700 --out assets/hills` builds checked,
+read-only pages. Raw `.r16` and `.raw` files contain little-endian 16-bit heights; their dimensions
+are square unless both `--width` and `--height` are given. Binary 16-bit PGM works too. Height
+pictures are read in row segments. `--function valley.page --pages 8` instead calls a public
+`(worlds.GroundBuild, worlds.GroundKey) -> worlds.GroundPage` function for each finest page;
+[the small example](../examples/ground_source_check/) supplies heights, holes and materials.
+The builder derives parents and checks borders before publishing `land.ground-index`.
+`sack check` validates the source, and `sack bake` copies its files one at a time.
+
+Keep `worlds.GroundStream.open("hills/land.ground-index")` as a component, and call
+`w.land.follow(mut cx, [player_place])` once in update. This single call exchanges recorded file
+answers and selects nearby pages, also when `land` is a store. The default source budget is
+384 MiB; `GroundStream.with(path, limit: 64 * 1024 * 1024, prefetch: 1)` changes it. Missing data
+is `GroundSample.Waiting`, never a zero-height surface. The source cache and offline builders
+are ready; paged drawing, collision and walking support are the next pieces. Use ordinary
+`Terrain` for a game that needs those today. [The paging plan](design/world-pages.md) records
+the limits and remaining proof.
+
 ### A body that floats
 
 `sack add liquid` brings the water. A `Pool` transform is the middle of its floor; its calm surface is `depth` above that. Give a body `liquid.Float` too. Call `liquid.step_with` before `phys3.step`: it reads each body's actual mass and motion and applies buoyancy. `Float` holds only size and drag. Own physics implements the small `sack.Bodies` contract; the liquid never depends on `phys3`. For pools and pours without floating bodies, use `liquid.step`.

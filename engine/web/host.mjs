@@ -23,6 +23,31 @@ export function assetURL(path, base) {
   return url;
 }
 
+// Bounded loaders reserve the full backing array before a fetch. No complete oversized body is read first.
+export async function fileResponseBytes(response, maximum = 0) {
+  if (!maximum) return new Uint8Array(await response.arrayBuffer());
+  if (!Number.isSafeInteger(maximum) || maximum < 1) throw Error('invalid reserved file size');
+  const declared = response.headers?.get?.('content-length');
+  if (declared && /^\d+$/.test(declared) && Number(declared) > maximum) {
+    await response.body?.cancel?.();
+    throw Error(`file exceeds the reserved ${maximum} bytes`);
+  }
+  if (!response.body?.getReader) throw Error('bounded file reads need a streaming response');
+  const reader = response.body.getReader(), data = new Uint8Array(maximum);
+  let used = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return data.subarray(0, used);
+      if (value.byteLength > maximum - used) {
+        await reader.cancel();
+        throw Error(`file exceeds the reserved ${maximum} bytes`);
+      }
+      data.set(value, used); used += value.byteLength;
+    }
+  } finally { reader.releaseLock(); }
+}
+
 // Save files keep the game's existing key/value strings and a small format tag.
 export function saveFile(game, entries) {
   const text=JSON.stringify({format:'Bloodsack saves',version:1,game,entries},null,2);
@@ -208,7 +233,7 @@ export class Host {
       if (want.baked) response = await fetch(assetURL(want.baked, location.href), { signal: this.abort.signal });
       if (!response?.ok) response = await fetch(assetURL(want.path, location.href), { signal: this.abort.signal });
       if (!response.ok) throw Error(`HTTP ${response.status}`);
-      bytes = new Uint8Array(await response.arrayBuffer());
+      bytes = await fileResponseBytes(response, want.max_bytes || 0);
     } catch (e) { why = `could not fetch ${want.path}: ${e.message}`; }
     if (!this.stopped) this.files.push({ ...want, bytes, why });
   }

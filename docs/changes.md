@@ -2,6 +2,10 @@
 
 The engine promises no backward compatibility before 1.0. Most changes are refused by the compiler, which says what to write. This page has the others: the ones after which a game still compiles and does something else. The newest is at the top.
 
+## January 2027
+
+- **Read-only terrain sources can be built and loaded a page at a time.** `sack terrain` takes a pure page function, binary 16-bit PGM or little-endian `.r16`/`.raw`; it derives checked parents and commits an immutable source index. `sack check` validates it and `sack bake` copies pages without preloading the world. `worlds.GroundStream` bounds resident and outstanding file capacity; `follow` exchanges recorded input in one update call. This first CPU piece does not yet draw or collide with paged terrain. Existing unpaged terrain keeps its path.
+
 ## December 2026
 
 - **Browser drawing callback errors point to the game.** Bare helper calls and captured values from `main` are refused with the original file, line and what to write. Public qualified helpers, world fields and callback-local values keep their usual drawing loan.

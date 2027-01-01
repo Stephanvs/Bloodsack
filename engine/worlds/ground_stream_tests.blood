@@ -1,0 +1,176 @@
+namespace worlds
+
+test "ground accounting covers actual table layouts without target dependent admission" {
+    assert std.mem.size_of<GroundStream>() <= 512
+    assert std.mem.size_of<GroundResident>() <= 128
+    assert std.mem.size_of<GroundRead>() <= 64
+    assert std.mem.size_of<GroundKey>() <= 16
+    assert std.mem.size_of<GroundEntry>() == 32
+    assert GroundStream.open("land.ground-index").limit() == 384 * 1024 * 1024
+}
+
+priv fn stream_plane(x: i32, z: i32) -> GroundValue { GroundValue { height: x.to_f32() * 0.125 + z.to_f32() * 0.25, paint: 1, weights: 255 } }
+
+/// Keeps only the small directory: page bytes are generated on demand and immediately released.
+priv fn stream_test_index(pages: u32 = 8) -> GroundIndex fails { BadGround } {
+    let plan = GroundBuild { pages }
+    let index = GroundIndex.new(plan)?
+    for level in 0..plan.levels()? {
+        let side = pages >> level
+        for z in 0..side { for x in 0..side { index.add(GroundPage.generate(plan, GroundKey { level, x: x.to_i32(), z: z.to_i32() }, stream_plane)?)? } }
+    }
+    index
+}
+
+priv fn stream_test_answer(index: GroundIndex, want: GroundWant) -> Vec<u8> fails { BadGround } {
+    if want.key is .Some(key) { GroundPage.generate(index.build, key, stream_plane)?.bytes().to_vec() } else { index.bytes()? }
+}
+
+test "a kilometre world pages on demand under its capacity and outstanding reply budget" {
+    let index = stream_test_index()?
+    let s = GroundStream.with("valley/land.ground-index", limit: 3 * 1024 * 1024, prefetch: 0)
+    assert index.entries().len() * GROUND_PAGE_BYTES > s.limit() * 4
+    let eye = math.Vec3.new(20.0, 3.0, 30.0)
+    assert s.sample(20.0, 30.0) is .Waiting
+    s.look([eye]); let first = s.take_wants()
+    assert first.len() == 1 && first[0].key.is_none()
+    assert s.supply(first[0], stream_test_answer(index, first[0])?)
+    for step in 0..32u32 {
+        let place = math.Vec3.new(16.0 + ((step * 67) % 980).to_f32(), 3.0, 16.0 + ((step * 113) % 980).to_f32())
+        for _ in 0..8 {
+            s.look([place]); let wants = s.take_wants()
+            // Reverse delivery order: never let arrival order choose the page's slot or identity.
+            while wants.try_pop() is .Some(want) {
+                assert s.supply(want, stream_test_answer(index, want)?)
+                assert s.memory().total <= s.limit()
+            }
+        }
+        assert s.sample(place.x, place.z) is .Ready(value) && (value.height - stream_plane(place.x.to_i32(), place.z.to_i32()).height).abs() < 0.0001
+        assert s.memory().total <= s.limit() && s.memory().most <= s.limit()
+        assert s.memory().directory == (s.index() ?? { assert false; return }).capacity()
+        for r in s.slots { if r.page is .Some(p) { assert p.capacity() == GROUND_PAGE_BYTES } }
+    }
+    assert s.loaded() < index.entries().len() && s.waiting() == 0
+    assert s.sample(-1.0, 20.0) is .Outside && s.sample(1025.0, 0.0) is .Outside
+}
+
+test "late cancelled replies retain room and stale or foreign tickets cannot replace a page" {
+    let index = stream_test_index()?
+    let s = GroundStream.with("valley/land.ground-index", limit: 3 * 1024 * 1024, prefetch: 0)
+    s.look([math.Vec3.ZERO]); let opening = s.take_wants()
+    assert s.supply(opening[0], index.bytes()?)
+    s.look([math.Vec3.new(16.0, 0.0, 16.0)]); let old = s.take_wants()
+    assert old.len() == 4
+    s.look([math.Vec3.new(1000.0, 0.0, 1000.0)])
+    assert s.memory().arriving == 4 * 3 * GROUND_PAGE_BYTES
+    let before = s.memory().total
+    let foreign = GroundWant { owner: old[0].owner ^ 1, ..old[0].clone() }
+    assert !s.supply(foreign, stream_test_answer(index, old[0])?) && s.memory().total == before
+    let wrong = GroundWant { generation: old[0].generation + 1, ..old[0].clone() }
+    assert !s.supply(wrong, stream_test_answer(index, old[0])?) && s.memory().total == before
+    for w in old {
+        let accepted = s.supply(w, stream_test_answer(index, w)?)
+        if w.key is .Some(k) && k.level == 0 { assert !accepted }
+    }
+    assert s.sample(16.0, 16.0) is .Waiting
+    assert !s.supply(old[0], stream_test_answer(index, old[0])?)
+    for _ in 0..5 {
+        s.look([math.Vec3.new(1000.0, 0.0, 1000.0)])
+        for w in s.take_wants() { assert s.supply(w, stream_test_answer(index, w)?) }
+    }
+    assert s.sample(1000.0, 1000.0) is .Ready(v) && v.height == 375.0
+    assert s.sample(16.0, 16.0) is .Waiting
+    assert s.memory().most <= s.limit()
+}
+
+test "failed and oversized ground answers are named and retry does not admit an older attempt" {
+    let index = stream_test_index(1)?
+    let s = GroundStream.with("valley/land.ground-index", GroundStreamOptions { prefetch: 0 })
+    s.look([math.Vec3.ZERO]); let opening = s.take_wants()
+    assert !s.supply(opening[0], [], "disk failure")
+    assert s.problems().any({ line => line.contains("disk failure") })
+    s.retry(); s.look([math.Vec3.ZERO]); let again = s.take_wants()
+    assert !s.supply(opening[0], index.bytes()?)
+    assert s.supply(again[0], index.bytes()?)
+    s.look([math.Vec3.ZERO]); let want = s.take_wants()[0].clone()
+    let large: Vec<u8> = Vec.filled(GROUND_PAGE_BYTES + 1, 0)
+    assert !s.supply(want, large)
+    assert s.sample(0.0, 0.0) is .Failed && s.problems().any({ line => line.contains("exceeds its reserved") })
+    s.retry(); s.look([math.Vec3.ZERO]); let fresh = s.take_wants()[0].clone()
+    assert fresh.id != want.id && fresh.generation != want.generation
+    assert !s.supply(want, stream_test_answer(index, want)?)
+    let wrong = GroundPage.generate(index.build, GroundKey {}, { _, _ => GroundValue { height: 7.0 } })?
+    assert !s.supply(fresh, wrong.bytes().to_vec()) && s.sample(0.0, 0.0) is .Failed
+    assert s.problems().any({ line => line.contains("immutable checksum") })
+    s.retry(); s.look([math.Vec3.ZERO]); let final = s.take_wants()[0].clone()
+    assert s.supply(final, stream_test_answer(index, final)?) && s.sample(0.0, 0.0) is .Ready(_)
+}
+
+@derive(sack.World)
+pub struct GroundFollowWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub land: GroundStream = GroundStream.with("valley/land.ground-index", GroundStreamOptions { prefetch: 0 })
+}
+
+impl sack.Game for GroundFollowWorld {
+    fn start(mut cx: sack.Ctx) -> GroundFollowWorld { GroundFollowWorld {} }
+    fn fixed_update(mut w: GroundFollowWorld, mut cx: sack.Ctx) { let _ = w.land.require_follow(mut cx) }
+    fn update(mut w: GroundFollowWorld, mut cx: sack.Ctx) { w.land.follow(mut cx, [math.Vec3.new(20.0, 3.0, 30.0)]) }
+}
+
+@derive(sack.World)
+pub struct GroundForgotWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub land: GroundStream = GroundStream.open("valley/land.ground-index")
+}
+
+impl sack.Game for GroundForgotWorld {
+    fn start(mut cx: sack.Ctx) -> GroundForgotWorld { GroundForgotWorld {} }
+    fn fixed_update(mut w: GroundForgotWorld, mut cx: sack.Ctx) { let _ = w.land.require_follow(mut cx) }
+}
+
+test "one follow in update never gets an omission message even when the first pages arrive late" {
+    let index = stream_test_index(1)?
+    let t = sack.headless<GroundFollowWorld>()
+    let pending: Vec<sack.FileWant> = []
+    for frame in 0..16u64 {
+        let files: Vec<sack.File> = []
+        if frame >= 7 {
+            for want in move std.mem.take(mut pending) {
+                let bytes = if want.path.ends_with(".ground-index") { index.bytes()? } else { GroundPage.generate(index.build, GroundKey {}, stream_plane)?.bytes().to_vec() }
+                files.push(sack.answer_to(want, sack.File { path: want.path.clone(), bytes }))
+            }
+        }
+        let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { files })
+        pending.append_move(move out.wants)
+        assert !t.problems().any({ p => p.contains("has not been followed") })
+    }
+    assert t.world.land.sample(20.0, 30.0) is .Ready(v) && v.height == 10.0
+}
+
+test "missing ground follow is named once at the first step after update could have called it" {
+    let t = sack.headless<GroundForgotWorld>()
+    t.step(1)
+    assert t.problems() == []
+    t.step(5)
+    let lines = t.problems().filter { p => p.contains("has not been followed") }
+    assert lines.len() == 1 && lines[0].contains("land.follow(mut cx, [player_place])")
+    assert t.world.land.loaded() == 0 && t.world.land.waiting() == 0
+}
+
+test "ground snapshots restore exact directory and payload capacities" {
+    let index = stream_test_index()?
+    let t = sack.headless<GroundFollowWorld>()
+    for _ in 0..6 {
+        t.world.land.look([math.Vec3.new(20.0, 3.0, 30.0)])
+        for w in t.world.land.take_wants() { assert t.world.land.supply(w, stream_test_answer(index, w)?) }
+    }
+    let saved = sack.snapshot(t.world, t.cx)?
+    let back = sack.headless<GroundFollowWorld>()
+    sack.restore(mut back.world, mut back.cx, saved)?
+    let s = back.world.land
+    assert s.sample(20.0, 30.0) is .Ready(v) && v.height == 10.0
+    assert s.memory().directory == (s.index() ?? { assert false; return }).capacity()
+    for r in s.slots { if r.page is .Some(p) { assert p.capacity() == GROUND_PAGE_BYTES } }
+    assert s.slots.cap() == s.slots.len() && s.reads.cap() == s.reads.len() && s.goals.cap() == s.goals.len()
+}
