@@ -15,6 +15,7 @@ test('a refused picture consumes the list without encoding or submitting GPU wor
 function compilerHost() {
   const host = new WebGPUHost(), modules = [], compiles = [];
   const device = {
+    pushErrorScope() {}, async popErrorScope() { return null; },
     createShaderModule(spec) { modules.push(spec); return { spec, getCompilationInfo: async () => ({ messages: [] }) }; },
     createRenderPipelineAsync(spec) { return pending('render', spec); },
     createComputePipelineAsync(spec) { return pending('compute', spec); },
@@ -93,6 +94,23 @@ test('old device async results never become handles or problems', async () => {
     assert.deepEqual(host.errors, []);
     assert.throws(() => host.create(6, [id], []), /closed or lost/);
   }
+});
+
+test('prepared module parsing keeps validation inside a nonblocking scope', async () => {
+  const { host, shader } = compilerHost();
+  let scopes = 0, popped = 0;
+  host.track = () => { throw Error('unused prepared validation blocked the first picture'); };
+  host.device.pushErrorScope = kind => { assert.equal(kind, 'validation'); scopes++; };
+  host.device.popErrorScope = async () => { scopes--; popped++; return { message: 'non-uniform derivative' }; };
+  host.device.createShaderModule = () => {
+    assert.equal(scopes, 1, 'a parse error escaped to the global device handler');
+    return {};
+  };
+  const id = shader('unused', '@fragment fn unused() {}');
+  await Promise.resolve();
+  assert.equal(popped, 1); assert.equal(scopes, 0); assert.deepEqual(host.errors, []);
+  assert.match([...host.moduleCache.values()][0].error, /unused: non-uniform derivative/);
+  host.drop(4, id);
 });
 test('WGSL binding reflection accepts Slang and conventional attribute order', () => {
   const got = shaderBindings('@binding(2) @group(0) var t:texture_2d<f32>;\n@group(3)\n@binding(1) var<uniform> u:vec4f;');

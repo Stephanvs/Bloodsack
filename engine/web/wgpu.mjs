@@ -98,9 +98,15 @@ export class WebGPUHost {
       this.moduleCache ||= new Map();
       let shared = this.moduleCache.get(code);
       if (!shared) {
-        const module = d.createShaderModule({ code, label: entry });
+        // Parsing itself can emit an error before createPipelineAsync rejects. Keep unused prepared variants quiet.
+        const prepared = this.preparationSeen;
+        if (prepared) d.pushErrorScope('validation');
+        let module, validation;
+        try { module = d.createShaderModule({ code, label: entry }); }
+        finally { if (prepared) validation = d.popErrorScope(); }
         shared = { module, moduleKey: this.moduleCache.size + 1, bindings: shaderBindings(code) };
         this.moduleCache.set(code, shared);
+        if (validation) shared.validation = validation.then(error => { if (!this.closed && !this.lost && error) shared.error = `${entry}: ${error.message}`; }, error => { if (!this.closed && !this.lost) shared.error = `${entry}: ${error.message}`; });
         // Async pipeline creation returns validation failures to the exact request. Unused prepared choices stay quiet.
         if (!this.preparationSeen) {
           const checked = module.getCompilationInfo().then(info => { if (!this.closed && !this.lost) for (const m of info.messages) if (m.type === 'error') this.fail(`${entry}:${m.lineNum}: ${m.message}`); });
