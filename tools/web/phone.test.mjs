@@ -22,3 +22,38 @@ test('the format feature word reports enabled device features rather than adapte
   host.imports().sack_wgpu_info(1,0,11);
   assert.equal(new Uint32Array(memory.buffer)[10],7);
 });
+
+import {ThumbInput,phoneQuality,Host} from '../../engine/web/host.mjs';
+
+test('phone scene quality leaves desktop alone and bounds high-density scene cost without changing UI pixels',()=>{
+  assert.deepEqual(phoneQuality(1280,720,2,false),{level:0,hold:0});
+  assert.deepEqual(phoneQuality(390,844,2,true),{level:2,hold:60});
+  assert.deepEqual(phoneQuality(390,844,3,true),{level:3,hold:60});
+  assert.deepEqual(phoneQuality(844,390,3,true),phoneQuality(390,844,3,true));
+  assert.deepEqual(phoneQuality(390,844,3,true,'native'),{level:1,hold:0});
+});
+
+function thumb(){const events=[],t=new ThumbInput({send:e=>events.push(e)});return {events,t};}
+test('two thumb owners survive a third finger, crossing the screen, and either release order',()=>{
+  const {events,t}=thumb();assert(t.begin(1,'left',10,20));assert(t.begin(2,'right',100,20));
+  assert(!t.begin(3,'left',30,20));t.move(1,70,20,60);t.move(2,100,-40,60);
+  assert.deepEqual(events.slice(-2),[{kind:'left',x:1,y:0,pad:8},{kind:'right',x:0,y:1,pad:8}]);
+  const n=events.length;t.end(3);assert.equal(events.length,n);
+  t.end(1);assert.equal(t.owners.size,1);assert.equal(t.owners.get(2).side,'right');
+  t.move(2,-1000,20,60);assert.equal(events.at(-1).x,-1);
+  t.end(2);assert.equal(t.owners.size,0);assert.deepEqual(events.at(-1),{kind:'up',button:'PadR2',pad:8});
+});
+test('cancellation and losing focus release each synthetic axis and fire button once',()=>{
+  const {events,t}=thumb();t.begin(1,'left',0,0);t.begin(2,'right',0,0);t.clear();
+  assert.deepEqual(events.slice(-3),[{kind:'left',x:0,y:0,pad:8},{kind:'right',x:0,y:0,pad:8},{kind:'up',button:'PadR2',pad:8}]);
+  const n=events.length;t.clear();t.end(2);assert.equal(events.length,n);
+});
+test('scene quality never resizes the full-density canvas and calls the retained Film only on a choice change',()=>{
+  const calls=[],host={exports:{sack_web_quality:(...args)=>calls.push(args)},id:7,quality:'auto'};
+  const old=globalThis.matchMedia;globalThis.matchMedia=()=>({matches:true});
+  try{
+    Host.prototype.applyQuality.call(host,390,844,3);Host.prototype.applyQuality.call(host,390,844,3);
+    assert.deepEqual(calls,[[7,3,60]]);host.quality='native';Host.prototype.applyQuality.call(host,390,844,3);
+    assert.deepEqual(calls.at(-1),[7,1,0]);
+  }finally{if(old)globalThis.matchMedia=old;else delete globalThis.matchMedia;}
+});

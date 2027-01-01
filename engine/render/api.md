@@ -1363,6 +1363,8 @@ pub struct Renderer {
 /// Somebody who looks at the scene, and the part of the picture that is theirs.
 @derive(Copy)
 pub struct Viewer {
+    /// Whole-window aspect for a live player camera. 0 keeps explicit/offscreen viewers fixed.
+    pub window_aspect: f32 = 0.0
     pub eye: sack.Eye3
     /// In pixels: from the left, from the top, width and height.
     pub area: [u32; 4]
@@ -1752,6 +1754,8 @@ pub fn View.of(scene: sack.Scene, width: u32, height: u32, last: View, now: Mome
 /// What a frame knows besides its scene.
 @derive(Copy)
 pub struct Moment {
+    /// Whole-window aspect for an explicitly supplied primary eye. 0 keeps secondary/offscreen cameras fixed.
+    pub window_aspect: f32 = 0.0
     /// Seconds since the start.
     pub time: f32 = 0.0
     /// The camera jumped, so last frame's textures are of no use.

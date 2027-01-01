@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 192 types and 514 functions, in the namespace `sack`.
+Every game has it. These are its 192 types and 516 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1301,6 +1301,10 @@ pub struct Camera3 {
     pub target: math.Vec3 = math.Vec3.ZERO
     /// Vertical field of view in degrees.
     pub fov: f32 = 60.0
+    /// Keeps the authored width below this aspect. 0 keeps the vertical angle fixed.
+    pub frame_aspect: f32 = FRAME_ASPECT
+    /// The widest vertical angle automatic window framing may choose. 180 keeps the whole authored width.
+    pub frame_limit: f32 = 100.0
     /// In whose part of the window it shows, once players have parts of their own: see `sack.Views`.
     pub player: Player = Player {}
 }
@@ -1513,6 +1517,8 @@ pub fn Ctx.recycle(mut cx: Ctx, mut old: Scene)
 
 /// What the outside world did since the last frame.
 pub struct FrameIn {
+    /// Fits 3D cameras to the whole window when it is narrower than their authored frame. Exact/offscreen runs leave it false.
+    pub fit_window: bool = false
     /// Presentation only. Live hosts prepare new letters gradually. It is not recorded, and never
     /// changes text measurement, UI input, or the state that is saved. Exact runs leave it false.
     pub live_picture: bool = false
@@ -2542,6 +2548,10 @@ pub struct Eye3 {
     pub target: math.Vec3 = math.Vec3.ZERO
     /// Vertical field of view in degrees.
     pub fov: f32 = 60.0
+    /// Keeps the width framed at this aspect when a picture is narrower. 0 keeps a fixed vertical angle.
+    pub frame_aspect: f32 = FRAME_ASPECT
+    /// The widest vertical angle automatic window framing may choose. 180 keeps the whole authored width.
+    pub frame_limit: f32 = 100.0
 }
 
 /// One part of the picture: who looks, from where, and where it lies.
@@ -2918,8 +2928,16 @@ pub fn Eye3.axes(e: Eye3) -> (math.Vec3, math.Vec3, math.Vec3)
 /// turns around on the way: `-Z` for one that looks down, where a game has "up" on the screen, and `+Z` for one that looks up.
 pub fn upward(ahead: math.Vec3) -> math.Vec3
 
-/// How much the eye sees from the bottom to the top of the picture, in radians. `fov` counts from 1 to 170 degrees.
+/// The authored vertical angle in radians. `fov` counts from 1 to 170 degrees.
 pub fn Eye3.angle(e: Eye3) -> f32
+
+/// The vertical angle at this picture's aspect, widened below `frame_aspect` to keep the authored width too.
+/// `frame_aspect: 0.0` keeps the authored angle at every window shape.
+pub fn Eye3.angle_for(e: Eye3, aspect: f32) -> f32
+
+/// Centres a box and moves back until all its corners fit this window, keeping the direction and field of view.
+/// Useful for a fixed board camera when a narrow window cannot show its whole board at a comfortable angle.
+pub fn Eye3.fit(mut e: Eye3, lower: math.Vec3, upper: math.Vec3, aspect: f32)
 
 /// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye. A picture of several players has
 /// a place for each of them: see `SceneView.pixel_of`.
@@ -3160,6 +3178,8 @@ pub struct Camera2 {
     /// Where it is now. Assign it to cut instead of glide.
     pub pos: math.Vec2 = math.Vec2.ZERO
     /// The view in pixels, kept by the engine. For the camera of a part of the window it is the size of that part.
+    /// The whole window's aspect for automatic 3D framing. Hosts keep it; exact and offscreen pictures leave it 0.
+    pub window_aspect: f32 = 0.0
     pub view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
     /// Where the view begins in the window, kept by the engine: zero, or the upper left corner of a part. So `to_world` takes a pixel of the
     /// window for every camera.

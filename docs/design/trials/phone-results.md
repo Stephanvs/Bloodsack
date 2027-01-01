@@ -81,3 +81,23 @@ gates remain for the later pieces. Full verification waits for CI.
 Sizing, safe areas, visible thumb controls, touch-only completion, tab discard,
 and the final weight study remain separate pieces of this trial. No physical
 keyboard, thermal, memory-pressure or battery claim follows from emulation.
+
+## Review controls
+
+The 3D starter was put in Play by actual emulated touch, rather than accepting
+its title page as geometry evidence. The animated solid fixture imports five
+file models and covers skinning, cut-outs, two-sided surfaces, glass, reflected
+images, shadows, temporal edge smoothing and motion blur. At movement frames
+12, 24 and 36 the baseline and full device produce byte-identical pixels with
+the same RGBA16Float Film target. Corrupting the split motion output fails in
+350,495, 356,669 and 344,831 pixels above 2/255. All effects remain enabled.
+
+The terrain fixture's diagonal grass pattern appears on both devices at the
+same 780 by 1688 pixels. The three same-format comparisons are byte-identical.
+Against the ordinary packed Film target, the maximum RGBA differences are
+1/1/2/0, 4/4/5/0 and 3/2/2/0, with 0, 1 and 1 pixels above 2/255. The pattern
+belongs to the fixture's repeating texture.
+
+Lossless split and Film choices are reported by the host device report, without
+adding renderer problems. The genuine Dynamic lighting omission is named once;
+a scene deliberately authored with basic light has no such problem.

@@ -100,7 +100,7 @@ test('resize reports points and density while the render target uses real pixels
   globalThis.devicePixelRatio=3;
   try{
     const canvas={width:1280,height:720,getBoundingClientRect:()=>({width:390,height:844})};
-    const fake={canvas,id:7,exports:{sack_web_resize:(...args)=>{calls.push(args);return 1;}}};
+    const fake={canvas,id:7,applyQuality:Host.prototype.applyQuality,exports:{sack_web_resize:(...args)=>{calls.push(args);return 1;}}};
     Host.prototype.resize.call(fake);
     assert.deepEqual([canvas.width,canvas.height],[1170,2532]);
     assert.deepEqual(calls,[[7,390,844,3]]);
