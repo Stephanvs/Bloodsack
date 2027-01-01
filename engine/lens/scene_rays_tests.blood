@@ -5,6 +5,38 @@ priv layer ReflectionLimit(storage: u32): gpu.Driver needs { gpu.Driver } {
     ..
 }
 
+priv layer NoReflectionRoom: rays.Rays needs { rays.Rays } {
+    fn works() -> bool { false }
+    ..
+}
+
+priv fn drop_history_probe(move h: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move h) }
+priv layer ScreenHistoryOnly: gpu.Driver needs { gpu.Driver } {
+    let history: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64);
+    defer drop_history_probe(move history);
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
+        let id = gpu.Driver.make_compute(device, shader)?
+        if shader.name == "mirror_scene_history_cs" { history.with_mutex { mut h => h = id } }
+        id
+    }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) {
+        assert history.with_mutex { mut h => x.id() != h }
+        gpu.Driver.bind_compute(p, x)
+    }
+    ..
+}
+
+test "unavailable ray scenes keep Screen history even after both programs are ready" {
+    provide { gpu.Sim, ScreenHistoryOnly, render.Engine, Film, rays.Tracing, NoReflectionRoom, SceneReflections } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        Camera.set_player(Player { reflections: .ScreenAndRays })
+        let t = target(mut g)?
+        for _ in 0..3 { assert draw(mut r, mut g, world(), t)? == "" }
+        assert Camera.reflection_history(r.frame.view.number, r.frame.view.frame, false)
+    }
+}
+
 test "the optional reflection adapter joins shared rays only for the selected high setting on a large enough device" {
     for storage in [4u32, 8] { for mode in [Reflections.Off, .Screen, .ScreenAndRays] { for quality in [ReflectionQuality.Low, .High] {
         provide { gpu.Sim, ReflectionLimit(storage), render.Engine, Film, rays.Tracing, SceneReflections } {
@@ -16,14 +48,55 @@ test "the optional reflection adapter joins shared rays only for the selected hi
             let wanted = storage >= 6 && mode == .ScreenAndRays && quality == .High
             let inventory = r.preparation(true)
             assert inventory.rays == wanted
-            assert order_of(inventory, "lens scene rays") == (if wanted { .First } else { .Last })
-            assert order_of(inventory, "lens scene history") == (if wanted { .First } else { .Last })
+            assert order_of(inventory, "lens scene rays") == .Last
+            assert order_of(inventory, "lens scene history") == .Last
             let t = target(mut g)?
             for _ in 0..3 { assert draw(mut r, mut g, world(), t)? == "" }
             assert (try rays.Rays.room()).is_ok() == wanted
             assert r.texture("lens_freshness").is_some() == wanted
         }
     } } }
+}
+
+test "the scene pair arrives together after complete Screen pictures through the shared late route" {
+    provide { gpu.Sim, render.Engine, Film, rays.Tracing, SceneReflections } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        Camera.set_player(Player { reflections: .ScreenAndRays })
+        let inventory = r.preparation(true)
+        for want in inventory.wants { match want {
+            .Drawing { spec, .. } => { let _ = g.pipeline(spec)? }
+            .Computing { name, shader, .. } => if name != "lens scene rays" && name != "lens scene history" { let _ = g.compute(shader)? }
+        } }
+        r.scheduled(true)
+        g.defer_pipelines(true)
+        let t = target(mut g)?
+        assert draw(mut r, mut g, world(), t)? == ""
+        let jobs = r.take_pipeline_requests()
+        assert jobs.len() == 2 && !Camera.reflection_history(r.frame.view.number, r.frame.view.frame, false)
+        for _ in 0..2 { assert draw(mut r, mut g, world(), t)? == "" }
+        assert r.take_pipeline_requests().is_empty() && Camera.reflection_history(r.frame.view.number, r.frame.view.frame, false)
+        assert g.prepare_job(g.pipeline_job(.Computing(mirror_scene_cs())))
+        assert draw(mut r, mut g, world(), t)? == "" && Camera.reflection_history(r.frame.view.number, r.frame.view.frame, false)
+        assert g.prepare_job(g.pipeline_job(.Computing(mirror_scene_history_cs())))
+        assert draw(mut r, mut g, world(), t)? == ""
+        assert !Camera.reflection_history(r.frame.view.number, r.frame.view.frame, true)
+        assert draw(mut r, mut g, world(), t)? == "" && Camera.reflection_history(r.frame.view.number, r.frame.view.frame, true)
+        assert r.problems().is_empty() && r.take_pipeline_requests().is_empty()
+    }
+}
+
+test "reflection source history is per view and is fresh after a gap or change" {
+    provide { render.ScopedState, Held } {
+        assert !Camera.reflection_history(1, 1, false)
+        assert Camera.reflection_history(1, 2, false)
+        assert !Camera.reflection_history(1, 3, true)
+        assert !Camera.reflection_history(1, 3, true)
+        assert Camera.reflection_history(1, 4, true)
+        assert !Camera.reflection_history(2, 4, true)
+        assert !Camera.reflection_history(1, 6, true)
+        assert !Camera.reflection_history(2, 5, false)
+    }
 }
 
 test "Film without the optional adapter keeps the screen path when the player permits scene rays" {

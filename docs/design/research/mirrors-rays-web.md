@@ -1,6 +1,6 @@
 # Optional browser scene reflections
 
-PASS for explicitly selected software scene rays in desktop Edge, including device recovery and fallback. Keep Screen as the default. First-use browser preparation is expensive enough that this is a deliberate game choice, with a warning on `Reflections.ScreenAndRays`. Physical phones and browser frame cost are unmeasured.
+PASS for explicitly selected software scene rays in desktop Edge, including device recovery and fallback. Keep Screen as the default. This initial version waited behind loading for the optional programs. The later [live changeover](mirrors-rays-background.md) starts with Screen instead; its real measurements supersede the startup table below. Physical phones and browser steady-frame cost remain unmeasured.
 
 The wrapper implementation is `7fadfb4a842dd1269a6d6efa3b40f461da40c1061218d50c49e2819025cf64eb`, based on `aab3b08e5410b09bf2e3d6c06c337fc651d23a0d766c9b0e41dcd6bb95b506c9`. [Exact data](mirrors-rays-web.json) records delivery hashes, source hashes, all twelve startup samples and execution counts. These measurements include the accompanying host fix for a false idle warning immediately after a long shader compilation.
 
@@ -10,7 +10,7 @@ lens.Camera.set_player(lens.Player { reflections: .ScreenAndRays })
 
 Game-owned source naming this choice selects two browser recipe rows: retained `rays.Tracing`, then stateless `lens.SceneReflections`, after Film. Explicit `rays.Tracing` also selects them. Comments, strings, tests and engine-owned sources do not. Tracing's kept handle survives separate frame exports and recovery; the adapter owns no handle. The dependency list keeps Lens once. Plain 3D games exclude the adapter from shader roots even though it shares Lens's folder.
 
-## First game picture
+## First game picture before live changeover
 
 Three paired GPU turns, with mode order Screen/Scene, Scene/Screen, Screen/Scene. Each mode gets a fresh muted headless Edge process and profile, then a warm visit in that profile. The ordinary player loop draws at 480 x 270. Values are navigation to the first game canvas submission's GPU completion, rather than the loading surface. The ray game already submits `mirror_scene_cs` in that first game picture.
 
@@ -25,7 +25,7 @@ The warm ray range is real: one visit was fast and two were near five seconds. A
 
 The cold `mirror_scene_cs` asynchronous pipeline alone takes about 22 seconds. The host now waits ten idle seconds after the last observed pending compilation before reporting an incomplete picture, giving the next player turn time to consume completed jobs. It still names a genuine idle wait.
 
-[A later feasibility experiment](mirrors-rays-background.md) starts with Screen while the scene pair prepares. It passes the 100 ms running-frame stop gate and a first-frame history check; shipping integration awaits the shared optional-pipeline API. The table above measures the original loading-page behaviour.
+[The later real implementation](mirrors-rays-background.md) starts with Screen while the scene pair prepares through the shared optional-pipeline API. It passes the 100 ms running-frame stop gate, first-frame history checks and pixel-identical exact captures. The table above records the earlier loading-page behaviour.
 
 ## Actual execution and recovery
 

@@ -37,6 +37,7 @@ async function picture(c,name){
 }
 const rows=[];
 try{await withEdge(async c=>{
+ c.timeoutMs=65000; // Exact manual pictures may synchronously finish a cold scene program.
  await c.call('Emulation.setDeviceMetricsOverride',{width:480,height:270,deviceScaleFactor:1,mobile:false});
  for(profile of ['full','core','baseline']){
   await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?manual&mute${profile==='baseline'?'&test-device=baseline':''}`});

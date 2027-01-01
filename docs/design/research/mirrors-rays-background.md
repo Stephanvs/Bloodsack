@@ -1,10 +1,77 @@
-# Browser scene shaders after the first picture
+# Live scene reflections after the first picture
 
-PASS for feasibility on desktop Edge. Compiling the two scene-reflection programs while Screen draws did not cross the 100 ms running-frame stop gate in any of six visits. The temporary renderer API has been removed from shipping source. The actual changeover will use the shared optional-pipeline API when it is available; this experiment does not add a competing API.
+PASS for the real shared optional-pipeline route on desktop Edge. Live desktop and browser hosts start with Screen and switch only when both scene programs are ready. Keep Screen as the default. Exact runs, snapshots and manual browser captures wait for the programs instead of changing their picture according to compilation timing.
 
-The experiment is based on `a56264b092051d6c44a45b76c27b34f246501859ea80c6c04f88cc70c9077c2c`. [The throwaway patch](mirrors-rays-background.patch) preserves its exact source, and [the data](mirrors-rays-background.json) records the patch and delivered wasm hashes. Apply it only to that base to repeat the experiment, then reverse it. It puts the chosen scene pair first among Last work, leaves Screen drawing until both are cached, and rejects the previous reflection history and witness on each view's first scene frame. Exact and manual pictures still prepare the pair before drawing.
+This uses the shared API from checked base `0723fc3f03b2b5853826010ae082b6ad1af565ab3b01506103f9cb4233088681` and host promotion fix `295c37ba038d0fc4f777291d938040c817c3c20e5bed7ec595d6312fc769320c`. [Real implementation data](mirrors-rays-late.json) records source and delivery hashes, all twelve visits, dispatched uniforms and picture metrics. No temporary renderer API or patch is needed. The earlier feasibility numbers remain below.
 
-This is a follow-up to the [loading-page measurement](mirrors-rays-web.md), which remains the current shipping behaviour and retains its enum warning.
+Both hosts benefit because the shared late queues let the existing picture continue while a selected optional program prepares. Both compute requests are made before testing either result. A ready source without its history still draws Screen. Film remembers source continuity separately for each view; the first scene frame gives source-witness validation and temporal accumulation a seen value of zero. Device recovery and exact pictures retain their existing rules.
+
+The first real integration exposed a host bug: jobs already listed as Last were treated as scheduled and left behind unused inventory. The fix promotes them, removes the browser optional copy and preserves native totals. Native plans after First stay limited to one in flight, so an already sent plan cannot hide behind an unused worker backlog. A planned drawing-site request still sends its one demand notification.
+
+## Real implementation measurements
+
+Three paired card turns at 480 x 270, with mode order Screen/Scene, Scene/Screen, Screen/Scene. Each mode gets a fresh muted headless Edge process and profile, then a same-profile warm visit. The ordinary player loop supplies the first game and first actual scene picture; times end at their canvas submission's GPU completion. Cold means a fresh browser profile and empty localhost HTTP cache. HTTP max-age is 3600. System and driver caches were not cleared, and prior validation warmed driver caches. These are shared-machine rough costs. Screenshot checks run separately.
+
+| Picture | Cold median (range), seconds | Warm median (range), seconds |
+|---|---:|---:|
+| Screen, first game | 3.661 (3.259 to 3.867) | 0.501 (0.465 to 0.585) |
+| Scene choice, first game using Screen | 3.729 (3.586 to 3.949) | 0.515 (0.454 to 5.477) |
+| Scene choice, first game using scene rays | 20.520 (18.327 to 27.310) | 0.662 (0.633 to 5.607) |
+
+All six Scene visits first draw the actual game with Screen, before submitting scene rays. Loading precedes the game on all twelve visits. One warm Scene visit takes 5.477 seconds before its first game; that outlier remains in the range. The page status and canvas loading picture remain visible until the game. Deferral removes the long scene compilation from first-game readiness, not all browser startup costs.
+
+After the first game through the first scene picture, the probe records 3,330 synchronous host steps, 3,324 actual player-step start gaps and 3,324 independent animation gaps. The actual player gap includes the loop's settling and GPU waits.
+
+| Measure | Largest observed | Over 100 ms |
+|---|---:|---:|
+| Synchronous host step | 7.20 ms | 0 |
+| Actual player-frame gap | 42.70 ms | 0 |
+| Independent animation gap | 42.80 ms | 0 |
+
+The same-core control wasm is 3,398,148 bytes, versus 3,703,782 with the optional adapter: 305,634 added raw bytes, or 89,313 at gzip level 6. These are a newer shared-core revision than the initial download measurement, whose values remain in the [original browser report](mirrors-rays-web.md).
+
+## Real changeover and exact pictures
+
+The functional run captures Screen, then Screen again four seconds later while the pair is pending. Immediately after the first scene-ray picture completes, it freezes the automatic loop and captures 32 more controlled live pictures. It reads real uploaded dispatch uniforms, including source validation and temporal history. Capturing pictures perturbs scheduling and makes no frame-time claim.
+
+| Stage | Coloured mirror pixels | Mean brighter red/blue channel |
+|---|---:|---:|
+| First Screen game | 0 | 20.921 |
+| Still compiling | 0 | 20.873 |
+| First scene picture | 8,144 | 243.162 |
+| Scene picture 32 | 8,303 | 251.050 |
+
+The largest mean over all 33 scene pictures is 251.065, only 0.006% above the settled picture. Both actual seen uniforms are zero on the first scene frame and valid history resumes afterward. Independently forcing either real upload to 99 fails its named pre-changeover-history assertion. Two CPU faults are caught too: letting the source draw before its history is ready, and accepting the previous reflection source after a change. The per-view control also covers repeated calls and gaps.
+
+| Screen while compiling | First scene picture | Scene picture 32 |
+|---|---|---|
+| ![Compiling](mirrors-rays-late-pictures/compiling.png) | ![First scene](mirrors-rays-late-pictures/scene-0.png) | ![Settled](mirrors-rays-late-pictures/scene-32.png) |
+
+Exact manual execution passes on full devices, full limits without optional features, and the default four-storage device, including recovery of each without changing the saved world. Full and feature-free full devices submit 260 source plus 65 scene-history dispatches before capture and show 8,305 / 8,304 coloured pixels. Baseline submits no scene dispatch and shows zero. All six exact pictures, including recoveries, are pixel-identical to the initial pre-changeover exact pictures: zero changed pixels out of 777,600 compared. There are no host, browser or GPU errors.
+
+Lens tests pass 58. Host promotion tests pass Web 16 and Platform 176, with six Linux-only cases skipped. Render's 176 existing cases pass; the corrected new planned-notification case passes separately. Four host-promotion faults and five reflection changeover faults are caught, with source bytes restored. Public API documentation is regenerated. Full repository verification remains pending CI.
+
+Final review also keeps Screen history when the ray scene is unavailable, even after both programs are ready. The focused regression passes and deliberately restoring the wrong history selection fails at the GPU binding. This guard was added after the browser deliveries above; their recorded source hashes remain the measured version. The final guard does not change this fixture's available-ray path. Its final source hash is recorded separately in the data.
+
+This small static fixture proves the measured responsiveness, source handover and recovery. Physical phones, browser steady-frame cost and a broad animated scene matrix remain unmeasured. Native adoption uses the tested shared worker/owner route; these timings are browser timings. The accepted lighting bias in the [desktop report](mirrors-rays.md) remains.
+
+## Repeating the real proof
+
+Build the [fixture](../../../examples/web_ray_check/README.md) normally with ScreenAndRays and build the same scene with only that choice changed to Screen. No temporary patch is required. Run each timing turn through the swarm card runner:
+
+```text
+node tools/web/rays-startup.mjs SCREEN_DELIVERY RAY_DELIVERY OUT/startup-N.json N --background
+node tools/web/rays-changeover.mjs RAY_DELIVERY OUT/pictures
+node tools/web/rays-changeover.mjs RAY_DELIVERY OUT/broken-source --break-source
+node tools/web/rays-changeover.mjs RAY_DELIVERY OUT/broken-history --break-history
+node tools/web/rays-prove.mjs RAY_DELIVERY OUT/exact
+```
+
+The two broken-upload commands must fail with their named history assertion. The timing tool stops if a synchronous step, actual player gap or independent animation gap exceeds 100 ms.
+
+## Earlier throwaway feasibility
+
+These earlier measurements used a temporary Last/cache-readiness guard on `a56264b092051d6c44a45b76c27b34f246501859ea80c6c04f88cc70c9077c2c`. The temporary API was removed. [Its historical data](mirrors-rays-background.json) preserves the measured wasm and source-patch hashes; the patch is not part of the repository. This phase established feasibility before the shared API was available.
 
 ## First picture and first unseen wall
 
@@ -48,16 +115,3 @@ Across all 33 scene pictures, the largest mean is 251.080, just 0.014% above the
 | ![Compiling](mirrors-rays-background-pictures/compiling.png) | ![First scene](mirrors-rays-background-pictures/scene-0.png) | ![Settled](mirrors-rays-background-pictures/scene-32.png) |
 
 The brightness assertion rejects an overshoot above 110% of the settled region. The actual result is much closer. This small, static fixture proves this changeover and its history reset; it is not a broad motion, convergence or lighting proof. The accepted bias in the [desktop report](mirrors-rays.md) remains.
-
-## Repeating the experiment
-
-On the stated base, apply the saved patch and build `examples/web_ray_check` to a separate browser delivery. The ordinary Screen delivery differs in only its settings choice. Use the swarm card runner for each timing turn:
-
-```text
-node tools/web/rays-startup.mjs SCREEN_DELIVERY BACKGROUND_DELIVERY OUT/background-N.json N --background
-node tools/web/rays-changeover.mjs BACKGROUND_DELIVERY OUT/pictures
-node tools/web/rays-changeover.mjs BACKGROUND_DELIVERY OUT/broken-source --break-source
-node tools/web/rays-changeover.mjs BACKGROUND_DELIVERY OUT/broken-history --break-history
-```
-
-The last two commands must fail with their named pre-changeover-history assertion. The throwaway focused CPU test also passes: with neither or only one program ready it draws Screen, both ready enable scene history, the first scene frame is fresh, and exact preparation keeps both programs First. No full repository verification is claimed.

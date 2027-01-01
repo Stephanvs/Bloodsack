@@ -87,6 +87,8 @@ pub service Camera {
     fn shot(view: u64) -> Shot;
     /// The current look and player settings, without advancing history, metering or jitter.
     fn loading(wishes: sack.Wishes) -> Shot;
+    /// Whether the preceding picture of this view used the same reflection source. Repeated calls for one frame agree.
+    fn reflection_history(view: u64, frame: u32, scene: bool) -> bool;
     /// Makes this frame the first one that `set_truth` adds up.
     fn start_over(view: u64) -> Shot;
     /// What is wrong with the look or the settings of this frame.
@@ -300,7 +302,8 @@ pub enum Reflections {
     Off
     Screen
     /// Adds the shared ray scene when it is provided and the device and quality allow it.
-    /// Browser shader preparation can delay the first game picture by tens of seconds; loading stays visible.
+    /// Live hosts start with Screen while the scene programs prepare, which can take tens of seconds in a browser.
+    /// Exact pictures wait for them before drawing.
     ScreenAndRays
 }
 

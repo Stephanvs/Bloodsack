@@ -15,4 +15,4 @@ For startup comparisons, build a second delivery from the same fixture with only
 
 [Measurements and limits](../../docs/design/research/mirrors-rays-web.md) include the cold-start warning and ordinary starter size guard. Headless desktop Edge is not physical-phone evidence.
 
-The [background feasibility experiment](../../docs/design/research/mirrors-rays-background.md) adds `--background` to the timing tool and uses `rays-changeover.mjs` for actual upload checks and pictures. It describes the temporary patch needed before the shared optional-pipeline API is available. The two independent stale-history controls are `--break-source` and `--break-history`; both must fail by name.
+The [live changeover proof](../../docs/design/research/mirrors-rays-background.md) adds `--background` to the timing tool and uses `rays-changeover.mjs` for actual upload checks and pictures. Build the ordinary fixture; the shared optional-pipeline API needs no temporary patch. The two independent stale-history controls are `--break-source` and `--break-history`; both must fail by name.
