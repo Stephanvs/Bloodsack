@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 8
+Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 10
 functions of the package, in the namespace `paths`.
 
 | File | What it holds |
@@ -15,6 +15,9 @@ functions of the package, in the namespace `paths`.
 ```blood
 /// `compose_cs` of `shaders/compose.slang`.
 pub fn compose_cs() -> gpu.Shader
+
+/// `meter_cs` of `shaders/meter.slang`.
+pub fn meter_cs() -> gpu.Shader
 
 /// `moving_cs` of `shaders/moving.slang`.
 pub fn moving_cs() -> gpu.Shader
@@ -30,6 +33,9 @@ pub fn probes_cs() -> gpu.Shader
 
 /// `show_fs` of `shaders/show.slang`.
 pub fn show_fs() -> gpu.Shader
+
+/// `spatial_weights_cs` of `shaders/spatial.slang`.
+pub fn spatial_weights_cs() -> gpu.Shader
 
 /// `spatial_cs` of `shaders/spatial.slang`.
 pub fn spatial_cs() -> gpu.Shader
@@ -93,6 +99,10 @@ pub struct Inspection {
     pub signal: gpu.Texture
     pub response: gpu.Texture
     pub emission: gpu.Texture
+    /// Optional per-group sums for raw, temporal before clipping, clipped, and spatial strides 1, 2, 4 and 8. Four floats
+    /// per group are RGB radiance sums and pixel count. Each stage has `stage_groups` consecutive groups.
+    pub means: Option<gpu.Buffer> = .None
+    pub stage_groups: u32 = 0
 }
 
 /// The path tracer. `Traced` answers.
@@ -101,6 +111,8 @@ pub service Tracer {
     fn progress() -> Progress;
     /// The latest unfiltered moving sample, or none when this renderer has no filtered moving picture.
     fn inspect() -> Option<Inspection>;
+    /// Records stage means for diagnostic captures. Off by default; enabling it adds GPU work and a readback buffer.
+    fn inspect_stages(on: bool);
 }
 
 pub layer Traced: render.Passes, render.Prepares, Tracer needs { render.Passes, render.Prepares, rays.Rays, gpu.Driver }

@@ -21,6 +21,26 @@ struct MotionTimes { scene: str, filtered: bool, device: str, width: u32, height
 @derive(std.Json)
 struct GeometryProof { clip: Vec<f32>, things: Vec<u32>, jitter: Vec<f32>, rays_behind: u64, filling: bool }
 
+@derive(std.Json)
+struct StageMean { name: str, red: f64, green: f64, blue: f64, luminance: f64, pixels: u64 }
+
+fn stage_means(mut b: Bench) -> Vec<StageMean> needs { platform.Plain, paths.Tracer } fails { gpu.Error } {
+    let .Some(sample) = paths.Tracer.inspect() else { return [] }
+    let .Some(buffer) = sample.means else { return [] }
+    let bytes = b.gpu.read_buffer(buffer, 0, buffer.bytes)?
+    let names = ["raw", "temporal before clipping", "clipped", "spatial 1", "spatial 2", "spatial 4", "spatial 8"]
+    let out: Vec<StageMean> = []
+    for stage in 0..7u64 {
+        let sums: [f64; 4] = [0.0; 4]
+        for group in 0..sample.stage_groups.to_u64() { for channel in 0..4u64 {
+            sums[channel] += float_at(bytes, (stage * sample.stage_groups.to_u64() + group) * 16 + channel * 4).to_f64()
+        } }
+        let n = std.num.max(sums[3], 1.0)
+        out.push(StageMean { name: names[stage].clone(), red: sums[0] / n, green: sums[1] / n, blue: sums[2] / n, luminance: (sums[0] * 0.2126 + sums[1] * 0.7152 + sums[2] * 0.0722) / n, pixels: sums[3].to_u64() })
+    }
+    out
+}
+
 fn geometry_proof(mut b: Bench, folder: str, frame: u32) needs { platform.Plain, rays.Rays, std.sys.Fs } fails { gpu.Error, std.sys.IoError } {
     for name in ["depth", "surface", "albedo"] {
         let .Some(texture) = b.renderer.texture(name) else { fail gpu.Error { what: "prove the frozen geometry", why: "the frame has no `$name`" } }
@@ -121,7 +141,7 @@ fn motion(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Ray
     let frames = number(word(args, 7), 72.0).to_u32()
     let moment = number(word(args, 8), 71.0).to_u32()
     let .Some(truth) = scene_named(name) else { fail gpu.Error { what: "capture motion", why: "unknown scene `$name`" } }
-    if mode != "raw" && mode != "filtered" && mode != "truth" && mode != "sample" { fail gpu.Error { what: "capture motion", why: "choose raw, sample, filtered or truth" } }
+    if mode != "raw" && mode != "filtered" && mode != "truth" && mode != "sample" && mode != "stages" { fail gpu.Error { what: "capture motion", why: "choose raw, sample, filtered, stages or truth" } }
     let a = adopt(truth)
     let b = Bench.open(.NativeVulkan)?
     defer b.shut()
@@ -131,6 +151,7 @@ fn motion(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Ray
     b.load(a)?
     let t = b.target(width, height)?
     let proof = word(args, 9) == "proof"
+    paths.Tracer.inspect_stages(false)
     // Both runs start with a complete ray scene and uploaded raster models, rather than judging a partially loaded street.
     paths.Tracer.set_player(paths.Player { tracing: .Always, most: std.u32.MAX })
     let ready = 0u32
@@ -144,7 +165,8 @@ fn motion(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Ray
     if ready < 4 { fail gpu.Error { what: "capture motion", why: "the complete raster and hardware ray scene did not become ready" } }
     paths.Tracer.set_player(paths.Player { tracing: .Off })
     b.renderer.cut = true
-    paths.Tracer.set_player(paths.Player { tracing: if mode == "truth" { .Still } else { .Always }, filter: mode == "filtered" || mode == "sample", least: if mode == "truth" { frames } else { 0 }, most: if mode == "truth" { frames } else { std.u32.MAX } })
+    paths.Tracer.set_player(paths.Player { tracing: if mode == "truth" { .Still } else { .Always }, filter: mode == "filtered" || mode == "sample" || mode == "stages", least: if mode == "truth" { frames } else { 0 }, most: if mode == "truth" { frames } else { std.u32.MAX } })
+    paths.Tracer.inspect_stages(mode == "stages")
     std.sys.Fs.make_dir_all(folder)?
     let captures: Vec<u32> = []
     let scene = a.scene.clone()
@@ -161,6 +183,15 @@ fn motion(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Ray
         std.sys.Fs.write("$folder/$frame.pfm", p.to_pfm())?
         std.sys.Fs.write("$folder/$frame.png", p.to_png(scene.exposure.to_f64())?)?
         if proof { geometry_proof(mut b, folder, frame)? }
+        if mode == "stages" {
+            let measured = stage_means(mut b)?
+            let raw = moving_raw(mut b, scene)?
+            let expected = mean_of(raw)
+            if measured.len() != 7 || (measured[0].luminance - expected).abs() > 0.00001 * std.num.max(expected, 1e-9) { fail gpu.Error { what: "validate stage means", why: "the raw GPU sum differs from the direct texture readback" } }
+            for stage in measured { if stage.pixels != width.to_u64() * height.to_u64() { fail gpu.Error { what: "validate stage means", why: "${stage.name} counted ${stage.pixels} pixels instead of ${width.to_u64() * height.to_u64()}" } } }
+            std.sys.Fs.write("$folder/$frame-raw.pfm", raw.to_pfm())?
+            std.sys.write_text("$folder/$frame-stages.json", std.json.encode(measured))?
+        }
         captures.push(frame)
         if mode == "truth" { break }
     }

@@ -43,6 +43,7 @@ def main():
     p.add_argument('--native-only', action='store_true')
     p.add_argument('--spatial-only', action='store_true')
     p.add_argument('--lamp-only', action='store_true')
+    p.add_argument('--clip-only', action='store_true')
     args = p.parse_args()
     results = []
     tests = [
@@ -56,7 +57,7 @@ def main():
          'if a[i * n + at] != b[i * n + at] { return false }',
          'if a[i * n + at] != b[i * n + at] {}', 'topology does'),
     ]
-    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only else tests):
+    for label, name, before, after, test in ([] if args.native_only or args.spatial_only or args.lamp_only or args.clip_only else tests):
         with changed({name: [(before, after)]}):
             code, output = run(['blood', 'test', 'engine/paths', '-k', test])
             caught = code != 0 and 'assert failed' in output and 'refused=0' in output
@@ -69,7 +70,7 @@ def main():
         edits = [
             ('stats.w != paint.a ||', 'false ||'),
             ('if (abs(geom.z - expected) > max(0.015, expected * 0.015)) continue;', ''),
-            ('float clipped = clamp(old_y, max(0, low - 2 * sigma), high + 2 * sigma);', 'float clipped = old_y;'),
+            ('clamp(old_y, max(0, low - 2 * sigma), high + 2 * sigma)', 'old_y'),
             ('uv + current_motion.SampleLevel(uv, 0).xy + moving.previous_jitter - frame.lens.zw', 'uv'),
         ]
         with changed({native: edits}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
@@ -87,11 +88,12 @@ def main():
                 raise RuntimeError(output[-2500:])
     if args.spatial_only:
         spatial = 'engine/paths/shaders/spatial.slang'
-        plane = 'float wz = exp(-plane / max(0.002, footprint * moving.step * length(float2(dx, dy))));'
+        plane = 'float wz = exp(-plane / max(0.002, footprint * moving.step * length(float2(offset))));'
         variants = [
-            ('raw depth on a slope', [(plane, 'float wz = exp(-abs(other_geom.z - geom.z) / max(0.005, geom.z * 0.005 * moving.step * length(float2(dx, dy))));')], ('oblique plane',)),
+            ('raw depth on a slope', [(plane, 'float wz = exp(-abs(other_geom.z - geom.z) / max(0.005, geom.z * 0.005 * moving.step * length(float2(offset))));')], ('oblique plane',)),
             ('missing spatial edges', [(plane, 'float wz = 1;'),
               ('paint.SampleLevel(at, 0).a != identity || ', '')], ('surface edge', 'depth edge')),
+            ('asymmetric spatial normalization', [('w / max(degree, other_degree)', 'w / degree')], ('spatial energy',)),
         ]
         for label, edits, failed_cases in variants:
             with changed({spatial: edits}, ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
@@ -127,6 +129,20 @@ def main():
             if not caught:
                 raise RuntimeError(output[-2500:])
         print('PASS caught duplicated leaves and missing probability correction', flush=True)
+    if args.clip_only:
+        with changed({'engine/paths/shaders/temporal.slang': [('moving.step != 0 && reactive > 0', 'moving.step != 0')]},
+                     ['engine/paths/shaders.blood', 'engine/wgpu/web_paths.blood']):
+            for command in (['blood', 'run', 'tools/shaders/shaders.blood', '--', 'engine/paths'],
+                            ['blood', 'build', 'paths_check.sanity.main', '-o', '.scratch/paths-filter/fault-clip.exe']):
+                code, output = run(command)
+                if code:
+                    raise RuntimeError(output[-2500:])
+            code, output = run([str((ROOT / '.scratch/paths-filter/fault-clip.exe').resolve())])
+            caught = code != 0 and 'FAIL quiet dark sample ' in output
+            results.append({'fault': 'clip a quiet dark sample without a changed-light probe', 'caught': caught})
+            if not caught:
+                raise RuntimeError(output[-2500:])
+        print('PASS caught clipping without a changed-light probe', flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({'checks': results, 'restored': True}, indent=2) + '\n')
 

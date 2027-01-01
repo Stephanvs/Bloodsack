@@ -151,3 +151,33 @@ A rough run under shared load, through the card-turn runner, used 24 moving fram
 Median GPU times were sample 1.6384 ms, sparse probes 0.3261 ms, reconstruction 1.1566 ms, all path passes 3.1677 ms and the
 whole frame 8.4799 ms. This was not a quiet accepted measurement and establishes only that quality work has room below 16 ms.
 Exact timing is deferred until the picture is settled.
+
+## Energy through reconstruction
+
+Optional `Tracer.inspect_stages(true)` adds GPU group sums for raw radiance, temporal output before current clipping,
+clipped output, and each spatial level. It is off by default and adds neither a buffer nor a dispatch then. The fixture's
+`stages` mode verifies the raw sum against direct texture readback and checks that every stage counted all pixels. The
+strict deferred-inventory and buffer-release check covers this diagnostic mode too.
+
+The spatial operator now computes a symmetric pair weight and each pixel's total degree, then exchanges
+`w(p,q)/max(degree(p),degree(q)) * (colour(q)-colour(p))`. Every exchange has an equal opposite, including at image and
+surface boundaries. This preserves the demodulated RGB sum without a global brightness correction. Normal and plane terms
+are symmetric too. Clipping is allowed only where a local transport probe detected change; a quiet dark sample must not erase
+an earlier rare bright path. The before-current-clipping value already includes prior-frame filtering losses through history.
+
+Across twelve moments, mean light over frozen truth changed as follows. Full stage values and hashes are in
+[paths-filter-energy.json](paths-filter-energy.json).
+
+| Path | Raw | Temporal before current clipping | Clipped | Final spatial |
+|---|---:|---:|---:|---:|
+| Camera, before | 1.00069 | 0.98611 | 0.98392 | 0.98069 |
+| Camera, corrected | 1.00069 | 0.99835 | 0.99761 | 0.99760 |
+| Street, before | 0.99778 | 0.96675 | 0.95263 | 0.93479 |
+| Street, corrected | 0.99778 | 0.99042 | 0.98467 | 0.98471 |
+| Moving light, corrected | 0.99438 | 1.00047 | 0.99927 | 0.99923 |
+
+A native asymmetric-impulse check preserves its RGB sum; replacing the symmetric denominator by the current pixel's degree
+fails it. Removing probe gating fails a separate quiet-dark-sample control. Identity, depth, normals, jitter, lamp-off,
+oblique planes and surface/depth edges still have accepted controls and deliberate failing variants. These results establish
+mean behavior, not an artifact-free picture: the ceiling still has fine grid residue, and the street ball is too cool.
+The next visual check uses six consecutive frames, rather than hiding that residue in a still.

@@ -88,10 +88,11 @@ void temporal_cs(uint3 id : SV_DispatchThreadID)
         before /= weight; moments /= weight; history_count /= weight;
         // A neighbourhood bound also catches a lamp going dark between sparse probes.
         float old_y = luminance(before), sigma = sqrt(local_variance);
-        float clipped = clamp(old_y, max(0, low - 2 * sigma), high + 2 * sigma);
+        bool can_clip = moving.step != 0 && reactive > 0;
+        float clipped = can_clip ? clamp(old_y, max(0, low - 2 * sigma), high + 2 * sigma) : old_y;
         if (abs(clipped - old_y) > max(0.005, old_y * 0.2)) reactive = max(reactive, 0.75);
         // A newly lit neighbourhood must not spend a long history climbing out of black.
-        if (old_y < mean * 0.05 && mean > 0.001) reactive = 1;
+        if (reactive > 0 && old_y < mean * 0.05 && mean > 0.001) reactive = 1;
         if (old_y > 1e-9) before *= clipped / old_y;
         float cap = g.z < 0.4 ? 3 : (g.z < 0.65 ? 8 : 24);
         history_count = min(history_count, cap * (1 - reactive));
