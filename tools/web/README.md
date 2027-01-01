@@ -80,6 +80,17 @@ without changing files and must fail the bounce picture. WGSL derivatives are
 computed before the lit-sprite and shadow-mask kind branches because Dawn refuses
 them inside divergent control flow; native shader payloads are unchanged.
 
+`examples/web_tiles_check` uses `TileMap.draw` in that room. Build its
+`web_tiles_check.reference.main`, run it, then use the ordinary web build and
+`node tools/web/lamps-prove.mjs build/web/web_tiles_check .scratch/tile-native --tiles`.
+The test server removes just `tiles.png` from the preload list, holds its actual
+fetch through four drawn frames and releases it before frame five. Eight full
+states and pictures include the arrival and the next animation frame. Native
+control pictures remove animation, mirroring or the standing tile's shadow
+separately; each must visibly differ, and the shadow must reach beyond the tile.
+`--omit-late-sheet` keeps the fetch waiting and must fail the arrival picture.
+The game source and the delivered files are unchanged by these controls.
+
 ```
 node --test tools/web/host.test.mjs
 blood test engine/web

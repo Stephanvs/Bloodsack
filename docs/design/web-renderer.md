@@ -131,3 +131,22 @@ shape kind. The Slang sources hoist those derivatives only for WGSL. The browser
 still receives asynchronous shader and pipeline validation errors after its
 synchronous driver calls; those errors are logged, and preparation and recovery
 remain separate host work.
+
+## A late tile sheet
+
+On joined base `4bd9a1fc`, `examples/web_tiles_check` adds a four-cell map to
+the same room, using only `map.draw(mut cx.scene, cx.time.now)`. Its 16 by 16
+atlas has two animation pictures, an asymmetric arrow and a standing tile.
+The native driver loads that atlas after four fully drawn frames. The Edge
+server removes it from the preload list and holds its real fetch for those
+same four frames. It releases the bytes before frame five, without changing
+game source or delivered files.
+
+The twenty-frame replay has eight checkpoints. All eight complete states and
+480 by 270 pictures agree exactly: 1,036,800 pixels, maximum channel difference
+zero. The next frame includes the animation change. Separate native controls
+remove animation, the mirrored arrow or the standing tile's casting; compared
+with the final Edge frame they change 272, 248 and 7,110 pixels respectively.
+The shadow therefore changes pixels beyond the tile's 30 by 30 box. Keeping
+the atlas fetch pending with `--omit-late-sheet` must fail the arrival picture.
+These are functional checks with fresh muted Edge profiles, not timing samples.
