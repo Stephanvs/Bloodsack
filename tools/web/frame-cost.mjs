@@ -18,7 +18,8 @@ mkdirSync(dirname(output),{recursive:true});
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.gltf':'model/gltf+json','.png':'image/png'};
 const server=createServer((req,res)=>{try{
   const name=new URL(req.url,'http://localhost').pathname,path=resolve(root,name==='/'?'index.html':decodeURIComponent(name).slice(1));assert(path.startsWith(root+sep));
-  res.writeHead(200,{'Content-Type':mime[extname(path)]||'application/octet-stream','Cache-Control':'no-store'}).end(readFileSync(path));
+  const bytes=readFileSync(path);
+  res.writeHead(200,{'Content-Type':mime[extname(path)]||'application/octet-stream','Cache-Control':'no-store'}).end(bytes);
 }catch(e){res.writeHead(404).end(String(e));}});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 try{await withEdge(async c=>{
