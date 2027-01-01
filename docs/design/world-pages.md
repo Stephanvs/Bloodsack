@@ -5,6 +5,22 @@ Plan and implementation record, 2027-01-01. Initial source audit:
 The file format, offline builders, source cache and read-only drawing are implemented.
 Collision and the finished walking proof remain separate parts. Later sections retain their estimates.
 
+## Room for collision
+
+The instance reservation now bounds the leaves of the actual quadtree. At each internal level,
+at most `(2r + 2)^2` nodes meet the near circle, clipped to that level's complete grid. Dividing
+one node replaces one leaf with four, so one root emits at most one plus three times the sum of
+those internal-node bounds. This gives 6,856 records for the largest paged view, instead of the
+earlier 15,552-record estimate. It changes no selected patch, source slot or shader input.
+
+Counting the same CPU arrays, storage, three upload slots and three uniform lifetimes releases
+69.6 MiB of conservative drawing reservation. The unchanged 384-slot source and its drawing
+reservation now leave at least 64 MiB inside the default 384 MiB total. That is room to admit
+collision, not yet a claim that the finished collision cache or walking proof fits. A test compares
+the bound with the independent global planner over view phases, heights and every detail width;
+halving the bound deliberately fails. Collision must still account for its complete retained
+capacities, builder scratch, pinned pages and deferred releases before using that room.
+
 ## Follow-up to the read-only drawing piece
 
 The source now has 384 slots and saved shape version 3. Older stream shapes are refused before their
