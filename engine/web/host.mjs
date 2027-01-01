@@ -23,13 +23,14 @@ export function assetURL(path, base) {
 }
 
 export class Host {
-  constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow } = {}) {
+  constructor(canvas, { name = 'game', renderer = null, muted = false, storage, onEnd, onError, onWindow, onStatus, onRead } = {}) {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
     this.images = new Map();
     this.sounds = new Map();
-    Object.assign(this,{onEnd,onError,onWindow});
+    Object.assign(this,{onEnd,onError,onWindow,onStatus,onRead});
+    this.generation=0;this.recoveries=[];this.losses=[];
     this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
     catch (e) { this.problem(`could not read saves: ${e.message}`); }
@@ -38,6 +39,8 @@ export class Host {
   bytes(p, n) { return new Uint8Array(this.exports.memory.buffer, p >>> 0, n >>> 0); }
   text(p, n) { return decoder.decode(this.bytes(p, n)); }
   imports() {
+    this.gpuImports=this.renderer.imports();
+    const gpu=Object.fromEntries(Object.keys(this.gpuImports).map(name=>[name,(...args)=>this.gpuImports[name](...args)]));
     return { env: {
       sack_web_message: (kind, p, n) => {
         const text = this.text(p, n);
@@ -47,6 +50,7 @@ export class Host {
         else if (kind === 4) this.problem(text);
         else if (kind === 5) void this.playFile(JSON.parse(text));
         else if (kind === 6) this.snapshot = JSON.parse(text);
+        else if (kind === 7) this.renderer.markGamePicture(!!this.bytes(p,n)[0]);
         else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
         else if (kind === 9) this.renderer.discardNext = true;
         else if (kind === 10) this.followWindow(JSON.parse(text));
@@ -55,9 +59,10 @@ export class Host {
           if (bytes.length !== 1 || bytes[0] > 1) throw Error('invalid pipeline preparation mode');
           this.renderer.setPreparation(bytes[0] === 1);
         }
+        else if (kind === 12) this.onRead?.(JSON.parse(text));
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
-      ...this.renderer.imports(),
+      ...gpu,
     } };
   }
   withBytes(values, fn) {
@@ -77,6 +82,7 @@ export class Host {
   }
   async load(url = './game.wasm', seed = 1n) {
     this.renderer ||= await WebGPUHost.open(this.canvas, () => this.exports.memory);
+    this.watchRenderer(this.renderer);
     const response = await fetch(url, { signal: this.abort.signal });
     if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
     const bytes = await response.arrayBuffer(); this.wasmBytes = bytes.byteLength;
@@ -86,25 +92,74 @@ export class Host {
     if (!this.id) throw Error('could not start the game');
     const list = await fetch('./images.json', { signal: this.abort.signal });
     if (list.ok) await Promise.all((await list.json()).map(path => this.loadImage(path)));
+    this.work=this.renderer.flush().catch(e=>this.beginRecovery(e.message));
+    await this.settled();
     this.listen(); this.ready = true; return this;
   }
+  watchRenderer(renderer) {
+    this.gpuImports=renderer.imports();
+    renderer.onFailure=reason=>{if(this.renderer===renderer)void this.beginRecovery(reason);};
+  }
+  beginRecovery(reason) {
+    if(this.recovery)return this.recovery;
+    if(this.stopped || this.failed || !this.id)return Promise.resolve(false);
+    const task=Promise.resolve().then(()=>this.recover(reason)).catch(error=>{
+      if(!this.stopped){this.problem(error.message);this.close();this.onError?.(error);}return false;
+    }).finally(()=>{if(this.recovery===task)this.recovery=null;});
+    this.recovery=task;return task;
+  }
+  async recover(reason) {
+    const now=performance.now();this.losses=this.losses.filter(t=>now-t<60000);this.losses.push(now);
+    if(this.losses.length>5)throw Error(`the graphics device failed more than five times in a minute: ${reason}`);
+    const paths=[...this.images.keys()];this.generation++;
+    this.onStatus?.('Reconnecting graphics…');
+    const old=this.renderer;old.onFailure=null;
+    if(!this.exports.sack_web_suspend?.(this.id))throw Error('the browser could not suspend its graphics');
+    old.close();
+    let last;
+    for(let attempt=1;attempt<=3 && !this.stopped;attempt++){
+      try{
+        const next=await WebGPUHost.open(this.canvas,()=>this.exports.memory);
+        if(this.stopped){next.close();return false;}
+        this.renderer=next;this.watchRenderer(next);
+        if(!this.exports.sack_web_resume(this.id,3))throw Error(next.errors.at(-1)||'the browser could not rebuild its renderer');
+        this.images.clear();await Promise.all(paths.map(path=>this.loadImage(path)));
+        let drawn=this.exports.sack_web_redraw(this.id);
+        while(!drawn && next.pending.size && !next.errors.length){await next.waitValidation();drawn=this.exports.sack_web_redraw(this.id);}
+        if(!drawn)throw Error(next.errors.at(-1)||'the browser could not redraw its scene');
+        await next.flush();
+        this.recoveries.push({reason,attempts:attempt});this.view=undefined;this.resetTime=true;this.onStatus?.(null);
+        return true;
+      }catch(error){
+        last=error;
+        if(this.stopped)return false;
+        this.renderer.onFailure=null;this.exports.sack_web_suspend(this.id);this.renderer.close();
+        if(attempt<3)await new Promise(r=>setTimeout(r,250));
+      }
+    }
+    throw Error(`the graphics could not reconnect after three attempts: ${last?.message||reason}`);
+  }
+  async settled() {await this.work;if(this.recovery)await this.recovery;}
   loadImage(path) {
     if (this.images.has(path)) return this.images.get(path);
+    const generation=this.generation;
     const loading = (async () => {
       try {
         const response = await fetch(assetURL(path, location.href), { signal: this.abort.signal });
         if (!response.ok) throw Error(`HTTP ${response.status}`);
         if (path.toLowerCase().endsWith('.png') && this.exports.sack_web_picture) {
           const bytes = new Uint8Array(await response.arrayBuffer());
+          if(this.stopped || generation!==this.generation)return;
           this.withBytes([path, bytes], (p, n, data, count) => { if (!this.exports.sack_web_picture(this.id, p, n, data, count)) throw Error(`could not decode ${path}`); });
           return;
         }
         const image = await createImageBitmap(await response.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+        if(this.stopped || generation!==this.generation){image.close();return;}
         const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext('2d', { willReadFrequently: true });
         context.drawImage(image, 0, 0); const rgba = context.getImageData(0, 0, image.width, image.height).data;
         this.withBytes([path, rgba], (p, n, bytes, count) => { if (!this.exports.sack_web_image(this.id, p, n, image.width, image.height, bytes, count)) throw Error(`could not upload ${path}`); });
         image.close();
-      } catch (e) { if (!this.stopped) this.problem(`could not load image ${path}: ${e.message}`); }
+      } catch (e) { if (!this.stopped && generation===this.generation) this.problem(`could not load image ${path}: ${e.message}`); }
     })();
     this.images.set(path, loading); return loading;
   }
@@ -268,14 +323,17 @@ export class Host {
   }
   step(ns = 16666667n) {
     if (this.stopped) return false;
+    if(this.recovery)return true;
     if(this.pagePaused)return true;
     try {
       this.resize();
       this.pollPads();
       for (const f of this.files.splice(0)) this.withBytes([f.path, f.baked || '', f.bytes, f.why], (...args) => this.exports.sack_web_file(this.id, ...args, f.look ? 1 : 0));
       if (this.queue.length) this.withBytes([JSON.stringify(this.queue.splice(0))], (p, n) => { if (!this.exports.sack_web_events(this.id, p, n)) throw Error('game refused input'); });
+      this.renderer.lastSubmittedFrame=null;
       const code = this.exports.sack_web_frame(this.id, ns, this.canvas.width, this.canvas.height);
       if (!code) throw Error('game handle is invalid');
+      const renderer=this.renderer;this.work=renderer.flush().catch(e=>this.beginRecovery(e.message));
       if (code === 2) {this.inspect();this.close();this.onEnd?.();}
       return code === 1;
     } catch (e) { this.failed = true; this.close(); throw e; }
@@ -283,8 +341,8 @@ export class Host {
   inspect() { if(!this.stopped)this.exports.sack_web_inspect(this.id); return this.snapshot; }
   start() {
     let before;
-    const frame = now => {
-      try { const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now; if (this.step(ns)) this.animation = requestAnimationFrame(frame); }
+    const frame = async now => {
+      try {if(this.resetTime){before=undefined;this.resetTime=false;}const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now;const alive=this.step(ns);await this.settled();if(alive && !this.stopped)this.animation=requestAnimationFrame(frame);}
       catch (e) { this.problem(e.message); this.onError?.(e); }
     };
     this.animation = requestAnimationFrame(frame);

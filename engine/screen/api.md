@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 11
+Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 17
 functions of the package, in the namespace `screen`.
 
 | File | What it holds |
 |---|---|
 | `screen` | What a game lends, and the pass that draws it |
+| `captions` | The same caption band for window and browser hosts, drawn by Painter below the complete game picture |
 | `painter` | The UI's painter outside a render plan |
 | `shaders` | `shaders` |
 
@@ -48,6 +49,34 @@ pub service Glass {
 
 /// `Screen` for a tool. A game has its own, and the two do not know each other.
 pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver }
+```
+
+## `captions.blood`: The same caption band for window and browser hosts, drawn by Painter below the complete game picture
+
+```blood
+/// Allocates no UI or GPU resources until captions are enabled. Close before discarding a band that has drawn.
+pub struct CaptionBand {
+    pub fit: Option<sack.CaptionFit> = .None
+    // private state
+}
+
+/// An empty band. Off keeps no GUI or device resources.
+pub fn CaptionBand.new() -> CaptionBand
+
+/// Returns the unchanged-size game target. Off returns the host target and releases any previous band.
+pub fn CaptionBand.prepare(mut b: CaptionBand, mut g: gpu.Gpu, target: gpu.Texture, wishes: sack.Wishes, density: f32) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error }
+
+/// Fits the finished game above the translated sound descriptions. No game pixel is cropped or covered.
+pub fn CaptionBand.draw(mut b: CaptionBand, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, lines: [str], language: str, density: f32, pixel_art: bool = false) needs { gpu.Driver } fails { gpu.Error }
+
+/// Layout and missing-glyph diagnostics of the current caption picture. Off has none.
+pub fn CaptionBand.problems(b: CaptionBand) -> Vec<str>
+
+/// Returns this band's GPU resources. CPU caption lines belong to the host and survive graphics recovery.
+pub fn CaptionBand.close(move b: CaptionBand, mut g: gpu.Gpu) needs { gpu.Driver }
+
+/// Builds the shared caption UI from the host's fit and translated lines.
+pub fn caption_picture(mut ui: gui.Ui, fit: sack.CaptionFit, lines: [str], density: f32)
 ```
 
 ## `painter.blood`: The UI's painter outside a render plan

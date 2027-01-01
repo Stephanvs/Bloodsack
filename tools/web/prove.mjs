@@ -61,7 +61,7 @@ try {
       const key = (type, code, key) => cdp.call('Input.dispatchKeyEvent', { type, code, key, windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 27 });
       await key('keyDown', 'KeyD', 'd');
       await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 700, y: 360, button: 'left', clickCount: 1 });
-      await cdp.evaluate('sack.step()');
+      await cdp.evaluate('sack.step();sack.settled()');
       await cdp.evaluate('sack.renderer.firstPicture');
       await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
       const png = Buffer.from((await cdp.call('Page.captureScreenshot', { format: 'png' })).data, 'base64');
@@ -77,7 +77,7 @@ try {
         if (i === 45) { await key('keyUp', 'KeyD', 'd'); await key('keyDown', 'KeyW', 'w'); }
         if (i === 90) { await key('keyUp', 'KeyW', 'w'); await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 700, y: 360, button: 'left', clickCount: 1 }); }
         if (i === 100 || i === 120) { await key('keyDown', 'Escape', 'Escape'); await key('keyUp', 'Escape', 'Escape'); }
-        await cdp.evaluate('sack.step()');
+        await cdp.evaluate('sack.step();sack.settled()');
       }
       const snapshot = await cdp.evaluate('sack.inspect()'); assert.deepEqual(snapshot, expected, 'browser replay differs from native state');
       assert.equal(await cdp.evaluate('sack.audio.state'), 'running', 'first key did not start Web Audio');
@@ -101,7 +101,7 @@ try {
         await cdp.evaluate("sack.canvas.width=480; sack.canvas.height=270; document.querySelector('#status').style.display='none'");
         for (const [which, name] of [[0,'swarm'],[1,'flat']]) {
           assert.equal(await cdp.evaluate(`sack.exports.sack_web_fixture(sack.id,${which})`), 1);
-          await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
+          await cdp.evaluate('sack.renderer.flush().then(()=>sack.renderer.device.queue.onSubmittedWorkDone())');
           await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
           const bytes = Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');
           const got = decodePNG(bytes), want = decodePNG(readFileSync(join(expectedPictures,`${name}-direct3d12.png`)));
