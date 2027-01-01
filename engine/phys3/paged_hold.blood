@@ -1,16 +1,47 @@
 /// A missing fine page pauses connected moving bodies without changing their physical properties.
 namespace phys3
 
+const PAGE_WAIT_PREFIX: str = "paged ground holds "
+
+fn page_notice(mut cache: PagedGroundCache) {
+    let count: u64 = 0; for actor in cache.actors { if actor.held || cache.cold { count += 1 } }
+    cache.waiting = count
+    if count == 0 && cache.notice.is_empty() { return }
+    if cache.denied == 0 && !cache.started && cache.notice.is_empty() { return }
+    let key = cache.missing ?? cache.reported_key ?? sack.GroundChunkKey {}
+    if count == cache.reported && cache.reported_key == .Some(key) && !cache.notice.is_empty() { return }
+    cache.reported = count; cache.reported_key = .Some(key)
+    cache.notice = if count == 0 { "${PAGE_WAIT_PREFIX}0 bodies; its latest wait was at fine chunk (${key.x},${key.z})." }
+        else { "$PAGE_WAIT_PREFIX$count bodies; latest waiting fine chunk (${key.x},${key.z}). Nearby players get room first; wait for files or reduce remote active bodies." }
+}
+
+fn page_pass_problems(p: Part, mut problems: sack.Problems) {
+    for line in p.problems() {
+        if line.starts_with(PAGE_WAIT_PREFIX) { problems.latest("phys3", PAGE_WAIT_PREFIX, line) }
+        else { problems.note("phys3", line) }
+    }
+}
+
 @inline
-fn page_held(s: Space, body: u32) -> bool { body.to_u64() < s.page_holds.len() && s.page_holds[body.to_u64()] }
+fn page_held(s: Space, body: u32) -> bool { s.page_any_hold && body.to_u64() < s.page_holds.len() && s.page_holds[body.to_u64()] }
 
 @inline
 fn page_pair_held(s: Space, p: Pair) -> bool { page_held(s, p.body_a) || page_held(s, p.body_b) }
 
+/// Existing bodies use the owner's stable sparse entity index; only new bodies and movers need the fallback.
+fn page_actor_index(o: Owners, actors: Vec<PageActor>, by_body: Vec<u32>, fresh: Map<u64, u32>, e: sack.Id) -> Option<u32> {
+    if o.body_of(e) is .Some(id) && id.index.to_u64() < by_body.len() {
+        let k = by_body[id.index.to_u64()]
+        if k > 0 && k.to_u64() <= actors.len() && actors[k.to_u64() - 1].entity == .Some(e) { return .Some(k) }
+    }
+    if fresh.lookup(e.index()) is .Some(k) && k > 0 && k.to_u64() <= actors.len() && actors[k.to_u64() - 1].entity == .Some(e) { return .Some(k) }
+    .None
+}
+
 fn page_entity_held(o: Owners, e: sack.Id) -> bool {
     if !o.paged.enabled { return false }
     if o.paged.cold { return true }
-    for a in o.paged.actors { if a.entity == .Some(e) { return a.held } }
+    if page_actor_index(o, o.paged.actors, o.paged.by_body, o.paged.by_entity, e) is .Some(k) { return o.paged.actors[k.to_u64() - 1].held }
     false
 }
 
@@ -19,17 +50,19 @@ fn page_authored_pose(s: Space, mut o: Owners, e: sack.Id, given: sack.Transform
     if o.paged.cold {
         if o.body_of(e) is .Some(id) && s.has(id) {
             let safe = s.pose(id); let wanted = Pose { pos: given.pos, rotation: given.rotation }
-            if wanted != safe { for actor in mut o.paged.actors { if actor.entity == .Some(e) { actor.target = .Some(wanted); break } } }
+            if wanted != safe && page_actor_index(o, o.paged.actors, o.paged.by_body, o.paged.by_entity, e) is .Some(k) { o.paged.actors[k.to_u64() - 1].target = .Some(wanted) }
             return sack.Transform3 { pos: safe.pos, rotation: safe.rotation, ..given }
         }
     }
-    for actor in mut o.paged.actors { if actor.entity == .Some(e) {
+    if page_actor_index(o, o.paged.actors, o.paged.by_body, o.paged.by_entity, e) is .Some(k) {
+        let actor = o.paged.actors[k.to_u64() - 1]
+        if actor.entity != .Some(e) { return given }
         if actor.held || o.paged.cold {
             let safe = if actor.body is .Some(id) && s.has(id) { s.pose(id) } else { actor.at }
             return sack.Transform3 { pos: safe.pos, rotation: safe.rotation, ..given }
         }
-        if actor.target is .Some(t) { actor.target = .None; return sack.Transform3 { pos: t.pos, rotation: t.rotation, ..given } }
-    } }
+        if actor.target is .Some(t) { o.paged.actors[k.to_u64() - 1].target = .None; return sack.Transform3 { pos: t.pos, rotation: t.rotation, ..given } }
+    }
     given
 }
 
@@ -58,63 +91,61 @@ fn page_lift_ready(mut s: Space, mut o: Owners) {
 fn page_follow(mut o: Owners, frame: u64) {
     if !o.paged.enabled { return }
     for row in o.paged.rows { if row.alive && row.followed != .Some(frame) {
-        o.paged.cold = true
+        if row.cells == 0 { o.paged.cold = true }
+        else { for actor in mut o.paged.actors {
+            if page_range(page_actor_bounds(actor, row.at), sack.PagedGroundInfo { cells: row.cells, spacing: row.spacing }).valid { actor.held = true }
+        } }
         if frame > 0 { note_in(mut o.paged.noted, "paged ground has not been followed in update. Write `w.land.follow(mut cx, w.transform, [player_place])` once in update before physics") }
     } }
 }
 
+fn page_hold_known(mut o: Owners) {
+    for row in o.paged.rows { if row.alive {
+        if row.cells == 0 { o.paged.cold = true }
+        else { for actor in mut o.paged.actors {
+            if page_range(page_actor_bounds(actor, row.at), sack.PagedGroundInfo { cells: row.cells, spacing: row.spacing }).valid { actor.held = true }
+        } }
+    } }
+}
+
 /// Extends a pause only across live moving bodies. A shared fixed floor cannot pause a whole world.
-fn page_link(s: Space, mut holds: Vec<bool>, a: u32, b: u32) -> bool {
+fn page_unite(s: Space, mut roots: Vec<u32>, a: u32, b: u32) {
     let (x, y) = (a.to_u64(), b.to_u64())
-    if x >= holds.len() || y >= holds.len() || s.bodies[x].off || s.bodies[y].off || s.bodies[x].kind == .Fixed || s.bodies[y].kind == .Fixed { return false }
-    if holds[x] == holds[y] { return false }
-    holds[x] = true; holds[y] = true
-    true
+    if x >= roots.len() || y >= roots.len() || !s.bodies[x].alive || !s.bodies[y].alive || s.bodies[x].off || s.bodies[y].off || s.bodies[x].kind == .Fixed || s.bodies[y].kind == .Fixed { return }
+    unite(mut roots, a, b)
+}
+
+fn page_seed_holds(mut s: Space, actors: Vec<PageActor>, cold: bool) {
+    if !cold && !actors.any({ a => a.held }) { s.page_any_hold = false; s.page_holds.clear(); return }
+    let holds = std.mem.replace(mut s.page_holds, [])
+    holds.clear(); holds.reserve(s.bodies.len())
+    s.page_any_hold = false
+    for b in s.bodies { let held = cold && b.alive && !b.off && b.kind != .Fixed; holds.push(held); s.page_any_hold = s.page_any_hold || held }
+    for actor in actors { if actor.body is .Some(id) && s.has(id) && actor.held && !s.bodies[id.index.to_u64()].off { holds[id.index.to_u64()] = true; s.page_any_hold = true } }
+    s.page_holds = move holds
+    page_expand_holds(mut s)
 }
 
 fn page_mark_holds(mut s: Space, mut o: Owners) {
-    if !o.paged.enabled { s.page_holds.clear(); return }
-    let holds = std.mem.replace(mut s.page_holds, [])
-    holds.clear(); holds.reserve(s.bodies.len())
-    for b in s.bodies { holds.push(o.paged.cold && b.alive && !b.off && b.kind != .Fixed) }
+    if !o.paged.enabled { s.page_holds.clear(); s.page_any_hold = false; return }
     for n in 0..o.paged.actors.len() {
         let actor = o.paged.actors[n]
-        if actor.entity is .Some(e) && o.body_of(e) is .Some(id) { actor.body = .Some(id) }
-        if actor.body is .Some(id) && s.has(id) && actor.held && !s.bodies[id.index.to_u64()].off { holds[id.index.to_u64()] = true }
+        if actor.body.is_none() && actor.entity is .Some(e) && o.body_of(e) is .Some(id) { actor.body = .Some(id) }
         o.paged.actors[n] = actor
     }
-    if holds.any({ h => h }) {
-        let changed = true
-        while changed {
-            changed = false
-            for p in s.pairs { if !p.sensor && p.count > 0 { changed = page_link(s, mut holds, p.body_a, p.body_b) || changed } }
-            for group in s.groups { if !group.bodies.is_empty() { for b in group.bodies { changed = page_link(s, mut holds, group.bodies[0], b) || changed } } }
-            for j in s.joints { if j.alive { changed = page_link(s, mut holds, j.a, j.b) || changed } }
-            for t in s.treads { changed = page_link(s, mut holds, t.car, t.below) || changed }
-            // A newcomer can meet the held group during this step too. Swept spheres include turning,
-            // and deliberately err on the safe side while data is unavailable.
-            for a in o.paged.actors { for b in o.paged.actors {
-                if a.body is .Some(x) && b.body is .Some(y) && x != y && s.has(x) && s.has(y) && (holds[x.index.to_u64()] || holds[y.index.to_u64()]) {
-                    let aa = Bounds.around(a.at.pos, math.Vec3.splat(a.reach)).join(Bounds.around(a.next.pos, math.Vec3.splat(a.reach)))
-                    let bb = Bounds.around(b.at.pos, math.Vec3.splat(b.reach)).join(Bounds.around(b.next.pos, math.Vec3.splat(b.reach)))
-                    if aa.overlaps(bb) { changed = page_link(s, mut holds, x.index, y.index) || changed }
-                }
-            } }
-        }
-    }
-    for actor in mut o.paged.actors { if actor.body is .Some(id) && s.has(id) && holds[id.index.to_u64()] { actor.held = true } }
-    s.page_holds = move holds
+    page_seed_holds(mut s, o.paged.actors, o.paged.cold)
+    for actor in mut o.paged.actors { if actor.body is .Some(id) && s.has(id) && page_held(s, id.index) { actor.held = true } }
 }
 
 fn page_accept_step(mut o: Owners, seconds: f32) {
     if !o.paged.enabled { return }
     if !o.paged.called {
-        o.paged.cold = true
+        page_hold_known(mut o)
         note_in(mut o.paged.noted, "paged ground collision was not refreshed before physics. Write `w.phys.stand_on_pages(mut w.land, w.transform)` once before each step")
     }
     o.paged.called = false
     if seconds > o.paged.seconds {
-        o.paged.cold = true
+        page_hold_known(mut o)
         note_in(mut o.paged.noted, "the physics step is longer than its paged collision selection. Pass the same seconds to `stand_on_pages(mut land, transform, seconds)` and `step_for` or `begin_step_for`")
     }
 }
@@ -130,21 +161,25 @@ fn page_remember_safe(s: Space, mut o: Owners) {
 
 /// A force or a new contact can join a previously unrelated body before the solver loads it.
 fn page_expand_holds(mut s: Space) {
-    if s.page_holds.is_empty() || !s.page_holds.any({ h => h }) { return }
+    if !s.page_any_hold { return }
     let holds = std.mem.replace(mut s.page_holds, [])
-    let changed = true
-    while changed {
-        changed = false
-        for p in s.pairs { if !p.sensor && p.count > 0 { changed = page_link(s, mut holds, p.body_a, p.body_b) || changed } }
-        for group in s.groups { if !group.bodies.is_empty() { for b in group.bodies { changed = page_link(s, mut holds, group.bodies[0], b) || changed } } }
-        for j in s.joints { if j.alive { changed = page_link(s, mut holds, j.a, j.b) || changed } }
-        for t in s.treads { changed = page_link(s, mut holds, t.car, t.below) || changed }
-    }
+    let roots = std.mem.replace(mut s.page_roots, [])
+    let marked = std.mem.replace(mut s.page_marked, [])
+    roots.clear(); marked.clear(); roots.reserve(holds.len()); marked.reserve(holds.len())
+    for n in 0..holds.len() { roots.push(n.to_u32()); marked.push(false) }
+    for p in s.pairs { if !p.sensor && p.count > 0 { page_unite(s, mut roots, p.body_a, p.body_b) } }
+    for group in s.groups { if !group.bodies.is_empty() { for b in group.bodies { page_unite(s, mut roots, group.bodies[0], b) } } }
+    for j in s.joints { if j.alive { page_unite(s, mut roots, j.a, j.b) } }
+    for t in s.treads { page_unite(s, mut roots, t.car, t.below) }
+    for n in 0..holds.len() { if holds[n] { marked[root_of(mut roots, n.to_u32()).to_u64()] = true } }
+    for n in 0..holds.len() { holds[n] = marked[root_of(mut roots, n.to_u32()).to_u64()] }
     s.page_holds = move holds
+    s.page_roots = move roots; s.page_marked = move marked
 }
 
 /// Forces are commands for one step. Waiting must not store many frames of force and release them at once.
 fn page_after_step(mut s: Space) {
+    if !s.page_any_hold { return }
     for n in 0..s.page_holds.len() { if s.page_holds[n] && n < s.bodies.len() {
         s.bodies[n].force = math.Vec3.ZERO; s.bodies[n].torque = math.Vec3.ZERO
         s.bodies[n].moved = math.Vec3.ZERO; s.bodies[n].turned = math.Vec3.ZERO

@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 201 types and 521 functions, in the namespace `sack`.
+Every game has it. These are its 201 types and 522 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1995,6 +1995,10 @@ pub fn Problems.tick(p: Problems) -> u64
 /// Keeps a line once, with the step it came up in. A package has room for 32. More than that mostly has one
 /// cause, and the first lines name it. One more line then says that there is more.
 pub fn Problems.note(mut p: Problems, from: str, line: str)
+
+/// Keeps one current line with this package and prefix. The first is announced once; later values
+/// replace its text for problems() without adding another historical problem or announcement.
+pub fn Problems.latest(mut p: Problems, from: str, prefix: str, line: str)
 
 /// What was missing the last time that a package looked, such as the transform of a body.
 ///
@@ -4198,6 +4202,8 @@ pub enum GroundChunkRead { Ready(GroundChunk), Waiting, Outside, Failed }
 pub trait PagedGround {
     /// Geometry, last follow frame and available collision room. This never starts I/O.
     fn ground_info(g: Self) -> PagedGroundInfo;
+    /// Last followed player places in source-local metres, for collision admission priority.
+    fn ground_places(g: Self) -> [math.Vec3];
     /// Atomically replaces this source's collision pins and byte reservation. False keeps the old ones.
     /// Requests leave through the author's existing `follow` in update, never through this call.
     fn pin_ground(mut g: Self, chunks: [GroundChunkKey], bytes: u64) -> bool;

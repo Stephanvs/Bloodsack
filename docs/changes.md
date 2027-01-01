@@ -35,7 +35,9 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 - **Moving bodies can stand on fine paged ground.** Call `w.phys.stand_on_pages(mut w.land, w.transform)`
   before physics. Missing fine chunks hold connected bodies at their safe poses; ordinary Terrain keeps
   `stand_on`. Paged collision snapshots keep compact fine samples and rebuild the same mesh slots.
-  A whole checkpoint that exceeds its reserved scratch is refused before its large copies are allocated.
+  Followed players and nearby moving bodies get chunks before distant sleepers; only unserved groups
+  wait, with one updating diagnostic. The ground checkpoint allowance counts its samples, leaving
+  ordinary body state on its usual path. A source refuses only copies that exceed its own available room.
 
 - **Players can choose reflections of unseen things on the desktop.** `lens.Player { reflections: .ScreenAndRays }` uses the scene already shared by `rays.Tracing` and borrows Dynamic's light field. `platform.Native` supplies the adapter. Screen stays the default; Low quality and small devices join no ray scene. One local source witness checks scene hits and sky without global resets. [Pictures, costs and known bias](design/research/mirrors-rays.md).
 

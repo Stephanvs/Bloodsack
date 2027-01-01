@@ -1,0 +1,71 @@
+/// CPU-only fixed-step comparison. No window, graphics device, file input or sound is started.
+namespace ground_check.collision_time
+
+@derive(sack.Component)
+pub struct ReadyPages { pub places: Vec<math.Vec3> = [math.Vec3 { x: 64.0, y: 0.0, z: 64.0 }] }
+impl sack.PagedGround for ReadyPages {
+    fn ground_info(_g: ReadyPages) -> sack.PagedGroundInfo { sack.PagedGroundInfo { cells: 128, spacing: 1.0, revision: 1, followed: .Some(0), room: 67108864 } }
+    fn ground_places(g: ReadyPages) -> [math.Vec3] { g.places.view_of() }
+    fn pin_ground(mut _g: ReadyPages, _keys: [sack.GroundChunkKey], bytes: u64) -> bool { bytes <= 64 * 1024 * 1024 }
+    fn ground_chunk(_g: ReadyPages, key: sack.GroundChunkKey) -> sack.GroundChunkRead {
+        if key.x >= 4 || key.z >= 4 { return .Outside }
+        let x = key.x * 32; let z = key.z * 32
+        let ax = x - std.num.min(x, 1); let az = z - std.num.min(z, 1)
+        .Ready(sack.GroundChunk { key, cells: 128, spacing: 1.0, stamp: 1, from_x: ax, from_z: az, width: std.num.min(x + 33, 128) - ax + 1, deep: std.num.min(z + 33, 128) - az + 1 })
+    }
+}
+
+@derive(sack.World)
+pub struct Steady {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub land: sack.Store<ReadyPages> = sack.Store.new()
+    pub ordinary: sack.Store<worlds.Terrain> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+}
+
+fn one_step(mut w: Steady, mut cx: sack.Ctx, paged: bool) {
+    if paged { w.phys.stand_on_pages(mut w.land, w.transform) }
+    else { w.phys.stand_on(w.ordinary, w.transform) }
+    phys3.step(mut w.phys, mut w.transform, mut cx)
+}
+
+fn run(count: u32, paged: bool, steps: u64, active: bool) -> str needs { ground_check.landscape_time.ThreadTimes } {
+    let w = Steady {}; let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    let terrain = w.ids.spawn(); w.transform.add(terrain, sack.Transform3 {})
+    if paged { w.land.add(terrain, ReadyPages {}) }
+    else { w.ordinary.add(terrain, worlds.Terrain.new(128, 1.0)) }
+    // Load every mesh before introducing bodies, so startup waits never enter this ready-ground proof.
+    for _ in 0..12 { if paged { w.phys.stand_on_pages(mut w.land, w.transform) } else { w.phys.stand_on(w.ordinary, w.transform) } }
+    for n in 0..count {
+        let e = w.ids.spawn()
+        w.transform.add(e, sack.Transform3.at(math.Vec3.new(2.0 + (n % 50).to_f32() * 2.0, 0.5, 2.0 + (n / 50).to_f32() * 2.0)))
+        w.phys.body.add(e, phys3.Body { may_sleep: !active })
+        w.phys.collider.add(e, phys3.Collider.of(phys3.Shape.ball(0.5)))
+    }
+    // Both mesh slots and both actor-index buffers are complete before the settling steps.
+    for _ in 0..12 { if paged { w.phys.stand_on_pages(mut w.land, w.transform) } else { w.phys.stand_on(w.ordinary, w.transform) } }
+    let warmup: u64 = if active { 64 } else { 300 }
+    for _ in 0..warmup { one_step(mut w, mut cx, paged) }
+    assert w.phys.space.awake_len() == (if active { count.to_u64() } else { 0 }) && w.phys.problems().is_empty()
+    let contacts = w.phys.space.measure().contacts
+    assert count == 0 || contacts >= count.to_u64()
+    let allocations = std.perf.heap_allocs()
+    let began = ground_check.landscape_time.processor_ns()
+    for _ in 0..steps { one_step(mut w, mut cx, paged) }
+    let elapsed = ground_check.landscape_time.processor_ns() - began
+    let extra = std.perf.heap_allocs() - allocations
+    assert extra == 0 && w.phys.problems().is_empty() && elapsed > 0
+    "{\"paged\":$paged,\"bodies\":$count,\"steps\":$steps,\"warmup\":$warmup,\"processor_ns_total\":$elapsed,\"allocations\":$extra,\"awake\":${w.phys.space.awake_len()},\"contacts\":$contacts,\"digest\":\"${w.phys.space.digest()}\"}\n"
+}
+
+/// Prints one continuous calling-thread CPU interval: ordinary|paged COUNT [STEPS] [awake].
+/// Bodies settle on identical 128-cell flat geometry before the measurement; STEPS defaults to 8192.
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    if args.len() < 2 || !(std.os.target() is .Windows) { std.sys.Stdio.eprintln("collision-time ordinary|paged COUNT [STEPS], on Windows"); return 2 }
+    let count = std.num.parse_u32(args[1]) ?? 0
+    let steps = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 8192 } else { 8192 }
+    let row = provide { ground_check.landscape_time.ThreadTimes } { run(count, args[0] == "paged", steps, args.len() > 3 && args[3] == "awake") }
+    try { std.sys.Stdio.write_out(row)?; 0 } catch { _ => 1 }
+}

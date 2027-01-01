@@ -35,6 +35,7 @@ struct PageChunk {
     alive: bool = false
     revision: u64 = 0
     at: sack.Transform3 = sack.Transform3 {}
+    priority: u64 = 0
 }
 @derive(sack.Saved)
 struct PageGround {
@@ -49,6 +50,22 @@ struct PageGround {
     chunks: Vec<PageChunk> = []
     pins: Vec<sack.GroundChunkKey> = []
     reserved: u64 = 0
+    @sack.Saved(skip: "the mesh slots rebuild this index")
+    chunk_index: Map<sack.GroundChunkKey, u64> = Map.new()
+    @sack.Saved(skip: "the plan rebuilds its selected chunk index")
+    wanted: Map<sack.GroundChunkKey, bool> = Map.new()
+    @sack.Saved(skip: "admission is derived from current chunk bounds")
+    planned: Vec<PageRange> = []
+    @sack.Saved(skip: "admission is derived from current awake states")
+    plan_awake: Vec<bool> = []
+    @sack.Saved(skip: "admission is derived from followed places")
+    focus: Vec<sack.GroundChunkKey> = []
+    @sack.Saved(skip: "restored admission is checked anew")
+    plan_limit: u64 = 0
+    @sack.Saved(skip: "restored admission is checked anew")
+    plan_valid: bool = false
+    @sack.Saved(skip: "the plan derives which complete actor ranges fit")
+    served: Vec<bool> = []
 }
 @derive(Copy, sack.Saved)
 struct PageActor {
@@ -60,6 +77,9 @@ struct PageActor {
     reach: f32 = 0.5
     guard: f32 = 0.0
     held: bool = false
+    awake: bool = true
+    @sack.Saved(skip: "only the current collection may reuse prior range work")
+    bounds_same: bool = false
     /// An authored move waits without losing its safe starting place.
     target: Option<Pose> = .None
     lift: math.Vec3 = math.Vec3.ZERO
@@ -79,12 +99,40 @@ struct PagedGroundCache {
     actors: Vec<PageActor> = []
     @sack.Saved(skip: "temporary actor collection has no state")
     spare: Vec<PageActor> = []
+    @sack.Saved(skip: "actor indices are rebuilt from stable body numbers")
+    by_body: Vec<u32> = []
+    @sack.Saved(skip: "actor collection reuses its previous index")
+    spare_body: Vec<u32> = []
+    @sack.Saved(skip: "actor indices are rebuilt from entity ids")
+    by_entity: Map<u64, u32> = Map.new()
+    @sack.Saved(skip: "actor collection reuses its previous index")
+    spare_entity: Map<u64, u32> = Map.new()
     @sack.Saved(skip: "the adapter fills this bounded workspace anew")
     wishes: Vec<PageWish> = []
     @sack.Saved(skip: "the adapter fills this bounded workspace anew")
     keys: Vec<sack.GroundChunkKey> = []
     @sack.Saved(skip: "temporary rider corrections have no state")
     lifted: Vec<(BodyId, math.Vec3)> = []
+    @sack.Saved(skip: "the adapter fills source-local ranges anew")
+    ranges: Vec<PageRange> = []
+    @sack.Saved(skip: "the adapter orders needs only when their chunks change")
+    order: Vec<PageNeed> = []
+    @sack.Saved(skip: "the adapter reuses its bounded wish index")
+    wish_index: Map<sack.GroundChunkKey, u64> = Map.new()
+    @sack.Saved(skip: "followed places rebuild this bounded list")
+    focus: Vec<sack.GroundChunkKey> = []
+    @sack.Saved(skip: "diagnostics never decide a step")
+    notice: str = ""
+    @sack.Saved(skip: "diagnostics never decide a step")
+    waiting: u64 = 0
+    @sack.Saved(skip: "diagnostics never decide a step")
+    missing: Option<sack.GroundChunkKey> = .None
+    @sack.Saved(skip: "diagnostics never decide a step")
+    denied: u64 = 0
+    @sack.Saved(skip: "diagnostics never decide a step")
+    reported: u64 = 0
+    @sack.Saved(skip: "diagnostics never decide a step")
+    reported_key: Option<sack.GroundChunkKey> = .None
 }
 
 fn page_collider_reach(s: Space, c: Collider) -> f32 {
@@ -100,8 +148,25 @@ fn page_collider_reach(s: Space, c: Collider) -> f32 {
     size(c.at.pos) + reach
 }
 
-fn page_collect_actors(p: Part, transform: sack.Store<sack.Transform3>, previous: Vec<PageActor>, seconds: f32, mut actors: Vec<PageActor>) {
+fn page_collect_actors(p: Part, transform: sack.Store<sack.Transform3>, seconds: f32, mut cache: PagedGroundCache) {
+    let previous = std.mem.replace(mut cache.actors, [])
+    let old_body = std.mem.replace(mut cache.by_body, [])
+    let old_entity = std.mem.replace(mut cache.by_entity, Map.new())
+    let actors = std.mem.replace(mut cache.spare, [])
+    let by_body = std.mem.replace(mut cache.spare_body, [])
+    let by_entity = std.mem.replace(mut cache.spare_entity, Map.new())
+    if old_body.is_empty() && old_entity.is_empty() && !previous.is_empty() {
+        old_body.reserve(p.space.bodies.len()); for _ in 0..p.space.bodies.len() { old_body.push(0) }
+        old_entity.reserve(previous.len())
+        for n in 0..previous.len() {
+            if previous[n].body is .Some(id) && id.index.to_u64() < old_body.len() { old_body[id.index.to_u64()] = n.to_u32() + 1 }
+            if previous[n].entity is .Some(e) { old_entity.insert(e.index(), n.to_u32() + 1) }
+        }
+    }
     actors.clear()
+    by_body.clear(); by_body.reserve(p.space.bodies.len())
+    for _ in 0..p.space.bodies.len() { by_body.push(0) }
+    by_entity.clear(); by_entity.reserve(p.mover.len())
     for n in 0..p.space.bodies.len() {
         let b = p.space.bodies[n]
         if !b.alive || b.off || b.kind == .Fixed { continue }
@@ -111,14 +176,20 @@ fn page_collect_actors(p: Part, transform: sack.Store<sack.Transform3>, previous
             else if !p.mover.has(e) { continue }
         }
         let at = b.pose
-        let actor = PageActor { entity, body: .Some(id), at, next: Pose { pos: at.pos.add(b.velocity.scale(seconds)), ..at }, velocity: b.velocity, reach: upper(1.5, size(b.local_center) + b.reach), guard: MAX_SPEED * seconds }
-        for old in previous { if old.body == .Some(id) {
+        let actor = PageActor { entity, body: .Some(id), at, next: Pose { pos: at.pos.add(b.velocity.scale(seconds)), ..at }, velocity: b.velocity, reach: upper(1.5, size(b.local_center) + b.reach), guard: MAX_SPEED * seconds, awake: b.group == NONE }
+        if n < old_body.len() && old_body[n] > 0 {
+            let old = previous[old_body[n].to_u64() - 1]
+            if old.body == .Some(id) {
             actor.lift = old.lift
             if old.at != at { actor.at = old.at; actor.target = .Some(at) }
             else { actor.target = old.target }
             if actor.target is .Some(target) { actor.next = Pose { pos: target.pos.add(b.velocity.scale(seconds)), ..target } }
-            break
-        } }
+            actor.bounds_same = old_body[n].to_u64() == actors.len() + 1 && actor.at == old.at && actor.next == old.next && actor.reach == old.reach && actor.guard == old.guard
+            }
+        }
+        let index = actors.len().to_u32() + 1
+        by_body[n] = index
+        if entity is .Some(e) && !p.body.has(e) { by_entity.insert(e.index(), index) }
         actors.push(actor)
     }
     sack.read2(p.body, transform) { e, b, t =>
@@ -127,35 +198,50 @@ fn page_collect_actors(p: Part, transform: sack.Store<sack.Transform3>, previous
         if p.collider.get(e) is .Some(c) { reach = upper(reach, page_collider_reach(p.space, c)) }
         if p.colliders.get(e) is .Some(more) { for c in more.list { reach = upper(reach, page_collider_reach(p.space, c)) } }
         let at = Pose { pos: t.pos, rotation: t.rotation }
-        let found = false
-        for actor in mut actors { if actor.entity == .Some(e) {
+        if page_actor_index(p.owners, actors, by_body, by_entity, e) is .Some(index) {
+            let k = index.to_u64() - 1; let actor = actors[k]
             let wanted = at
             if at != actor.at { actor.target = .Some(at) }
             else {
-                if actor.target.is_none() { for old in previous { if old.entity == actor.entity && old.body == actor.body { actor.target = old.target; break } } }
+                let old_index: Option<u32> = if actor.body is .Some(id) && id.index.to_u64() < old_body.len() && old_body[id.index.to_u64()] > 0 { .Some(old_body[id.index.to_u64()]) } else { old_entity.lookup(e.index()) }
+                if actor.target.is_none() && old_index is .Some(old_index) {
+                    let old = previous[old_index.to_u64() - 1]
+                    if old.entity == .Some(e) && old.body == actor.body { actor.target = old.target }
+                }
                 if actor.target is .Some(t) { wanted = t }
             }
-            actor.next = Pose { pos: wanted.pos.add(b.velocity.scale(b.time * seconds)), ..wanted }
-            actor.velocity = b.velocity.scale(b.time); actor.reach = upper(actor.reach, reach); actor.guard = MAX_SPEED * seconds; found = true; break
-        } }
-        if !found { actors.push(PageActor { entity: .Some(e), at, next: Pose { pos: at.pos.add(b.velocity.scale(b.time * seconds)), ..at }, velocity: b.velocity.scale(b.time), reach, guard: MAX_SPEED * seconds }) }
+            let next = Pose { pos: wanted.pos.add(b.velocity.scale(b.time * seconds)), ..wanted }
+            actor.bounds_same = actor.bounds_same && actor.next == next && reach <= actor.reach
+            actor.next = next
+            actor.velocity = b.velocity.scale(b.time); actor.reach = upper(actor.reach, reach); actor.guard = MAX_SPEED * seconds
+            actors[k] = actor
+        } else {
+            by_entity.insert(e.index(), actors.len().to_u32() + 1)
+            actors.push(PageActor { entity: .Some(e), at, next: Pose { pos: at.pos.add(b.velocity.scale(b.time * seconds)), ..at }, velocity: b.velocity.scale(b.time), reach, guard: MAX_SPEED * seconds })
+        }
     }
     sack.read2(p.mover, transform) { e, m, t =>
         if p.body.has(e) { return }
         let at = Pose { pos: t.pos, rotation: t.rotation }; let reach = upper(0.5, reach_of(m.shape) + upper(m.step_up, m.follow_down))
-        let found = false
-        for actor in mut actors { if actor.entity == .Some(e) { actor.next = Pose { pos: t.pos.add(m.velocity.scale(seconds)), ..at }; actor.velocity = m.velocity; actor.reach = upper(actor.reach, reach); found = true; break } }
-        if !found { actors.push(PageActor { entity: .Some(e), at, next: Pose { pos: t.pos.add(m.velocity.scale(seconds)), ..at }, velocity: m.velocity, reach }) }
+        if by_entity.lookup(e.index()) is .Some(index) {
+            let k = index.to_u64() - 1
+            actors[k].bounds_same = actors[k].bounds_same && actors[k].next == Pose { pos: t.pos.add(m.velocity.scale(seconds)), ..at } && reach <= actors[k].reach
+            actors[k].next = Pose { pos: t.pos.add(m.velocity.scale(seconds)), ..at }
+            actors[k].velocity = m.velocity; actors[k].reach = upper(actors[k].reach, reach); actors[k].awake = true
+        } else {
+            by_entity.insert(e.index(), actors.len().to_u32() + 1)
+            actors.push(PageActor { entity: .Some(e), at, next: Pose { pos: t.pos.add(m.velocity.scale(seconds)), ..at }, velocity: m.velocity, reach })
+        }
     }
+    cache.actors = move actors; cache.spare = move previous
+    cache.by_body = move by_body; cache.spare_body = move old_body
+    cache.by_entity = move by_entity; cache.spare_entity = move old_entity
 }
 
 fn page_actor_bounds(actor: PageActor, at: sack.Transform3) -> Bounds {
-    let world = Bounds.around(actor.at.pos, math.Vec3.splat(actor.reach + actor.guard)).join(Bounds.around(actor.next.pos, math.Vec3.splat(actor.reach + actor.guard)))
-    let local = Bounds { min: math.Vec3.splat(std.f32.INFINITY), max: math.Vec3.splat(-std.f32.INFINITY) }
-    for x in [world.min.x, world.max.x] { for y in [world.min.y, world.max.y] { for z in [world.min.z, world.max.z] {
-        let point = at.to_local(math.Vec3.new(x, y, z)); local.min = lower3(local.min, point); local.max = upper3(local.max, point)
-    } } }
-    local
+    let reach = math.Vec3.splat((actor.reach + actor.guard) / at.scale)
+    if at.rotation == math.Quat.IDENTITY && at.scale == 1.0 { return Bounds.around(actor.at.pos.sub(at.pos), reach).join(Bounds.around(actor.next.pos.sub(at.pos), reach)) }
+    Bounds.around(at.to_local(actor.at.pos), reach).join(Bounds.around(at.to_local(actor.next.pos), reach))
 }
 
 fn page_chunk_range(bounds: Bounds, cells: u32, spacing: f32) -> Option<(u32, u32, u32, u32)> {
@@ -179,7 +265,7 @@ fn page_wish(mut wishes: Vec<PageWish>, wish: PageWish) -> bool {
 }
 
 fn page_chunk_ready(row: PageGround, key: sack.GroundChunkKey, revision: u64, at: sack.Transform3) -> bool {
-    for chunk in row.chunks { if chunk.alive && chunk.key == key { return chunk.ground.ready && chunk.revision == revision && same_place(chunk.at, at) && chunk.at.scale == at.scale } }; false
+    if row.chunk_index.lookup(key) is .Some(k) { let chunk = row.chunks[k]; return chunk.ground.ready && chunk.revision == revision && same_place(chunk.at, at) && chunk.at.scale == at.scale }; false
 }
 
 /// Keeps fine paged ground solid before `step` or `begin_step`, through the same Transform3 as `follow` and `ground.show`.
@@ -191,6 +277,7 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
     if p.owners.ahead > 0.0 { return note_in(mut p.owners.noted, "stand_on_pages belongs before begin_step, while no physics step is running") }
     let cache = std.mem.replace(mut p.owners.paged, PagedGroundCache {})
     cache.enabled = !ground.is_empty(); cache.called = true; cache.cold = false
+    cache.denied = 0; cache.missing = .None
     cache.seconds = seconds
     if !(seconds >= 0.0 && seconds <= 1.0 && seconds.is_finite()) { cache.cold = true; note_in(mut cache.noted, "stand_on_pages needs the finite physics step seconds, from 0 through 1"); p.owners.paged = move cache; return }
     for row in mut cache.rows { row.seen = false }
@@ -200,19 +287,46 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
     let admitted = true
     sack.each(mut ground) { e, mut source =>
         let info = source.ground_info(); let old: Option<u64> = .None
+        if info.cells == 0 { cache.cold = true }
         for n in 0..cache.rows.len() { if cache.rows[n].alive && cache.rows[n].entity == e { old = .Some(n); break } }
         let live: u64 = 0
-        if old is .Some(n) { for chunk in cache.rows[n].chunks { if chunk.alive { live += 1 } } }
+        if old is .Some(n) {
+            let row = std.mem.replace(mut cache.rows[n], PageGround { entity: e })
+            for chunk in row.chunks { if chunk.alive { live += 1 } }
+            let allowed = if info.room > PAGE_BUILD_BYTES + metadata { (info.room - PAGE_BUILD_BYTES - metadata) / PAGE_CHUNK_BYTES } else { 0 }
+            while live > allowed && PAGE_BUILD_BYTES + metadata <= info.room {
+                let worst: Option<u64> = .None
+                for k in 0..row.chunks.len() { if row.chunks[k].alive && (worst.is_none() || row.chunks[k].priority > row.chunks[worst ?? 0].priority) { worst = .Some(k) } }
+                let .Some(k) = worst else { break }
+                let key = row.chunks[k].key
+                for actor in mut cache.actors {
+                    let r = page_range(page_actor_bounds(actor, row.at), info)
+                    if r.valid && key.x >= r.ax && key.x <= r.bx && key.z >= r.az && key.z <= r.bz { actor.held = true }
+                }
+                page_seed_holds(mut p.space, cache.actors, cache.cold)
+                page_forget_mesh(mut p.space, row.chunks[k].ground.mesh)
+                free_ground(mut p.space, mut row.chunks[k].ground, mut cache.free, mut p.owners.gone, e)
+                row.chunks[k].alive = false; row.plan_valid = false; live -= 1
+            }
+            cache.rows[n] = move row
+        }
         let bytes = PAGE_BUILD_BYTES + metadata + live * PAGE_CHUNK_BYTES
         let accepted = if info.cells == 0 { source.pin_ground([], bytes) } else if old is .Some(n) { source.pin_ground(cache.rows[n].pins, bytes) } else { source.pin_ground([], bytes) }
-        if !accepted || bytes > info.room { admitted = false; cache.cold = true; note_in(mut cache.noted, "paged collision workspace cannot fit; raise the source limit or reduce separated bodies") }
+        if !accepted || bytes > info.room {
+            admitted = false
+            if info.cells == 0 { cache.cold = true }
+            else if old is .Some(n) {
+                let at = cache.rows[n].at
+                for actor in mut cache.actors { if page_range(page_actor_bounds(actor, at), info).valid { actor.held = true } }
+            }
+            note_in(mut cache.noted, "paged collision workspace cannot fit; raise the source limit or reduce separated bodies")
+        }
     }
     if admitted {
-        page_collect_actors(p, transform, cache.actors, seconds, mut cache.spare)
-        std.mem.swap(mut cache.actors, mut cache.spare)
+        page_collect_actors(p, transform, seconds, mut cache)
         for actor in mut cache.actors {
             if !actor.at.pos.is_finite() || !actor.next.pos.is_finite() || !(actor.reach > 0.0 && actor.reach.is_finite()) {
-                admitted = false; cache.cold = true
+                actor.held = true
                 if actor.target is .Some(target) && !target.pos.is_finite() { actor.target = .None }
                 note_in(mut cache.noted, "paged collision needs finite body places, velocities and outlines; repair the body before selecting its fine chunks")
             }
@@ -237,33 +351,21 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
         row.seen = true; row.followed = info.followed
         if info.cells == 0 { cache.cold = true; cache.rows[n] = move row; return }
         if info.cells < 32 || info.cells % 32 != 0 || !(info.spacing > 0.0 && info.spacing.is_finite()) { cache.cold = true; note_in(mut cache.noted, "paged ground needs positive spacing and cells in multiples of 32"); cache.rows[n] = move row; return }
-        let wishes = std.mem.replace(mut cache.wishes, [])
-        wishes.clear(); wishes.reserve(PAGE_CHUNKS)
-        let fits = true
-        for order in 0..cache.actors.len() {
-            let bounds = page_actor_bounds(cache.actors[order], at)
-            let .Some((ax, az, bx, bz)) = page_chunk_range(bounds, info.cells, info.spacing) else { continue }
-            if (bx - ax + 1).to_u64() * (bz - az + 1).to_u64() > PAGE_CHUNKS { fits = false; continue }
-            for z in az..=bz { for x in ax..=bx { if !page_wish(mut wishes, PageWish { key: sack.GroundChunkKey { x, z }, required: true, order }) { fits = false } } }
-            let last = info.cells / 32 - 1
-            let a = ax - std.num.min(ax, 5); let b = az - std.num.min(az, 5)
-            for z in b..=std.num.min(bz + 5, last) { for x in a..=std.num.min(bx + 5, last) {
-                let dx = if x < ax { ax - x } else if x > bx { x - bx } else { 0 }
-                let dz = if z < az { az - z } else if z > bz { z - bz } else { 0 }
-                let _ = page_wish(mut wishes, PageWish { key: sack.GroundChunkKey { x, z }, near: std.num.max(dx, dz), order })
-            } }
-        }
-        wishes.sort_by { a, b => if a.required != b.required { if a.required { .Less } else { .Greater } } else if a.near != b.near { a.near.cmp(b.near) } else if a.order != b.order { a.order.cmp(b.order) } else if a.key.z != b.key.z { a.key.z.cmp(b.key.z) } else { a.key.x.cmp(b.key.x) } }
-        let capacity = std.num.min(wishes.len(), if info.room > PAGE_BUILD_BYTES + metadata { (info.room - PAGE_BUILD_BYTES - metadata) / PAGE_CHUNK_BYTES } else { 0 })
-        let required: u64 = 0; for wish in wishes { if wish.required { required += 1 } }
-        if !fits || required > capacity { cache.cold = true; note_in(mut cache.noted, "paged collision cannot fit every body's required chunks; raise the source limit or reduce separated bodies"); cache.wishes = move wishes; cache.rows[n] = move row; return }
-        let keys = std.mem.replace(mut cache.keys, [])
-        keys.clear(); keys.reserve(capacity)
-        for k in 0..capacity { keys.push(wishes[k].key) }
+        let limit = std.num.min(PAGE_CHUNKS, if info.room > PAGE_BUILD_BYTES + metadata { (info.room - PAGE_BUILD_BYTES - metadata) / PAGE_CHUNK_BYTES } else { 0 })
+        let changed = page_plan(mut cache, mut row, info, at, source.ground_places(), limit)
+        let capacity = row.pins.len()
         let bytes = PAGE_BUILD_BYTES + metadata + capacity * PAGE_CHUNK_BYTES
-        if !source.pin_ground(keys, bytes) { cache.cold = true; cache.keys = move keys; cache.wishes = move wishes; cache.rows[n] = move row; return }
+        if !source.pin_ground(row.pins, bytes) {
+            for actor in mut cache.actors { if page_range(page_actor_bounds(actor, at), info).valid { actor.held = true; cache.denied += 1 } }
+            row.plan_valid = false; cache.rows[n] = move row; return
+        }
+        // Seed the holds before removing old ground so a distant sleeper is never woken by eviction.
+        if changed {
+            for k in 0..cache.actors.len() { if !row.served[k] { cache.actors[k].held = true } }
+            page_seed_holds(mut p.space, cache.actors, cache.cold)
+        }
         for chunk in mut row.chunks {
-            let keep = false; for key in keys { if chunk.alive && key == chunk.key { keep = true; break } }
+            let keep = chunk.alive && row.wanted.contains(chunk.key)
             if chunk.alive && !keep { page_forget_mesh(mut p.space, chunk.ground.mesh); free_ground(mut p.space, mut chunk.ground, mut cache.free, mut p.owners.gone, entity); chunk.alive = false }
         }
         if row.chunks.len() != capacity {
@@ -271,15 +373,17 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
             let k: u64 = 0; for old in mut row.chunks { if old.alive && k < capacity { chunks[k] = std.mem.replace(mut old, PageChunk {}); k += 1 } }
             row.chunks = move chunks
         }
+        page_index_chunks(mut row)
         let built: u32 = 0
-        for key in keys {
-            let slot: Option<u64> = .None
-            for k in 0..row.chunks.len() { if row.chunks[k].alive && row.chunks[k].key == key { slot = .Some(k); break } }
+        for priority in 0..row.pins.len() {
+            let key = row.pins[priority]
+            let slot = row.chunk_index.lookup(key)
             let k = if slot is .Some(k) { k } else {
                 let empty: Option<u64> = .None; for j in 0..row.chunks.len() { if !row.chunks[j].alive { empty = .Some(j); break } }
-                let .Some(j) = empty else { continue }; row.chunks[j].key = key; row.chunks[j].alive = true; j
+                let .Some(j) = empty else { continue }; row.chunks[j].key = key; row.chunks[j].alive = true; row.chunk_index.insert(key, j); j
             }
             let chunk = std.mem.replace(mut row.chunks[k], PageChunk {})
+            chunk.priority = priority
             if !chunk.ground.ready || chunk.at.scale != at.scale || chunk.revision != info.revision {
                 if built < 2 && source.ground_chunk(key) is .Ready(data) {
                     if !page_loan_valid(data) || data.key != key || data.cells != info.cells || data.spacing != info.spacing {
@@ -298,17 +402,25 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
             }
             row.chunks[k] = move chunk
         }
-        for actor in mut cache.actors {
-            let .Some((ax, az, bx, bz)) = page_chunk_range(page_actor_bounds(actor, at), info.cells, info.spacing) else { continue }
+        let all_ready = row.chunks.all({ c => c.alive && c.ground.ready && c.revision == info.revision && same_place(c.at, at) && c.at.scale == at.scale })
+        for index in 0..cache.actors.len() {
+            let r = cache.ranges[index]
+            if !r.valid { continue }
+            if all_ready && row.served[index] { continue }
+            if page_range_size(r) > capacity {
+                cache.actors[index].held = true; cache.denied += 1
+                if cache.missing.is_none() { cache.missing = .Some(sack.GroundChunkKey { x: r.ax, z: r.az }) }
+                continue
+            }
+            let (ax, az, bx, bz) = (r.ax, r.az, r.bx, r.bz)
             let missing: Option<sack.GroundChunkKey> = .None
             for z in az..=bz { for x in ax..=bx { let key = sack.GroundChunkKey { x, z }; if missing.is_none() && !page_chunk_ready(row, key, info.revision, at) { missing = .Some(key) } } }
             if missing is .Some(key) {
-                actor.held = true
-                if cache.started { note_in(mut cache.noted, "a body is held at its safe place: fine ground chunk (${key.x},${key.z}) is not ready; wait for its page or repair the source file") }
+                cache.actors[index].held = true
+                if cache.missing.is_none() { cache.missing = .Some(key) }
+                if !row.chunk_index.contains(key) { cache.denied += 1 }
             }
         }
-        row.pins.clear(); row.pins.reserve(keys.len()); for key in keys { row.pins.push(key) }
-        cache.keys = move keys; cache.wishes = move wishes
         row.reserved = bytes; row.revision = info.revision; row.cells = info.cells; row.spacing = info.spacing; row.at = at
         cache.rows[n] = move row
     }
@@ -317,9 +429,10 @@ pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut 
     }
     let up = unit_or(p.space.gravity.neg(), math.Vec3.Y)
     for (body, by) in cache.lifted { for actor in mut cache.actors { if actor.body == .Some(body) && by.dot(up) > actor.lift.dot(up) { actor.lift = by; break } } }
-    if !cache.cold && !cache.actors.is_empty() && !cache.actors.any({ a => a.held }) { cache.started = true }
+    if !cache.cold && cache.actors.any({ a => !a.held }) { cache.started = true }
     p.owners.paged = move cache
     page_mark_holds(mut p.space, mut p.owners)
     page_place_pending(mut p.space, mut p.owners)
     page_lift_ready(mut p.space, mut p.owners)
+    page_notice(mut p.owners.paged)
 }

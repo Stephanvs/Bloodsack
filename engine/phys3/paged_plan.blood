@@ -1,0 +1,111 @@
+/// Bounded admission, with player guards first and stable priority among the remaining bodies.
+namespace phys3
+
+@derive(Copy, Eq)
+struct PageRange { valid: bool = false, ax: u32 = 0, az: u32 = 0, bx: u32 = 0, bz: u32 = 0 }
+@derive(Copy)
+struct PageNeed { actor: u64, rank: u32, distance: u64 }
+
+fn page_range(bounds: Bounds, info: sack.PagedGroundInfo) -> PageRange {
+    if info.cells < 32 || !(info.spacing > 0.0 && info.spacing.is_finite()) { return PageRange {} }
+    if !bounds.min.is_finite() || !bounds.max.is_finite() { return PageRange {} }
+    if page_chunk_range(bounds, info.cells, info.spacing) is .Some((ax, az, bx, bz)) { PageRange { valid: true, ax, az, bx, bz } } else { PageRange {} }
+}
+fn page_range_size(r: PageRange) -> u64 { if r.valid { (r.bx - r.ax + 1).to_u64() * (r.bz - r.az + 1).to_u64() } else { 0 } }
+
+fn page_index_chunks(mut row: PageGround) {
+    row.chunk_index.clear(); row.chunk_index.reserve(row.chunks.len())
+    for k in 0..row.chunks.len() { if row.chunks[k].alive { row.chunk_index.insert(row.chunks[k].key, k) } }
+}
+
+fn page_add_wish(mut cache: PagedGroundCache, key: sack.GroundChunkKey, limit: u64) -> bool {
+    if cache.wish_index.contains(key) { return true }
+    if cache.wishes.len() >= limit { return false }
+    cache.wish_index.insert(key, cache.wishes.len())
+    cache.wishes.push(PageWish { key, required: true })
+    true
+}
+
+fn page_add_range(mut cache: PagedGroundCache, r: PageRange, limit: u64) -> bool {
+    if !r.valid { return true }
+    if page_range_size(r) > limit { return false }
+    let added: u64 = 0
+    for z in r.az..=r.bz { for x in r.ax..=r.bx { if !cache.wish_index.contains(sack.GroundChunkKey { x, z }) { added += 1 } } }
+    if cache.wishes.len() + added > limit { return false }
+    for z in r.az..=r.bz { for x in r.ax..=r.bx { let _ = page_add_wish(mut cache, sack.GroundChunkKey { x, z }, limit) } }
+    true
+}
+
+fn page_need_distance(r: PageRange, focus: Vec<sack.GroundChunkKey>) -> u64 {
+    let x = (r.ax + r.bx) / 2; let z = (r.az + r.bz) / 2
+    let closest = std.u64.MAX
+    for f in focus {
+        let dx = if x > f.x { x - f.x } else { f.x - x }; let dz = if z > f.z { z - f.z } else { f.z - z }
+        closest = std.num.min(closest, dx.to_u64() * dx.to_u64() + dz.to_u64() * dz.to_u64())
+    }
+    if focus.is_empty() { 0 } else { closest }
+}
+
+fn page_focus_ring(mut cache: PagedGroundCache, ring: u32, cells: u32, limit: u64) {
+    let last = cells / 32 - 1
+    for n in 0..cache.focus.len() {
+        let f = cache.focus[n]
+        let ax = f.x - std.num.min(f.x, ring); let az = f.z - std.num.min(f.z, ring)
+        for z in az..=std.num.min(f.z + ring, last) { for x in ax..=std.num.min(f.x + ring, last) {
+            let dx = if x > f.x { x - f.x } else { f.x - x }; let dz = if z > f.z { z - f.z } else { f.z - z }
+            if std.num.max(dx, dz) == ring { let _ = page_add_wish(mut cache, sack.GroundChunkKey { x, z }, limit) }
+        } }
+    }
+}
+
+fn page_plan(mut cache: PagedGroundCache, mut row: PageGround, info: sack.PagedGroundInfo, at: sack.Transform3, places: [math.Vec3], limit: u64) -> bool {
+    cache.ranges.clear(); cache.ranges.reserve(cache.actors.len())
+    cache.focus.clear(); cache.focus.reserve(places.len())
+    for p in places { let r = page_range(Bounds.around(p, math.Vec3.ZERO), info); if r.valid { let key = sack.GroundChunkKey { x: r.ax, z: r.az }; if !cache.focus.contains(key) { cache.focus.push(key) } } }
+    let changed = !row.plan_valid || row.plan_limit != limit || row.planned.len() != cache.actors.len() || row.focus != cache.focus || row.cells != info.cells || row.spacing != info.spacing
+    let same_mapping = same_place(row.at, at) && row.at.scale == at.scale && row.cells == info.cells && row.spacing == info.spacing && row.planned.len() == cache.actors.len()
+    for n in 0..cache.actors.len() {
+        let r = if same_mapping && cache.actors[n].bounds_same { row.planned[n] } else { page_range(page_actor_bounds(cache.actors[n], at), info) }
+        cache.ranges.push(r)
+        if !changed && (row.planned[n] != r || row.plan_awake[n] != cache.actors[n].awake) { changed = true }
+    }
+    if !changed { return false }
+    cache.order.clear(); cache.order.reserve(cache.actors.len())
+    for n in 0..cache.actors.len() { if cache.ranges[n].valid {
+        let distance = page_need_distance(cache.ranges[n], cache.focus)
+        let near: u32 = if distance <= 4 { 0 } else { 2 }
+        cache.order.push(PageNeed { actor: n, rank: near + if cache.actors[n].awake { 0 } else { 1 }, distance })
+    } }
+    cache.order.sort_by { a, b => if a.rank != b.rank { a.rank.cmp(b.rank) } else if a.distance != b.distance { a.distance.cmp(b.distance) } else { a.actor.cmp(b.actor) } }
+    cache.wishes.clear(); cache.wishes.reserve(limit)
+    cache.wish_index.clear(); cache.wish_index.reserve(limit)
+    // Every followed centre gets its first chunk before any complete guard is filled.
+    page_focus_ring(mut cache, 0, info.cells, limit)
+    for n in 0..cache.order.len() { let need = cache.order[n]; if need.rank < 2 { let r = cache.ranges[need.actor]; let _ = page_add_range(mut cache, r, limit) } }
+    // Leave room for remote awake bodies and sleepers after the inner player guard.
+    let guard = std.num.max(cache.wishes.len(), limit * 4 / 5)
+    for ring in 1..=4u32 { page_focus_ring(mut cache, ring, info.cells, guard) }
+    for n in 0..cache.order.len() { let r = cache.ranges[cache.order[n].actor]; let _ = page_add_range(mut cache, r, limit) }
+    page_focus_ring(mut cache, 5, info.cells, limit)
+    // A custom source without followed places uses the first, highest-priority body as its guard.
+    if cache.focus.is_empty() && !cache.order.is_empty() {
+        let r = cache.ranges[cache.order[0].actor]
+        cache.focus.push(sack.GroundChunkKey { x: (r.ax + r.bx) / 2, z: (r.az + r.bz) / 2 })
+        for ring in 1..=5u32 { page_focus_ring(mut cache, ring, info.cells, limit) }
+        cache.focus.clear()
+    }
+    row.pins.clear(); row.pins.reserve(cache.wishes.len())
+    row.wanted.clear(); row.wanted.reserve(cache.wishes.len())
+    for wish in cache.wishes { row.pins.push(wish.key); row.wanted.insert(wish.key, true) }
+    row.served.clear(); row.served.reserve(cache.ranges.len())
+    for r in cache.ranges {
+        let served = !r.valid || page_range_size(r) <= row.pins.len()
+        if r.valid && served { for z in r.az..=r.bz { for x in r.ax..=r.bx { if !row.wanted.contains(sack.GroundChunkKey { x, z }) { served = false } } } }
+        row.served.push(served)
+    }
+    row.planned.clear(); row.planned.reserve(cache.ranges.len()); for r in cache.ranges { row.planned.push(r) }
+    row.plan_awake.clear(); row.plan_awake.reserve(cache.actors.len()); for actor in cache.actors { row.plan_awake.push(actor.awake) }
+    row.focus.clear(); row.focus.reserve(cache.focus.len()); for f in cache.focus { row.focus.push(f) }
+    row.plan_limit = limit; row.plan_valid = true
+    true
+}

@@ -1512,9 +1512,14 @@ ground.show(w.land, w.transform)
 
 Collision builds at most two fine chunks per source per call and reuses bounded local mesh slots.
 Its source pins, meshes, metadata, one builder and checkpoint scratch share the source limit.
+Followed player places get room first, then nearby awake bodies and distant sleepers. Bodies whose
+complete ranges do not fit wait individually; a crowded source does not pause a served player.
+The wait diagnostic keeps one current line with a body count and the latest missing chunk.
 Snapshots store canonical fine samples and immutable keys and stamps, then rebuild the same mesh
-slots before stepping. A whole source or physics checkpoint that cannot fit its reserved scratch
-is refused by name before making its large copies; incremental world checkpoints remain future work.
+slots before stepping. Only the ground's samples count against its checkpoint allowance; ordinary
+body state keeps its usual snapshot path. A source checkpoint that cannot fit its own available
+room is refused before its large copies, and raising its limit can help. Restoring currently makes
+a temporary copy of the old world's expanded meshes; incremental world checkpoints remain future work.
 
 Provide `ground.Show` and lend `ground.show(w.land, w.transform)` in the normal drawing callback.
 One global patch mesh covers the source. Missing areas borrow parents while healthy areas keep

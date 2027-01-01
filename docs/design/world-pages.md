@@ -80,20 +80,37 @@ may share a world with unrelated bodies. Source, drawing and collision comments 
 Paged physics bytes retain canonical fine samples, global chunk keys and immutable stamps in
 stable mesh slots, rather than expanded triangles, adjacency and BVHs. Restore rebuilds these
 derived caches before the next step. Ordinary space bytes keep their existing format.
-`sack.snapshot` checks the exact encoded physics size before allocating its output; a large whole
-source checkpoint is likewise refused before copying its directory or resident page bytes.
-The 8 MiB scratch allowance covers the accepted compact outputs and their copies. These are bounded
-whole checkpoints, not an incremental save of the complete explored source.
+`sack.snapshot` checks only the ground's compact samples and slot markers against its 8 MiB scratch,
+including copies. Ordinary bodies, contacts and authored meshes do not enter that ground allowance.
+The source checks its own directory and resident bytes against unused source room plus idle checkpoint
+scratch before copying them; raising the source limit can make a refused checkpoint fit.
+These are whole checkpoints, not an incremental save of the complete explored source.
 
-The focused adapter suite passes 13 cases, including exact continued stepping after snapshot,
+Known limit: transactional `World.reload` first clones the current world, including its expanded
+ground meshes, before it reads the compact saved samples. The encoded checkpoint contains no expanded
+meshes, but this short-lived old-world copy is additional memory during restore. Replay duplication
+also retains its existing full-world copy semantics. A reload-specific copy seam remains future work.
+
+Admission gives followed player centres and nearby moving bodies priority, then awake bodies and
+sleepers by distance with stable ties. Unserved ranges wait individually. An oversized requirement
+union cannot freeze served players. Sleeping bodies retain their sleeping groups through eviction
+and become pushable normally when the player approaches. One updating problem gives the current
+held count and latest missing chunk, rather than appending one problem per place.
+Actor lookups use stable body indices and the owner's sparse entity index; only new bodies and
+movers need a fallback map. Holds use union-find over solver contacts, sleeping groups, joints and
+wheel contacts. New contact propagation runs through the solver's existing broad phase.
+Unchanged actor ranges and ready selected chunks reuse their plan without sorting or per-chunk searches.
+
+The focused adapter suite includes exact continued stepping after snapshot,
 sleeping contact preservation, disabled and directly added bodies, a connected joint group,
 late first data, delayed teleports, movers, custom seconds and raised replacement chunks.
 The finished rough-landscape walk and speed/I/O measurements are not yet claimed.
-The full physics package passes 267 cases and sack passes 463. Worlds passes its previous 99 cases
-and the corrected checkpoint preflight case separately. The paged-to-ordinary stand_on refusal
-passes. Disabling the solver mask or writing expanded checkpoint meshes makes the intended focused
-test fail; both deliberate faults were restored. API generation and diff checks pass. These are
-CPU correctness and capacity checks, with no processor-time or finished-walk claim.
+The crowded-source test walks 2,160 steps among 300 distant sleeping crates: the player is never held,
+reaches and pushes a 20-kg crate, while a distant crate stays asleep. A 2,000-body source saves more
+than the former 768 KiB physics cap and continues byte for byte after restore. The paged-to-ordinary
+stand_on refusal passes. Disabling the solver mask or writing expanded checkpoint meshes makes the
+intended focused test fail; both deliberate faults were restored. Final package counts and repeated
+CPU times are recorded with their measured source below. No finished-walk claim is made yet.
 
 ## Follow-up to the read-only drawing piece
 
