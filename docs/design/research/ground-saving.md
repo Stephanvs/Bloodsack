@@ -168,6 +168,8 @@ retains its old layout and allocates no save workspace or storage jobs.
 
 Part C adds 32 passing JavaScript checks across store codec, host, lifecycle, files and saves,
 and 30 focused Blood checks: 12 browser-bridge, seven saved-ground and 11 web-packer checks.
+Its implementation is `dc8510f5a6455d377e614485111e0c0f4fc2330c4fcc24cf99e810a9d09b4aa9`;
+the [browser results](ground-saving-browser.json) retain commands, counts and interrupted roots.
 The real browser proof covers native wire bytes, one-transaction publication, injected quota
 rollback, abort after head put, object reads, exact old roots, retry, stale connections, copying,
 deletion and bounded history. A production module worker performs the same commit.
