@@ -1,6 +1,6 @@
 # A design view while the game runs
 
-Steps one and two are approved and implemented. Step three awaits a separate review.
+All three approved steps are implemented. Step three's evidence is ready for review.
 
 ## What the author does
 
@@ -10,8 +10,8 @@ arcs or scale handles, with numbers and an optional grid: in the picture plane
 for 2D, on chosen axes/planes for 3D, through the clicked player's view. Escape
 cancels; one drag is one Undo. Physics, effects and game time stay stopped.
 
-In step three, Add will offer the level's kinds and required values; click to
-place one. Delete will show which children go too; Undo will restore them. Save level previews the changed
+Build level offers the level's kinds, their comments, a search and required values; click to
+place one, or hold Shift to repeat. Duplicate or Ctrl+D keeps authored values. Delete shows which children go too; Undo restores them. Save level previews the changed
 lines and writes the original project asset. Restart keeps the arrangement;
 Go continues the stopped run with the accepted edits.
 
@@ -49,8 +49,8 @@ keeps the numeric inspector.
 ## Runtime things, undo and disk changes
 
 A code-made thing says **Made by code, in no level file. Copy the line into your code.** Move it for this run,
-or, in step three, explicitly choose Place in level, a file and declared kind. Adopt its pose
-with the kind's defaults. Warn that its code spawn still runs and may duplicate
+or explicitly choose Place in level, a file and declared kind. Adopt the current writable values
+of that kind. Warn that its code spawn still runs and may duplicate
 it at restart; removing that spawn is a code edit. Do not guess its kind.
 
 Undo/Redo changes the draft and preview, including children and links, never
@@ -58,8 +58,8 @@ disk. Undo after Save makes it dirty again. Go/Step applies the accepted batch
 as recorded input and ends this authoring undo session. Back rewinds gameplay,
 never a disk save; dirty drafts require Save or Discard before Back/Restart.
 Historical source versions stay temporary until restarted against the current
-file. Structural commands also need recorded input and a version decision in
-step three.
+file. Structural commands use guarded version-one `arrange 1` input that carries
+entity identities, components, links and the level stage, leaving unrelated resources live.
 
 Save validates, checks the exact bytes last read, then atomically replaces the
 file through the host. Changed/missing files refuse Save and retain the draft:
@@ -86,9 +86,11 @@ Leave out terrain/tile painting, prefab-definition editing or deleting a
 prefab's internal child, reparenting, arbitrary code rewriting, collision
 resizing, custom-draw adapters, sleeping streamed regions, multi-selection,
 collaboration and undo across resumed sessions. No separate editor executable
-and no editor state or cost in an ordinary game build.
+and no authoring UI or source identities in an ordinary game build. Shared
+recording support and its measured code-size change are reported in the evidence.
 
 Step-two evidence: [source saving, 3D poses and ordinary replay](research/design-view-step-two.md).
+Step-three evidence: [building Hopper with the tool, ownership and replay](research/design-view-step-three.md).
 
 Evidence: [loading/capture](../../engine/worlds/load.blood),
 [text/hierarchy tests](../../examples/worlds_check/level_tests.blood),

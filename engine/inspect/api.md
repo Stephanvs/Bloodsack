@@ -2,11 +2,12 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 49
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 31 types and 49
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
 |---|---|
+| `building` | Kinds, placement and structural gestures of a stopped authoring session |
 | `effects` | The live effect tab |
 | `handles` | Screen-sized placement handles |
 | `level_files` | File requests of the level editor |
@@ -18,6 +19,35 @@ functions of the package, in the namespace `inspect`.
 | `placing` | A stopped edit session |
 | `run` | The loop of a game that somebody looks into |
 | `whose` | Which entity something in the picture belongs to |
+
+## `building.blood`: Kinds, placement and structural gestures of a stopped authoring session
+
+```blood
+/// One value in a kind's level form.
+@derive(std.Json)
+pub struct BuildField { pub path: str, pub value: str, pub required: bool }
+
+/// A kind declared by the game's own level loader.
+@derive(std.Json)
+pub struct BuildKind { pub name: str, pub doc: str, pub text: str, pub fields: Vec<BuildField>, pub dims: u32 }
+
+/// What the Build panel shows. It belongs to the inspector alone.
+pub struct BuildBoard {
+    pub available: bool = false
+    pub kinds: Vec<BuildKind> = []
+    pub files: Vec<str> = []
+    pub search: str = ""
+    pub selected: str = ""
+    pub file: str = ""
+    pub values: Map<str, str> = Map.new()
+    pub chosen: Set<str> = Set.new()
+    pub armed: bool = false
+    pub ready: bool = false
+    pub remove: Vec<str> = []
+    pub undo: u64 = 0
+    pub redo: u64 = 0
+}
+```
 
 ## `effects.blood`: The live effect tab
 
@@ -196,6 +226,8 @@ pub enum Ask {
     PlaceUndo, PlaceRedo, PlaceDiscard, CopyPlacement(bool)
     PlaceNumber(u64, str), PlaceApply
     LevelPreview, LevelSave, LevelReload, LevelCopy
+    ArrangeBuild, ArrangeSearch(str), ArrangeKind(u64), ArrangeFile(u64), ArrangeValue(str, str), ArrangeChoose(str)
+    ArrangeArm, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
 }
 
 /// More fields than any component has.
@@ -253,6 +285,7 @@ pub struct Thing {
 /// Everything that the panel shows.
 pub struct Board {
     pub levels: LevelsBoard = LevelsBoard {}
+    pub build: BuildBoard = BuildBoard {}
     pub effects: EffectsBoard = EffectsBoard {}
     pub placement: PlacementBoard = PlacementBoard {}
     pub held: bool = false

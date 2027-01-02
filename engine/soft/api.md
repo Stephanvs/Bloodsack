@@ -54,6 +54,8 @@ pub struct Owners {
     // private state
 }
 
+/// Everything this module stores: `pub soft: soft.Part = soft.Part {}`.
+@derive(sack.Part)
 pub struct Part {
     pub sheet: sack.Store<Sheet> = sack.Store.new()
     pub rope: sack.Store<Rope> = sack.Store.new()

@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 202 types and 524 functions, in the namespace `sack`.
+Every game has it. These are its 205 types and 531 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -117,6 +117,7 @@ Every game has it. These are its 202 types and 524 functions, in the namespace `
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
 | `aloud` | Menus that are read aloud, for somebody who cannot see them or cannot read them well |
+| `arrangement` | Atomic recorded entity arrangements, with an exact before-state guard and part ownership checks |
 | `arriving` | How a loading page waits for the first picture of a game |
 | `bodies` | The small part of a physics package that another module needs to read and push a body |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
@@ -188,6 +189,8 @@ pub trait Part {
     /// Hands over what `between` has noted. A network session shows a copy of the world that the steps run in, and makes a new
     /// one after each step: `next` is that copy, and `old` the one that heard the step begin.
     fn keep(mut next: Self, mut old: Self) {}
+    /// Retires outside data when entities are added or removed by a recorded arrangement. Set handled after checking ownership.
+    fn arranged(mut p: Self, mut x: ArrangementLife) {}
 }
 
 pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
@@ -268,6 +271,14 @@ pub trait World {
     /// Reads what `save` wrote into a copy of this world. `rest` reads what comes after it. The copy takes
     /// the place of this world when `rest` says yes, and otherwise nothing changes.
     fn reload(mut w: Self, mut from: Loader, rest: (mut Loader) -> bool) fails { BadSnapshot } { fail unsaved() }
+    /// The entities, component stores, links and level identities used by a recorded arrangement. Other resources stay live.
+    fn save_arrangement(w: Self, mut out: Saver) fails { BadSnapshot } { fail unsaved() }
+    /// Their shape, independent of unrelated resource and inspector state.
+    fn arrangement_shape(probe: Option<Self>, mut out: Shapes) {}
+    /// Loads an arrangement into a copy and commits it only when every byte and ownership check succeeds.
+    fn reload_arrangement(mut w: Self, mut from: Loader, rest: (mut Loader) -> bool) fails { BadSnapshot } { fail unsaved() }
+    /// Lets parts retire outside data of removed entities. An objection leaves the original arrangement unchanged.
+    fn arranged(mut w: Self, before: Vec<Id>) -> str { "This world has no arrangement lifecycle." }
     /// `Heavy.share` of every part with a `sack.Crew`: how many pieces of work there are now.
     fn share(mut w: Self) -> u64 { 0 }
     /// `Heavy.trade` of the part that piece `at` belongs to.
@@ -293,6 +304,8 @@ pub trait World {
 pub struct WorldAttrs {
     /// Hold the first fixed step until this resource or part has shown its opening page. It need not derive World.
     pub opens_paused: bool = false
+    /// Opt into recorded arrangements without a level stage. File-level worlds need no setting.
+    pub arrangements: bool = false
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -3833,6 +3846,46 @@ pub fn Reader.language(r: Reader) -> str
 /// One frame: what the game said, what is on the screen, and how things stand. Call it also while nobody listens, with an empty
 /// `OnScreen`, or the phrases are lost.
 pub fn Reader.hear(mut r: Reader, said: Spoken, shown: OnScreen, now: Listening) -> Reads
+```
+
+## `arrangement.blood`: Atomic recorded entity arrangements, with an exact before-state guard and part ownership checks
+
+```blood
+/// A version-one recorded arrangement. The optional editor data never enters the world's shape.
+@derive(std.Json)
+pub struct Arrangement {
+    pub shape: u64
+    pub before: str
+    pub after: str
+    pub editor: str = ""
+}
+
+/// Encodes one saved value for a tool. Reading it requires the same type and all of its bytes.
+pub fn saved_text<T: Saved>(value: T) -> str fails { BadSnapshot }
+
+/// Reads a value written by saved_text, refusing trailing bytes or malformed text.
+pub fn saved_value<T: Saved>(text: str) -> T fails { BadSnapshot }
+
+/// A part's answer about data it owns outside component stores.
+pub struct ArrangementCheck { pub handled: bool, pub why: str = "" }
+
+/// Entity identities before and after a structural gesture, with a part's ownership answer.
+pub struct ArrangementLife { pub before: Vec<Id>, pub after: Vec<Id>, pub handled: bool = false, pub why: str = "" }
+
+/// Called by derived worlds for a part's arrangement lifecycle.
+pub fn part_arranged<P: Part>(mut p: P, before: Vec<Id>, after: Vec<Id>) -> ArrangementCheck
+
+/// Whether an arrangement removes an entity, including replacement at the same slot.
+pub fn arrangement_removed(before: Vec<Id>, after: Vec<Id>) -> bool
+
+/// A resource without entity references needs no retirement hook. Unknown ownership refuses the change by its resource name.
+pub fn arrangement_resource_ok<T: Dump>(value: T) -> bool
+
+/// A guarded edit of an entity arrangement. Unrelated resources, context, clock, files and host state stay live.
+pub fn arrangement<W: World>(before: W, after: W, editor: str = "") -> Edit fails { BadSnapshot }
+
+/// Applies a recorded arrangement atomically. An incompatible or diverged world stays exactly as it was.
+pub fn apply_arrangement<W: World>(mut world: W, text: str) -> str
 ```
 
 ## `arriving.blood`: How a loading page waits for the first picture of a game

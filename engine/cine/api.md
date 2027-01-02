@@ -122,6 +122,8 @@ pub struct Live3 {
     pub any: bool = false
 }
 
+/// Everything this module stores. A game puts one in its world: `pub cine: cine.Part = cine.Part {}`.
+@derive(sack.Part)
 pub struct Part {
     pub subject: sack.Store<Subject> = sack.Store.new()
     pub cam2: sack.Store<Cam2> = sack.Store.new()

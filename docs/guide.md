@@ -2490,6 +2490,8 @@ arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a
 or **Degrees**. Escape cancels a drag; Ctrl+Z and Ctrl+Y undo and redo. A second
 click at the same place chooses the thing behind it, within that player's view.
 The panel shows the parent chain; moving a child changes its local offset.
+In 3D, click the red, green or blue Turn ring to choose X, Y or Z. Selected
+model bounds shine faintly where another model hides them.
 Game time and physics stay stopped. **Go** or **Step** applies the changes as
 recorded input, teleports moved physics bodies, and ends this undo list.
 
@@ -2511,6 +2513,25 @@ or read-only original refuses Save and keeps your draft; **Save copy** writes a
 new `level-copy-#.level` in the recording folder. **Copy level file** copies the
 whole file with your changes. Code-made things and inline levels still offer
 **Copy code** for the exact transform or local offset. Their code is not rewritten.
+
+**Build level** lists the loaded level's declared kinds, with their comments and
+a search. Choose a file and kind, confirm any marked required values, then
+**Place on grid** and click the picture. Hold Shift to place several; Escape
+stops. In 2D the pointer gives the place; in 3D it meets a model's bounds or the
+ground plane. A new placement follows the last of its kind, using its writing
+style, or goes at the end of the file.
+
+**Duplicate** or Ctrl+D copies every authored value, including pending pose
+edits. **Delete...** names the things that go too; selecting an internal prefab
+member deletes its whole instance. Undo restores components, children and links
+without advancing physics. **Adopt selected thing** uses the declared kind's
+current writable values; its code spawn still needs removing in code before
+restart. Structural changes join the same guarded source review and Save.
+
+Streamed levels, cached 3D terrain and unknown outside ownership refuse deletion
+by name and suggest editing the file and restarting. Games with `fx.Stage`
+refuse structural authoring because their inspector recordings currently need
+`--inspect` replay; edit their level file and restart instead.
 
 In **Effects**, the inspector lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Changes follow Back and replay with `--inspect --replay`. The preview loops after a half-second pause and waits with a stopped game. Layout, shapes, forces and looks stay fixed.
 

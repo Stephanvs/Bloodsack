@@ -46,6 +46,8 @@ pub struct Playing {
 /// `fx.Playing.of(torch)`.
 pub fn Playing.of(effect: Kind) -> Playing
 
+/// Everything this module stores. A game puts one in its world.
+@derive(sack.Part)
 pub struct Part {
     pub playing: sack.Store<Playing> = sack.Store.new()
     pub stage: Stage = Stage {}

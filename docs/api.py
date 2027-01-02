@@ -185,7 +185,7 @@ PROGRAMS = {
 }
 
 TYPE_START = re.compile(r"pub (linear )?(struct|enum|trait|service)\b|pub extern service\b")
-ATTRIBUTE = re.compile(r"^(@[a-z_]+(\([^)]*\))? *)+")
+ATTRIBUTE = re.compile(r"^(@[A-Za-z_][A-Za-z_0-9.]*(\([^)]*\))? *)+")
 PRIVATE_MEMBER = re.compile(r"\s+priv ")
 DERIVED = "Called by derived code"
 
