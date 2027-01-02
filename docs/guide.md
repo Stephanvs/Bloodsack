@@ -17,7 +17,7 @@ blood run sack_tool.main -- check
 
 You should see a title with **Play**. Press Enter or click Play: yellow stars fall towards a blue basket. Move with A/D, the arrow keys or the left stick. Three missed stars end the game. Close the window to return to the terminal. The last command checks the game and its tests.
 
-The project has its own engine, guide and API pages. You can read its topic pages offline. For 3D, add `--3d` to the first command; the colour and movement ideas are the same, and [the 3D page](guide/3d.md) explains models, lamps and effects. On Linux, follow [the SDL setup](linux.md) first.
+The project has its own engine, guide and API pages. You can read its topic pages offline. For **3D**, add `--3d` to the first command: the basket is a blue ball on a green yard, and W/A/S/D moves it. Follow the matching column below; [the 3D page](guide/3d.md) goes further. On Linux, follow [the SDL setup](linux.md) first.
 
 Without a window or graphics card, use `blood run sack_tool.main -- shot --replay play.txt`. Open `game.png`: it shows gameplay after the recording presses Play. Without `--replay play.txt`, the picture shows the title.
 
@@ -25,37 +25,45 @@ Without a window or graphics card, use `blood run sack_tool.main -- shot --repla
 
 Allow about a minute to find and edit the line, then wait for the shorter rebuild.
 
-Open `game/game.blood` and find `fn draw_basket`. Its rectangle has this colour:
+Open `game/game.blood`:
 
-```text
-color: sack.Color.rgb(0.45, 0.75, 1.0)
-```
+| | 2D | 3D (`--3d`) |
+|---|---|---|
+| Find | `fn draw_basket`, its rectangle's colour | `struct BasketKind`, its mesh's colour |
+| Replace | `sack.Color.rgb(0.45, 0.75, 1.0)` | `sack.Color.rgb(0.2, 0.5, 1.0)` |
+| With | `sack.Color.ORANGE` | `sack.Color.ORANGE` |
 
-Replace just that expression with:
-
-```text
-color: sack.Color.ORANGE
-```
-
-Save, then run `blood run sack_tool.main -- run` again and press Play. **The basket should now be orange.** The stars, movement and score stay as they were. Use the same `shot --replay play.txt` command if you are working without a window.
+Save, then run `blood run sack_tool.main -- run` again and press Play. **The basket or ball should now be orange.** Use the same `shot --replay play.txt` command without a window.
 
 ## 2. Choose the speed
 
 This edit takes a few seconds. Let the rebuild finish before comparing the movement.
 
-Find `fn steer`. Change the `15.5` in its velocity line to `8.0`. Save and run again. **The basket should take about twice as long to cross the screen.** It is a speed in metres per second; the engine's fixed step applies the elapsed time.
+Find `fn steer`:
+
+| | 2D | 3D (`--3d`) |
+|---|---|---|
+| Change the speed | `15.5` to `8.0` | `scale(7.0)` to `scale(3.5)` |
+
+Compare before and after with `blood run sack_tool.main -- shot --replay move.txt`. This recording presses Play, waits for loading, then holds D for **half a second**. Before the edit it travels 7.75 metres in 2D or 3.5 in 3D; afterwards, 4 or 1.75. **The second picture should stop about halfway to the first position.** Neither reaches the edge, so clamping cannot hide the difference. Speeds are metres per second.
 
 ## 3. Draw something of your own
 
 Allow another minute to add and adjust this line. The first software `shot` build can take a minute of its own; following pictures reuse it.
 
-Still in `fn draw_basket`, add this line after `scene.background = ...`, before the join that draws the basket:
+**2D:** in `fn draw_basket`, add this line after `scene.background = ...`, before the join that draws the basket:
 
 ```text
 scene.shape(sack.Shape2.circle(math.Vec2.new(-9.0, 5.0), 0.7), color: sack.Color.YELLOW)
 ```
 
-Save and run. **A small yellow sun should now stay near the upper left of the play area.** Change `-9.0` and `5.0` to move it, or `0.7` to make it bigger. The camera fits a world 32 metres wide and 18 high, centred at zero; X goes right and Y goes up.
+**3D:** in `fn draw_yard`, after `scene.sky.ground = ...`, add a yellow ball above the yard:
+
+```text
+scene.model(sack.BALL, sack.Transform3 { pos: math.Vec3.new(-4.0, 3.0, -4.0), scale: 1.4 }, color: sack.Color.YELLOW)
+```
+
+Save and run, or take another `shot --replay play.txt`. **A yellow sun marker should stay near the upper left of the play area.** In 2D, `[-9, 5]` is its centre and `0.7` its radius. In 3D, `[-4, 3, -4]` is its place and `1.4` its diameter; +Y is up. This is a drawn shape, so the existing sunlight stays as it was.
 
 ![After the three edits: an orange basket and a yellow sun.](guide/pictures/first-changes.png)
 

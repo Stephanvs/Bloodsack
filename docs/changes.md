@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **The first page works in 2D and 3D.** New projects include `move.txt`, which presses Play and moves right for half a second. Use `sack shot --replay move.txt` to compare the guide's speed edit without reaching the edge. `play.txt` keeps its stationary picture. The guide gives matching colour, speed and sun expressions for each starter.
+
 - **Ground with an edits file is made with its own name:** `worlds.Terrain.with_edits(64, 0.5, "yard.edits")` in the place of `Terrain.new(64, 0.5, edits: "yard.edits")`. So `worlds.Terrain.new(32, 1.0)` may again stand in the declaration of a world, which the compiler refuses for a call that leaves out an optional argument.
 
 - **A typed or dragged size, and a turn in 2D, can be saved in the level builder.** The stopped game showed them, and then Save refused with "the size needs a number above zero", also for things placed just before. The panel also calls a thing by the kind that its level file names, when two kinds have the same components.

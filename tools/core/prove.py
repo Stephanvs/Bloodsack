@@ -25,7 +25,7 @@ Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer
 - `sack run --inspect` must make a copy that compiles, and in that copy, where the engine measures, the tests of
   `engine/inspect` must find out which system changed what.
 
-The eleven parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
+The named parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
 """
 import os
 import re
@@ -188,6 +188,70 @@ def in_3d(program, tmp):
         if code != 0 or ("note: no hook of game calls `phys3." in out) != told:
             return [f"`sack check` must {'say that no hook calls' if told else 'not speak of'} the systems of phys3 here. It ended with {code}:\n{out}"]
     print("prove: a new game in 3D passes `sack check`, is measured, has its picture taken, and only a forgotten package has a note")
+    return []
+
+
+def first_hour(program, tmp):
+    """The guide's three edits work in each starter, and the actual movement recording proves the speed."""
+    guide = read(f"{ROOT}/docs/guide.md")
+    suns = re.findall(r"```text\n(scene\.(?:shape|model).*?)\n```", guide, re.S)
+    if len(suns) != 2:
+        return ["the first page must show one complete sun expression for each starter"]
+    for deep in (False, True):
+        name = "first_deep" if deep else "first_flat"
+        code, out = sack(program, tmp, "new", name, *(["--3d"] if deep else []))
+        if code:
+            return [f"the first-page project could not be made:\n{out}"]
+        folder = f"{tmp}/{name}"
+        source = read(f"{folder}/game/game.blood")
+        draws = "draws3" if deep else "draws2"
+        distance = "1.75" if deep else "4.0"
+        sun = """
+        let .Some(sun) = t.scene.draws3.find({ d => d.color == sack.Color.YELLOW }) else { assert false; return }
+        let .Some(pixel) = t.scene.pixel_of(sun.pos) else { assert false; return }
+        assert pixel.x > 0.0 && pixel.x < t.scene.camera.view.x * 0.5
+        assert pixel.y > 0.0 && pixel.y < t.scene.camera.view.y * 0.5
+""" if deep else "assert t.scene.draws2.any({ d => d.color == sack.Color.YELLOW && d.pos.x < 0.0 && d.pos.y > 0.0 })"
+        replay = 'let t = sack.replay<World>(sack.Recording.parse(std.sys.Fs.read_text("move.txt")?)?, headless.files()?)?'
+        checks = f"""
+namespace {name}
+test "first page movement stops halfway before the edge" {{
+    provide {{ std.sys.Host }} {{
+        {replay}
+        let who = t.world.basket.first() ?? {{ assert false; return }}
+        assert t.world.transform.get(who) is .Some(at) && (at.pos.x - {distance}).abs() < 0.01
+    }}
+}}
+test "first page colour belongs to the player" {{
+    provide {{ std.sys.Host }} {{
+        {replay}
+        assert t.scene.{draws}.any({{ d => d.color == sack.Color.ORANGE }})
+    }}
+}}
+test "first page sun stays in the upper left" {{
+    provide {{ std.sys.Host }} {{
+        {replay}
+        {sun}
+    }}
+}}
+"""
+        write(f"{folder}/game/first_page_tests.blood", checks)
+        command = ["blood", "test", "game/first_page_tests.blood", "--show-output"]
+        before = subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8")
+        if before.returncode == 0 or "failed=3" not in before.stdout + before.stderr:
+            return [f"all three first-page tests must detect the unedited {name} starter:\n{before.stdout}{before.stderr}"]
+        colour = "sack.Color.rgb(0.2, 0.5, 1.0)" if deep else "sack.Color.rgb(0.45, 0.75, 1.0)"
+        speed = "scale(7.0)" if deep else "* 15.5"
+        slower = "scale(3.5)" if deep else "* 8.0"
+        anchor = "scene.sky.ground = sack.Color.rgb(0.04, 0.05, 0.12)" if deep else "scene.background = sack.Color.rgb(0.04, 0.05, 0.12)"
+        if any(source.count(old) != 1 for old in (colour, speed, anchor)):
+            return [f"the first page no longer matches the {name} starter"]
+        changed = source.replace(colour, "sack.Color.ORANGE").replace(speed, slower).replace(anchor, anchor + "\n    " + suns[deep])
+        write(f"{folder}/game/game.blood", changed)
+        after = subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8")
+        if after.returncode:
+            return [f"the three documented {name} edits must pass their movement, colour and sun tests:\n{after.stdout}{after.stderr}"]
+    print("prove: all three guide edits fail before and pass after, in 2D and 3D; move.txt proves the speeds")
     return []
 
 
@@ -821,7 +885,7 @@ def main():
         print(__doc__)
         sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
     program = os.path.abspath(sys.argv[1])
-    parts = [f for f in (planted, new_game, in_3d, pictures, second_game, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    parts = [f for f in (planted, new_game, in_3d, first_hour, pictures, second_game, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(11) as pool:
         wrong = [w for part in pool.map(lambda f: f(program, tmp), parts) for w in part]
     for w in wrong:
