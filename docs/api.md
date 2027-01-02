@@ -1285,6 +1285,10 @@ pub struct Joints {
 pub struct Mesh {
     pub model: Model
     pub color: Color = Color.WHITE
+    /// Where the model's centre is from the entity's origin, before `Transform3` turns and scales it.
+    /// Measured in entity-local units, independently of `stretch`: a four-metre crown can have `offset: math.Vec3.Y.scale(2.0)`.
+    /// This changes the picture and its bounds, not the entity, its children or its colliders.
+    pub offset: math.Vec3 = math.Vec3.ZERO
     /// How often as wide, as high and as deep as the model it is drawn, before `Transform3` turns it. A number below 0
     /// mirrors: `stretch: math.Vec3.new(-1.0, 1.0, 1.0)` makes a right shoe of a left one.
     pub stretch: math.Vec3 = math.Vec3.ONE

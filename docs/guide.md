@@ -1508,6 +1508,8 @@ test "the terrain's placed origin belongs to both drawing and collision" {
 
 This island combines both recipes. Add `worlds`, `ground` and `phys3`. Save the text of `CRATES` as `assets/island.level`; the test supplies those same file bytes without a disk. The level chooses X and Z. After it opens, the game samples the terrain in its local coordinates and lifts each crate's centre half a metre above that surface. A tree whose origin is at its roots would use no half-metre offset. This also works when the terrain's placed origin is not zero.
 
+A centred model can still belong to a rooted entity: a four-metre crown uses `sack.Mesh { model: sack.BALL, stretch: math.Vec3.splat(4.0), offset: math.Vec3.new(0.0, 2.0, 0.0) }`. Its level position stays at the roots; the entity transform turns and scales the visual offset. `Mesh.stretch` does not scale that offset, and colliders keep their own origin. Drawing, bounds, picking and level-builder surface hits agree. [A complete rooted-tree test](../examples/worlds_check/mesh_origin_tests.blood) shows the default without a per-tree height correction.
+
 <!-- program: island_level -->
 ```blood
 namespace guide.island_level

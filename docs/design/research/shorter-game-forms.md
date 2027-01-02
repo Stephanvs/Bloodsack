@@ -33,4 +33,14 @@ The Skates source goes from 270 to 269 physical lines: a drawing frame replaces 
 
 Six core cases check nested transforms, other 3D primitives, failure cleanup, invalid scale, an allocation-free scope and interpolation between fixed steps. Focused renderer and inspector cases check motion, bounds, shadows and picking against ordinary draws. All pass, as do twelve Last light cases and six Skates cases. Disabling frame composition makes the new core cases fail. The nonuniform-scale compiler refusal and guide marker check pass.
 
+## The mesh's visual origin
+
+`Mesh.offset`, default zero, is measured from the entity root before its transform rotates and scales it. It is independent of model stretch. The entity, children and colliders retain their transforms. The translated draw is the one used for bounds, shadows, motion and picking. The inspector also accepts a negative uniform draw scale, which previously made mirrored models unpickable.
+
+This adds a saved component field. Worlds containing `sack.Mesh` have a new saved shape even with offset zero, so old full snapshots refuse by name. Level text omitting the new default remains valid. The default drawing path preserves the original position bits, including negative zero; non-finite offsets are named and not drawn.
+
+Four core cases and one inspector case pass, covering the transform, stretch independence, saved shape and round trip, default bits, invalid values, mirrored picking, selection bounds, builder surface hits and the unchanged root. A real generated builder case exposes `mesh.offset` in its catalogue, adds and duplicates rooted crowns, and saves ground-level roots with their original comment. Removing the offset application or the mirrored-picking repair makes a relevant case fail.
+
+The new 28-line `examples/worlds_check/mesh_origin_tests.blood` shows one default offset instead of compensating every tree position in level text. Existing examples have centred colliders or already rooted file models, with no repeated visual-origin correction to remove. The 3D starter's basket uses its centre for catch distance; its 413-line template is unchanged here, preserving that rule rather than moving its gameplay root.
+
 Full repository verification remains pending CI. Picture and repeated frame-cost comparisons are recorded after all four changes.
