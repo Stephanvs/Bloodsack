@@ -2,13 +2,15 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 24 types and 46
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 49
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
 |---|---|
 | `effects` | The live effect tab |
 | `handles` | Screen-sized placement handles |
+| `level_files` | File requests of the level editor |
+| `levels` | Source drafts are separate from gameplay and from the undo list of a stopped session |
 | `look` | An entity as rows of text |
 | `panel` | The panel: what it shows, and how it is laid out |
 | `past` | The last half minute of a run |
@@ -94,6 +96,52 @@ pub fn HandleFrame.angle(f: HandleFrame, start: math.Vec2, now: math.Vec2, snap:
 pub fn HandleFrame.draw(f: HandleFrame, mut scene: sack.Scene, hover: Option<Handle>)
 ```
 
+## `level_files.blood`: File requests of the level editor
+
+```blood
+@derive(Copy, Eq)
+pub enum LevelOperation { Read, Save }
+
+/// A guarded source operation. Save compares every original byte before replacing the file.
+pub struct LevelRequest {
+    pub number: u64
+    pub operation: LevelOperation
+    pub file: str
+    pub before: Vec<u8> = []
+    pub after: Vec<u8> = []
+}
+
+/// A host's answer. A failure retains the editor's draft and original bytes.
+pub struct LevelReply {
+    pub number: u64
+    pub file: str
+    pub bytes: Vec<u8> = []
+    pub why: str = ""
+}
+```
+
+## `levels.blood`: Source drafts are separate from gameplay and from the undo list of a stopped session
+
+```blood
+/// A stopped source draft and its changed lines, as the panel presents them.
+pub struct LevelsBoard {
+    pub file: str = ""
+    pub why: str = ""
+    pub changed: u64 = 0
+    pub reviewed: bool = false
+    pub pending: bool = false
+    pub stopped: bool = false
+    pub difference: str = ""
+    pub dirty: bool = false
+}
+
+/// File work awaiting the host. A test can answer it without a window or disk writes.
+pub fn Session.level_requests<G>(mut s: Session<G>) -> Vec<LevelRequest>
+
+/// Answers a file request. A successful Reload starts a fresh game and recording history.
+pub fn Session.level_answer<G: sack.Game + sack.World + std.Clone + std.Storable>(mut s: Session<G>, answer: LevelReply) fails { sack.BadRecording }
+```
+
 ## `look.blood`: An entity as rows of text
 
 ```blood
@@ -147,6 +195,7 @@ pub enum Ask {
     PlaceTool(PlacementTool), PlaceAxis(u64), PlaceLocal(bool), PlaceGrid(str), PlaceAngle(str)
     PlaceUndo, PlaceRedo, PlaceDiscard, CopyPlacement(bool)
     PlaceNumber(u64, str), PlaceApply
+    LevelPreview, LevelSave, LevelReload, LevelCopy
 }
 
 /// More fields than any component has.
@@ -203,6 +252,7 @@ pub struct Thing {
 
 /// Everything that the panel shows.
 pub struct Board {
+    pub levels: LevelsBoard = LevelsBoard {}
     pub effects: EffectsBoard = EffectsBoard {}
     pub placement: PlacementBoard = PlacementBoard {}
     pub held: bool = false
@@ -368,6 +418,8 @@ pub struct PlacementBoard {
     pub undo: u64 = 0
     pub redo: u64 = 0
     pub level: bool = false
+    /// Copy level includes the complete source file when its placement is known.
+    pub source: bool = false
     pub why: str = ""
     pub drafts: Map<u64, str> = Map.new()
     pub wrong: str = ""
@@ -460,6 +512,9 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
 /// `sack.run_with` for a game that somebody looks into. `write` puts a text into a file, by its path. A `#` in the path is for
 /// a number that no file there has yet, and the answer is the path that was written.
 pub fn run_with<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(how: How, write: (str, str) -> str, each: (G) -> ()) needs { sack.Host, screen.Glass, std.tasks.Tasks } fails { sack.HostError }
+
+/// The inspector with a host that can compare and replace original level files.
+pub fn run_with_files<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(how: How, write: (str, str) -> str, each: (G) -> (), source: (LevelRequest) -> LevelReply) needs { sack.Host, screen.Glass, std.tasks.Tasks } fails { sack.HostError }
 ```
 
 ## `whose.blood`: Which entity something in the picture belongs to

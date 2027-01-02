@@ -2484,18 +2484,31 @@ Both `headless.files` and `shot` read the disk, so these lines stand in `provide
 
 With `sack run --inspect`, press **Stop** and choose a thing to move it. Drag an
 arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a
-3D thing's rotation. **Turn** rotates a 2D thing. Hold Shift to snap to **Grid**
+3D thing's rotation. **Turn** rotates a thing around the chosen axis. Hold Shift to snap to **Grid**
 or **Degrees**. Escape cancels a drag; Ctrl+Z and Ctrl+Y undo and redo. A second
 click at the same place chooses the thing behind it, within that player's view.
 The panel shows the parent chain; moving a child changes its local offset.
 Game time and physics stay stopped. **Go** or **Step** applies the changes as
 recorded input, teleports moved physics bodies, and ends this undo list.
 
-**Copy Blood** copies one exact transform or local offset. **Copy level** appears
-when a root placement's kind is unambiguous; its pose snippet supplies `at`,
-`turn`, and 3D `scale`. Keep the original placement's other fields. Nested or
-ambiguous placements still offer their component text. Placement controls write
-no source or level file. 3D turning, scaling, and saving placements come later.
+Type **Position**, **Turn (degrees)** and **Scale**, then **Apply numbers**.
+Idle numbers show at most three decimals; untouched values and **Copy code** stay
+exact. Scale changes uniform `Transform3.scale` or **Picture scale** for a
+`Sprite`. Colliders keep their size.
+
+A `.level` loaded with `worlds.open_file` shows its filename. **Review changes**
+shows old and new lines; **Save level** writes the selected file. Comments,
+spacing, line endings and unrelated placements stay as they were. Child changes
+save local offsets; prefab changes write an override on that instance. Only
+edits you made are saved, never positions changed by the running game.
+
+**Undo** after saving makes the draft dirty again and leaves disk alone.
+**Reload and restart** discards that file's unsaved changes and starts new
+history. Save the changes to another level before restarting. A changed, missing
+or read-only original refuses Save and keeps your draft; **Save copy** writes a
+new `level-copy-#.level` in the recording folder. **Copy level file** copies the
+whole file with your changes. Code-made things and inline levels still offer
+**Copy code** for the exact transform or local offset. Their code is not rewritten.
 
 In **Effects**, the inspector lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Changes follow Back and replay with `--inspect --replay`. The preview loops after a half-second pause and waits with a stopped game. Layout, shapes, forces and looks stay fixed.
 

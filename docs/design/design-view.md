@@ -1,6 +1,6 @@
 # A design view while the game runs
 
-Approved for step one. Steps two and three await a separate review.
+Steps one and two are approved and implemented. Step three awaits a separate review.
 
 ## What the author does
 
@@ -10,8 +10,8 @@ arcs or scale handles, with numbers and an optional grid: in the picture plane
 for 2D, on chosen axes/planes for 3D, through the clicked player's view. Escape
 cancels; one drag is one Undo. Physics, effects and game time stay stopped.
 
-Add offers the level's kinds and required values; click to place one. Delete
-shows which children go too; Undo restores them. Save level previews the changed
+In step three, Add will offer the level's kinds and required values; click to
+place one. Delete will show which children go too; Undo will restore them. Save level previews the changed
 lines and writes the original project asset. Restart keeps the arrangement;
 Go continues the stopped run with the accepted edits.
 
@@ -25,17 +25,17 @@ export to a `.level` asset and a changed load; Blood literals are not rewritten.
 
 [Picking](../../engine/inspect/pick.blood),
 [ownership](../../engine/inspect/whose.blood), stopped playback and recorded
-field edits exist. Field edits wait for the next step: handles need a preview
-copy. `worlds.Levels` supplies kinds, defaults and validation; `Level.text` keeps
+field edits exist. The handles preview a cloned world while field edits wait
+for the next game step. `worlds.Levels` supplies kinds, defaults and validation; `Level.text` keeps
 comments but standardizes formatting. Preview respects existing edit refusals;
 an anchored effect stays put and says why.
 
-The missing foundation is source identity: `Placed` holds a name and unfolded
-index, not its original document. Retain original text, revision, syntax-node
-identity and instance path when loading. Entity numbers and line numbers alone
+Step two supplies source identity in the generated inspector copy: `Placed`
+holds a name and unfolded index, while the adapter retains original text,
+revision, syntax-node identity and instance path when loading. Entity numbers and line numbers alone
 are insufficient. `worlds.capture` exports current values and flattens parents;
-instead patch explicitly edited fields, preserve untouched text/comments, and
-format changed blocks with the writer. Never save incidental simulation state.
+the adapter instead patches explicitly edited values and preserves untouched
+text and comments. It never saves incidental simulation state.
 
 Convert child edits to local offsets; keep groups and prefab instances, writing
 instance overrides. Root deletion includes its subtree; dangling links refuse
@@ -48,8 +48,8 @@ keeps the numeric inspector.
 
 ## Runtime things, undo and disk changes
 
-A code-made thing says **Temporary: no level placement**. Move it for this run,
-or explicitly choose Place in level, a file and declared kind. Adopt its pose
+A code-made thing says **Made by code, in no level file. Copy the line into your code.** Move it for this run,
+or, in step three, explicitly choose Place in level, a file and declared kind. Adopt its pose
 with the kind's defaults. Warn that its code spawn still runs and may duplicate
 it at restart; removing that spawn is a code edit. Do not guess its kind.
 
@@ -66,8 +66,8 @@ file through the host. Changed/missing files refuse Save and retain the draft:
 offer Reload or Save copy, without automatic merging. Reload starts new history.
 Changes during play are offered for Restart, never loaded automatically; own
 saves cause no reload loop. `--watch` currently watches sprite shaders only.
-Level detection is new work. Writes stay outside hooks; replay uses recorded
-file inputs.
+Automatic detection of external level changes remains outside this step. Writes
+stay outside hooks; replay uses the recorded file arrivals and checks their original bytes.
 
 ## Three independently useful steps
 
@@ -87,6 +87,8 @@ prefab's internal child, reparenting, arbitrary code rewriting, collision
 resizing, custom-draw adapters, sleeping streamed regions, multi-selection,
 collaboration and undo across resumed sessions. No separate editor executable
 and no editor state or cost in an ordinary game build.
+
+Step-two evidence: [source saving, 3D poses and ordinary replay](research/design-view-step-two.md).
 
 Evidence: [loading/capture](../../engine/worlds/load.blood),
 [text/hierarchy tests](../../examples/worlds_check/level_tests.blood),
