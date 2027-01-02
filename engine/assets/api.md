@@ -1513,7 +1513,8 @@ pub fn GroundReduction.checksum(r: GroundReduction) -> Option<u64>
 /// Retained capacities, including the reduction record. A full parent cache needs less than 16 KiB.
 pub fn GroundReduction.bytes(r: GroundReduction) -> u64
 
-/// Copies unchanged bytes and validates only samples in `area`, then refreshes their cached blocks.
+/// Revises a finest page, copying unchanged bytes and validating only samples in `area`.
+/// Coarser pages use `revised_parent` so their fine-detail error remains conservative.
 /// The callback takes clamped finest-grid coordinates, just like `generate`; other samples must be unchanged.
 /// Refusal changes neither the old page nor its reduction cache.
 pub fn GroundPage.revised(p: GroundPage, mut reduction: GroundReduction, plan: GroundBuild, area: GroundRect, sample: (i32, i32) -> GroundValue) -> GroundPage fails { BadGround }
