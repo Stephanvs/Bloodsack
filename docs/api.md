@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 216 types and 550 functions, in the namespace `sack`.
+Every game has it. These are its 216 types and 551 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2290,7 +2290,7 @@ pub enum InputEvent {
 }
 
 /// A finger on the screen.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Dump)
 pub struct Finger {
     pub id: u32
     /// Where it is, in view pixels.
@@ -2345,6 +2345,11 @@ pub fn Input.interrupted(i: Input) -> bool
 /// `t.send(.Travel(math.Vec2.new(40.0, 0.0)))`.
 pub fn Input.pointer_delta(i: Input) -> math.Vec2
 pub fn Input.scroll(i: Input) -> f32
+
+/// The fingers that left the screen since this hook last ran, each where it was last. A quick tap begins and ends between two
+/// runs, so `fingers` never has it and this does.
+/// Try: for tap in cx.input.lifted() { if tap.at.distance(tap.from) < 20.0 { .. } }
+pub fn Input.lifted(i: Input) -> Vec<Finger>
 
 /// The button that went down since this hook last ran, if one did. A menu that asks for a new key for
 /// an action waits for it.

@@ -46,6 +46,11 @@ pub fn move3(mut cx: Ctx, mut transform: Store<Transform3>, velocity: Store<Velo
 /// Try: let clicked = cx.input.pressed(.MouseLeft)
 pub fn Input.pressed(i: Input, b: Button) -> bool
 
+/// The fingers that left the screen since this hook last ran, each where it was last. A quick tap begins and ends between two
+/// runs, so `fingers` never has it and this does.
+/// Try: for tap in cx.input.lifted() { if tap.at.distance(tap.from) < 20.0 { .. } }
+pub fn Input.lifted(i: Input) -> Vec<Finger>
+
 /// Draws a model: `scene.model(FOX, sack.Transform3 {})`.
 /// Try: cx.scene.model(sack.BOX, sack.Transform3 {})
 pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyle = ModelStyle {})
