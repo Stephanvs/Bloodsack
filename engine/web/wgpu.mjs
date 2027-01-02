@@ -399,7 +399,7 @@ export class WebGPUHost {
     if(frame.surface && !frame.guarded && !frame.direct)this.copyToCanvas(encoder,frame.surface);
     this.device.queue.submit([encoder.finish()]);
     const ticket = this.keep(8, { state: 0, bytes: new Uint8Array() }), held = this.object(ticket, 8);
-    const finished = this.device.queue.onSubmittedWorkDone().then(() => { held.state = 1; }, e => { held.state = -1; this.fail(e.message); }).finally(() => resources.forEach(b => b.destroy()));
+    const finished = this.device.queue.onSubmittedWorkDone().then(() => { held.state = 1; }, e => { held.state = -1; this.fail(e.message); }).finally(() => {if(resources.length)this.forgetBindings(new Set(resources));resources.forEach(b => b.destroy());});
     if(frame.surface){
       if(frame.guarded){this.guardedFrames++;this.toPresent=frame;}
       else {this.ordinaryFrames++;this.notePresentation(finished,frame);}

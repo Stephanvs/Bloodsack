@@ -78,16 +78,19 @@ test('a large texture upload retires its own buffers and leaves ordinary arena b
     const host=new WebGPUHost(),made=[],done=[];
     Object.assign(host,{objects:new Map(),next:0,device:{limits:{maxBufferSize:1<<25},
       createBuffer(spec){const b={size:spec.size,destroyed:false,getMappedRange:()=>new ArrayBuffer(spec.size),unmap(){},destroy(){this.destroyed=true;}};made.push(b);return b;},
-      createCommandEncoder(){return {copyBufferToTexture(){},finish:()=>({})};},
+      createCommandEncoder(){return {copyBufferToTexture(){},finish:()=>({})};},createBindGroup:spec=>({spec}),
       queue:{submit(){},writeBuffer(){},onSubmittedWorkDone:()=>new Promise(r=>done.push(r))}
     }});
     const texture=host.keep(2,{texture:{},words:[1024,512,2,0,1,1,1,3]}),bytes=new Uint8Array(2*1024*1024),frame={guarded:false};
     host.encode(Uint32Array.from([2,7,texture,0,0,0,512,0,bytes.length]),bytes,frame);
     assert.equal(made.length,2);assert(made.every(b=>!b.destroyed));assert.equal(host.cacheReport().arenaBytes,0);
+    host.boundGroup({getBindGroupLayout:()=>({})},0,[{binding:0,resource:{buffer:made[0],offset:0,size:16}}]);
+    assert.equal(host.cacheReport().groups,1);
     for(let i=0;i<100;i++)host.encode(new Uint32Array(),new Uint8Array(32768),frame);
     assert.equal(host.cacheReport().arenaBytes,32768);assert(host.cacheReport().arenaBytes<=host.cacheReport().arenaLimit);
     for(const resolve of done)resolve();await new Promise(setImmediate);
     assert(made[0].destroyed&&made[1].destroyed);assert(!made[2].destroyed);
+    assert.equal(host.cacheReport().groups,0);
     assert.equal(host.memoryReport().arenaBytes,32768);assert.equal(host.memoryReport().buffers,32768);
   }finally{if(saved===undefined)delete globalThis.GPUBufferUsage;else globalThis.GPUBufferUsage=saved;}
 });

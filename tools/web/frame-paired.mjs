@@ -51,6 +51,12 @@ try{await withEdge(async c=>{
   for(const variant of ['old','new'])await c.evaluate(`Object.setPrototypeOf(sack.renderer,frameVariants.${variant});frameCost.run(30,false)`);
   const metrics=async()=>Object.fromEntries((await c.call('Performance.getMetrics')).metrics.map(x=>[x.name,x.value]));
   for(let pair=0;pair<pairs;pair++)for(const variant of (reverse!==!!(pair%2))?['new','old']:['old','new']){
+    if(play&&pair>0&&variant===((reverse!==!!(pair%2))?'new':'old'))await c.evaluate(`(async()=>{
+      for(let i=0;i<30;i++){sack.inspect();if(sack.snapshot.world.resources.front.page==='End')break;await frameCost.run(30,false);}
+      sack.inspect();if(sack.snapshot.world.resources.front.page!=='End')throw Error('game did not reach its authored restart page');
+      sack.send({kind:'down',button:'Enter'});sack.send({kind:'up',button:'Enter'});await frameCost.run(30,false);sack.inspect();
+      if(sack.snapshot.world.resources.front.page!=='Play')throw Error('authored Play again did not restart');
+    })()`);
     await c.evaluate(`Object.setPrototypeOf(sack.renderer,frameVariants.${variant});frameCounts.reset(sack)`);
     const cpuBefore=load(),a=await metrics();
     await c.evaluate('frameCost.run(60,false)');
