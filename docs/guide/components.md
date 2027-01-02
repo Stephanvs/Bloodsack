@@ -746,6 +746,47 @@ test "the enemy approaches its target and stops beside it" {
 test "Hunt holds together" { assert sack.try_game<Hunt>() == "" }
 ```
 
+## Slow motion and a hit stop
+
+`cx.time.slow(0.0, 0.08)` holds the whole game still for an instant when a blow lands, and `cx.time.slow(0.2, 1.5)` lets a last enemy fall slowly. Both count real seconds and end by themselves. `cx.time.speed = 0.5` stays until you set it again. Steps of `fixed_update` come less often, and the pictures between them stay smooth, so physics, effects, animation and timers follow without a word. Menus and sounds keep their own pace.
+
+<!-- program: slow_motion -->
+```blood
+namespace guide.slow_motion
+
+@derive(sack.World)
+pub struct Blow {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub x: f32 = 0.0
+}
+
+impl sack.Game for Blow {
+    fn start(mut cx: sack.Ctx) -> Blow {
+        cx.camera.fit(math.Vec2.new(16.0, 9.0))
+        Blow {}
+    }
+    fn fixed_update(mut w: Blow, mut cx: sack.Ctx) {
+        w.x += 2.0 * cx.time.dt
+        if cx.input.pressed(.Space) { cx.time.slow(0.0, 0.08) }
+    }
+    fn draw(w: Blow, mut cx: sack.Ctx) { cx.scene.shape(sack.Shape2.circle(math.Vec2.new(w.x, 0.0), 0.5), color: sack.Color.ORANGE) }
+}
+
+test "a blow holds everything for an instant, and then it goes on" {
+    let t = sack.headless<Blow>()
+    t.step(10)
+    t.tap(.Space)
+    t.step(1)
+    let held = t.world.x
+    t.step(4)
+    assert t.world.x == held
+    t.step(10)
+    assert t.world.x > held
+}
+
+test "Blow holds together" { assert sack.try_game<Blow>() == "" }
+```
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Levels and tile rooms](levels.md).

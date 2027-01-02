@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Slow motion for the whole game.** `cx.time.slow(0.0, 0.08)` is a hit stop and `cx.time.slow(0.2, 1.5)` a slow moment; both count real time and end by themselves. `cx.time.speed` stays as it is set, from 0 to 4. Steps come less or more often, so physics, effects, animation and timers follow together, and recordings play the same. `cx.time.dt` in `update` is the time that the game lives through and `cx.time.real_dt` the length of the frame.
+
 - **Find author tasks by words and dimension.** `sack find remove tile`, `2D lamp` and `3D raycast` accept several words, match at word boundaries, and put task recipes before renderer details. A generated offline catalogue adds digging, darkness, flat effects, coordinates and quick-tap recipes. The newcomer regression table passes 41 of 41; the first independent evaluation finds useful answers for 9 of 20 natural queries, with its remaining gaps recorded in [the search report](design/trials/author-usability-search.md).
 
 - **Pause stays on a touch screen.** The sticks and buttons that a browser draws speak as a gamepad, and the Pause button for fingers went away as soon as somebody used them. `cx.input.by_touch()` now says whether the player uses a touch screen, until a mouse or a gamepad of their own is used. Show a button for fingers while it is true.

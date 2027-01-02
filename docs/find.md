@@ -106,6 +106,12 @@ namespace sack
 pub fn Spawns.add<K>(mut q: Spawns<K>, move kind: K)
 
 namespace sack
+/// Slow or stop the whole game for a moment of real time; it goes on by itself.
+/// Find: slow motion hit stop freeze frame bullet time pause moment speed faster time scale
+/// Try: cx.time.slow(0.2, 1.5) See docs/guide/components.md#slow-motion-and-a-hit-stop.
+pub fn Time.slow(mut t: Time, to: f32, seconds: f32)
+
+namespace sack
 /// Hear quick taps even between frames. For double tap, keep the previous release time and position in your game and compare two releases.
 /// Find: touch finger tap double tap gesture release
 /// Try: for tap in cx.input.lifted() { if tap.at.distance(tap.from) < 20.0 { .. } }; Input.by_touch chooses touch controls. See docs/guide/menus.md.

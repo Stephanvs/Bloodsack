@@ -130,6 +130,7 @@ test "the small game holds together" { assert sack.try_game<Dot>() == "" }
 | Text on the screen | `cx.scene.ui.text("Score 3")` | [Menus and text](guide/menus.md) |
 | A score that is kept | `cx.save.keep_max("best", points)` | [Records](guide/saving.md#keep-a-high-score) |
 | An enemy that chases | `nav.seek(at, target, 3.0)` gives its wanted velocity | [Chasing](guide/components.md#an-enemy-that-chases) |
+| Slow motion, a hit stop | `cx.time.slow(0.0, 0.08)` stops everything for an instant | [Slow motion](guide/components.md#slow-motion-and-a-hit-stop) |
 | A level from a file | `worlds.open_file(mut w, mut cx, LEVEL)` with a `sack.Asset` | [Levels](guide/levels.md) |
 | A lamp | `cx.scene.light(sack.Light.lamp(1000.0), sack.Transform3 {})` | [A box and lamp](guide/3d.md#first-a-box-and-a-lamp) |
 | A menu button | `v.button("Play", .Play)` inside the view lent by `show` | [Buttons](guide/menus.md#buttons-a-dialog-and-a-slider) |

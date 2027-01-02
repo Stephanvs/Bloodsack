@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 217 types and 556 functions, in the namespace `sack`.
+Every game has it. These are its 217 types and 558 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2169,12 +2169,24 @@ pub struct Time {
     pub frame: u64 = 0
     /// Set it to stop `fixed_update`. `update` and `draw` still run.
     pub paused: bool = false
+    /// How fast the whole game runs: 1 is normal, 0.25 is slow motion, 2 is twice as fast, and it stays until it is set again.
+    /// Steps of `fixed_update` come less or more often, so physics, effects, animation and timers follow together, and a
+    /// recording plays the same. Menus and sounds keep their own pace. From 0 to 4. See `slow` for a moment of it.
+    pub speed: f32 = 1.0
     /// How much of the last step the picture shows: at 0.25 everything is a quarter of the way from where it was before that
     /// step. The engine puts transforms and the 2D camera there by itself. What draws from numbers of its own takes this to
     /// blend them. 1 in `fixed_update`, while paused, and in a test that runs whole steps.
     pub share: f32 = 1.0
     // private state
 }
+
+/// Slows the whole game down for a moment of real time, and then it goes on at its `speed` by itself. A hit that stops everything
+/// for an instant is `cx.time.slow(0.0, 0.08)`, and a last enemy that falls slowly is `cx.time.slow(0.2, 1.5)`.
+/// A second call while one runs takes its place. Time in a pause does not count.
+pub fn Time.slow(mut t: Time, to: f32, seconds: f32)
+
+/// How fast the game runs at this moment: its `speed`, and `slow` while that lasts.
+pub fn Time.pace(t: Time) -> f32
 
 /// A moment in simulated time. It is a value, so nothing has to count it down.
 @derive(Copy, Eq, Dump)
