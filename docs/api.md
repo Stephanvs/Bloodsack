@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 205 types and 531 functions, in the namespace `sack`.
+Every game has it. These are its 205 types and 532 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3902,21 +3902,27 @@ pub enum Awaits {
     Picture
 }
 
-/// How far the host is with the models and images of the picture that a page waits for.
+/// How far the host is with the files and graphics programs of the picture that a page waits for.
 @derive(Eq, Show)
 pub struct Arriving {
     /// The host knows what the picture names. False until a page waits for one and it has been drawn.
     pub noted: bool = false
-    /// How many models and images it names, and how many of them can be shown. One that cannot be loaded counts too, because
-    /// nobody has to wait for it.
+    /// How many files and graphics programs it names, and how many can be shown. A file that cannot be loaded counts too,
+    /// because nobody has to wait for it. `programs` and `prepared` identify the graphics part of these totals.
     pub named: u64 = 0
     pub there: u64 = 0
+    /// How many of `named` are graphics programs, and how many of those are ready.
+    pub programs: u64 = 0
+    pub prepared: u64 = 0
     /// The names of the first few that are on their way.
     pub waits: Vec<str> = []
 }
 
 /// Whether the picture has everything that it names.
 pub fn Arriving.is_whole(a: Arriving) -> bool
+
+/// Adds a host's graphics preparation to the picture totals without disguising it as file loading.
+pub fn Arriving.add_programs(mut a: Arriving, prepared: u64, programs: u64)
 
 /// What a host remembers of the picture that a page waits for. After each picture:
 /// `if s.awaited.wants(out.awaits) { s.awaited.note(names) }`.
