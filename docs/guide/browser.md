@@ -1,5 +1,7 @@
 # Running a game in a browser
 
+<!-- find: browser build, build web, wasm browser delivery. -->
+
 **In a browser**, `sack build --web` makes `build/web/my_game`. Serve that whole folder with a static server over HTTPS, or HTTP on localhost for testing. Modules (`.mjs`) need `text/javascript` (or `application/javascript`); `.wasm` needs `application/wasm`. A server that sends modules as `text/plain` cannot start the game. With Python installed, this command explicitly sets both types, including on Windows:
 
 ```sh

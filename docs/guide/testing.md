@@ -266,6 +266,8 @@ step 1
 
 ### Build a level with a hand file
 
+<!-- find: inspector hand files, semantic press widget fill field labels, script level builder without pixels. -->
+
 The inspector's `--hand` also accepts `press "Save level"` and `fill "Scale" 1.15`.
 Use the exact text of a button, tab or toggle, or the label of a field. Each of these
 lines runs one host frame, including while game time is stopped. Fields below the
@@ -360,7 +362,14 @@ game, use the labels in its **All** list and builder palette. Games with pages
 still need `opening 1` and enough raw hand input to start Play, or a separate
 `--replay play.txt` as above.
 
-### Move and save a thing
+### Select several things and move together
+
+<!-- find: select several things, multiple selection, group selection, move together. -->
+
+Stop the inspector. Shift-click adds or removes a thing; drag on empty ground
+to frame a group. In **All**, Shift-click list entries to select things hidden
+behind scenery. Moving or turning a group keeps their relative arrangement;
+**Duplicate** copies the selected group. Scale one thing at a time.
 
 With `sack run --inspect`, press **Stop** and choose a thing to move it. Drag an
 arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a
@@ -373,10 +382,18 @@ model bounds shine faintly where another model hides them.
 Game time and physics stay stopped. **Go** or **Step** applies the changes as
 recorded input, teleports moved physics bodies, and ends this undo list.
 
+### Level size and turn
+
+<!-- find: level size turn, scale rotation position, typed transform numbers. -->
+
 Type **Position**, **Turn (degrees)** and **Scale**, then **Apply numbers**.
 Idle numbers show at most three decimals; untouched values and **Copy code** stay
 exact. Scale changes uniform `Transform3.scale` or **Picture scale** for a
 `Sprite`. Colliders keep their size.
+
+### Review and Save level
+
+<!-- find: Review, Review changes, Save level, save a level file, source changes. -->
 
 A `.level` loaded with `worlds.open_file` shows its filename. **Review changes**
 shows old and new lines; **Save level** writes the selected file. Comments,
@@ -391,6 +408,10 @@ or read-only original refuses Save and keeps your draft; **Save copy** writes a
 new `level-copy-#.level` in the recording folder. **Copy level file** copies the
 whole file with your changes. Code-made things and inline levels still offer
 **Copy code** for the exact transform or local offset. Their code is not rewritten.
+
+### Build level and Duplicate
+
+<!-- find: level builder, Build level, Duplicate, place a kind, build an arrangement. -->
 
 **Build level** lists the loaded level's declared kinds, with their comments and
 a search. Choose a file and kind, confirm any marked required values, then
@@ -449,6 +470,32 @@ If you replace the starter game, replace its `game/game_tests.blood` too: those 
 | To look something up | `blood map --sig engine/phys3`, `blood show sack.Store.edit` |
 
 [`tools/sack/README.md`](../../tools/sack/README.md) says more about each. The linked topic pages show one thing at a time, in complete programs checked as tests.
+
+## Recording format and pointer input
+
+<!-- find: recording pointer, pointer recording format, recording grammar, sack.Recording, hand file. -->
+
+A recording starts with `sack recording 1`, then `seed 1`. Add `opening 1` for a
+game with pages and `movement 1` for current movement bindings. Raw input lines
+wait for the following `step N` or `frame NANOSECONDS`. `step 60` runs sixty
+fixed frames. End after a step so no input is left waiting.
+
+| Line | Meaning |
+|---|---|
+| `down D`, `up D`, `tap Enter` | Hold, release, or press and release a named button |
+| `pointer 640 360` | Pointer position in pixels from the top left of the window |
+| `travel 8 -3` | Relative pointer travel, as when looking around with a captured pointer |
+| `type "hello"` | Unicode text, with JSON string escaping |
+| `scroll -2` | Wheel distance, with positive scrolling up |
+| `view 1280 720 1` | Picture width, height and pixel scale |
+| `stick left 0.5 0` | A gamepad stick, with positive Y upward |
+| `touch began 1 640 360` | Finger number and position; use `moved` and `ended` with the same shape |
+
+For example, `pointer 640 360`, `tap MouseLeft`, `step 1` clicks the middle of
+that picture. The inspector's `--hand` sends raw input to the panel and canvas;
+its `press "Label"` and `fill "Label" value` lines each run their own host frame.
+Those widget commands are refused in `--replay`. See the complete
+[builder hand example](#build-a-level-with-a-hand-file) above.
 
 ## Go back in a recording
 

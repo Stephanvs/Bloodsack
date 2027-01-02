@@ -157,6 +157,26 @@ Run `sack run --inspect --offscreen --replay play.txt --hand hand.txt --png insp
 - `sack run FOLDER --inspect` looks into another package of the workspace, such as `examples/harbour`.
 - Like the profiler it runs a copy of the project, in `build/.inspect/NAME`. No other build has anything of it.
 
+### Build level, Review and Save level
+
+**Stop**, then **Build level** lists a file's declared kinds. Choose a kind and
+its required values. **Place at origin** adds one without canvas coordinates;
+in **Thing**, type **Position**, **Turn (degrees)** and **Scale**, then **Apply
+numbers**. **Review changes** shows the old and new source; **Save level** writes
+only that reviewed change and refuses if the original changed on disk.
+**Duplicate** copies every authored value. Shift-click several things in **All**
+to move, turn or duplicate the group together.
+
+### Inspector hand files
+
+`--hand` accepts `press "Build level"` and `fill "Scale" 1.15` by exact widget
+label. Each command runs one host frame, including while the game is stopped.
+Unavailable or missing labels refuse with the labels that are there. The commands
+never enter the game recording. The [testing guide](../../docs/guide/testing.md#build-a-level-with-a-hand-file)
+has a complete select, place, turn, size, review and save hand. Its
+[recording grammar](../../docs/guide/testing.md#recording-format-and-pointer-input)
+covers raw pointer, button, text and frame lines.
+
 ## Where does the engine think that something is?
 
 In a 3D game `scene.line3(a, b)` draws a line, in any system that draws. Everything else is in `debug`, for any system in 2D and in 3D. It takes `mut debug: sack.Debug`, and a hook has `cx.debug`:

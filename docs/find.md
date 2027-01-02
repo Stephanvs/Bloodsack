@@ -18,6 +18,13 @@ namespace fx
 pub fn slash_hit() -> Effect
 
 namespace fx
+/// Burst a ring of stars when taking a coin. Learn the ready-made 2D effect once, then burst it at the pickup.
+/// Find: fx pickup collect coin reward burst
+/// Dimension: 2D
+/// Try: let reward = stage.learn(fx.pickup()); stage.burst2(reward, at) See docs/guide/levels.md.
+pub fn pickup() -> Effect
+
+namespace fx
 /// Burst a small flat effect: use Transform3.scale for the whole run, then step2 and draw_discs. Params.size changes particle size alone.
 /// Find: dust puff effect effects particle particles burst smoke spark landing
 /// Dimension: 2D

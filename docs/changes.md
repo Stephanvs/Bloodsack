@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Find knows the authoring tools.** `sack find` indexes the tool README and focused guide sections for Build level, Shape ground, selection, pose numbers, Review, Save and hand-file grammar. Field lookups show their declared type and suggest `blood show` on the containing type.
+
 - **Inspector hands can name controls.** Use `press "Save level"` and `fill "Scale" 1.15` by exact widget text, with named refusals and no widget commands in game recordings. Build level's **Place at origin** followed by typed pose fields needs no canvas coordinates. The testing guide has a complete select, place, turn, size, review and save example.
 
 - **An empty ground material palette explains its setup.** The Material brush shows the exact `land.materials = [...]` line and refuses a silent stroke when no materials are named. The terrain guide includes a complete painted-ground game with names once and drawing layers in the same order.

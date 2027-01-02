@@ -10,6 +10,8 @@ If your world also contains `worlds.Part` for levels, use its `worlds.ground` st
 
 ### Shaping ground while it stands still
 
+<!-- find: Shape ground, terrain brush, terrain materials inspector, ground material colour, empty material palette. -->
+
 Make an ordinary terrain with the name of a file for its edits: `worlds.Terrain.with_edits(64, 0.5, "yard.edits")`.
 Finish creating the base heights and materials before its first frame, as above. The derived
 world loads `assets/yard.edits` before gameplay can step. A missing file starts with the base;
