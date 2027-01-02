@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Copied engines can be updated with a way back.** `sack update --from ENGINE --dry-run` shows a plan; omit `--dry-run` to back up and apply it. Author-only edits and deletions stay; overlapping changes refuse the whole update unless `--keep-mine` is requested. `--undo` refuses later conflicting edits, and `--resume` can finish an interrupted update. New copies record their installed bytes in `.sack-engine.json`; older copies can use `--record --from ORIGINAL_ENGINE`. The tool updates an unchanged compiler-pin line while preserving the workspace members list, game code, assets and saves.
+
 - **Authoring controls stay within reach.** Review and Save stay in a fixed row above inspector messages and scrolling sections. Ground radius, strength and softness can be typed beside their sliders; invalid text keeps the last valid setting. The guide now agrees with the builder: Place on grid in 2D, Place on surface in 3D, keep clicking to place more, Escape to return to selection.
 
 - **Find knows the authoring tools.** `sack find` indexes the tool README and focused guide sections for Build level, Shape ground, selection, pose numbers, Review, Save and hand-file grammar. Field lookups show their declared type and suggest `blood show` on the containing type.

@@ -30,6 +30,23 @@ Lookup compiles nothing and needs no network. It reads local API references, sou
 
 ## Is the game in order?
 
+### Update the engine copy
+
+`sack update --from ENGINE --dry-run` prints a plan. Without `--dry-run`, it backs
+up originals in `build/engine-update-N` and updates copied engine, tool and guide
+files. Author-only edits stay. Overlapping edits refuse the whole update unless
+you ask for `--keep-mine`. An unchanged compiler pin is updated one line at a time;
+game code, assets, saves, workspace members and `.gitignore` stay as they are.
+`--all` expands long file lists. `--undo` restores the last backup if later edits
+do not conflict. An interrupted update offers `--resume` or `--undo`.
+
+New projects keep `.sack-engine.json`. An older copy needs
+`sack update --record --from ORIGINAL_ENGINE`, using the checkout that originally
+supplied it; local differences then count as author edits. See the
+[update recipe](../../docs/guide/testing.md#bring-a-game-to-a-newer-engine).
+
+### Check the game
+
 `sack check` answers with one command. It ends with 0 when all is well, and each complaint says where it is and what to do.
 
 ```

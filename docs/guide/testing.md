@@ -563,15 +563,47 @@ test "the report keeps the longest frame rather than the sum" {
 
 <!-- find: update the engine, upgrade a copied game, newer Bloodsack version. -->
 
-A game made by `sack new` keeps local copies of `engine/`, `tools/` and the guide. There is currently no engine-update command. `sack add` fills missing packages and does not replace existing ones. Use a fresh project to review an update:
+A game made by `sack new` keeps local copies of the engine, tools and guide, with
+their checksums in `.sack-engine.json`. Keep that record with the project. Build
+the desired checkout's tool with the Blood version pinned in its `workspace.blood`,
+then run that tool from the game:
 
-1. Keep the existing game in version control and back up its save files. Read the new engine's `docs/changes.md`.
-2. Obtain the desired engine checkout and build its tool with the Blood version pinned in that checkout's `workspace.blood`.
-3. From that checkout, make a fresh neighbouring project with its tool. If you use `BLOODSACK`, point it at that checkout too. Add the optional packages the old game uses with the new tool.
-4. Bring over the game's authored source, tests and assets. Merge the game's name, entry, dependencies and capabilities into the fresh `game/package.blood`; keep the fresh engine/tool manifests and workspace compiler pin. Leave the old copied engine and tools behind.
-5. Run `sack check`, repair the named migrations and repeat the game's recordings. A changed world shape needs new recordings and full-run saves; typed progress and scores use the save-migration rules in [Saving](saving.md).
+```sh
+sack update --from ../engine --dry-run
+sack update --from ../engine
+```
 
-A future `sack update --from ENGINE` could stage the new copied engine, tools, guide and compiler pin, show their changes, and refresh files whose old copies are unmodified. It should report local engine edits for review, preserve game code, assets and save files, and check the staged project before replacing the copied files. That command is a proposal; it is not implemented.
+The first command prints the plan without writing files. The second prints the
+plan, backs up originals and the old record in `build/engine-update-N`, then
+updates the copies. More than twenty files of one kind are counted by folder;
+`--all` prints every name. A file only you changed stays and is named. If both you
+and the new engine changed the same file, the entire update refuses. Bring your
+edit over by hand, or use `--keep-mine` to keep that file and update the rest.
+
+The private `.sack` origin pointer follows the chosen checkout, so later
+`sack add` uses that engine too. Undo restores the previous pointer.
+
+An unchanged compiler-pin line moves to the new engine's version. If you edited
+that line, the tool refuses with the exact line to review and write. The workspace
+members list, `.gitignore`, game code, assets and saves stay as they are.
+
+`sack update --undo` restores the latest backup. It refuses and names any file
+edited since the update, so it cannot erase that later work. If the process was
+interrupted, the next update says so: `sack update --resume` finishes from its
+staged files, or `sack update --undo` restores the originals. Keep the built tool
+until the update and the game's checks are finished.
+
+Older projects have no record. Use `sack update --record --from ORIGINAL_ENGINE`
+with the checkout that supplied the original copy. This compares against those
+original bytes; different or missing local files count as your changes. It writes
+the record and replaces no engine files. If that original checkout is unavailable,
+restore it from version control before recording the baseline.
+
+Read `docs/changes.md` from the date named at the end, run `sack check`, repair the
+named migrations and repeat the game's recordings. A changed world shape needs
+new recordings and full-run saves; typed progress and scores use the save-migration
+rules in [Saving](saving.md). `sack add` still fills missing packages and records
+their copied bytes; it does not replace existing packages.
 
 ## What next
 

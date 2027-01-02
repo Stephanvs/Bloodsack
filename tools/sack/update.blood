@@ -1,0 +1,369 @@
+/// Updating a game's copied files by their recorded bytes, with a durable way back.
+namespace sack_tool
+
+const ENGINE_COPY: str = ".sack-engine.json"
+const ENGINE_PENDING: str = "build/engine-update-pending"
+const ENGINE_LAST: str = "build/engine-update-last"
+
+@derive(std.Json)
+struct CopyFile { path: str, sum: str }
+@derive(std.Json)
+struct EngineCopy { version: u64 = 1, copied: str, pin: str, files: Vec<CopyFile> }
+struct EngineBytes { path: str, bytes: Vec<u8> }
+struct UpdatePlan { changes: Vec<EngineBytes> = [], removals: Vec<str> = [], kept: Vec<(str, bool)> = [], conflicts: Vec<str> = [], checked: Vec<(str, Option<str>)> = [], origin: str = "", copy: EngineCopy }
+@derive(std.Json)
+struct UpdateFile { path: str, before: Option<str>, after: Option<str> }
+@derive(std.Json)
+struct EngineUpdate { version: u64 = 1, files: Vec<UpdateFile>, previous: str = "" }
+
+fn engine_sum(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+fn engine_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains(":") || path.starts_with("/") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    path.starts_with("engine/") || path.starts_with("tools/") || path.starts_with("docs/") || path == "AGENTS.md" || path == "package.lock"
+}
+
+/// No file operation follows a symbolic link, including a parent of the named file.
+fn update_regular(path: str) needs { std.sys.Fs } fails { Stop } {
+    let parts = path.split("/")
+    let at = ""
+    for n in 0..parts.len() {
+        at = if at.is_empty() { parts[n].clone() } else { "$at/${parts[n]}" }
+        let stat = std.sys.Fs.stat(at) catch { e => {
+            if !(std.sys.Fs.exists(at) ?? true) { return }
+            fail cannot("inspect $at", e)
+        } }
+        if stat.kind == .Symlink || n + 1 < parts.len() && stat.kind != .Dir || n + 1 == parts.len() && stat.kind != .File {
+            fail Stop { code: FAILED, why: "No files changed. `$at` is not an ordinary ${if n + 1 < parts.len() { "folder" } else { "file" }}. Engine updates do not follow links." }
+        }
+    }
+}
+
+fn update_sum(path: str) -> Option<str> needs { std.sys.Fs } fails { Stop } {
+    update_regular(path)?
+    if !(std.sys.Fs.exists(path) catch { e => fail cannot("inspect $path", e) }) { return .None }
+    .Some(engine_sum(get(path)?))
+}
+
+fn update_pointer(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    if update_sum(path)?.is_none() { return "" }
+    text_of(path)?.trim()
+}
+
+fn copied_pin(text: str) -> str {
+    for line in text.lines() { if line.trim().starts_with("toolchain:") { return line.clone() } }
+    ""
+}
+
+fn copied_date(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let stat = std.sys.Fs.stat(path) catch { e => fail cannot("read the date of $path", e) }
+    std.time.format_date(std.time.utc(stat.modified).date)
+}
+
+fn copy_day(date: str) -> str {
+    let parts = date.split("-")
+    if parts.len() != 3 { return date.clone() }
+    let month = std.num.parse_u64(parts[1]) ?? 0
+    let day = std.num.parse_u64(parts[2]) ?? 0
+    let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    if month == 0 || month > 12 || day == 0 { date.clone() } else { "$day ${months[month - 1]}" }
+}
+
+fn read_engine_copy() -> EngineCopy needs { std.sys.Fs } fails { Stop } {
+    update_regular(ENGINE_COPY)?
+    if !(std.sys.Fs.exists(ENGINE_COPY) ?? false) { fail Stop { code: FAILED, why: "This project has no record of its copied engine. No files changed. Run `sack update --record --from ENGINE` with the original engine checkout that supplied this project. Files that differ from that checkout will count as your changes." } }
+    let copy = std.json.decode<EngineCopy>(text_of(ENGINE_COPY)?) catch { _ => fail Stop { code: FAILED, why: "$ENGINE_COPY is damaged. No files changed. Restore it from version control or a backup." } }
+    if copy.version != 1 { fail Stop { code: FAILED, why: "This tool reads engine copy record version 1. No files changed. Use the tool that wrote this record." } }
+    let seen: Set<str> = Set.new()
+    for file in copy.files {
+        if !engine_path(file.path) || !seen.insert(file.path.clone()) { fail Stop { code: FAILED, why: "$ENGINE_COPY has an invalid or repeated file path. No files changed." } }
+    }
+    copy
+}
+
+/// New projects record the actual post-transformation bytes, never the source manifest's test dependencies.
+fn record_made(folder: str) needs { std.sys.Fs } fails { Stop } {
+    let files: Vec<CopyFile> = []
+    for path in files_below(folder)? { if engine_path(path) { files.push(CopyFile { path: path.clone(), sum: engine_sum(get("$folder/$path")?) }) } }
+    let copy = EngineCopy { copied: copied_date("$folder/workspace.blood")?, pin: copied_pin(text_of("$folder/workspace.blood")?), files }
+    put_text("$folder/$ENGINE_COPY", std.json.encode(copy))?
+}
+
+fn record_added(added: Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    if added.is_empty() || !(std.sys.Fs.exists(ENGINE_COPY) ?? false) { return }
+    let copy = read_engine_copy()?
+    for name in added {
+        for path in files_below("engine/$name")? {
+            let path = "engine/$name/$path"
+            copy.files.retain { file => file.path != path }
+            copy.files.push(CopyFile { path: path.clone(), sum: engine_sum(get(path)?) })
+        }
+    }
+    copy.files.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    put_text(ENGINE_COPY, std.json.encode(copy))?
+}
+
+fn engine_template(home: str, game: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    let source = text_of("$home/tools/sack/make.blood")?
+    let begin = "const AGENTS: str = r#\""
+    let at = (source.find(begin) catch { _ => fail Stop { code: FAILED, why: "The new engine has no readable game AGENTS.md template. No files changed." } }) + begin.len()
+    let end = source.find_from("\"#", at) catch { _ => fail Stop { code: FAILED, why: "The new engine's game AGENTS.md template is unfinished. No files changed." } }
+    let template = source[at..end].clone()
+    std.bytes.of_str(template.replace("NAME", game))
+}
+
+fn desired_engine(home: str, game: str, old: EngineCopy) -> Vec<EngineBytes> needs { std.sys.Fs } fails { Stop } {
+    let names: Vec<str> = []
+    for file in old.files {
+        if !file.path.starts_with("engine/") { continue }
+        let name = file.path.split("/")[1].clone()
+        if !names.contains(name) && is_package(name, home) { names.push(name) }
+    }
+    let out: Vec<EngineBytes> = []
+    let packages = with_needs(names, home)?
+    for name in packages {
+        for (path, bytes) in package_bytes("$home/engine/$name")? { out.push(EngineBytes { path: "engine/$name/$path", bytes: bytes.clone() }) }
+    }
+    if packages.contains("glazes") {
+        for header in ["pass.slangh", "sdl.slangh"] {
+            let path = "engine/glazes/include/$header"
+            out.retain { file => file.path != path }
+            out.push(EngineBytes { path, bytes: get("$home/tools/shaders/include/$header")? })
+        }
+    }
+    for (path, bytes) in package_bytes("$home/tools/sack")? { out.push(EngineBytes { path: "tools/sack/$path", bytes: bytes.clone() }) }
+    let docs: Vec<str> = ["docs/$page" for page in DOCS]
+    for (script, doc) in [("build-sdl.sh", "linux.md"), ("build-sdl-macos.sh", "macos.md")] {
+        let path = "tools/platform/$script"
+        if std.sys.Fs.exists("$home/$path") ?? false { out.push(EngineBytes { path: path.clone(), bytes: get("$home/$path")? }); docs.push("docs/$doc") }
+    }
+    if std.sys.Fs.exists("$home/docs/guide") ?? false { for path in files_below("$home/docs/guide")? { docs.push("docs/guide/$path") } }
+    for file in old.files {
+        if file.path.starts_with("docs/") && !docs.contains(file.path) { docs.push(file.path.clone()) }
+        if file.path.starts_with("tools/") && !file.path.starts_with("tools/sack/") && !out.any({ item => item.path == file.path }) && (std.sys.Fs.exists("$home/${file.path}") ?? false) { out.push(EngineBytes { path: file.path.clone(), bytes: get("$home/${file.path}")? }) }
+    }
+    for path in docs { if std.sys.Fs.exists("$home/$path") ?? false { out.push(EngineBytes { path: path.clone(), bytes: get("$home/$path")? }) } }
+    out.push(EngineBytes { path: "AGENTS.md", bytes: engine_template(home, game)? })
+    out.push(EngineBytes { path: "package.lock", bytes: get("$home/package.lock")? })
+    out.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    out
+}
+
+fn engine_plan(old: EngineCopy, fresh: Vec<EngineBytes>, pin: str, date: str) -> UpdatePlan needs { std.sys.Fs } fails { Stop } {
+    let before: Map<str, str> = Map.new()
+    let after: Map<str, str> = Map.new()
+    for file in old.files { before.insert(file.path.clone(), file.sum.clone()) }
+    for file in fresh { after.insert(file.path.clone(), engine_sum(file.bytes)) }
+    let paths = before.keys_view().to_vec()
+    for path in after.keys_view() { if !paths.contains(path) { paths.push(path.clone()) } }
+    for root in ["engine", "tools", "docs"] {
+        if !(std.sys.Fs.exists(root) ?? false) { continue }
+        for file in files_below(root)? { let path = "$root/$file"; if !paths.contains(path) { paths.push(path) } }
+    }
+    paths.sort()
+    let plan = UpdatePlan { copy: EngineCopy { copied: date.clone(), pin: pin.clone(), files: [CopyFile { path: file.path.clone(), sum: engine_sum(file.bytes) } for file in fresh] } }
+    for path in paths {
+        let local = update_sum(path)?
+        plan.checked.push((path.clone(), local.clone()))
+        let was = before.lookup(path)
+        let now = after.lookup(path)
+        if local == now { continue }
+        if local != was {
+            let both = now != was
+            plan.kept.push((path.clone(), both))
+            if both { plan.conflicts.push(path.clone()) }
+            continue
+        }
+        if now.is_none() { plan.removals.push(path.clone()) }
+        else { for file in fresh { if file.path == path { plan.changes.push(EngineBytes { path: path.clone(), bytes: file.bytes.clone() }); break } } }
+    }
+    plan
+}
+
+fn update_group(verb: str, paths: Vec<str>, all: bool, suffix: str = "") -> str {
+    let out = ""
+    if paths.len() <= 20 || all { for path in paths { out.push("  $verb $path$suffix\n") }; return out }
+    let folders: Map<str, u64> = Map.new()
+    for path in paths {
+        let bits = path.split("/")
+        let folder = if bits.len() > 2 { "${bits[0]}/${bits[1]}" } else if bits.len() > 1 { bits[0].clone() } else { "." }
+        folders.insert(folder.clone(), (folders.lookup(folder) ?? 0) + 1)
+    }
+    for folder in folders.keys_view() { out.push("  $verb ${folders.lookup(folder) ?? 0} files in $folder$suffix\n") }
+    out
+}
+
+fn update_description(plan: UpdatePlan, old: EngineCopy, home: str, all: bool) -> str needs { std.sys.Fs } fails { Stop } {
+    let adds: Vec<str> = []; let replaces: Vec<str> = []
+    for file in plan.changes { if update_sum(file.path)?.is_none() { adds.push(file.path.clone()) } else { replaces.push(file.path.clone()) } }
+    let out = "Engine update from $home\n${update_group("replace", replaces, all)}${update_group("add", adds, all)}${update_group("remove", plan.removals, all)}"
+    out.push(update_group("keep", [path.clone() for (path, both) in plan.kept if !both], all, " (only you changed it)"))
+    out.push(update_group("keep", [path.clone() for (path, both) in plan.kept if both], all, " (you and the engine changed it; --keep-mine keeps yours)"))
+    if old.pin != plan.copy.pin { out.push("  Blood ${pin_of(old.pin)} -> ${pin_of(plan.copy.pin)} in workspace.blood\n") }
+    out.push("Plan: ${replaces.len()} ${if replaces.len() == 1 { "replacement" } else { "replacements" }}, ${adds.len()} ${if adds.len() == 1 { "addition" } else { "additions" }}, ${plan.removals.len()} ${if plan.removals.len() == 1 { "removal" } else { "removals" }}, ${plan.kept.len()} local ${if plan.kept.len() == 1 { "change" } else { "changes" }}.\n")
+    out
+}
+
+fn update_delete(path: str) needs { std.sys.Fs } fails { Stop } {
+    if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove(path) catch { e => fail cannot("remove $path", e) } }
+}
+
+fn update_backup_path(path: str) -> bool {
+    let prefix = "build/engine-update-"
+    path.starts_with(prefix) && (std.num.parse_u64(path[prefix.len()..]) ?? 0) > 0
+}
+
+fn read_update(folder: str) -> EngineUpdate needs { std.sys.Fs } fails { Stop } {
+    if !update_backup_path(folder) { fail Stop { code: FAILED, why: "The engine update backup path is damaged. No files changed." } }
+    let job = std.json.decode<EngineUpdate>(text_of("$folder/transaction.json")?) catch { _ => fail Stop { code: FAILED, why: "The engine update transaction is damaged. No files changed." } }
+    let paths: Set<str> = Set.new()
+    if job.version != 1 { fail Stop { code: FAILED, why: "This tool reads engine update transaction version 1. No files changed." } }
+    for file in job.files {
+        if !(engine_path(file.path) || file.path == ENGINE_COPY || file.path == MADE_FROM || file.path == "workspace.blood") || !paths.insert(file.path.clone()) { fail Stop { code: FAILED, why: "The engine update has an invalid or repeated target path. No files changed." } }
+    }
+    job
+}
+
+fn finish_update(folder: str, undo: bool) -> u64 needs { std.sys.Fs } fails { Stop } {
+    let job = read_update(folder)?
+    let blocked: Vec<str> = []
+    // Validate the entire recovery before the first write. A killed writer leaves only before or after bytes.
+    for file in job.files {
+        let sum = update_sum(file.path)?
+        if sum != file.before && sum != file.after { blocked.push(file.path.clone()) }
+        for (kind, expected) in [("before", file.before.clone()), ("after", file.after.clone())] {
+            if expected.is_some() && update_sum("$folder/$kind/${file.path}")? != expected { fail Stop { code: FAILED, why: "The $kind backup of ${file.path} changed or is missing. No files changed." } }
+        }
+    }
+    if !blocked.is_empty() { fail Stop { code: FAILED, why: "Cannot ${if undo { "undo" } else { "resume" }}: these files changed since the update:\n  ${std.text.join(blocked, "\n  ")}\nNo files changed. Keep those changes elsewhere before trying again." } }
+    let changed: u64 = 0
+    for file in job.files {
+        let wanted = if undo { file.before.clone() } else { file.after.clone() }
+        let current = update_sum(file.path)?
+        if current == wanted { continue }
+        if current != file.before && current != file.after { fail Stop { code: FAILED, why: "${file.path} changed during the update. That change was kept. The backup is $folder; review it before --resume or --undo." } }
+        if wanted is .Some(sum) {
+            let bytes = get("$folder/${if undo { "before" } else { "after" }}/${file.path}")?
+            if engine_sum(bytes) != sum { fail Stop { code: FAILED, why: "The staged copy of ${file.path} changed during the update. Stopped with backup $folder." } }
+            put(file.path, bytes)?
+        } else { update_delete(file.path)? }
+        changed += 1
+    }
+    if undo {
+        if job.previous.is_empty() { update_delete(ENGINE_LAST)? } else { put_text(ENGINE_LAST, job.previous)? }
+        put_text("$folder/state", "undone")?
+    } else { put_text(ENGINE_LAST, folder)?; put_text("$folder/state", "complete")? }
+    update_delete(ENGINE_PENDING)?
+    changed
+}
+
+fn begin_update(plan: UpdatePlan, workspace: str) -> str needs { std.sys.Fs } fails { Stop } {
+    for (path, sum) in plan.checked { if update_sum(path)? != sum { fail Stop { code: FAILED, why: "$path changed while the plan was prepared. No files changed. Run the update again." } } }
+    let n: u64 = 1
+    while std.sys.Fs.exists("build/engine-update-$n") ?? false { n += 1 }
+    let folder = "build/engine-update-$n"
+    update_regular("$folder/transaction.json")?
+    put_text("$folder/created", "")?
+    let next_copy = plan.copy.clone()
+    next_copy.copied = copied_date("$folder/created")?
+    let targets = plan.changes.clone()
+    for path in plan.removals { targets.push(EngineBytes { path: path.clone(), bytes: [] }) }
+    if !workspace.is_empty() { targets.push(EngineBytes { path: "workspace.blood", bytes: std.bytes.of_str(workspace) }) }
+    if !plan.origin.is_empty() { targets.push(EngineBytes { path: MADE_FROM.clone(), bytes: std.bytes.of_str("${plan.origin}\n") }) }
+    targets.push(EngineBytes { path: ENGINE_COPY.clone(), bytes: std.bytes.of_str(std.json.encode(next_copy)) })
+    let files: Vec<UpdateFile> = []
+    for target in targets {
+        let before = update_sum(target.path)?
+        for (path, expected) in plan.checked { if path == target.path && before != expected { fail Stop { code: FAILED, why: "$path changed while the backup was prepared. No files changed. Run the update again." } } }
+        let after: Option<str> = if plan.removals.contains(target.path) { .None } else { .Some(engine_sum(target.bytes)) }
+        if before == after { continue }
+        if before.is_some() { put("$folder/before/${target.path}", get(target.path)?)? }
+        if after.is_some() { put("$folder/after/${target.path}", target.bytes)? }
+        files.push(UpdateFile { path: target.path.clone(), before, after })
+    }
+    let job = EngineUpdate { files, previous: update_pointer(ENGINE_LAST)? }
+    put_text("$folder/transaction.json", std.json.encode(job))?
+    put_text(ENGINE_PENDING, folder)?
+    folder
+}
+
+const UPDATE_HELP: str = "sack update [PROJECT] --from ENGINE [--dry-run] [--keep-mine] [--all]\n\nShow the plan, back up originals in build/engine-update-N, then update copied engine files.\n--dry-run prints the plan without changing files. --all lists every file.\nIf you and the engine changed one file, nothing changes unless you ask for --keep-mine.\n--undo restores the latest backup if no later edits conflict. --resume finishes an interrupted update.\nOlder copies: --record --from ENGINE records the original supplying checkout without replacing anything.\nGame code, assets, saves, workspace members and .gitignore are never updated.\n"
+
+fn update_command(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if rest.contains("--help") || rest.contains("-h") { say(UPDATE_HELP); return DONE }
+    let home = ""
+    let at: u64 = 0
+    while at < rest.len() {
+        let word = rest[at]
+        if word == "--from" {
+            at += 1
+            if at >= rest.len() || rest[at].starts_with("-") { fail Stop { code: USAGE, why: "--from needs an engine checkout folder" } }
+            home = rest[at].clone()
+        } else if !(word is "--dry-run" | "--keep-mine" | "--all" | "--undo" | "--resume" | "--record") { fail Stop { code: USAGE, why: "sack update has no argument `$word`.\n$UPDATE_HELP" } }
+        at += 1
+    }
+    let pending = update_pointer(ENGINE_PENDING)?
+    if rest.contains("--undo") || rest.contains("--resume") {
+        if rest.contains("--undo") && rest.contains("--resume") || !home.is_empty() || rest.contains("--record") || rest.contains("--dry-run") { fail Stop { code: USAGE, why: "Use --undo or --resume on its own." } }
+        let folder = if !pending.is_empty() { pending.clone() } else if rest.contains("--undo") { update_pointer(ENGINE_LAST)? } else { "" }
+        if folder.is_empty() { fail Stop { code: FAILED, why: "There is no engine update to ${if rest.contains("--undo") { "undo" } else { "resume" }}." } }
+        update_regular("build/engine-update.lock")?
+        std.sys.Fs.make_dir_all("build") catch { e => fail cannot("make the update backup folder", e) }
+        let lease = std.sys.Fs.open("build/engine-update.lock", .ReadWriteCreate) catch { e => fail cannot("open the update lease", e) }
+        defer std.sys.Fs.close_quiet(move lease)
+        std.sys.Fs.lock(lease, .ExclusiveNonBlocking) catch { e => fail cannot("lock this engine update; another update may still be running", e) }
+        let _ = finish_update(folder, rest.contains("--undo"))?
+        say("${if rest.contains("--undo") { "Restored the original files" } else { "Finished the interrupted update" }} from $folder.\n")
+        return DONE
+    }
+    if !pending.is_empty() { fail Stop { code: FAILED, why: "An engine update was interrupted. Its backup is $pending. No files changed. Run `sack update --resume` to finish it, or `sack update --undo` to restore the originals." } }
+    if home.is_empty() { fail Stop { code: USAGE, why: "sack update needs --from ENGINE.\n$UPDATE_HELP" } }
+    let game = find_game(".")?
+    let source_workspace = text_of("$home/workspace.blood")?
+    let pin = copied_pin(source_workspace)
+    if pin.is_empty() { fail Stop { code: FAILED, why: "The supplying engine has no toolchain line in workspace.blood. No files changed." } }
+    let receipt_sum = update_sum(ENGINE_COPY)?
+    let old: EngineCopy = if rest.contains("--record") {
+        if std.sys.Fs.exists(ENGINE_COPY) ?? false { fail Stop { code: FAILED, why: "This project already has an engine copy record. No files changed." } }
+        let files: Vec<CopyFile> = []
+        for path in files_below("engine")? { files.push(CopyFile { path: "engine/$path", sum: "" }) }
+        for path in files_below("tools")? { files.push(CopyFile { path: "tools/$path", sum: "" }) }
+        for path in files_below("docs")? { files.push(CopyFile { path: "docs/$path", sum: "" }) }
+        EngineCopy { copied: copied_date("workspace.blood")?, pin: pin.clone(), files }
+    } else { read_engine_copy()? }
+    let fresh = desired_engine(home, game, old)?
+    if rest.contains("--record") {
+        let copy = EngineCopy { copied: old.copied.clone(), pin, files: [CopyFile { path: file.path.clone(), sum: engine_sum(file.bytes) } for file in fresh] }
+        let comparison = engine_plan(copy, fresh, copy.pin, copy.copied)?
+        if !rest.contains("--dry-run") { put_text(ENGINE_COPY, std.json.encode(copy))? }
+        say("${if rest.contains("--dry-run") { "Would record" } else { "Recorded" }} the original engine baseline from $home.\n${update_group("keep", [path.clone() for (path, _) in comparison.kept], rest.contains("--all"), " (different from the original engine)")}${comparison.kept.len()} local ${if comparison.kept.len() == 1 { "change" } else { "changes" }} kept. No engine files changed.\n")
+        return DONE
+    }
+    let local_workspace = text_of("workspace.blood")?
+    if copied_pin(local_workspace) != old.pin && copied_pin(local_workspace) != pin { fail Stop { code: FAILED, why: "You changed the toolchain line in workspace.blood. No files changed. Review it and write this line before updating:\n$pin" } }
+    let plan = engine_plan(old, fresh, pin, copied_date("$home/workspace.blood")?)?
+    plan.checked.push(("workspace.blood", .Some(engine_sum(std.bytes.of_str(local_workspace)))))
+    plan.checked.push((ENGINE_COPY.clone(), receipt_sum))
+    plan.checked.push((MADE_FROM.clone(), update_sum(MADE_FROM)?))
+    plan.origin = std.sys.Fs.resolve(home) catch { e => fail cannot("resolve the engine checkout $home", e) }
+    if !plan.conflicts.is_empty() && !rest.contains("--keep-mine") {
+        let path = plan.conflicts[0]
+        let listing = if plan.conflicts.len() > 20 && !rest.contains("--all") { update_group("changed", plan.conflicts, false).trim() } else { std.text.join(plan.conflicts, "\n  ") }
+        fail Stop { code: FAILED, why: "You changed ${plan.conflicts.len()} engine ${if plan.conflicts.len() == 1 { "file" } else { "files" }} that the new engine changed too:\n  $listing\nNo files changed. Bring your change over by hand (the new one is in $home/$path), or run again with --keep-mine to keep yours." }
+    }
+    say(update_description(plan, old, home, rest.contains("--all"))?)
+    if rest.contains("--dry-run") { say("No files changed.\n"); return DONE }
+    let workspace = if old.pin == plan.copy.pin { "" } else { local_workspace.replace(old.pin, plan.copy.pin) }
+    update_regular("build/engine-update.lock")?
+    std.sys.Fs.make_dir_all("build") catch { e => fail cannot("make the update backup folder", e) }
+    let lease = std.sys.Fs.open("build/engine-update.lock", .ReadWriteCreate) catch { e => fail cannot("open the update lease", e) }
+    defer std.sys.Fs.close_quiet(move lease)
+    std.sys.Fs.lock(lease, .ExclusiveNonBlocking) catch { e => fail cannot("lock this engine update; another update may still be running", e) }
+    if std.sys.Fs.exists(ENGINE_PENDING) ?? false { fail Stop { code: FAILED, why: "An engine update was interrupted. Run sack update --resume or sack update --undo. No files changed." } }
+    let folder = begin_update(plan, workspace)?
+    say("Backup: $folder\n")
+    let _ = finish_update(folder, false)?
+    say("Updated ${plan.changes.len() + plan.removals.len()} ${if plan.changes.len() + plan.removals.len() == 1 { "file" } else { "files" }}; kept ${plan.kept.len()} local ${if plan.kept.len() == 1 { "change" } else { "changes" }}.\nGame code, assets and saves were not touched.\nOriginal files and the previous copy record are in the backup.\nTo go back: sack update --undo.\nRead what changed since ${copy_day(old.copied)} in docs/changes.md, then run sack check.\n")
+    DONE
+}

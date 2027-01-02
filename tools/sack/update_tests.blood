@@ -1,0 +1,140 @@
+namespace sack_tool
+
+fn update_fixture() needs { std.sys.Fs } fails { Stop } {
+    for (path, text) in [
+        ("game/package.blood", "Package { name: \"orchard\" }"), ("game/game.blood", "my game"), ("assets/a.txt", "my asset"), ("saves.dat", "my save"), (".gitignore", "mine")
+        ("workspace.blood", "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"game\", \"engine/*\", \"tools/*\", \"extra\"]\n}\n")
+        ("engine/sack/a.blood", "old a"), ("engine/sack/b.blood", "old b"), ("engine/sack/gone.blood", "old gone")
+    ] { put_text(path, text)? }
+    record_made(".")?
+}
+
+fn update_fresh() -> Vec<EngineBytes> {
+    [EngineBytes { path: "engine/sack/a.blood", bytes: std.bytes.of_str("new a") }, EngineBytes { path: "engine/sack/b.blood", bytes: std.bytes.of_str("old b") }, EngineBytes { path: "engine/sack/added.blood", bytes: std.bytes.of_str("new added") }]
+}
+
+fn update_source_fixture() needs { std.sys.Fs } fails { Stop } {
+    for (path, text) in [
+        ("new/workspace.blood", "Workspace {\n    toolchain: \"0.0.31\"\n}\n")
+        ("new/package.lock", "Lock {}")
+        ("new/engine/sack/package.blood", "Package { name: \"sack\" }")
+        ("new/engine/sack/a.blood", "new a"), ("new/engine/sack/b.blood", "old b")
+        ("new/tools/sack/package.blood", "Package { name: \"sack_tool\" }")
+        ("new/tools/sack/make.blood", "const AGENTS: str = r#\"instructions for NAME\n\"#\n")
+    ] { put_text(path, text)? }
+}
+
+test "the update command refuses the whole overlapping change and dry runs write nothing" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        update_fixture()?; update_source_fixture()?
+        let receipt = get(ENGINE_COPY)?
+        assert update_command(["--from", "new", "--dry-run"])? == DONE
+        assert get(ENGINE_COPY)? == receipt && !std.sys.Fs.exists("build")?
+        put_text("engine/sack/a.blood", "my a")?
+        let refused = try update_command(["--from", "new"])
+        assert refused is .Err(e) && e.why.contains("You changed 1 engine file that the new engine changed too:") && e.why.contains("new/engine/sack/a.blood")
+        assert !std.sys.Fs.exists("build")? && text_of("engine/sack/gone.blood")? == "old gone"
+        assert update_command(["--from", "new", "--keep-mine"])? == DONE
+        assert text_of("engine/sack/a.blood")? == "my a" && !std.sys.Fs.exists("engine/sack/gone.blood")?
+        assert home_above("", ".") == .Some(std.sys.Fs.resolve("new")?)
+    } }
+}
+
+test "an author compiler pin refuses with the exact requested line and accepts that manual repair" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        update_fixture()?; update_source_fixture()?
+        let before = text_of("workspace.blood")?
+        put_text("workspace.blood", before.replace("0.0.30", "0.0.29"))?
+        let refused = try update_command(["--from", "new"])
+        assert refused is .Err(e) && e.why.contains("You changed the toolchain line") && e.why.ends_with("    toolchain: \"0.0.31\"")
+        assert !std.sys.Fs.exists("build")?
+        put_text("workspace.blood", before.replace("0.0.30", "0.0.31"))?
+        assert update_command(["--from", "new"])? == DONE
+        assert text_of("workspace.blood")? == before.replace("0.0.30", "0.0.31")
+    } }
+}
+
+test "engine updates preserve local edits and deletions and name overlapping conflicts" {
+    provide { std.sys.MemFs } {
+        update_fixture()?
+        let old = read_engine_copy()?
+        put_text("engine/sack/b.blood", "my b")?
+        let plan = engine_plan(old, update_fresh(), old.pin, "2027-01-02")?
+        assert plan.kept == [("engine/sack/b.blood", false)] && plan.conflicts.is_empty()
+        assert plan.changes.len() == 2 && plan.removals == ["engine/sack/gone.blood"]
+        put_text("engine/sack/a.blood", "my a")?
+        let conflict = engine_plan(old, update_fresh(), old.pin, "2027-01-02")?
+        assert conflict.conflicts == ["engine/sack/a.blood"]
+        update_delete("engine/sack/b.blood")?
+        let deleted = engine_plan(old, update_fresh(), old.pin, "2027-01-02")?
+        assert deleted.kept.contains(("engine/sack/b.blood", false))
+        put_text("engine/sack/extra.blood", "an author addition")?
+        assert engine_plan(old, update_fresh(), old.pin, "2027-01-02")?.kept.contains(("engine/sack/extra.blood", false))
+        assert copy_day("2027-01-02") == "2 January"
+    }
+}
+
+test "an engine update and undo preserve authored files and refuse edits after the update" {
+    provide { std.sys.MemFs } {
+        update_fixture()?
+        let old = read_engine_copy()?
+        let original = get(ENGINE_COPY)?
+        let workspace = text_of("workspace.blood")?
+        let plan = engine_plan(old, update_fresh(), old.pin.replace("0.0.30", "0.0.31"), "2027-01-02")?
+        let backup = begin_update(plan, workspace.replace("0.0.30", "0.0.31"))?
+        let _ = finish_update(backup, false)?
+        assert text_of("engine/sack/a.blood")? == "new a" && update_sum("engine/sack/gone.blood")?.is_none()
+        assert text_of("workspace.blood")? == workspace.replace("0.0.30", "0.0.31")
+        for (path, text) in [("game/game.blood", "my game"), ("assets/a.txt", "my asset"), ("saves.dat", "my save"), (".gitignore", "mine")] { assert text_of(path)? == text }
+        put_text("engine/sack/a.blood", "later")?
+        assert (try finish_update(backup, true)) is .Err(e) && e.why.contains("engine/sack/a.blood")
+        assert text_of("engine/sack/added.blood")? == "new added"
+        put_text("engine/sack/a.blood", "new a")?
+        let _ = finish_update(backup, true)?
+        assert text_of("workspace.blood")? == workspace && get(ENGINE_COPY)? == original
+        assert text_of("engine/sack/a.blood")? == "old a" && text_of("engine/sack/gone.blood")? == "old gone"
+        assert update_sum("engine/sack/added.blood")?.is_none()
+    }
+}
+
+test "a partly written engine update resumes or undoes only its recorded before and after states" {
+    for undo in [false, true] { provide { std.sys.MemFs } {
+        update_fixture()?
+        let old = read_engine_copy()?
+        let plan = engine_plan(old, update_fresh(), old.pin, "2027-01-02")?
+        let backup = begin_update(plan, "")?
+        put("engine/sack/a.blood", get("$backup/after/engine/sack/a.blood")?)?
+        assert std.sys.Fs.exists(ENGINE_PENDING)?
+        let _ = finish_update(backup, undo)?
+        assert text_of("engine/sack/a.blood")? == if undo { "old a" } else { "new a" }
+        assert !std.sys.Fs.exists(ENGINE_PENDING)?
+    } }
+}
+
+test "engine plans detect a local change after planning before backing up or writing" {
+    provide { std.sys.MemFs } {
+        update_fixture()?
+        let old = read_engine_copy()?
+        let plan = engine_plan(old, update_fresh(), old.pin, "2027-01-02")?
+        put_text("engine/sack/a.blood", "changed after plan")?
+        assert (try begin_update(plan, "")) is .Err(e) && e.why.contains("changed while the plan")
+        assert !std.sys.Fs.exists(ENGINE_PENDING)? && !std.sys.Fs.exists("build")?
+    }
+}
+
+test "long update lists summarize folders and all expands every path" {
+    let paths = ["engine/render/file-$n.blood" for n in 0..34]
+    assert update_group("replace", paths, false) == "  replace 34 files in engine/render\n"
+    assert update_group("replace", paths, true).lines().len() >= 34
+    assert !engine_path("engine/../game/game.blood") && !engine_path("game/game.blood") && !engine_path("assets/a") && !engine_path("workspace.blood")
+}
+
+
+test "an incomplete supplying package refuses before replacing any installed file" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        update_fixture()?; update_source_fixture()?
+        update_delete("new/tools/sack/package.blood")?
+        assert (try update_command(["--from", "new"])) is .Err(_)
+        assert text_of("engine/sack/a.blood")? == "old a" && !std.sys.Fs.exists("build")?
+    } }
+}
