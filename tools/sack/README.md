@@ -47,6 +47,8 @@ sack: 2 things to correct
 
 On a small game it takes about a second when little has changed. A first native build can take minutes while the compiler builds the engine and drawing programs. Long builds, checks and tests report the task and elapsed time every ten seconds on stderr. `build/sack-progress.log` keeps those lines and the exact commands; short steps stay quiet. A final line gives the exit status. Compiler output keeps its original destination. `sack run` builds first, announces the launch once, and stays quiet while you play; the same holds for the inspector, watcher, profiler and picture commands.
 
+A browser build also reports `reading the browser API` and `finding browser shaders`. Each phase keeps one elapsed clock across its short compiler questions, including the initial sprite-package scan. Quick preparation stays quiet, and progress uses stderr and the same log rather than the compiler's JSON output.
+
 ## What does it look like?
 
 `sack shot` saves a picture of the game as `game.png`, on every system, without a window and without a graphics card.
