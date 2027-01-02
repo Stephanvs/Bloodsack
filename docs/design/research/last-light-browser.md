@@ -2,6 +2,13 @@
 
 Work in progress on Blood 0.0.30. Full verification belongs to CI and remains pending.
 
+The independent Scenery proof now passes on an actual core device: all three
+native pictures within 1/255, all 13 budget cases, no first-effect synchronous
+pipelines, repeated redraw and clean device recovery with real-step stream
+refill. [The completed effects report](scenery-browser.md) supersedes the
+pending effects statements in the investigation notes below. Last light's
+combined game, input and performance proof is still underway.
+
 ## Confirmed blockers, worst first
 
 1. **Scenery prevented the browser program from building.** On joined `cf244dc5`, the layer table omitted `scenery.Scenery`. The generator reported that omission, copied the ordinary `scenery.show` loan, then the compiler refused it as an undeclared `scenery` dependency in generated `sack_probe.frame` and `redraw`. This happened before any combined picture. The smallest source that triggers the omission is:

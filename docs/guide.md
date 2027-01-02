@@ -1878,6 +1878,8 @@ On SDL, the host first shows a plain progress bar while it prepares the chosen d
 
 Lend an empty GPU effects stage during loading too. When a bank is deliberately hidden until later, declare it with `scenery.Shown { known: .Some(w.fx.stage) }`. That prepares its learned programs and resources without playing its pending steps. A plain 2D game without a loading page keeps its on-demand opening path.
 
+The same Scenery loan works in browser builds on core WebGPU limits, without optional features. [The browser effects example](../examples/web_scenery/README.md) and [its native comparisons](design/research/scenery-browser.md) cover fire, sparks, card smoke, volume smoke, integer particle budgets and device recovery. A recovered device discards flying GPU particles; continuing streams refill as the game takes new fixed steps. Browser GPU particles use a visual tolerance rather than native bit equality. Gameplay that needs particle facts uses a CPU stage.
+
 When a game begins anew, give the new world the files of the old one. In the function that makes it, write `people: figure.Part { figure: sack.Store.new(), ..people }`, where `people` is `std.mem.replace(mut w.people, figure.Part {})`. Otherwise the clips load again, and the hero stands stiff for the first few pictures.
 
 While you work on the file, start the game with `--watch`: `blood run stroll.cli.main -- --watch`. The mesh, the pictures and the clips are then new as soon as you save them. A run in which a file changed cannot be played back with `--replay`, because no folder holds both forms of the file.
