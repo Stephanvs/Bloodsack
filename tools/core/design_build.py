@@ -17,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def prepare(sack, fixture):
+    # First, because `sack new` refuses a folder that holds something.
+    manifest = fixture / "game/package.blood"
+    if not manifest.exists():
+        prepare_engine(sack, fixture)
     # These are inputs to sack's real copy generator, so Hopper gets its automatic adapter.
     source = (ROOT / "examples/hopper/hopper.blood").read_text(encoding="utf-8")
     write(fixture / "hopper/hopper.blood", source.split("\npub fn main()", 1)[0] + "\n")
@@ -33,9 +37,6 @@ def prepare(sack, fixture):
     deps: [Dep { name: "sack" }, Dep { name: "worlds" }, Dep { name: "fx" }, Dep { name: "math", source: .Blood }]
 }
 ''')
-    manifest = fixture / "game/package.blood"
-    if not manifest.exists():
-        prepare_engine(sack, fixture)
     text = manifest.read_text(encoding="utf-8")
     for package in ("hopper", "arranging_cases"):
         text = text.replace(f'        Dep {{ name: "{package}" }}\n', "")
@@ -57,6 +58,7 @@ def prepare(sack, fixture):
 ''')
     members = ["engine/*", "tools/*", "game", "hopper", "cases", "proof"]
     write(generated / "workspace.blood", f'Workspace {{\n    toolchain: "{pin}"\n    members: {json.dumps(members)}\n}}\n')
+    (generated / "assets").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ROOT / "examples/hopper/assets/hollow.level", generated / "assets/hollow.level")
     return generated, pin, env
 
@@ -75,6 +77,7 @@ def main():
         print(generated)
         return
     program = generated / "build/design-build-proof.exe"
+    program.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["blood", "build", "design_build_proof.main", "--dev", "-o", str(program)], cwd=generated, env=env, check=True)
     subprocess.run([str(program), str(out)], cwd=generated, env=env, check=True)
     write(fixture / "compat/main.blood", (ROOT / "tools/core/design-build-replay.blood.in").read_text(encoding="utf-8"))
