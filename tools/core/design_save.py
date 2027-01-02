@@ -13,8 +13,15 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def gpu_command(command):
+    """Use a caller-supplied GPU runner; no machine-specific path belongs in the proof."""
+    runner = os.environ.get("BLOODSACK_CARD_RUNNER")
+    return [sys.executable, runner, os.environ.get("BLOODSACK_CARD_SLICE", "3"), "--", *command] if runner else command
 
 
 def write(path, text):
@@ -62,7 +69,7 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
     stamp = fixture / "design-save-source.json"
     previous = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     if fingerprint != previous or not (generated / "engine/platform/level_files.blood").exists():
-        subprocess.run([str(sack), "run", "--inspect", "--offscreen", "--frames", "2"], cwd=fixture, env=env, check=True)
+        subprocess.run(gpu_command([str(sack), "run", "--inspect", "--offscreen", "--frames", "2"]), cwd=fixture, env=env, check=True)
         write(stamp, json.dumps(fingerprint, sort_keys=True))
     return generated, pin, env
 

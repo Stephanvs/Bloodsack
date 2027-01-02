@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from design_save import prepare_engine, write
+from design_save import gpu_command, prepare_engine, write
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -20,7 +20,7 @@ def prepare(sack, fixture):
     # First, because `sack new` refuses a folder that holds something.
     manifest = fixture / "game/package.blood"
     if not manifest.exists():
-        prepare_engine(sack, fixture)
+        prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"))
     # These are inputs to sack's real copy generator, so Hopper gets its automatic adapter.
     source = (ROOT / "examples/hopper/hopper.blood").read_text(encoding="utf-8")
     write(fixture / "hopper/hopper.blood", source.split("\npub fn main()", 1)[0] + "\n")
@@ -46,7 +46,7 @@ def prepare(sack, fixture):
             text = text.replace("    deps: [", f'    deps: [\n        Dep {{ name: "{package}" }}', 1)
     write(manifest, text)
     try:
-        generated, pin, env = prepare_engine(sack, fixture, extra_members=("hopper", "cases"))
+        generated, pin, env = prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"), extra_members=("hopper", "cases"))
     finally:
         write(manifest, original_manifest)
     write(generated / "proof/main.blood", (ROOT / "tools/core/design-build-proof.blood.in").read_text(encoding="utf-8"))
@@ -68,8 +68,9 @@ def main():
     parser.add_argument("sack", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / ".scratch/design-view-step-three-proof")
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--fixture", type=Path, default=ROOT / ".scratch/design_view_save")
     args = parser.parse_args()
-    fixture = ROOT / ".scratch/design_view_save"
+    fixture = args.fixture.resolve()
     generated, pin, env = prepare(args.sack.resolve(), fixture)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -79,7 +80,7 @@ def main():
     program = generated / "build/design-build-proof.exe"
     program.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["blood", "build", "design_build_proof.main", "--dev", "-o", str(program)], cwd=generated, env=env, check=True)
-    subprocess.run([str(program), str(out)], cwd=generated, env=env, check=True)
+    subprocess.run(gpu_command([str(program), str(out)]), cwd=generated, env=env, check=True)
     write(fixture / "compat/main.blood", (ROOT / "tools/core/design-build-replay.blood.in").read_text(encoding="utf-8"))
     write(fixture / "compat/package.blood", '''Package {
     name: "design_build_replay"
@@ -90,7 +91,7 @@ def main():
     write(fixture / "workspace.blood", f'Workspace {{\n    toolchain: "{pin}"\n    members: ["engine/*", "tools/*", "game", "hopper", "cases", "compat"]\n}}\n')
     replay = fixture / "build/design-build-replay.exe"
     subprocess.run(["blood", "build", "design_build_replay.main", "--dev", "-o", str(replay)], cwd=fixture, env=env, check=True)
-    subprocess.run([str(replay), str(out)], cwd=fixture, env=env, check=True)
+    subprocess.run(gpu_command([str(replay), str(out)]), cwd=fixture, env=env, check=True)
     diff = subprocess.run(["git", "diff", "--no-index", "--unified=0", "--", "before.level", "after.level"], cwd=out, capture_output=True, text=True, encoding="utf-8")
     if diff.returncode != 1:
         raise RuntimeError(diff.stderr or "Hopper did not change")
@@ -99,7 +100,7 @@ def main():
     after = (out / "after.level").read_text(encoding="utf-8")
     if after.count("Coin {") - before.count("Coin {") != 7 or after.count("Spike {") - before.count("Spike {") != -1 or after.count("Ledge {") - before.count("Ledge {") != 2:
         raise RuntimeError("the saved kind counts differ from the tool exercise")
-    report = {"compiler": pin, "added": 10, "removed": 2, "moved": 3, "save_restart": "passed", "ordinary_replay": "passed", "fx_stage": "named refusal", "desktop_input": False, "speaker_audio": False}
+    report = {"compiler": pin, "added": 10, "removed": 2, "moved": 3, "save_restart": "passed", "ordinary_replay": "passed", "fx_stage": "ordinary snapshot restore passed", "desktop_input": False, "speaker_audio": False}
     write(out / "result.json", json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 

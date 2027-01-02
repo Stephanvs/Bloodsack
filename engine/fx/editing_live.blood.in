@@ -1,27 +1,20 @@
 /// Only `sack run --inspect` compiles this file. Ordinary games keep no authoring descriptions or revisions.
 namespace fx
 
-@derive(sack.Saved)
 priv struct EffectLive {
-    @sack.Saved(skip: "an asset")
     originals: Vec<Effect> = []
-    @sack.Saved(skip: "rebuilt from the saved edits")
     now: Vec<Effect> = []
-    @sack.Saved(skip: "the original asset identity")
-    identities: Vec<u64> = []
     changes: Vec<EffectChange> = []
     revision: u64 = 0
+    preview_stage: Vec<Stage> = []
     preview: Option<EffectPreview> = .None
     place: sack.Transform3 = sack.Transform3 {}
     waiting: u32 = 0
 }
 
-fn Stage.editor_learn(mut s: Stage, e: Effect, f: Flat) {
+fn Stage.editor_learn(mut s: Stage, e: Effect) {
     s.editor.originals.push(e.clone())
     s.editor.now.push(e.clone())
-    let h: u64 = 17
-    for w in f.words() { h = (h ^ w.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
-    s.editor.identities.push(h)
 }
 
 fn Stage.editor_show(s: Stage) -> EffectEditor {
@@ -29,7 +22,7 @@ fn Stage.editor_show(s: Stage) -> EffectEditor {
     for k in 0..s.editor.now.len() {
         let e = s.editor.now[k]
         let rows = effect_emitters(e, s.editor.originals[k])
-        out.effects.push(EffectEntry { number: k.to_u32(), name: e.name.clone(), emitters: rows, playing: s.acts.any { a => a.preview && a.kind.index.to_u64() == k } })
+        out.effects.push(EffectEntry { number: k.to_u32(), name: e.name.clone(), emitters: rows, playing: s.editor.preview is .Some(p) && p.effect.to_u64() == k && (s.acts.any({ a => a.kind.index.to_u64() == k }) || s.editor.preview_stage.get_view(0) is .Some(stage) && stage.playing() > 0) })
     }
     out
 }
@@ -91,7 +84,12 @@ fn Stage.inspect_editor(mut s: Stage, mut q: sack.Inspection) {
         }
         "close" => { s.editor.preview = .None; s.editor_clear_preview() }
         "refresh" => { if s.on_card { s.hand_over() } }
+        "recover" => s.editor_recover()
         _ => { q.why = "that effect command is not known" }
+    }
+    if q.why.is_empty() && (q.what is "change" | "change_many" | "revert_field" | "revert") {
+        for c in mut s.changed { c.numbers = s.editor.changes.filter { n => n.effect.to_u64() == c.kind } }
+        q.data = s.flat_input()
     }
 }
 
@@ -116,67 +114,88 @@ fn Stage.editor_changes(mut s: Stage, changes: Vec<EffectChange>) -> str {
 fn Stage.editor_commit(mut s: Stage, k: u64, next: Effect) -> str {
     let flat = bake(next)
     if flat.emitters() != s.flats[k].emitters() || flat.words().len() != s.flats[k].words().len() { return "this change would alter the fixed emitter layout" }
-    s.flats[k] = flat
+    s.replace_flat(k, flat)
     s.editor.now[k] = next.clone()
-    s.reaches[k] = s.flats[k].reach()
-    s.endless[k] = s.flats[k].is_endless()
     s.editor.revision = s.editor.revision.wrapping_add(1)
-    for i in 0..s.acts.len() {
-        if s.acts[i].kind.index.to_u64() != k { continue }
-        let old = s.acts[i].run
-        let run = Run.new(s.flats[k], old.seed, old.place)
-        run.params = old.params
-        // Even a thinned effect that ran for hours must answer the editor promptly.
-        run.seek(s.flats[k], std.num.min(old.step.to_u64(), s.flats[k].warm_up().to_u64() + memory_of(s.flats[k]).to_u64() + 60).to_u32())
-        if old.stopped { run.stop() }
-        s.acts[i].run = run
-        s.acts[i].quiet = 0
-        if s.on_card { s.send_over(i) }
-    }
-    if s.on_card { s.write_order(.Fit) }
+    if s.editor.preview_stage.try_pop() is .Some(stage) { stage.replace_flat(k, s.flats[k]); s.editor.preview_stage = [stage] }
     ""
 }
 
 fn Stage.editor_start_preview(mut s: Stage) {
     let .Some(p) = s.editor.preview else { return }
-    let place = s.editor.place
-    // Put the preview where this game already uses the effect, when it has an instance.
-    for a in mut s.acts { if a.kind.index == p.effect && !a.preview { s.editor.place = a.run.place; a.preview = true; return } }
-    s.start(Kind { index: p.effect }, .None, place, Params {}, 0)
-    if !s.acts.is_empty() { s.acts[s.acts.len() - 1].preview = true; s.acts[s.acts.len() - 1].preview_owned = true }
+    for a in s.acts { if a.kind.index == p.effect { s.editor.place = a.run.place; return } }
+    let stage = Stage { budget: s.budget, seed: 1 }
+    stage.names = s.names.clone()
+    stage.flats = s.flats.clone()
+    stage.weights = s.weights.clone()
+    stage.digests = s.digests.clone()
+    stage.reaches = s.reaches.clone()
+    stage.endless = s.endless.clone()
+    stage.bases = s.bases.clone()
+    stage.burst(Kind { index: p.effect }, s.editor.place)
+    if s.on_card { stage.move_to_card(); stage.hand_over() }
+    s.editor.preview_stage = [stage]
 }
 
-fn Stage.editor_clear_preview(mut s: Stage) {
-    if s.on_card {
-        for i in 0..s.acts.len() {
-            if !s.acts[i].preview || !s.acts[i].preview_owned { continue }
-            for b in mut s.acts[i].run.beds { b.let_go() }
-            s.send_over(i)
-        }
-    }
-    let keep: Vec<Act> = []
-    for a in move std.mem.take(mut s.acts) { if a.preview && a.preview_owned { s.dismiss(a.slots) } else { a.preview = false; keep.push(a) } }
-    s.acts = keep
-    if s.on_card { s.write_order(.Fit) }
-}
+fn Stage.editor_clear_preview(mut s: Stage) { s.editor.preview_stage = [] }
 
 fn Stage.editor_step(mut s: Stage) {
     let .Some(p) = s.editor.preview else { return }
-    if s.acts.any({ a => a.preview }) { s.editor.waiting = 0; return }
+    if s.editor.preview_stage.is_empty() && s.acts.any({ a => a.kind.index == p.effect }) { s.editor.waiting = 0; return }
+    if s.editor.preview_stage.try_pop() is .Some(preview) {
+        let was_playing = preview.playing() > 0
+        preview.step()
+        let playing = preview.playing() > 0
+        s.editor.preview_stage = [preview]
+        if playing || was_playing { s.editor.waiting = 0; return }
+    }
     if !p.looping { return }
     s.editor.waiting += 1
     if s.editor.waiting >= 30 { s.editor.waiting = 0; s.editor_start_preview() }
 }
 
-/// Restoring a run brings its saved edits, while the learned asset identity stays the original one.
-fn Stage.editor_restore(mut s: Stage) -> str {
+fn Stage.editor_hand_over(mut s: Stage) {
+    if s.editor.preview_stage.try_pop() is .Some(preview) { preview.hand_over(); s.editor.preview_stage = [preview] }
+}
+
+/// A stopped arrangement has its own render copy. Undo can rebuild its particles without stepping the game.
+fn Stage.editor_recover(mut s: Stage) {
+    if !s.on_card { return }
+    s.orders = Orders { afresh: true }
+    s.waiting = Waiting {}
+    for i in 0..s.acts.len() {
+        let k = s.acts[i].kind.index.to_u64()
+        let old = s.acts[i].run
+        let flat = s.flats[k]
+        let run = Run.new(flat, old.seed, old.place)
+        run.params = old.params
+        run.seek(flat, std.num.min(old.step.to_u64(), flat.warm_up().to_u64() + memory_of(flat).to_u64() + 60).to_u32())
+        if old.stopped { run.stop() }
+        s.acts[i].run = run
+    }
+    let _ = s.fit()
+    for i in 0..s.acts.len() { s.send_over(i) }
+    s.write_order(.Fit)
+    s.hand_over()
+}
+
+/// The renderer borrows the independent preview stage only in inspector builds.
+pub fn Stage.inspect_preview(s: Stage) -> Option<view Stage> {
+    s.editor.preview_stage.get_view(0)
+}
+
+/// Real numeric changes rebuild the inspector's descriptions; none of those descriptions is saved.
+fn Stage.changed_ready(mut s: Stage, old: Stage) -> str {
+    s.editor = old.editor.clone()
     s.editor.now = s.editor.originals.clone()
-    for c in s.editor.changes { if c.effect.to_u64() >= s.editor.now.len() { return "a saved edit names an unknown effect" } }
+    s.editor.changes = []
+    s.editor.preview_stage = []
+    for c in s.changed { for n in c.numbers { s.editor.changes.push(n.clone()) } }
     for k in 0..s.editor.now.len() {
         let why = restore_effect_numbers(mut s.editor.now[k], s.editor.changes.filter { c => c.effect.to_u64() == k })
-        if !why.is_empty() { return why }
+        if !why.is_empty() { return "${s.names[k]}: $why" }
+        if bake(s.editor.now[k]) != s.flats[k] { return "${s.names[k]}: its numeric edits differ from its runtime values" }
     }
-    for k in 0..s.editor.now.len() { s.flats[k] = bake(s.editor.now[k]); s.reaches[k] = s.flats[k].reach(); s.endless[k] = s.flats[k].is_endless() }
     s.editor.revision = s.editor.revision.wrapping_add(1)
     ""
 }

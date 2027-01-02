@@ -1,0 +1,148 @@
+namespace fx
+
+fn override_effect() -> Effect { Effect { name: "stream", emitters: [Emitter { rate: 60.0, life: just(1.0) }] } }
+
+// The old writer is kept here, independently of Stage.save, to compare its exact bytes.
+struct StageBytes { stage: Stage, old: bool = false, extension: str = "" }
+fn legacy_sums(s: Stage) -> Vec<u64> {
+    let sums: Vec<u64> = []
+    for k in 0..s.learned() {
+        let h: u64 = 17
+        for w in s.flat(Kind { index: k.to_u32() }).words() { h = (h ^ w.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+        sums.push(h)
+    }
+    sums
+}
+impl sack.Saved for StageBytes {
+    fn save(x: StageBytes, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        if !x.old { sack.Dump.save(x.stage, mut out)?; return }
+        sack.Saved.save(x.stage.names, mut out)?
+        sack.Saved.save(legacy_sums(x.stage), mut out)?
+        if !x.extension.is_empty() { out.u64(CHANGED_MARKER); out.text("changed"); out.text(x.extension) }
+        sack.Saved.save(x.stage, mut out)?
+    }
+    fn load(mut from: sack.Loader) -> StageBytes fails { sack.BadSnapshot } {
+        let stage = Stage.new()
+        let _ = stage.learn(override_effect())
+        let _ = sack.Dump.load_over(mut stage, mut from)?
+        StageBytes { stage }
+    }
+    fn shape(probe: Option<StageBytes>, mut out: sack.Shapes) { sack.Saved.shape<Stage>(.None, mut out) }
+}
+
+impl sack.Dump for StageBytes {
+    fn dump(x: StageBytes, mut out: str) { sack.Dump.dump(x.stage, mut out) }
+    fn save(x: StageBytes, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(x, mut out)? }
+    fn shape(probe: Option<StageBytes>, mut out: sack.Shapes) { sack.Saved.shape<Stage>(.None, mut out) }
+}
+
+@derive(sack.World)
+struct EncodedSky { pub ids: sack.Entities = sack.Entities.new(), pub stage: StageBytes }
+
+fn override_change(s: Stage, effect: Effect) -> FlatChange {
+    FlatChange { effect: effect.name.clone(), values: s.flat(Kind {}).words().len(), bytes: bake(effect).to_bytes(), numbers: [EffectChange { effect: 0, field: "rate", value: effect.emitters[0].rate }] }
+}
+
+test "unchanged effect snapshots are old bytes and the new reader accepts the old writer" {
+    let s = Stage.new()
+    let k = s.learn(override_effect())
+    s.burst(k, sack.Transform3 {})
+    for _ in 0..15 { s.step() }
+    let old = sack.saved_text(StageBytes { stage: s.clone(), old: true })?
+    assert old == sack.saved_text(StageBytes { stage: s.clone() })?
+    assert sack.shape_of_world<EncodedSky>() == sack.shape_of_world<Sky>()
+    assert sack.snapshot(EncodedSky { stage: StageBytes { stage: s.clone(), old: true } }, sack.Ctx {})? == sack.snapshot(Sky { stage: s.clone() }, sack.Ctx {})?
+    let restored = sack.saved_value<StageBytes>(old)?.stage
+    assert restored.digest() == s.digest() && restored.flat(k).words() == s.flat(k).words()
+}
+
+test "named effect overrides restore and replay ordinarily and restore the original asset afterward" {
+    let s = Stage.new()
+    let k = s.learn(override_effect())
+    s.burst(k, sack.Transform3 {})
+    for _ in 0..15 { s.step() }
+    let original = sack.saved_text(StageBytes { stage: s.clone() })?
+    let effect = override_effect()
+    effect.emitters[0].rate = 120.0
+    let change = override_change(s, effect)
+    let q = sack.Inspection { what: "flat1", value: std.json.encode(FlatInput { assets: s.sums(), changed: [change] }) }
+    sack.Dump.inspect(mut s, mut q)
+    assert q.why.is_empty() && s.flat(k).row(0).rate == 2.0 && s.alive(k) == 30
+    let restored = sack.saved_value<StageBytes>(sack.saved_text(StageBytes { stage: s.clone() })?)?.stage
+    assert restored.flat(k).words() == s.flat(k).words() && restored.digest() == s.digest()
+    let sheet = Sheet.new()
+    s.write_sheet(mut sheet)
+    assert Playable.flat(sheet, k).row(0).rate == 2.0
+    let q = sack.Inspection { what: "flat1", value: std.json.encode(FlatInput { assets: s.sums(), changed: [] }) }
+    sack.Dump.inspect(mut s, mut q)
+    assert q.why.is_empty() && s.changed.is_empty() && s.alive(k) == 15
+    s.write_sheet(mut sheet)
+    assert Playable.flat(sheet, k).row(0).rate == 1.0
+    assert sack.saved_text(StageBytes { stage: s })? == original
+}
+
+test "a card snapshot starts a fresh render story instead of retaining later owners" {
+    let s = Stage.new()
+    let k = s.learn(override_effect())
+    s.burst(k, sack.Transform3 {})
+    for _ in 0..5 { s.step() }
+    s.move_to_card()
+    s.hand_over()
+    let restored = sack.saved_value<StageBytes>(sack.saved_text(StageBytes { stage: s })?)?.stage
+    assert restored.on_card && restored.orders.afresh && !restored.orders.replacing
+    assert restored.playing() == 1 && restored.run(0).steps() == 5
+}
+
+test "unknown resized cut and trailing effect overrides refuse before touching the world" {
+    let w = Sky {}
+    let cx = sack.Ctx {}
+    let _ = w.stage.learn(override_effect())
+    let before = sack.snapshot(w, sack.Ctx {})?
+    let changed = override_change(w.stage, override_effect())
+    for broken in 0..3 {
+        let c = changed.clone()
+        if broken == 0 { c.effect = "missing sparks" }
+        if broken == 1 { c.values += 1 }
+        if broken == 2 { c.bytes.push(0) }
+        let q = sack.Inspection { what: "flat1", value: std.json.encode(FlatInput { assets: w.stage.sums(), changed: [c] }) }
+        sack.Dump.inspect(mut w.stage, mut q)
+        assert q.why.contains(if broken == 0 { "missing sparks" } else { "stream" })
+        assert sack.snapshot(w, sack.Ctx {})? == before
+    }
+    let changes: Vec<FlatChange> = [changed]
+    let text = sack.saved_text(changes)?
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?
+    for cut in [true, false] {
+        let damaged = bytes.clone()
+        if cut { damaged.truncate(damaged.len() - 1) } else { damaged.push(0) }
+        let extension = std.enc.base64_str(damaged, .Standard)
+        let encoded = sack.saved_text(StageBytes { stage: w.stage.clone(), old: true, extension })?
+        assert (try sack.saved_value<StageBytes>(encoded)) is .Err(e) && e.text().contains("changed")
+        let encoded_world = EncodedSky { stage: StageBytes { stage: w.stage.clone(), old: true, extension: std.enc.base64_str(damaged, .Standard) } }
+        let broken = sack.snapshot(encoded_world, cx)?
+        assert (try sack.restore(mut w, mut cx, broken)) is .Err(e) && e.text().contains("changed")
+        assert sack.snapshot(w, sack.Ctx {})? == before
+    }
+}
+
+@derive(sack.World)
+@sack.World(arrangements: true)
+struct OwnedEffectYard { pub ids: sack.Entities = sack.Entities.new(), pub stage: Stage = Stage.new() }
+
+test "arrangements retire owned effects on the processor and card and retained undo brings them back" {
+    for card in [false, true] {
+        let w = OwnedEffectYard {}
+        let e = w.ids.spawn()
+        let k = w.stage.learn(override_effect())
+        w.stage.start(k, .Some(e), sack.Transform3 {}, Params {}, 0)
+        for _ in 0..4 { w.stage.step() }
+        if card { w.stage.move_to_card(); w.stage.hand_over() }
+        let base = w.clone()
+        let _ = w.ids.kill(e)
+        assert sack.World.arranged(mut w, [e]).is_empty()
+        assert w.stage.playing() == 0 && w.stage.count_of(e) == 0
+        if card { assert w.stage.handed_over().list.len() > 0 && w.stage.free_slots.len() == 1 }
+        w = base.clone()
+        assert w.stage.playing() == 1
+    }
+}

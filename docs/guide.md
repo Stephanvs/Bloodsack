@@ -2531,11 +2531,11 @@ current writable values; its code spawn still needs removing in code before
 restart. Structural changes join the same guarded source review and Save.
 
 Streamed levels, cached 3D terrain and unknown outside ownership refuse deletion
-by name and suggest editing the file and restarting. Games with `fx.Stage`
-refuse structural authoring because their inspector recordings currently need
-`--inspect` replay; edit their level file and restart instead.
+by name and suggest editing the file and restarting. Effects support structural
+authoring: deleting an emitter's owner ends it, and Undo brings it back. The
+inspector's descriptions and previews stay out of the game's saved shape.
 
-In **Effects**, the inspector lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Changes follow Back and replay with `--inspect --replay`. The preview loops after a half-second pause and waits with a stopped game. Layout, shapes, forces and looks stay fixed.
+In **Effects**, the inspector lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Real numeric changes follow Back, ordinary desktop replay and snapshots. Browser playback currently refuses changed-effect recordings, changed-effect snapshots and deletion of active GPU effect owners by name. The preview loops after a half-second pause and waits with a stopped game; it has its own stage and consumes no game seeds or particle budget. Layout, shapes, forces and looks stay fixed.
 
 A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once, and that a file is missing when it has `files`:
 

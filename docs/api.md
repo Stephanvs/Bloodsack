@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 205 types and 532 functions, in the namespace `sack`.
+Every game has it. These are its 205 types and 533 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1933,6 +1933,9 @@ pub struct Loader {
 /// saves the choice, and takes it from the snapshot only when this says yes.
 pub fn Loader.same_player(from: Loader) -> bool
 pub fn Loader.u64(mut from: Loader) -> u64 fails { BadSnapshot }
+
+/// Reads the next whole number without consuming it, including when the number is cut off.
+pub fn Loader.peek_u64(mut from: Loader) -> u64 fails { BadSnapshot }
 pub fn Loader.u32(mut from: Loader) -> u32 fails { BadSnapshot }
 
 /// A whole number that is at most `most`.

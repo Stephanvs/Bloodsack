@@ -48,6 +48,9 @@ pub struct Stage {
     priv names: Vec<str> = []
     @sack.Saved(skip: "an asset")
     priv flats: Vec<Flat> = []
+    /// Original assets of effects whose numbers were changed by recorded input. Empty in ordinary play.
+    @sack.Saved(skip: "the named changed extension writes runtime overrides")
+    priv changed: Vec<ChangedAsset> = []
     @sack.Saved(skip: "an asset")
     priv weights: Vec<f32> = []
     /// A digest of the first effect, of the first two, and so on. See `known`.
@@ -310,12 +313,11 @@ pub fn Stage.digest(s: Stage) -> u64 {
     h
 }
 
-/// A state dump names the effects by their count and a digest. The particles themselves would fill
-/// megabytes, and two runs differ in the digest when they differ in any particle.
-/// One number for each effect it knows, which changes with anything in the effect.
-priv fn Stage.sums(s: Stage) -> Vec<u64> {
+/// Checksums of the original learned assets. Actual runtime overrides follow them in the named `changed` extension.
+fn Stage.sums(s: Stage) -> Vec<u64> {
     let out: Vec<u64> = []
-    for f in s.flats {
+    for k in 0..s.flats.len() {
+        let f = s.original_flat(k)
         let h: u64 = 17
         for w in f.words() { h = (h ^ w.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
         out.push(h)
@@ -324,12 +326,23 @@ priv fn Stage.sums(s: Stage) -> Vec<u64> {
 }
 
 impl sack.Dump for Stage {
-    fn inspect(mut s: Stage, mut q: sack.Inspection) { s.inspect_editor(mut q) }
+    fn inspect(mut s: Stage, mut q: sack.Inspection) {
+        if q.what == "flat1" { s.inspect_flat(mut q) }
+        else if q.what == "sack.arranged" { s.inspect_arranged(mut q) }
+        else { s.inspect_editor(mut q) }
+    }
     fn dump(s: Stage, mut out: str) { out.push("{\"playing\":${s.playing()},\"particles\":${s.len()},\"digest\":\"${s.digest()}\"}") }
     fn about(probe: Option<Stage>) -> str { "The effects that play." }
     fn save(s: Stage, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        if s.budget.to_u64() == CHANGED_MARKER { fail sack.BadSnapshot { at: "budget", why: "the stage budget equals the changed extension marker" } }
         sack.Saved.save(s.names, mut out)?
         sack.Saved.save(s.sums(), mut out)?
+        let changed = s.flat_changes()
+        if !changed.is_empty() {
+            out.u64(CHANGED_MARKER)
+            out.text("changed")
+            out.text(sack.saved_text(changed)?)
+        }
         sack.Saved.save(s, mut out)?
     }
     fn load_over(mut s: Stage, mut from: sack.Loader) -> bool fails { sack.BadSnapshot } {
@@ -338,19 +351,39 @@ impl sack.Dump for Stage {
         if names != s.names || sums != s.sums() {
             fail sack.BadSnapshot { at: "", why: "the snapshot was made with the effects ${std.text.join(names, ", ")}, and the stage knows others now, or one of them has changed. Learn the same effects in the same order before the restore" }
         }
+        let changed: Vec<FlatChange> = []
+        if from.peek_u64()? == CHANGED_MARKER {
+            let _ = from.u64()?
+            if from.text()? != "changed" { fail sack.BadSnapshot { at: "changed", why: "the effect extension is not known" } }
+            if std.os.target() is .Wasm { fail sack.BadSnapshot { at: "changed", why: "Restoring changed effect numbers currently requires the desktop player; the browser cannot prepare their replacement program yet." } }
+            changed = sack.saved_value<Vec<FlatChange>>(from.text()?) catch { e => fail e.within("changed") }
+        }
         let at: Stage = sack.Saved.load(mut from)?
-        std.mem.swap(mut at.names, mut s.names)
-        std.mem.swap(mut at.flats, mut s.flats)
+        let overridden = !changed.is_empty() || !s.changed.is_empty()
+        if overridden {
+            at.flats = s.original_flats()
+            at.reaches = [f.reach() for f in at.flats]
+            at.endless = [f.is_endless() for f in at.flats]
+            at.names = s.names.clone()
+            let why = at.apply_flats(changed, false)
+            if !why.is_empty() { fail sack.BadSnapshot { at: "changed", why } }
+        } else {
+            std.mem.swap(mut at.names, mut s.names)
+            std.mem.swap(mut at.flats, mut s.flats)
+            std.mem.swap(mut at.reaches, mut s.reaches)
+            std.mem.swap(mut at.endless, mut s.endless)
+        }
         std.mem.swap(mut at.weights, mut s.weights)
-        std.mem.swap(mut at.reaches, mut s.reaches)
-        std.mem.swap(mut at.endless, mut s.endless)
         std.mem.swap(mut at.bases, mut s.bases)
         std.mem.swap(mut at.digests, mut s.digests)
+        if overridden { at.rehash() }
         at.story = s.story
         at.story_before = s.story_before
+        let why = at.changed_ready(s)
+        if !why.is_empty() { fail sack.BadSnapshot { at: "changed", why } }
         s = move at
         // The particles on a graphics card are not in a snapshot. Its slots are emptied, and births go on.
-        if s.on_card { for i in 0..s.acts.len() { s.send_over(i) } }
+        if s.on_card { s.orders.afresh = true; for i in 0..s.acts.len() { s.send_over(i) } }
         true
     }
     fn shape(probe: Option<Stage>, mut out: sack.Shapes) { sack.Saved.shape<Stage>(.None, mut out) }

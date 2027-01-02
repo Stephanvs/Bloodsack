@@ -1,0 +1,142 @@
+/// Runtime effect overrides. Editor descriptions and previews never enter this format.
+namespace fx
+
+/// A stage begins its saved body with a u32 budget. No such budget can equal this u64 marker.
+/// Omitting the extension entirely preserves every byte of an unchanged game's old snapshots.
+const CHANGED_MARKER: u64 = 0x1_0000_0000
+
+@derive(std.Json, sack.Saved)
+struct FlatChange {
+    effect: str
+    values: u64
+    bytes: Vec<u8>
+    numbers: Vec<EffectChange> = []
+}
+
+@derive(std.Json)
+struct FlatInput { assets: Vec<u64>, changed: Vec<FlatChange> }
+
+struct ChangedAsset { kind: u64, original: Flat, numbers: Vec<EffectChange> = [] }
+
+fn Stage.original_flat(s: Stage, k: u64) -> view Flat {
+    for c in s.changed { if c.kind == k { return c.original } }
+    s.flats[k]
+}
+
+fn Stage.original_flats(s: Stage) -> Vec<Flat> { [s.original_flat(k).to_owned() for k in 0..s.flats.len()] }
+
+fn Stage.asset_key(s: Stage, count: u64) -> u64 {
+    if s.changed.is_empty() || count > s.flats.len() { return s.known(count) }
+    let h: u64 = 1
+    for k in 0..count { for word in s.original_flat(k).words() { h = stir(h, word) } }
+    h
+}
+
+fn Stage.flat_changes(s: Stage) -> Vec<FlatChange> {
+    let out: Vec<FlatChange> = []
+    for c in s.changed {
+        out.push(FlatChange { effect: s.names[c.kind].clone(), values: c.original.words().len(), bytes: s.flats[c.kind].to_bytes(), numbers: c.numbers.clone() })
+    }
+    out
+}
+
+fn Stage.flat_input(s: Stage) -> str { std.json.encode(FlatInput { assets: s.sums(), changed: s.flat_changes() }) }
+
+fn Stage.inspect_flat(mut s: Stage, mut q: sack.Inspection) {
+    q.handled = true
+    if std.os.target() is .Wasm { q.why = "Recorded effect number changes currently require the desktop player; the browser cannot prepare their replacement program yet."; return }
+    let input = std.json.decode<FlatInput>(q.value) catch { _ => { q.why = "The recorded effect numbers could not be read."; return } }
+    if input.assets != s.sums() { q.why = "The recorded effect numbers belong to other learned effects: ${std.text.join(s.names, ", ")}."; return }
+    let next = s.clone()
+    q.why = next.apply_flats(input.changed, true)
+    if !q.why.is_empty() { return }
+    q.why = next.changed_ready(s)
+    if !q.why.is_empty() { return }
+    s = move next
+}
+
+/// Validate the entire packet before touching any asset or playing instance.
+fn Stage.apply_flats(mut s: Stage, changes: Vec<FlatChange>, rebuild: bool) -> str {
+    let flats = s.original_flats()
+    let changed: Vec<ChangedAsset> = []
+    let seen: Vec<u64> = []
+    for c in changes {
+        let .Some(kind) = s.find(c.effect) else { return "The changed effect `${c.effect}` no longer exists." }
+        let k = kind.index.to_u64()
+        if seen.contains(k) { return "The changed effect `${c.effect}` occurs twice." }
+        seen.push(k)
+        if c.values != flats[k].words().len() { return "The changed effect `${c.effect}` has another number of values now." }
+        let flat = Flat.from_bytes(c.bytes) catch { _ => return "The changed effect `${c.effect}` has damaged values." }
+        if flat.words().len() != c.values || flat.emitters() != flats[k].emitters() { return "The changed effect `${c.effect}` has another number of values or emitters." }
+        if c.numbers.any({ n => n.effect.to_u64() != k || !n.value.is_finite() }) { return "The changed effect `${c.effect}` has invalid numeric edits." }
+        if flat != flats[k] { changed.push(ChangedAsset { kind: k, original: flats[k].clone(), numbers: c.numbers.clone() }) }
+        flats[k] = flat
+    }
+    for k in 0..flats.len() { if s.flats[k] != flats[k] { s.replace_flat(k, flats[k], rebuild) } }
+    s.changed = move changed
+    ""
+}
+
+fn Stage.replace_flat(mut s: Stage, k: u64, flat: Flat, rebuild: bool = true) {
+    if s.flats[k] == flat { return }
+    if !s.changed.any({ c => c.kind == k }) { s.changed.push(ChangedAsset { kind: k, original: s.flats[k].clone() }) }
+    s.flats[k] = flat.clone()
+    s.reaches[k] = flat.reach()
+    s.endless[k] = flat.is_endless()
+    s.changed.retain { c => c.kind != k || c.original != flat }
+    s.rehash()
+    if !rebuild { return }
+    for i in 0..s.acts.len() {
+        if s.acts[i].kind.index.to_u64() != k { continue }
+        let old = s.acts[i].run
+        let run = Run.new(flat, old.seed, old.place)
+        run.params = old.params
+        run.seek(flat, std.num.min(old.step.to_u64(), flat.warm_up().to_u64() + memory_of(flat).to_u64() + 60).to_u32())
+        if old.stopped { run.stop() }
+        s.acts[i].run = run
+        s.acts[i].quiet = 0
+        if s.on_card { s.send_over(i) }
+    }
+    if s.on_card {
+        s.orders.replacing = true
+        s.write_order(.Fit)
+    }
+}
+
+fn Stage.rehash(mut s: Stage) {
+    s.digests.clear()
+    let h: u64 = 1
+    for flat in s.flats { for w in flat.words() { h = stir(h, w) }; s.digests.push(h) }
+}
+
+fn Stage.inspect_arranged(mut s: Stage, mut q: sack.Inspection) {
+    q.handled = true
+    let live = std.json.decode<Vec<str>>(q.value) catch { _ => { q.why = "The effect owners could not be read."; return } }
+    q.why = s.retire(live)
+}
+
+/// Structural deletion ends owned particles now, including ones already on the graphics card.
+fn Stage.retire(mut s: Stage, live: Vec<str>) -> str {
+    if std.os.target() is .Wasm && s.on_card && s.acts.any({ a => a.owner is .Some(e) && !live.contains(e.label()) }) {
+        return "Deleting an active effect owner currently requires the desktop player; the browser cannot prepare its replacement program yet."
+    }
+    let removed = false
+    if s.on_card { for i in 0..s.acts.len() {
+        if s.acts[i].owner is .Some(e) && !live.contains(e.label()) {
+            for b in mut s.acts[i].run.beds { b.let_go() }
+            s.send_over(i)
+        }
+    } }
+    let keep: Vec<Act> = []
+    for a in move std.mem.take(mut s.acts) {
+        if a.owner is .Some(e) && !live.contains(e.label()) { s.dismiss(a.slots); removed = true }
+        else { keep.push(a) }
+    }
+    s.acts = move keep
+    if removed && s.on_card {
+        s.orders.replacing = true
+        s.write_order(.Fit)
+        s.hand_over()
+    }
+    ""
+}

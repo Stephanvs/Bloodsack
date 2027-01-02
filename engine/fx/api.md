@@ -919,6 +919,8 @@ pub struct Order {
 /// The orders since the last time somebody took them.
 @derive(sack.Saved)
 pub struct Orders {
+    /// Arrival rows replace their slots' particles, including an empty row that retires an owner.
+    pub replacing: bool = false
     /// The card has to let go of every particle before the first order, because the orders begin a new story: a
     /// stage that just moved to it, or one that lost what it had there.
     pub afresh: bool = false
@@ -1234,8 +1236,9 @@ pub fn Sheet.new() -> Sheet
 pub fn Stage.write_sheet(s: Stage, mut out: Sheet, anew: bool = false)
 
 /// Whether a stage has the effects of this sheet, as the same ones and in the same order. It may have learned more since. Two versions of an
-/// effect can play the same orders, and only this tells them apart.
-pub fn Sheet.fits(s: Sheet, stage: Stage) -> bool
+/// effect can play the same orders, and only this tells them apart. `originals` compares their original learned assets,
+/// so a renderer can keep unrelated particles when recorded numeric changes replace only named slots.
+pub fn Sheet.fits(s: Sheet, stage: Stage, originals: bool = false) -> bool
 ```
 
 ## `sight.blood`: What a camera sees of the effects: far ones count for less, and ones out of view sleep

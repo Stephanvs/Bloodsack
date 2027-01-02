@@ -1,4 +1,4 @@
-// Only an inspect build creates this pipeline. Arrival rows replace a slot's particles; normal simulation only adds slots.
+// Created lazily for recorded edits and restores. Arrival rows replace a slot's particles; ordinary births only add slots.
 #include "crowd.slang"
 
 [shader("compute")]
