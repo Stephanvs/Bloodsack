@@ -73,9 +73,11 @@ predecessor and one explicitly held run root are protected. If those alone do no
 refuses before advancing the head and names the option to raise. Cleanup uses the source's
 inventory, never a directory-wide deletion or another slot's files.
 
-The source's saved state names its exact immutable root, bounded resident simulation pages,
+An opened source's saved state names its exact immutable root, bounded resident simulation pages,
 dirty keys, generations and pending packet. Restore first cancels obsolete request identities
-and verifies that exact root. A root that expired refuses by name and says to raise history_bytes
+and verifies that exact root. A cold checkpoint still selects its first root when it opens.
+Store-request generations come from live Files state outside snapshots, so an older branch's
+late or duplicate reply cannot enter the restored source. A root that expired refuses by name and says to raise history_bytes
 before keeping older checkpoints. Later heads cannot silently replace an older snapshot's world.
 An oversized complete source checkpoint is refused before encoding its payload copies.
 
@@ -92,18 +94,32 @@ own transaction. GroundStream shape 6 refuses earlier source shapes before loadi
 
 ## Evidence
 
-The focused CPU suite passes 49 of 49 checks: 13 persistence checks and 36 existing edit,
-selection and residency regressions. Persistence includes real desktop packets/slot copying,
+The focused CPU suite passes 53 of 53 checks: 14 persistence checks and 39 existing edit,
+selection, residency and reduction regressions. Persistence includes real desktop packets/slot copying,
 power cuts before/after every mutating write edge, protected bounded history, canonical fine/coarse
 halo bytes, twenty strokes during a stalled write, stale cleaning acknowledgements, a stopped
 store reaching its dirty bound, failures/retry, lost acknowledgements, old/expired roots and a
-complete recorded-input replay with storage removed. The replay's final snapshot bytes match.
+complete recorded-input replay with storage removed. Cold checkpoints and obsolete live replies
+are checked too. The replay's final snapshot bytes match.
 
-Three deliberate faults each fail a behaviour test: unsynced atomic replacement, an older
-acknowledgement clearing newer dirty pages, and reconstruction omitting neighbouring cores.
-They were restored before the passing run. No window, speakers or graphics-card timing was used.
+Four deliberate faults each fail a behaviour test: unsynced atomic replacement, an older
+acknowledgement clearing newer dirty pages, reconstruction omitting neighbouring cores, and
+reusing an old live request generation after restore. Each was restored byte for byte.
+The built tool's `check --quick engine/assets engine/worlds engine/ground engine/phys3` passes:
+all code compiles and none of these four packages without a game reads a clock or performance counter.
+No window, speakers or graphics-card timing was used.
 
-The repeated no-save release comparison is pending in the implementation commit; its raw runs
-and measured source identity accompany the separate evidence commit. Full verification belongs
-to CI and remains pending. Browser storage, automatic kept-run holds, and general storage-latency
-or throughput guarantees are not claimed by Part B.
+The final no-save release comparison uses Blood 0.0.30, four runs per version in ABBA BAAB order,
+8,192 warmup steps and 65,536 measured complete steps per run, with one resting body. Its source
+is `74b255f75305dad41daa62ddfdbccb1e5ffd571dc514a85bff8a5847bb3a02e2`; the Part A binary is
+`f152414c27e5e1f8bc1bd4a33347652a83cd3728cf1f7b09410513e2c9cfce6c`.
+Median of run medians is **10.1 microseconds before, 10.4 after**, a measured 0.3 microsecond
+difference. Run medians span 9.9 to 10.9 before and 9.7 to 11.0 after. Earlier comparisons and the
+one lazy-layout attempt are retained in the [raw runs](ground-saving.json); no zero-cost timing
+claim is made. The coordinator accepted reporting this difference after that single attempt.
+Both versions retain exactly 1,223,512 source bytes, identical source/body identities, zero
+diagnostics and the same 131,072 allocations (the existing two per update). The ordinary source
+retains its old layout and allocates no save workspace or storage jobs.
+
+Full verification belongs to CI and remains pending. Browser storage, automatic kept-run holds,
+and general storage-latency or throughput guarantees are not claimed by Part B.
