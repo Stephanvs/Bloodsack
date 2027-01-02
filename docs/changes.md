@@ -9,6 +9,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 - **A typed or dragged size, and a turn in 2D, can be saved in the level builder.** The stopped game showed them, and then Save refused with "the size needs a number above zero", also for things placed just before. The panel also calls a thing by the kind that its level file names, when two kinds have the same components.
 
 - **Guide search words stay out of the reader's way.** Recipe vocabulary lives in hidden HTML comments, which the local search index reads. The guide checker refuses a visible `Find:` line.
+- **Persistent 3D contacts stop reporting scans once a push proves they still touch.** The contact-report path skips unused gap and impact-point scans. Complete saved states and events remain bit-identical on the retained heaps and crowd at every tested thread width. [Proof and exact work counts](design/research/phys3-last-stage.md).
+
 - **Loaded 3D heaps ask for extra substeps later.** The load thresholds are 4.5/15 mm, with the independent-body cap still 1,024. The retained heaps of 1,000 and 2,000 bodies use 30.9% and 10.0% fewer normal-point passes. All 120 sampled towers stand and all 36 bowls rest; the worst matched tower contact sinks 3.889 mm more. Existing saved states still load, but recordings with loaded contacts can develop differently after this change. [Quality, work counts and reproducible matrix](design/research/phys3-finer-steps.md).
 
 - **A flat game has two more milliseconds in every frame.** The host asked in each frame whether the picture needs 3D, and the layers listed all their programs to answer. They no longer do. A layer of your own with a long `prepare` may return early while `p.only_asks`.
