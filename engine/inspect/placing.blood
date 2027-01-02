@@ -25,7 +25,7 @@ pub struct PlacementBoard {
 }
 
 priv struct PlacementBefore { entity: sack.Id, what: str, queued: Option<str> }
-priv struct PlacementChange { before: Vec<PlacementBefore>, after: Vec<sack.Edit> }
+priv struct PlacementChange { before: Vec<PlacementBefore>, after: Vec<sack.Edit>, before_queue: Option<Vec<sack.Edit>> = .None }
 priv struct PlacementDrag {
     frame: HandleFrame
     handle: Handle
@@ -156,13 +156,20 @@ priv fn placing_event(mut i: Inspector, event: sack.InputEvent, over: bool, typi
         return true
     }
     if event == .Down(.MouseLeft) && !over && !typing && i.board.tab == 0 {
+        let nearest: Option<(HandleFrame, Handle, math.Vec2)> = .None
+        let distance = std.f32.MAX
         for f in i.placing.frames {
             if placement_pixel(f, i.pointer, i.view, true) is .Some(p) && f.hit(p) is .Some(h) {
-                i.placing.events.push(.Begin(f.clone(), h, p))
-                i.placing.capture = true
-                i.mine.push((.MouseLeft, false))
-                return true
+                let d = if h == .Turn { ring_distance(f, p) } else { 0.0 }
+                if d < distance { nearest = .Some((f.clone(), h, p)); distance = d }
             }
+        }
+        if nearest is .Some((f, h, p)) {
+            if h == .Turn { i.placing.axis = f.turn_axis }
+            i.placing.events.push(.Begin(f.clone(), h, p))
+            i.placing.capture = true
+            i.mine.push((.MouseLeft, false))
+            return true
         }
     }
     if event == .Up(.MouseLeft) && i.placing.capture {
@@ -171,7 +178,12 @@ priv fn placing_event(mut i: Inspector, event: sack.InputEvent, over: bool, typi
         i.mine.retain { x => x.0 != .MouseLeft }
         return true
     }
-    if typing || !i.board.placement.ready { return false }
+    if typing { return false }
+    if !i.board.placement.ready {
+        if i.placing.control && event == .Down(.Z) { i.placing.events.push(if i.shift { .Redo } else { .Undo }); i.mine.push((.Z, false)); return true }
+        if i.placing.control && event == .Down(.Y) { i.placing.events.push(.Redo); i.mine.push((.Y, false)); return true }
+        return false
+    }
     if event is .Down(button) {
         let command = true
         if i.placing.control && button == .Z { i.placing.events.push(if i.shift { .Redo } else { .Undo }) }
@@ -268,7 +280,8 @@ priv fn placing_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector
             .Undo => {
                 placing_cancel(mut i)
                 if (try i.placing.undo.pop()) is .Ok(change) {
-                    placement_restore(mut i.late.edits, change.before)
+                    if change.before_queue is .Some(queue) { i.late.edits = queue.clone() }
+                    else { placement_restore(mut i.late.edits, change.before) }
                     i.placing.redo.push(change.clone())
                 }
                 placing_rebuild(i, mut preview, base)
@@ -276,13 +289,17 @@ priv fn placing_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector
             .Redo => {
                 placing_cancel(mut i)
                 if (try i.placing.redo.pop()) is .Ok(change) {
-                    if placing_commit(mut i, mut preview, change.after, false) { i.placing.undo.push(change.clone()) }
+                    if change.before_queue.is_some() { i.late.edits = change.after.clone(); i.placing.undo.push(change.clone()) }
+                    else if placing_commit(mut i, mut preview, change.after, false) { i.placing.undo.push(change.clone()) }
                 }
                 placing_rebuild(i, mut preview, base)
             }
             .Discard => {
                 placing_cancel(mut i)
-                while (try i.placing.undo.pop()) is .Ok(change) { placement_restore(mut i.late.edits, change.before) }
+                while (try i.placing.undo.pop()) is .Ok(change) {
+                    if change.before_queue is .Some(queue) { i.late.edits = queue.clone() }
+                    else { placement_restore(mut i.late.edits, change.before) }
+                }
                 i.placing.redo.clear()
                 placing_rebuild(i, mut preview, base)
             }
@@ -363,14 +380,28 @@ priv fn placing_look<G: sack.World>(mut i: Inspector, world: G, scene: sack.Scen
     for n in 0..parts.len() {
         let screen_width = i.view.x * (parts[n].to.x - parts[n].from_.x)
         let density = i.placing.density * parts[n].camera.view.x / std.num.max(screen_width, 1.0)
-        if handle_frame(p, n, parts[n], i.placing.tool, i.placing.axis, i.placing.local, density) is .Some(frame) { i.placing.frames.push(frame) }
+        let axes: Vec<u64> = if i.placing.tool == .Turn && !p.flat { [0, 1, 2] } else { [i.placing.axis] }
+        for axis in axes {
+            if handle_frame(p, n, parts[n], i.placing.tool, axis, i.placing.local, density) is .Some(frame) { i.placing.frames.push(frame) }
+        }
     }
 }
 
 priv fn placing_draw(i: Inspector, mut scene: sack.Scene) {
     if !i.open || !i.board.held || i.steps > 0 || i.board.tab != 0 { return }
-    for f in i.placing.frames {
-        let hover: Option<Handle> = if placement_pixel(f, i.pointer, i.view, true) is .Some(pixel) { f.hit(pixel) } else { .None }
+    let nearest: Option<u64> = .None
+    let distance = std.f32.MAX
+    for n in 0..i.placing.frames.len() {
+        let f = i.placing.frames[n]
+        if f.tool == .Turn && placement_pixel(f, i.pointer, i.view, true) is .Some(pixel) && f.hit(pixel).is_some() {
+            let d = ring_distance(f, pixel)
+            if d < distance { nearest = .Some(n); distance = d }
+        }
+    }
+    for n in 0..i.placing.frames.len() {
+        let f = i.placing.frames[n]
+        let hover: Option<Handle> = if f.tool == .Turn { if nearest == .Some(n) { .Some(.Turn) } else { .None } }
+            else if placement_pixel(f, i.pointer, i.view, true) is .Some(pixel) { f.hit(pixel) } else { .None }
         f.draw(mut scene, hover)
     }
 }
@@ -387,6 +418,11 @@ priv fn placement_panel(b: PlacementBoard, mut v: gui.View<Ask>) {
         v.row(gap: 5.0) { mut v =>
             v.button("Copy code", .CopyPlacement(false))
             if b.level { v.button(if b.source { "Copy level file" } else { "Copy level" }, .CopyPlacement(true)) }
+        }
+        v.row(gap: 5.0) { mut v =>
+            v.button("Duplicate  Ctrl+D", .ArrangeDuplicate)
+            v.button("Delete...", .ArrangeDelete)
+            v.button("Place in level...", .ArrangeBuild, weight: .Quiet)
         }
         v.plain("Position", size: 12.5, tone: .Dim)
         v.input("Position", b.drafts.lookup(0) ?? b.position.clone(), { move text => Ask.PlaceNumber(0, text) }, w: .Fill)

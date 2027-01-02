@@ -1,0 +1,460 @@
+/// Arrangement authoring is compiled only in the inspector copy.
+namespace worlds
+
+@derive(std.Json)
+struct AuthorField { path: str, value: str, required: bool }
+@derive(std.Json)
+struct AuthorKind { name: str, doc: str, text: str, fields: Vec<AuthorField>, dims: u32 }
+@derive(std.Json)
+struct AuthorInfo { kinds: Vec<AuthorKind> = [], files: Vec<str> = [] }
+@derive(std.Json)
+struct AuthorRequest {
+    operation: str, file: str = "", kind: str = "", entity: str = "", text: str = ""
+    changes: Vec<LevelChange> = []
+    at: Vec<f32> = []
+}
+@derive(std.Json)
+struct AuthorResult { entity: str = "", names: Vec<str> = [], editor: str = "" }
+
+/// Automatically selected by the copied world's derive. Ordinary resource queries still follow their own path.
+pub fn editor_world<W: Levels + sack.World + std.Storable>(mut w: W, mut q: sack.Inspection) {
+    if q.resource == "sack.arrangement" && q.what == "arrange1" {
+        q.handled = true
+        let packet = std.json.decode<sack.Arrangement>(q.value) catch { _ => { q.why = "The arrangement could not be read."; return } }
+        if packet.editor.is_empty() { q.why = sack.apply_arrangement(mut w, q.value); return }
+        let editor = sack.saved_value<LevelLive>(packet.editor) catch { e => { q.why = e.text(); return } }
+        q.why = sack.apply_arrangement(mut w, q.value)
+        if q.why.is_empty() {
+            let part = Part {}
+            Levels.swap_part(mut w, mut part)
+            part.stage.editor = editor
+            Levels.swap_part(mut w, mut part)
+        }
+        return
+    }
+    if q.resource != "worlds.author" { return }
+    q.handled = true
+    q.kind = "arrangement"
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    let live = part.stage.editor.clone()
+    Levels.swap_part(mut w, mut part)
+    if q.what == "show" { q.data = std.json.encode(author_info(w, live)); return }
+    let request = std.json.decode<AuthorRequest>(q.value) catch { _ => { q.why = "The placement command could not be read."; return } }
+    if sack.layout(w).resources.any({ r => r.path == "fx.Stage" }) {
+        q.why = "This game uses fx.Stage, whose inspector recording needs --inspect replay. Edit its level file and restart instead; its effects stay as they are."
+        return
+    }
+    let trial = sack.World.duplicate(w) catch { e => { q.why = e.text(); return } }
+    let result = author_apply(mut trial, live, request)
+    match result { .Ok(answer) => { w = move trial; q.data = std.json.encode(answer) }, .Err(why) => q.why = why.clone() }
+}
+
+fn author_fields(tree: Tree, root: u32, prefix: str, required: bool, mut out: Vec<AuthorField>) {
+    let at = node_at(tree, root).first
+    while at != 0 {
+        let n = node_at(tree, at)
+        let key = key_of(tree, at).to_owned()
+        let path = if prefix.is_empty() { key.clone() } else { "$prefix.$key" }
+        let needed = n.gap
+        if n.kind == Kind.Record { author_fields(tree, at, path, needed, mut out) }
+        else {
+            let text = std.bytes.Bytes.new()
+            inline_text(mut text, tree, at)
+            out.push(AuthorField { path, value: std.text.from_utf8_lossy(text), required: needed })
+        }
+        at = n.next
+    }
+}
+
+fn author_info<W: Levels + sack.World>(w: W, live: LevelLive) -> AuthorInfo {
+    let info = AuthorInfo {}
+    for doc in live.documents { if !doc.file.is_empty() && !info.files.contains(doc.file) { info.files.push(doc.file.clone()) } }
+    let all = defaults<W>(false)
+    let plain = all.tree.clone()
+    for root in all.roots {
+        let name = key_of(all.tree, root).to_owned()
+        let fields: Vec<AuthorField> = []
+        author_fields(plain, root, "", false, mut fields)
+        prune(mut all.tree, root, plain, root)
+        for node in mut all.tree.nodes { node.above = 0; node.beside = 0; node.gap = false }
+        let text = std.bytes.Bytes.new()
+        statement_text(mut text, all.tree, root, 0)
+        let at = entry(all.tree, root, "at")
+        let dims = if at == 0 { 0u32 } else { child_count(all.tree, at).to_u32() }
+        let docs = sack.layout(w).kinds
+        let doc = if docs.find_index({ k => k.name == name }) is .Some(i) { docs[i].doc.clone() } else { "" }
+        info.kinds.push(AuthorKind { name, doc, fields, text: std.text.from_utf8_lossy(text), dims })
+    }
+    info
+}
+
+fn author_adopt_body<W: Levels + sack.World>(mut w: W, entity: sack.Id, kind: u64) -> str {
+    let names = split_list(Levels.kinds<W>(.None))
+    let p = new_pass(.Write)
+    let key = text_id(mut p.tree, names[kind])
+    let root = new_node(mut p.tree, Node { kind: .Place, key })
+    hang(mut p.tree, 0, root)
+    p.frames.push(Frame { node: root, strict: true })
+    p.from_world = true
+    Levels.place(mut w, kind, entity, mut p)
+    // Keep explicit transform zeros: omitting one would reapply a custom kind default on restart.
+    for node in mut p.tree.nodes { node.gap = false }
+    place_first(mut p.tree, root)
+    let text = std.bytes.Bytes.new()
+    statement_text(mut text, p.tree, root, 0)
+    std.text.from_utf8_lossy(text)
+}
+
+fn author_same_instance(home: LevelHome, member: LevelHome) -> bool {
+    home.document == member.document && !member.gone && if home.node == 0 { home.group == member.group } else { home.root == member.root }
+}
+
+fn author_load<W: Levels + sack.World>(mut w: W, level: Level) -> str {
+    let u = unfold(level)
+    let p = new_pass(.Read)
+    p.tree = u.tree.clone()
+    p.names = u.names.clone()
+    p.problems = u.problems.clone()
+    p.dims = u.dims
+    p.commit = true
+    let kinds = split_list(Levels.kinds<W>(.None))
+    for _ in u.items { p.ids.push(.Some(Levels.spawn(mut w))) }
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    for name in part.stage.names.keys().clone() {
+        if p.names.contains(name) { continue }
+        let .Some(e) = part.stage.names.lookup(name) else { continue }
+        p.names.insert(name.clone(), (p.ids.len() + 1).to_u32())
+        p.ids.push(.Some(e))
+    }
+    Levels.swap_part(mut w, mut part)
+    for i in 0..u.items.len() {
+        let x = u.items[i]
+        let .Some(k) = kinds.find_index { kind => kind == x.kind } else { return "The level has no kind named `${x.kind}`." }
+        aim(mut p, x)
+        p.editor_default = Local {}; p.editor_dims = 0; p.editor_field = ""
+        p.editor_picture = .None; p.editor_picture_field = ""
+        Levels.place(mut w, k, p.ids[i] ?? nobody(), mut p)
+        p.editor_defaults.push(p.editor_default)
+        p.editor_dimensions.push(p.editor_dims)
+        p.editor_fields.push(p.editor_field.clone())
+        p.editor_pictures.push(p.editor_picture)
+        p.editor_picture_fields.push(p.editor_picture_field.clone())
+    }
+    if !p.problems.is_empty() { return bad_of(level.file, level.source, p.problems.clone()).text() }
+    let placed: Vec<Option<sack.Id>> = [p.ids[i] for i in 0..u.items.len()]
+    settle(mut w, level.name, u.items, placed)
+    Levels.swap_part(mut w, mut part)
+    level_loaded(mut part.stage, level, u.items, placed, p.editor_defaults, p.editor_dimensions, p.editor_fields, p.editor_pictures, p.editor_picture_fields)
+    Levels.swap_part(mut w, mut part)
+    ""
+}
+
+fn author_apply<W: Levels + sack.World + std.Storable>(mut w: W, live: LevelLive, request: AuthorRequest) -> Result<AuthorResult, str> {
+    let live = live.clone()
+    let result = AuthorResult {}
+    for change in request.changes {
+        live.changes.retain { c => c.entity != change.entity || c.what != change.what }
+        live.changes.push(change.clone())
+    }
+    let entities = sack.World.live(w)
+    let entity = entities.find_index { e => e.label() == request.entity }
+    let homes = live.homes.clone()
+    let home = live.homes.find_index { h => h.entity.label() == request.entity && !h.gone }
+    if request.operation == "describe_delete" {
+        let .Some(e) = entity else { return .Err("This thing is no longer here.") }
+        let trial = sack.World.duplicate(w) catch { e => return .Err(e.text()) }
+        if home is .Some(h) && !homes[h].key.is_empty() {
+            for member in homes { if author_same_instance(homes[h], member) { sack.World.kill(mut trial, member.entity) } }
+        } else { sack.World.kill(mut trial, entities[e]) }
+        sack.World.flush(mut trial)
+        let remains = sack.World.live(trial)
+        let part = Part {}
+        Levels.swap_part(mut w, mut part)
+        for gone in entities {
+            if remains.contains(gone) { continue }
+            let name = if part.placed.get(gone) is .Some(p) && !p.name.is_empty() { p.name.clone() } else { let names = sack.components_of(w, gone); "${if names.is_empty() { "Thing" } else { names[0].clone() }} ${gone.label()}" }
+            result.names.push(name)
+        }
+        Levels.swap_part(mut w, mut part)
+        return .Ok(result)
+    }
+    if request.operation == "delete" {
+        let .Some(e) = entity else { return .Err("This thing is no longer here.") }
+        let .Some(h) = home else { return .Err("This thing was made by code. Its spawn belongs in code.") }
+        if !homes[h].key.is_empty() {
+            for member in homes { if author_same_instance(homes[h], member) { sack.World.kill(mut w, member.entity) } }
+        } else { sack.World.kill(mut w, entities[e]) }
+        sack.World.flush(mut w)
+        let remains = sack.World.live(w)
+        for removed in entities {
+            if remains.contains(removed) { continue }
+            for n in 0..live.homes.len() { if live.homes[n].entity == removed { live.homes[n].gone = true } }
+            result.names.push(removed.label())
+        }
+    } else if request.operation is "add" | "duplicate" | "adopt" {
+        let .Some(document) = live.documents.find_index { d => d.file == request.file && !d.file.is_empty() } else { return .Err("Choose a loaded level file.") }
+        let body = request.text.clone()
+        let level = parse(live.documents[document].text, request.file) catch { e => return .Err(e.text()) }
+        if request.operation == "duplicate" {
+            let .Some(h) = home else { return .Err("Choose an existing level placement to duplicate.") }
+            if homes[h].document != document { return .Err("Choose the placement in its own level file.") }
+            body = match author_existing_body(live, homes[h]) { .Ok(text) => text.clone(), .Err(why) => return .Err(why.clone()) }
+            let duplicate = parse(body) catch { e => return .Err(e.text()) }
+            let root = node_at(duplicate.tree, 0).first
+            let name = name_of(duplicate.tree, root).to_owned()
+            if !name.is_empty() {
+                let new_name = "${name}_copy_${entities.len() + 1}"
+                let header_end = body.find("{") ?? body.len()
+                let named = body[0..header_end].find(name) ?? { return .Err("The placement's name could not be duplicated.") }
+                body = "${body[0..named]}$new_name${body[named + name.len()..body.len()]}"
+            }
+        }
+        if request.operation == "adopt" {
+            let .Some(e) = entity else { return .Err("Choose the code-made thing to place in the level.") }
+            let kinds = sack.layout(w).kinds
+            let .Some(k) = kinds.find_index { k => k.name == request.kind } else { return .Err("Choose a declared kind.") }
+            let names = sack.components_of(w, entities[e])
+            if !kinds[k].components.all({ c => names.contains(c) }) { return .Err("This thing lacks components of that kind. Choose another kind.") }
+            let declared = split_list(Levels.kinds<W>(.None))
+            let .Some(which) = declared.find_index { k => k == request.kind } else { return .Err("This kind has no level writer.") }
+            body = author_adopt_body(mut w, entities[e], which)
+        }
+        let prefix = author_prefabs(level)
+        let added = parse("$prefix$body", request.file) catch { e => return .Err(e.text()) }
+        added.editor_file = true
+        let previous = live.homes.len()
+        if request.operation == "adopt" {
+            let .Some(e) = entity else { return .Err("Choose the code-made thing to place in the level.") }
+            let kind = sack.layout(w).kinds.find_index { k => k.name == request.kind }
+            let .Some(k) = kind else { return .Err("Choose a declared kind.") }
+            let declared = sack.layout(w).kinds[k]
+            let names = sack.components_of(w, entities[e])
+            if !declared.components.all({ c => names.contains(c) }) { return .Err("This thing lacks components of that kind. Choose another kind.") }
+            let failure = ""
+            let temp = Levels.blank<W> { mut t => load(mut t, added) catch { why => failure = why.text() } }
+            if !failure.is_empty() { return .Err(failure) }
+            let p = Part {}
+            Levels.swap_part(mut temp, mut p)
+            if p.stage.editor.homes.len() != 1 { return .Err("Adopt one thing as a declared kind, without children.") }
+            let h = p.stage.editor.homes[0].clone()
+            h.entity = entities[e]
+            h.adopted = true
+            live.homes.push(h)
+        } else {
+            let why = author_load(mut w, added)
+            if !why.is_empty() { return .Err(why) }
+            let p = Part {}
+            Levels.swap_part(mut w, mut p)
+            for h in p.stage.editor.homes { if !entities.contains(h.entity) { live.homes.push(h.clone()) } }
+            Levels.swap_part(mut w, mut p)
+        }
+        if live.homes.len() == previous { return .Err("This placement made no things.") }
+        let group = live.homes[previous].entity.label()
+        for n in previous..live.homes.len() {
+            live.homes[n].document = document
+            live.homes[n].node = 0
+            live.homes[n].root = 0
+            live.homes[n].group = group.clone()
+            live.homes[n].why = ""
+            live.homes[n].added = if n == previous { body.clone() } else { "" }
+            live.homes[n].styled = request.operation != "duplicate"
+        }
+        result.entity = group
+        if request.at.len() >= 2 {
+            let first = live.homes[previous]
+            let old = Levels.where_is(w, first.entity) ?? math.Vec3.ZERO
+            let target = math.Vec3.new(request.at[0], request.at[1], if request.at.len() > 2 { request.at[2] } else { 0.0 })
+            let delta = target.sub(old)
+            let docs = sack.layout(w).components
+            for n in previous..live.homes.len() {
+                let h = live.homes[n]
+                let old = Levels.where_is(w, h.entity) ?? math.Vec3.ZERO
+                let pos = old.add(delta)
+                let values: Vec<f32> = if h.dims == 2 { [pos.x, pos.y] } else { [pos.x, pos.y, pos.z] }
+                for doc in docs {
+                    if doc.path != (if h.dims == 2 { "sack.Transform2" } else { "sack.Transform3" }) { continue }
+                    let why = sack.edit_fault(mut w, sack.Edit { entity: h.entity, what: "${doc.name}.pos", value: level_written(values) })
+                    if !why.is_empty() { return .Err(why) }
+                }
+                if h.parent.is_empty() {
+                    live.changes.retain { c => c.entity != h.entity.label() || c.what != "pos" }
+                    live.changes.push(LevelChange { entity: h.entity.label(), what: "pos", value: values })
+                }
+            }
+        }
+    } else { return .Err("This placement command is not available.") }
+    let outside = sack.World.arranged(mut w, entities)
+    if !outside.is_empty() { return .Err("$outside. This kind keeps owned data outside its entities. Edit its level file and restart instead.") }
+    let drafts = match level_drafts(live, []) { .Ok(files) => files.clone(), .Err(why) => return .Err(why.clone()) }
+    let validation = Part {}
+    Levels.swap_part(mut w, mut validation)
+    let sets = validation.stage.sets.clone()
+    Levels.swap_part(mut w, mut validation)
+    for file in drafts {
+        let wrong = report<W>(file.after, Beside { file: file.file.clone(), sets: sets.clone() })
+        if !wrong.is_empty() { return .Err(wrong) }
+    }
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.editor = live.clone()
+    for name in part.stage.names.keys().clone() {
+        if part.stage.names.lookup(name) is .Some(e) && !sack.World.live(w).contains(e) { let _ = part.stage.names.remove(name) }
+    }
+    Levels.swap_part(mut w, mut part)
+    result.editor = sack.saved_text(live) catch { e => return .Err(e.text()) }
+    .Ok(result)
+}
+
+fn author_prefabs(level: Level) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = node_at(level.tree, 0).first
+    while at != 0 {
+        let n = node_at(level.tree, at)
+        if n.kind == Kind.Prefab { statement_text(mut out, level.tree, at, 0); out.push_byte('\n') }
+        at = n.next
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn author_line_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    if end < text.len() { end += 1 }
+    end
+}
+
+fn author_added_body(live: LevelLive, home: LevelHome, authored: Vec<LevelChange>, level: Level) -> Result<str, str> {
+    let prefix = author_prefabs(level)
+    let body = "$prefix${home.added}"
+    let added = parse(body, "added.level") catch { e => return .Err(e.text()) }
+    let root = node_at(added.tree, 0).last
+    let group = live.homes.filter { member => member.group == home.group }
+    for n in 0..group.len() { group[n].node = root; group[n].root = root; group[n].document = 0; group[n].added = ""; group[n].gone = false }
+    let .Ok(files) = level_drafts(LevelLive { documents: [LevelDocument { file: "added.level", text: body.clone(), revision: 0 }], homes: group }, authored) else { return .Err("The new placement's pose could not be written.") }
+    .Ok(files[0].after[prefix.len()..files[0].after.len()].trim().clone())
+}
+
+fn level_structure_bytes(live: LevelLive, document: u64, authored: Vec<LevelChange>, level: Level) -> Result<Vec<LevelBytes>, str> {
+    let out: Vec<LevelBytes> = []
+    let removed: Vec<(u64, u64)> = []
+    for h in live.homes {
+        if h.document != document || !h.gone || h.node == 0 { continue }
+        let n = node_at(level.tree, h.root)
+        let from = n.editor_from
+        while from > 0 && (level.source.byte(from - 1) == ' ' || level.source.byte(from - 1) == '\t') { from -= 1 }
+        let to = author_line_end(level.source, n.editor_to)
+        removed.push((from, to))
+    }
+    for (from, to) in removed {
+        if removed.any({ other => other.0 <= from && other.1 >= to && (other.0 != from || other.1 != to) }) { continue }
+        if !out.any({ b => b.from == from && b.to == to }) { out.push(LevelBytes { from, to, value: "" }) }
+    }
+    for h in live.homes {
+        if h.document != document || h.gone || h.added.is_empty() { continue }
+        let text = match author_added_body(live, h, authored, level) { .Ok(text) => text.clone(), .Err(why) => return .Err(why.clone()) }
+        let added = parse(text) catch { e => return .Err(e.text()) }
+        let root = node_at(added.tree, 0).first
+        let at = level.source.len()
+        let same = 0u32
+        let old = node_at(level.tree, 0).first
+        while old != 0 {
+            let n = node_at(level.tree, old)
+            if n.kind == Kind.Place && key_of(level.tree, old) == key_of(added.tree, root) { at = author_line_end(level.source, n.editor_to); same = old }
+            old = n.next
+        }
+        let eol = if level.source.contains("\r\n") { "\r\n" } else { "\n" }
+        let line = if h.styled && same != 0 { author_style(text, level, same) } else { text.clone() }.replace("\r\n", "\n").replace("\n", eol)
+        let gap = if at > 0 && level.source.byte(at - 1) != '\n' { eol } else { "" }
+        let value = "$gap$line$eol"
+        if out.find_index({ b => b.from == at && b.to == at }) is .Some(n) { out[n].value.push(value) }
+        else { out.push(LevelBytes { from: at, to: at, value }) }
+    }
+    .Ok(out)
+}
+
+fn author_existing_body(live: LevelLive, home: LevelHome) -> Result<str, str> {
+    if home.node == 0 {
+        let doc = live.documents[home.document]
+        let level = parse(doc.text, doc.file) catch { e => return .Err(e.text()) }
+        for member in live.homes { if author_same_instance(home, member) && !member.added.is_empty() { return author_added_body(live, member, live.changes, level) } }
+        return .Err("The new placement no longer has a source body.")
+    }
+    let doc = live.documents[home.document]
+    let original = parse(doc.text, doc.file) catch { e => return .Err(e.text()) }
+    let wanted = node_at(original.tree, home.root)
+    let kind = key_of(original.tree, home.root).to_owned()
+    let name = name_of(original.tree, home.root).to_owned()
+    let ordinal = 0u64
+    for ni in 1..original.tree.nodes.len() {
+        let n = original.tree.nodes[ni]
+        if n.kind != wanted.kind || key_of(original.tree, ni.to_u32()) != kind || name_of(original.tree, ni.to_u32()) != name || n.editor_from >= wanted.editor_from { continue }
+        let removed = live.homes.any { h =>
+            if h.document != home.document || !h.gone || h.node == 0 { false }
+            else { let root = node_at(original.tree, h.root); root.editor_from <= n.editor_from && root.editor_to >= n.editor_to }
+        }
+        if !removed { ordinal += 1 }
+    }
+    let files = match level_drafts(live, []) { .Ok(files) => files.clone(), .Err(why) => return .Err(why.clone()) }
+    let .Some(fi) = files.find_index { f => f.file == doc.file } else { return .Err("The placement's source file is not available.") }
+    let current = parse(files[fi].after, doc.file) catch { e => return .Err(e.text()) }
+    for ni in 1..current.tree.nodes.len() {
+        let n = current.tree.nodes[ni]
+        if n.kind != wanted.kind || key_of(current.tree, ni.to_u32()) != kind || name_of(current.tree, ni.to_u32()) != name { continue }
+        if ordinal == 0 { return .Ok(current.source[n.editor_from..n.editor_to].clone()) }
+        ordinal -= 1
+    }
+    .Err("The placement no longer matches its loaded source.")
+}
+
+fn author_style(text: str, original: Level, sample: u32) -> str {
+    let parsed = parse(text) catch { _ => return text.clone() }
+    let root = node_at(parsed.tree, 0).first
+    let old = node_at(original.tree, sample)
+    let style = original.source[old.editor_from..old.editor_to].clone().trim().clone()
+    let open = style.find("{") ?? { return text.clone() }
+    let header_end = text.find("{") ?? { return text.clone() }
+    let fields: Vec<str> = []
+    let at = node_at(parsed.tree, root).first
+    let colon = if style.contains(" : ") { " : " } else if style.contains(": ") { ": " } else { ":" }
+    while at != 0 {
+        let n = node_at(parsed.tree, at)
+        if is_statement(n.kind) { return text.clone() }
+        let value = std.bytes.Bytes.new()
+        inline_text(mut value, parsed.tree, at)
+        let written = std.text.from_utf8_lossy(value)
+        let same = entry(original.tree, sample, key_of(parsed.tree, at))
+        if n.kind == Kind.List && same != 0 && node_at(original.tree, same).kind == Kind.List {
+            let old_value = node_at(original.tree, same)
+            let shape = original.source[old_value.editor_from..old_value.editor_to].clone()
+            let all_numbers = true
+            let child = n.first
+            let numbers: Vec<str> = []
+            while child != 0 {
+                if node_at(parsed.tree, child).kind != Kind.Number { all_numbers = false; break }
+                let part = std.bytes.Bytes.new(); inline_text(mut part, parsed.tree, child)
+                numbers.push(std.text.from_utf8_lossy(part)); child = node_at(parsed.tree, child).next
+            }
+            if all_numbers && !shape.contains("//") {
+                written = "[${if shape.starts_with("[ ") { " " } else { "" }}${std.text.join(numbers, if shape.contains(" , ") { " , " } else if shape.contains(", ") { ", " } else { "," })}${if shape.ends_with(" ]") { " " } else { "" }}]"
+            }
+        }
+        fields.push("${key_of(parsed.tree, at)}$colon$written")
+        at = n.next
+    }
+    let header = text[0..header_end].clone().trim().clone()
+    let gap_start = open
+    while gap_start > 0 && (style.byte(gap_start - 1) == ' ' || style.byte(gap_start - 1) == '\t') { gap_start -= 1 }
+    let gap = style[gap_start..open].clone()
+    if style.contains("\n") {
+        let line = (style.find("\n") ?? 0) + 1
+        let indent_end = line
+        while indent_end < style.len() && (style.byte(indent_end) == ' ' || style.byte(indent_end) == '\t') { indent_end += 1 }
+        let indent = style[line..indent_end].clone()
+        return "$header$gap{\n$indent${std.text.join(fields, "\n$indent")}\n}"
+    }
+    let inside = if open + 1 < style.len() && style.byte(open + 1) == ' ' { " " } else { "" }
+    let close = if style.ends_with(" }") { " " } else { "" }
+    "$header$gap{$inside${std.text.join(fields, if style.contains(",  ") { ",  " } else { ", " })}$close}"
+}
