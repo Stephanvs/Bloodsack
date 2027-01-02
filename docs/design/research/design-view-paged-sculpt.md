@@ -1,9 +1,11 @@
 # Sculpting paged ground in the stopped game
+agreed in outline, not scheduled
 
-Proposal B, 2 January 2027, against `swarm/joined` at
+Outline B, 2 January 2027, against `swarm/joined` at
 `1d63a02cbc91ff63e98df375cd0b9464baa794985f111af4ca4e0e33f0cd9652`.
-For agreement with the paged-ground owner before implementation. This document
-adds no public call, wire format, host request or saved shape.
+The coordinator agreed questions 1, 4 and 5 in outline. Questions 2 and 3 remain
+with the paged-ground owner for when this work is needed. This document adds no
+public call, wire format, host request or saved shape. B is not scheduled.
 
 [Ordinary sculpting A](design-view-ordinary-sculpt.md) supplies the five brushes,
 stopped preview, final sample packets, one Undo per drag and guarded Review/Save.
@@ -225,5 +227,6 @@ peak admitted bytes, with cold/warm work separated. Full verification remains CI
 5. Agree whole-drag cancellation on unavailable/failed dependencies, and the
    exact immutable authored identity retained by Go, recordings and snapshots.
 
-The coordinator carries these questions to the paged-ground owner. No B code
-should start until these choices are agreed.
+The coordinator carries the remaining questions to the paged-ground owner when
+this work is needed. No B code should start until the remaining choices are
+agreed and the work is scheduled.
