@@ -96,6 +96,8 @@ ok: all is well
 
 It ends with 0 when all is well, and with 1 when there is something to correct. Each complaint says where it is and what to do.
 
+After the tests, status lines name the phase before it begins: terrain sources, deterministic input, system reachability, assets and inspector support. A package without a game also names its package-determinism check. These lines go to stderr, so a long check says what it is doing while compiler answers and the final result keep their own output.
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.

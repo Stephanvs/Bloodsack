@@ -56,6 +56,8 @@ On a small game it takes about a second when little has changed. A first native 
 
 A browser build also reports `reading the browser API` and `finding browser shaders`. Each phase keeps one elapsed clock across its short compiler questions, including the initial sprite-package scan. Quick preparation stays quiet, and progress uses stderr and the same log rather than the compiler's JSON output.
 
+After `check` has run the tests, it announces terrain sources, deterministic input, system reachability, assets and inspector support before each phase starts. A package without a game names its package-determinism phase too. These status lines go to stderr, including a phase that finds a problem.
+
 ## What does it look like?
 
 `sack shot` saves a picture of the game as `game.png`, on every system, without a window and without a graphics card.
