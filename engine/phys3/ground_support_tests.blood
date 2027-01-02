@@ -1,0 +1,220 @@
+namespace phys3
+
+@derive(std.Json)
+struct SupportAudit {
+    pub pattern: u32
+    pub probes: u64 = 0
+    pub nonempty: u64 = 0
+    pub upward: u64 = 0
+    pub filtered_empty: u64 = 0
+    pub filtered_lost_up: u64 = 0
+    pub final_empty: u64 = 0
+    pub final_lost_up: u64 = 0
+    pub all_doubtful: u64 = 0
+    pub most_groups: u64 = 0
+    pub mutual_pairs: u64 = 0
+    pub mutual_probes: u64 = 0
+    pub lost_up_over_hole: u64 = 0
+    pub serial_lost_up: u64 = 0
+}
+
+// The production collector before resolve_doubts, including the box SIMD path.
+fn support_candidates(lib: Library, ground: Solid, b: Solid, place: Frame) -> (Vec<Spot>, Doubts) {
+    let out: Vec<Spot> = []; let core = lib.core(b); let margin: f32 = 0.02
+    let doubts = Doubts { list: [Doubt { from: 0, to: 0, d: math.Vec3.ZERO }; 12], count: 0, close: false }
+    let p: [Cut; 40] = [NO_CUT; 40]; let q: [Cut; 40] = [NO_CUT; 40]
+    let near = lib.bounds(b, place).grown(margin)
+    let thin = ground.kind == .Mesh && lib.meshes[ground.at.to_u64()].thin
+    if b.kind == .Cuboid {
+        let tris: [Tri; 8] = [NO_TRI; 8]; let ways: [WayOut; 8] = [NO_WAY; 8]; let count: u64 = 0
+        lib.near_triangles(ground, near) { i =>
+            tris[count] = lib.tri(ground, i)
+            if !thin || place.pos.sub(tris[count].a).dot32(tris[count].normal) >= 0.0 { count += 1 }
+            if count == 8 { touch_eight(lib, ground, tris, 8, b, place, margin, mut ways, mut p, mut q, mut out, mut doubts); count = 0 }
+        }
+        touch_eight(lib, ground, tris, count, b, place, margin, mut ways, mut p, mut q, mut out, mut doubts)
+    } else {
+        lib.near_triangles(ground, near) { i =>
+            let t = lib.tri(ground, i)
+            if !thin || place.pos.sub(t.a).dot32(t.normal) >= 0.0 {
+                match b.kind {
+                    .Ball => tri_ball(lib, ground, t, place.pos, b.radius, margin, mut out)
+                    .Capsule => tri_rod(lib, ground, t, core, place, b.radius, margin, mut out, mut doubts)
+                    _ => tri_hull(lib, ground, t, b, place, margin, mut p, mut q, mut out, mut doubts)
+                }
+            }
+        }
+    }
+    (move out, move doubts)
+}
+
+fn support_probe(mut audit: SupportAudit, g: sack.GroundChunk, lib: Library, b: Solid, place: Frame) {
+    let ground = Solid { kind: .Mesh, at: 0 }; let (raw, doubts) = support_candidates(lib, ground, b, place)
+    let serial = raw.clone(); let groups: Vec<Doubt> = []
+    for k in 0..doubts.count { groups.push(if k < 12 { doubts.list[k] } else { doubts.extra[k - 12] }) }
+    order_suppress(mut serial, groups, false)
+    let filtered = raw.clone(); let original = doubts.clone(); resolve_doubts(mut doubts, mut filtered)
+    let actual: Vec<Spot> = []; collide_ground(lib, ground, b, place, 0.02, mut actual)
+    audit.probes += 1; audit.most_groups = std.num.max(audit.most_groups, original.count)
+    if raw.is_empty() { return }
+    audit.nonempty += 1
+    if filtered.is_empty() { audit.filtered_empty += 1 }
+    if actual.is_empty() { audit.final_empty += 1 }
+    let covered: u64 = 0; for k in 0..original.count { let x = if k < 12 { original.list[k] } else { original.extra[k - 12] }; covered += x.to - x.from }
+    if covered == raw.len() { audit.all_doubtful += 1 }
+    let pairs: u64 = 0
+    for a in 0..original.count { for b in a + 1..original.count {
+        let da = if a < 12 { original.list[a] } else { original.extra[a - 12] }
+        let db = if b < 12 { original.list[b] } else { original.extra[b - 12] }
+        let ab = false; let ba = false
+        for i in db.from..db.to { if raw[i].normal.dot32(da.d) > 0.9 { ab = true } }
+        for i in da.from..da.to { if raw[i].normal.dot32(db.d) > 0.9 { ba = true } }
+        if ab && ba { pairs += 1 }
+    } }
+    audit.mutual_pairs += pairs; if pairs > 0 { audit.mutual_probes += 1 }
+    if raw.any({ x => x.normal.y > 0.0 }) {
+        audit.upward += 1
+        if !serial.any({ x => x.normal.y > 0.0 }) { audit.serial_lost_up += 1 }
+        if !filtered.any({ x => x.normal.y > 0.0 }) { audit.filtered_lost_up += 1 }
+        if !actual.any({ x => x.normal.y > 0.0 }) {
+            audit.final_lost_up += 1
+            let center = if b.kind == .Hull { place.to_world(lib.hulls[b.at.to_u64()].bulk.center) } else { place.pos }
+            let hole = sack.HeightGround.is_open(g, std.f32.floor(center.x).to_u32(), std.f32.floor(center.z).to_u32())
+            if hole { audit.lost_up_over_hole += 1 }
+            if audit.final_lost_up <= 8 {
+                let kind = match b.kind { .Ball => "ball", .Capsule => "capsule", .Cuboid => "box", _ => "hull" }
+                let _ = dbg("lost-up pattern=${audit.pattern} kind=$kind x=${center.x} y=${center.y} z=${center.z} hole=$hole groups=${original.count} raw=${raw.len()} kept=${actual.len()} mutual=$pairs serial_up=${serial.any({ x => x.normal.y > 0.0 })}")
+                for x in actual { let _ = dbg("kept normal=(${x.normal.x},${x.normal.y},${x.normal.z}) gap=${x.gap}") }
+            }
+        }
+    }
+}
+
+fn support_chunk(pattern: u32) -> sack.GroundChunk {
+    let g = paged_test_chunk(sack.GroundChunkKey { x: 1, z: 1 }, pattern % 3)
+    if pattern < 3 { return g }
+    for z in g.from_z..g.from_z + g.deep { for x in g.from_x..g.from_x + g.width {
+        let h: f32 = match pattern {
+            3 => if x % 4 == 0 { 4.0 } else { 0.0 }
+            4 => if x == 48 && z == 48 { 6.0 } else { 0.0 }
+            5 => (x % 4).to_f32() + 0.2 * std.f32.sin(z.to_f32())
+            6 => 0.5 * std.f32.sin(x.to_f32() * 0.6)
+            _ => if x == z { 4.0 } else { 0.0 }
+        }
+        g.heights[((z - g.from_z) * g.width + x - g.from_x).to_u64()] = h
+    } }
+    for z in g.from_z..g.from_z + g.deep - 1 { for x in g.from_x..g.from_x + g.width - 1 {
+        g.open[((z - g.from_z) * (g.width - 1) + x - g.from_x).to_u64()] = if pattern == 6 && (x / 3 + z / 3) % 3 == 0 { 1 } else { 0 }
+    } }
+    g
+}
+
+fn support_height<G: sack.HeightGround>(g: G, x: f32, z: f32) -> f32 {
+    let i = std.f32.floor(x).to_u32(); let j = std.f32.floor(z).to_u32(); let (u, v) = (x - i.to_f32(), z - j.to_f32())
+    let a = sack.HeightGround.height_at(g, i, j); let b = sack.HeightGround.height_at(g, i + 1, j)
+    let c = sack.HeightGround.height_at(g, i, j + 1); let d = sack.HeightGround.height_at(g, i + 1, j + 1)
+    if u >= v { a + (b - a) * u + (d - b) * v } else { a + (d - c) * u + (c - a) * v }
+}
+
+test "two mutually doubtful groups keep support without a certain suppressor" {
+    for reversed in [false, true] {
+        let left = math.Vec3.new(0.8, 0.6, 0.0); let right = math.Vec3.new(-0.8, 0.6, 0.0)
+        let spots: Vec<Spot> = [Spot { normal: left, at: math.Vec3.X, gap: -0.2, id: 1 }, Spot { normal: right, at: math.Vec3.X.neg(), gap: -0.1, id: 2 }]
+        if reversed { spots.swap(0, 1) }
+        let all = Doubts { list: [Doubt { from: 0, to: 0, d: math.Vec3.ZERO }; 12], count: 0, close: true }
+        doubt(mut all, Doubt { from: 0, to: 1, d: spots[1].normal })
+        doubt(mut all, Doubt { from: 1, to: 2, d: spots[0].normal })
+        resolve_doubts(mut all, mut spots)
+        assert spots.len() == 2 && spots[0].normal.y > 0.0 && spots[1].normal.y > 0.0
+    }
+}
+
+struct SupportFallingGround {}
+impl sack.HeightGround for SupportFallingGround {
+    fn cells(_g: SupportFallingGround) -> u32 { 128 }
+    fn spacing(_g: SupportFallingGround) -> f32 { 1.0 }
+    fn height_at(_g: SupportFallingGround, x: u32, z: u32) -> f32 {
+        if x < 64 { if x % 4 == 0 { 3.0 } else { 0.0 } }
+        else { if x % 4 == 0 && z % 4 == 0 { 4.0 } else { 0.0 } }
+    }
+    fn is_open(_g: SupportFallingGround, _x: u32, _z: u32) -> bool { false }
+    fn stamp(_g: SupportFallingGround, _x: u32, _z: u32) -> u64 { 1 }
+}
+
+test "two hundred bodies fall on thin ridges and single peaks for thirty seconds without crossing ground" {
+    let field = SupportFallingGround {}; let points: Vec<math.Vec3> = []; let triangles: Vec<(u32, u32, u32)> = []
+    for z in 0..=128u32 { for x in 0..=128u32 { points.push(math.Vec3.new(x.to_f32(), sack.HeightGround.height_at(field, x, z), z.to_f32())) } }
+    for z in 0..128u32 { for x in 0..128u32 { let n = z * 129 + x; triangles.push((n, n + 129, n + 130)); triangles.push((n, n + 130, n + 1)) } }
+    let mesh = Mesh.from_triangles(points, triangles) ?? { assert false; return }
+    let s = Space.new(); s.config.sleeping = false
+    let ground = s.add_mesh(move mesh); let _ = s.put(Body.fixed(), Collider.of(.Mesh { id: ground }), Pose {})
+    for (pos, size) in [(math.Vec3.new(-0.5, 12.0, 64.0), math.Vec3.new(1.0, 24.0, 130.0)), (math.Vec3.new(128.5, 12.0, 64.0), math.Vec3.new(1.0, 24.0, 130.0)), (math.Vec3.new(64.0, 12.0, -0.5), math.Vec3.new(130.0, 24.0, 1.0)), (math.Vec3.new(64.0, 12.0, 128.5), math.Vec3.new(130.0, 24.0, 1.0))] {
+        let _ = s.put(Body.fixed(), Collider.of(.box(size)), Pose.at(pos))
+    }
+    let cloud = [math.Vec3.X.scale(0.4), math.Vec3.X.scale(-0.4), math.Vec3.Y.scale(0.4), math.Vec3.Y.scale(-0.4), math.Vec3.Z.scale(0.4), math.Vec3.Z.scale(-0.4)]
+    let hull = s.add_hull(Hull.around(cloud) ?? Hull.cuboid(math.Vec3.splat(0.35)))
+    let rng = sack.Rng.seeded(91517); let ids: Vec<BodyId> = []; let crossed = Vec.filled(200, false)
+    for n in 0..200u32 {
+        let x = 24.0 + (n % 20).to_f32() * 4.0; let z = 44.0 + (n / 20).to_f32() * 4.0
+        let shape: Shape = match n % 4 { 0 => .ball(0.35), 1 => .Capsule { half: 0.25, radius: 0.25 }, 2 => .box(math.Vec3.splat(0.7)), _ => .Hull { id: hull } }
+        ids.push(s.put(Body { velocity: math.Vec3.new(rng.range(-0.1, 0.1), 0.0, rng.range(-0.1, 0.1)) }, Collider.of(shape), Pose { pos: math.Vec3.new(x, support_height(field, x, z) + 2.0, z), rotation: random_turn(mut rng) }))
+    }
+    let lowest = std.f32.INFINITY
+    for _ in 0..1800 {
+        s.step(sack.TICK)
+        for n in 0..ids.len() {
+            let at = s.pose(ids[n]).pos
+            assert at.x.is_finite() && at.y.is_finite() && at.z.is_finite() && at.x >= 0.0 && at.x < 128.0 && at.z >= 0.0 && at.z < 128.0
+            let clearance = at.y - support_height(field, at.x, at.z)
+            lowest = std.f32.min(lowest, clearance); if clearance < -0.002 { crossed[n] = true }
+        }
+    }
+    let count: u64 = 0; for bad in crossed { if bad { count += 1 } }
+    let _ = dbg("ridge/peak fall: bodies=200 ticks=1800 crossed=$count minimum_origin_clearance=$lowest")
+    assert count == 0
+}
+
+test "audit complete-set suppression for the original probes and sharp ground" {
+    let rng = sack.Rng.seeded(91517); let audits: Vec<SupportAudit> = []
+    for pattern in 0..8u32 {
+        let g = support_chunk(pattern); let mesh = grid_old_mesh(g, 1, 1, 1.0) ?? { assert false; return }
+        let lib = Library.new(); lib.meshes.push(move mesh); let audit = SupportAudit { pattern }
+        let count: u64 = if pattern < 3 { 240 } else { 2000 }
+        for n in 0..count {
+            let shape = random_solid(mut rng, mut lib, n % 4)
+            let x = if pattern >= 3 && n % 4 == 0 { 48.0 } else { rng.range(32.0, 63.0) }
+            let z = if pattern >= 3 && n % 7 == 0 { 48.0 } else { rng.range(32.0, 63.0) }
+            let y = if pattern < 3 { sack.HeightGround.height_at(g, x.to_u32(), z.to_u32()) } else { support_height(g, x, z) }
+            let place = (Pose { pos: math.Vec3.new(x, y + rng.range(-0.2, 1.2), z), rotation: random_turn(mut rng) }).frame()
+            support_probe(mut audit, g, lib, shape, place)
+        }
+        assert audit.filtered_empty == 0 && audit.final_empty == 0
+        let _ = dbg(std.json.encode(audit)); audits.push(move audit)
+    }
+    assert audits.len() == 8
+    for a in audits {
+        assert a.final_lost_up == if a.pattern == 6 { 4 } else { 0 }
+        assert a.filtered_lost_up == a.final_lost_up && a.serial_lost_up == a.final_lost_up
+    }
+}
+
+test "hulls placed exactly on the sharp diagonal edge keep support in both trees" {
+    let g = support_chunk(7); let mesh = grid_old_mesh(g, 1, 1, 1.0) ?? { assert false; return }
+    let flat = mesh.clone(); flat.tree = grid_flat_tree(mesh)
+    let lib = Library.new(); lib.meshes.push(move mesh); lib.meshes.push(move flat)
+    lib.hulls.push(Hull.cuboid(math.Vec3.splat(0.35)))
+    let shape = Solid { kind: .Hull, at: 0 }; let audit = SupportAudit { pattern: 8 }
+    for n in 0..64u32 { for lift in [-0.1f32, 0.1, 0.3] {
+        let x = 33.0 + n.to_f32() * 0.4375
+        let place = Frame { pos: math.Vec3.new(x, support_height(g, x, x) + lift, x) }
+        support_probe(mut audit, g, lib, shape, place)
+        let a: Vec<Spot> = []; let b: Vec<Spot> = []
+        collide_ground(lib, Solid { kind: .Mesh, at: 0 }, shape, place, 0.02, mut a)
+        collide_ground(lib, Solid { kind: .Mesh, at: 1 }, shape, place, 0.02, mut b)
+        assert a.len() == b.len()
+        for k in 0..a.len() { assert grid_spot_key(a[k]) == grid_spot_key(b[k]) }
+    } }
+    let _ = dbg(std.json.encode(audit))
+    assert audit.probes == 192 && audit.nonempty > 0 && audit.filtered_empty == 0 && audit.final_empty == 0
+    assert audit.filtered_lost_up == 0 && audit.final_lost_up == 0
+}
