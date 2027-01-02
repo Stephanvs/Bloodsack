@@ -107,17 +107,33 @@ float4 liquid_sea_fs(SeaSeen i) : SV_Target
     return sea_color(i.at, normalize(float3(-value.y-detail.x, 1, -value.z-detail.y)), value.w+detail.z, i.pos, i.distance,detail.w,ripple_weight(footprint,sea.ripples[1].z),depth_aa);
 }
 
-float4 sea_mean(float2 uv, float distance)
+float3 sea_ray(float2 uv)
 {
+    // Depth zero is a homogeneous direction. Avoid subtracting the eye from a near point at high coordinates.
+    return mul(frame.from_clip, float4(uv.x*2-1, 1-uv.y*2, 0, 1)).xyz;
+}
+
+float4 sea_mean(float2 uv, float distance, float3 at)
+{
+    float3 view = normalize(frame.eye.xyz - at);
+    float3 mirror = normalize(float3(-view.x, max(0.01, view.y), -view.z));
+    // One prefiltered reflection, plus the same even sky and body scattering as the full water.
+    float3 reflected = environment.SampleLevel(tile_place(mirror, 3), 0).rgb;
+    float f0 = pow((material.absorb_ior.w - 1) / (material.absorb_ior.w + 1), 2);
+    float fresnel = f0 + (1 - f0) * pow(1 - saturate(view.y), 5);
+    float3 even = even_light(environment, float3(0,1,0));
+    float3 above = even + frame.sun_light.rgb * max(0,-frame.sun_toward.y) * sun_left(frame,at) / PI;
+    float3 body = material.color_rough.rgb * (even + above * (material.body.x * 0.7 * (1-fresnel)));
+    float3 light = (reflected * fresnel + body) * frame.expose.x + material.glow_opaque.rgb * glow_shown(frame);
     float4 fog = veil_before(air, uv, distance);
-    return float4(min(material.color_rough.rgb * frame.expose.x * fog.a + fog.rgb, 60000), 1);
+    return float4(min(light * fog.a + fog.rgb, 60000), 1);
 }
 
 [shader("fragment")]
 float4 liquid_sea_mean_fs(Cover i) : SV_Target
 {
     float opaque_depth = WATER_DEPTH(scene_depth, i.uv);
-    float3 ray = world_at(frame, i.uv, 1) - frame.eye.xyz;
+    float3 ray = sea_ray(i.uv);
     if (abs(ray.y) < 1e-10) discard;
     float t = (sea.origin_level.z - frame.eye.y) / ray.y;
     if (t <= 0) discard;
@@ -127,7 +143,7 @@ float4 liquid_sea_mean_fs(Cover i) : SV_Target
     float4 clip = mul(frame.to_clip, float4(at, 1));
     float depth = clip.z / clip.w;
     if (depth <= 0 || opaque_depth > depth) discard;
-    return sea_mean(i.uv, clip.w);
+    return sea_mean(i.uv, clip.w, at);
 }
 
 [shader("fragment")]
@@ -163,7 +179,11 @@ float4 liquid_sea_horizon_fs(Cover i) : SV_Target
             }
         }
     }
+#ifdef SACK_WGSL
+    float3 ray = sea_ray(i.uv);
+#else
     float3 ray = world_at(frame, i.uv, 1) - frame.eye.xyz;
+#endif
     // There is no far clipping plate. A ray meets the infinite mean plane or keeps the real sky.
     if (abs(ray.y) < 1e-10) discard;
     float t = (sea.origin_level.z - frame.eye.y) / ray.y;
@@ -180,7 +200,7 @@ float4 liquid_sea_horizon_fs(Cover i) : SV_Target
     [unroll] for (int k = 0; k < 2; k++) variance += 0.35 * sea.ripples[k].w * sea.ripples[k].w * 0.65 * 0.65;
 #ifdef SACK_WGSL
     float4 shown = sea_color(at, float3(0,1,0), variance, float4(i.pos.xy, depth, 1), clip.w,0,0,0.01);
-    return lerp(sea_mean(i.uv, clip.w), shown, sea.origin_level.w);
+    return lerp(sea_mean(i.uv, clip.w, at), shown, sea.origin_level.w);
 #else
     return sea_color(at, float3(0,1,0), variance, float4(i.pos.xy, depth, 1), clip.w,0,0,0.01);
 #endif

@@ -1,5 +1,8 @@
 # A sea horizon that arrives after the title
 
+The [high-view follow-up](sea-horizon-followup.md) corrects the first mean's
+lighting and arrival reset policy. This original startup experiment is retained.
+
 Last light's final cold usable-title median is **2.985 s**, against **4.252 s**
 for its matched control. One repaired visit still takes 3.361 s. The next
 initial wait is the **near sea**, `liquid_sea_fs`: **1.536 s** outstanding in
@@ -24,7 +27,8 @@ existing analytic infinite-plane silhouette, depth rejection and fog, with
 the sea's material colour. It leaves the visible shore unchanged. Once the
 real program arrives, it starts at that exact mean: the far water fades to
 its full optics and the shore to its wet film over 300 ms of driver
-presentation time. Retained picture state resets for another sea or device.
+presentation time. This first version reset picture state for another sea or
+device; the follow-up preserves progress while sea settings change.
 No new line or option is added to the authored game, and neither its saved
 world nor game clock changes. Native and exact pictures use the full horizon.
 
@@ -79,8 +83,9 @@ Real horizon completions are held while Title enters Play and ticks advance
 clock alone selects 0/150/300 ms fade captures. There is no synchronous horizon
 creation or GPU error. Switching to full at amount zero changes 1,660 pixels
 beyond 6/255, versus 1,924 in an adjacent unchanged-mean control; rough sea is
-5,134 versus 5,349. Neither exceeds ordinary frame variation, and the distant
-boundary has no visible seam. The three fade pictures are
+5,134 versus 5,349. Neither exceeds ordinary frame variation. These views
+cover the wet shore and nearby waves; they do not prove the distant boundary.
+The follow-up supplies that missing coverage. The three fade pictures are
 [0%](sea-browser-arrival/island-0.png), [50%](sea-browser-arrival/island-50.png),
 [100%](sea-browser-arrival/island-100.png), with the corresponding
 [rough 0%](sea-browser-arrival/rough-sea-0.png),
