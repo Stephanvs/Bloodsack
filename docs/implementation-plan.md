@@ -32,7 +32,7 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Cameras | Follow, orbit, first person, rails, framing, everybody in one picture, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |
 | Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, terrain larger than the memory that one can walk and drive on and dig, and what was dug is saved, generated layouts, things that stream. A tile map is solid with one line | Tile maps larger than the memory |
-| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly. A stopped game lets one place, copy, remove, move, turn and scale things, paint tiles, and writes that back to the level's file | Shaping the ground in the stopped game |
+| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly. A stopped game lets one place, copy, remove, move, turn and scale things, paint tiles, and writes that back to the level's file | Shaping ground larger than the memory |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
 | Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, the sea, models from files, captions, saves and gamepads in a browser with `sack build --web`; a fresh 3D starter in Edge shows its first 3D picture in 2.29 s cold / 0.38 s warm and its usable Play title in 2.41 / 0.47 s (2027-01-02, [paired immediate-close measurements](design/research/browser-startup-layers.md)). An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
 
@@ -44,12 +44,12 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-02:
 
-1. **Shaping the ground in the stopped game:** raise, lower, flatten, smooth and paint it, kept in a small text file beside the level. [The plan](design/research/design-view-terrain-sculpt-plan.md). Ground that fits in the memory comes first.
-2. **Tile maps larger than the memory:** first reading and drawing them, then walking on them, then digging and saving. [The plan](design/world-pages.md).
-3. **A browser game that shows its title in about three seconds on a first visit.** [`design/research/sea-browser-arrival.md`](design/research/sea-browser-arrival.md) says what it waits for.
-4. **Finding the right name.** The fifth newcomer gave `sack find` 5 out of 10, and everything else 7 to 9: [`design/trials/newcomer-mole.md`](design/trials/newcomer-mole.md).
+1. **Standing on tile maps larger than the memory,** and after that digging in them and saving what was dug. [The plan](design/world-pages.md).
+2. **3D physics as fast as it can be without losing its hold.** A heap of 2,000 takes twice the work of the quickest engine we can compare with: [`design/research/phys3-heap-ragdoll.md`](design/research/phys3-heap-ragdoll.md).
+3. **No hitch when an effect shows for the first time in a browser.** [`design/research/first-five-minutes.md`](design/research/first-five-minutes.md) says what was repaired and what is left.
+4. **What stopped the sixth newcomer,** who built a 3D valley with the level builder: [`design/trials/newcomer-valley.md`](design/trials/newcomer-valley.md). A first page that fits 3D, a builder that a script can operate by the words on its buttons, and a command that brings a game to a newer engine.
 
-Done on 2027-01-02: a level built with the tool alone, painting tiles, ground that is dug and saved in worlds larger than the memory, solid tile maps, a guide in pages with a short first one, bodies that keep their support on sharp ground, and controls on a touch screen that answer a quick tap.
+Done on 2027-01-02: a level built with the tool alone, painting tiles, ground that is dug and saved in worlds larger than the memory, solid tile maps, ground shaped with a brush in the stopped game, tile maps larger than the memory to look at, slow motion, a title in about three seconds in a browser, a guide in pages with a short first one, bodies that keep their support on sharp ground, and controls on a touch screen that answer a quick tap.
 
 Done on 2027-01-01: the first build of a game takes about a minute instead of many and says what it does, `sack` fetches missing packages by itself, pages of a game open paused, a browser game has thumb controls and saves that stay on a phone, [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) lists what was repaired for the newcomers, and broad sheen is calmer while the camera moves. Also the walk and the drive across a world larger than the memory, a sea, a car in one line, terrain without painted materials in a browser, captions on a plate, a fire that lights its surroundings from inside a glowing model, mirror images of unseen things in a browser, and the move to Blood 0.0.30.
 
@@ -57,7 +57,7 @@ Native Vulkan is no longer under way: it starts without a Vulkan library, and SD
 
 After them:
 
-- **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times, and the fifth twelve times and found two faults on touch screens.
+- **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times, and the fifth and the sixth a dozen times each. What they find is repaired the same day.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 - **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
 - **Heaps and ragdolls as fast as those of the quickest engine we can compare with.** On 2026-12-31 a heap of 2,000 took 1.8 times as long and 160 people 2.3 times. `engine/phys3/SOLVER.md` says where the time goes. On 2027-01-01 sharing out the joints of a crowd among threads was tried and did not pay.
