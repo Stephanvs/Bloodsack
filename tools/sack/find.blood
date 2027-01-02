@@ -3,6 +3,44 @@ namespace sack_tool
 
 priv struct NameHit { name: str, line: str, code: str, rank: u8 }
 
+/// Words in prose and in dotted, snake_case or CamelCase names. A prefix must start here.
+priv fn find_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let letter = std.text.is_ascii_alnum(c)
+        let capital = i > start && std.text.is_ascii_upper(c) &&
+            (std.text.is_ascii_lower(text.byte(i - 1)) ||
+             std.text.is_ascii_upper(text.byte(i - 1)) && i + 1 < text.len() && std.text.is_ascii_lower(text.byte(i + 1)))
+        if !letter || capital {
+            if start < i { out.push(std.text.ascii_lower_str(text[start..i].clone())) }
+            start = if letter { i } else { i + 1 }
+        }
+    }
+    if start < text.len() { out.push(std.text.ascii_lower_str(text[start..text.len()].clone())) }
+    out
+}
+
+priv fn find_matches(needles: Vec<str>, text: str) -> bool {
+    let words = find_words(text)
+    for needle in needles {
+        let found = false
+        for word in words { if word.starts_with(needle) { found = true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn find_dimension(name: str, words: str) -> u8 {
+    if name.starts_with("phys2.") || name.ends_with(".light2") { return 2 }
+    if name.starts_with("phys3.") || name.ends_with(".light") || name == "sack.Light.lamp" { return 3 }
+    let tokens = find_words(words)
+    if tokens.contains("2d") && !tokens.contains("3d") { return 2 }
+    if tokens.contains("3d") && !tokens.contains("2d") { return 3 }
+    0
+}
+
 /// A definition's written name. Fields and quoted example code are left out.
 priv fn api_name(line: str) -> str {
     for prefix in ["pub fn ", "pub struct ", "pub linear struct ", "pub enum ", "pub trait ", "pub const ", "pub type "] {
@@ -21,14 +59,27 @@ priv fn api_name(line: str) -> str {
 
 priv fn api_hits(text: str, space: str, word: str) -> Vec<NameHit> {
     let needle = std.text.ascii_lower_str(word)
+    let needles: Vec<str> = []
+    let dimension: u8 = 0
+    let ignored: Vec<str> = ["a", "an", "the", "of", "to", "in", "for", "and"]
+    for token in move find_words(word) {
+        if token == "2d" { dimension = 2 }
+        else if token == "3d" { dimension = 3 }
+        else if !ignored.contains(token) { needles.push(move token) }
+    }
+    if needles.is_empty() && dimension == 0 { return [] }
     let scope = space.clone()
     let hits: Vec<NameHit> = []
     let (words, line, code) = ("", "", "")
+    let task = false
+    let declared_dimension: u8 = 0
     for row in text.lines() {
         if row.starts_with("namespace ") { scope = row[10..row.len()].trim().clone(); continue }
         if row.starts_with("///") {
             let body = row[3..row.len()].trim()
             if body.starts_with("Try:") { code = body[4..body.len()].trim().clone() }
+            else if body.starts_with("Find:") { task = true; words.push(" ${body[5..body.len()]}") }
+            else if body.starts_with("Dimension:") { declared_dimension = if body.ends_with("2D") { 2 } else if body.ends_with("3D") { 3 } else { 0 } }
             else {
                 if line.is_empty() && !body.is_empty() && !body.starts_with("```") { line = body.clone() }
                 words.push(" $body")
@@ -40,23 +91,34 @@ priv fn api_hits(text: str, space: str, word: str) -> Vec<NameHit> {
         if !short.is_empty() {
             let name = "$scope.$short"
             let lower = std.text.ascii_lower_str(name)
-            let exact = lower == needle || lower.ends_with(".$needle")
-            let named = lower.contains(needle)
-            let described = std.text.ascii_lower_str(words).contains(needle)
-            if exact || named || described {
-                let rank: u8 = if !code.is_empty() { if exact { 0 } else if named { 1 } else { 2 } }
-                    else { if exact { 3 } else if named { 4 } else { 5 } }
+            let exact = lower == needle
+            let short_exact = lower.ends_with(".$needle")
+            let named = find_matches(needles, name)
+            let described = find_matches(needles, "$name $words")
+            let which = if declared_dimension != 0 { declared_dimension } else { find_dimension(name, words) }
+            if (dimension == 0 || which == 0 || which == dimension) && (exact || named || described) {
+                let rank: u8 = if exact { 0 } else if task { if named { 1 } else { 2 } }
+                    else if !code.is_empty() { if short_exact { 3 } else { 4 } }
+                    else if short_exact { 5 } else if named { 6 } else { 7 }
+                // Backend vocabulary is available, but ordinary tasks come first.
+                if !word.contains(".") {
+                    for backend in ["render.", "gpu.", "wgpu.", "vulkan.", "platform.", "detail.", "assets."] {
+                        if name.starts_with(backend) { rank += 10; break }
+                    }
+                }
                 hits.push(NameHit { name, line: if line.is_empty() { row.clone() } else { line.clone() }, code: code.clone(), rank })
             }
         }
         words = ""
         line = ""
         code = ""
+        task = false
+        declared_dimension = 0
     }
     hits
 }
 
-priv fn find_in(homes: Vec<str>, word: str) -> str needs { std.sys.Fs } fails { Stop } {
+priv fn find_hits(homes: Vec<str>, word: str) -> Vec<NameHit> needs { std.sys.Fs } fails { Stop } {
     let hits: Vec<NameHit> = []
     let seen: Vec<str> = []
     for home in homes {
@@ -82,6 +144,11 @@ priv fn find_in(homes: Vec<str>, word: str) -> str needs { std.sys.Fs } fails { 
         if a.rank < b.rank { .Less } else if a.rank > b.rank { .Greater }
         else if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
     }
+    hits
+}
+
+priv fn find_in(homes: Vec<str>, word: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let hits = find_hits(homes, word)?
     let out = ""
     for i in 0..std.num.min(hits.len(), 8) {
         let h = hits[i]
@@ -93,20 +160,21 @@ priv fn find_in(homes: Vec<str>, word: str) -> str needs { std.sys.Fs } fails { 
     // The catalogue is copied even when an optional package is not installed here.
     for home in homes {
         for row in (std.sys.Fs.read_text("$home/docs/guide.md") ?? "").lines() {
-            if row.starts_with("|") && std.text.ascii_lower_str(row).contains(std.text.ascii_lower_str(word)) {
+            if row.starts_with("|") && find_matches(find_words(word), row) {
                 out.push("${row.trim()}\n")
             }
         }
     }
     if !out.is_empty() { return "$out\nSee docs/guide.md. `sack add PACKAGE` brings an optional package before `blood show NAME`.\n" }
-    "No public name or catalogue entry contains `$word`. Try a purpose such as `smoke`, `chase`, `save` or `button`, or a type such as `Image`. See docs/guide.md and docs/api.md.\n"
+    "No public name or catalogue entry matches `$word`. Try a purpose such as `smoke`, `chase`, `save` or `button`, or a type such as `Image`. See docs/guide.md and docs/api.md.\n"
 }
 
 const FIND_HELP: str = "sack find WORD\n\nFind an engine name by purpose, offline, using the public API and guide copied with the game.\nExamples: sack find smoke, sack find chase, sack find save, sack find button.\nShows the name, one line of explanation and a short code example where the source gives one.\n`blood show NAME` gives the full signature and comment. Nothing is built or changed.\n"
 
 priv fn find_command(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
     if rest.contains("--help") || rest.contains("-h") { say(FIND_HELP); return DONE }
-    let word = one(rest, "find", "a purpose or name, such as `sack find smoke`")?
+    if rest.is_empty() { fail Stop { code: USAGE, why: FIND_HELP.clone() } }
+    let word = std.text.join(rest, " ")
     if word.trim().is_empty() || word.starts_with("-") { fail Stop { code: USAGE, why: FIND_HELP.clone() } }
     let homes: Vec<str> = []
     if is_home(".") { homes.push(".") }
