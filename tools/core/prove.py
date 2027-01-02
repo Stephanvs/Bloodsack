@@ -794,8 +794,10 @@ def inspector(program, tmp):
     copy = f"{folder}/build/.inspect/stars"
     if not os.path.exists(f"{copy}/engine/platform/begin.blood"):
         return [f"`sack run --inspect` made no copy:\n{out}"]
+    # A game's copy has no packages that only tests need, so the tests that use them stay out.
+    extra = re.findall(r'name: "(\w+)"', read(f"{ROOT}/engine/inspect/package.blood").split("test_deps:")[1].split("]")[0])
     for name in os.listdir(f"{ROOT}/engine/inspect"):
-        if name.endswith("_tests.blood"):
+        if name.endswith("_tests.blood") and not any(f"{package}." in read(f"{ROOT}/engine/inspect/{name}") for package in extra):
             shutil.copy(f"{ROOT}/engine/inspect/{name}", f"{copy}/engine/inspect/{name}")
     for args in (["check"], ["test", "engine/inspect"], ["test", "engine/fx/editing_live_tests.blood"]):
         run = subprocess.run(["blood", *args], cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")

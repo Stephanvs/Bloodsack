@@ -34,6 +34,7 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
     env = {**os.environ, "BLOODSACK": str(ROOT)}
     if not (fixture / "workspace.blood").exists():
         subprocess.run([str(sack), "new", str(fixture), *(["--3d"] if three_d else [])], cwd=ROOT, env=env, check=True)
+    write(fixture / "build/inspect-proof", "The copy with the inspector takes the repository's own tests too.\n")
     pin = re.search(r'toolchain: "(.*?)"', (ROOT / "workspace.blood").read_text(encoding="utf-8")).group(1)
     members = ", ".join(json.dumps(name) for name in ("engine/*", "tools/*", "game", *extra_members))
     write(fixture / "workspace.blood", f'''Workspace {{
