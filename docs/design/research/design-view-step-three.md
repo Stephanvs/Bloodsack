@@ -9,7 +9,8 @@ The example's shipped level is unchanged; the resulting layout is a
 ## The authoring path
 
 Build level lists the world's declared kinds with their own comments and a
-search. Required values start with the loader's defaults and remain marked until
+search. Required values start with the loader's defaults, with a unit start for
+required duration or size fields that would otherwise be zero, and remain marked until
 the author chooses them. Click places on the grid under the pointer in 2D; in
 3D it meets the nearest model bounds or the ground plane. Shift repeats.
 
@@ -86,7 +87,7 @@ the previous edit queue, restoring outside resources as well as entity data.
 ## Open point: FX snapshots
 
 The FX inspector saves extra `fx.Stage` and `Act` fields, so its full world shape
-differs from an ordinary game's and an ordinary replay refuses that recording.
+differs from an ordinary game's and an ordinary snapshot restore refuses that state.
 Structural authoring in such a world is refused by name with "edit its level file
 and restart" until that format is compatible; this step does not change FX snapshots.
 
@@ -116,7 +117,7 @@ automatic adapter injection. Each fault fails its intended assertion without a
 compiler refusal. The first ring mutation survived the old test; overlapping
 ring clicks were added and now catch it. Sources are restored in `finally`.
 
-The API lists are regenerated. The API reader now recognizes qualified
+The rebased workspace signature check passes. The API lists are regenerated. The API reader now recognizes qualified
 attributes, preserving comments above `@sack.Part` and `@sack.World`. The frame
 pass-owner audit and guide-marker check pass.
 
@@ -133,7 +134,7 @@ from its PE headers; this is a size comparison with no timing claim.
 | `.text`, virtual | 11,213,780 | 11,215,636 | +1,856 |
 | `.text`, raw | 11,213,824 | 11,215,872 | +2,048 |
 
-The before source is `dce4c963`; the arrangement boundary is `fb00e4f8`. File-level
+The before source is `dce4c963`; the arrangement boundary is `ef52f3d5`. File-level
 worlds accept arrangements through their existing resource-inspection method.
 Other worlds omit the decoder and generated arrangement bodies unless they opt
 in with `@sack.World(arrangements: true)`. The measured unused starter grows by
