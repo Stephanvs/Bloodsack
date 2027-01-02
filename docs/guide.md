@@ -821,6 +821,8 @@ the inspector, order checks and profiler. For example,
 `sack.move3(mut cx, mut w.transform, w.velocity)` moves the 3D entities, and
 `sack.draw_meshes(mut cx, w.transform, w.mesh)` draws them.
 
+For a shape made from several models, `cx.scene.at(place) { mut local => local.model(sack.BOX, sack.Transform3 {}) }` makes its positions local to one `Transform3`. Frames nest and carry rotation and uniform scale. Per-model `stretch` stays along the model's own axes; nonuniform parent scale is not a `Transform3`. Models, lights and 3D effect primitives follow the frame, while the camera, sky, UI and 2D draws keep their own coordinates. No frame state or extra work is added to ordinary drawing.
+
 The module helpers such as `fx.step3` and `cine.step3` already run their systems in
 order. Call an individual system when writing that order yourself. Each call below
 takes `mut cx` first; its written signature is in [the API](api.md).

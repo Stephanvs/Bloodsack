@@ -23,4 +23,14 @@ The 3D starter contains no effects or effect bookkeeping, so this change adds no
 
 The combined ordinary FX and Scenery run checked 104 cases. An existing randomized test caught a change to empty manual handovers; preserving that behaviour made its focused rerun pass. Six new presentation cases, four source-copy cases and all sixteen focused preview and changed-snapshot cases in a real generated inspector copy pass. Removing the world's preparation call, its no-op guard or the renderer diagnostic each makes a relevant new case fail. A marked resource without `sack.Presents` is refused by name. Processor and restored-stage cases are included.
 
+## A local drawing frame
+
+`scene.at(place) { mut local => ... }` works with Blood's borrowing rules. It transforms the 3D draws appended by its callback on scope exit. Nested scopes compose in order, and a failing callback still leaves its partial output in the right frame. Nothing is stored in Scene and the ordinary drawing methods are unchanged. Uniform positive, negative and zero scale use the existing transform contract; a nonuniform scale is refused by the type of `Transform3.scale`, and non-finite frames are refused with `scene.at` in the diagnostic.
+
+Models keep their keys, joints and local stretch. The renderer receives the same current and previous instance words, bounds and shadow instances as explicit world draws. Lights, cards, ribbons, fog and debug lines follow too; cameras and flat drawing stay independent.
+
+The Skates source goes from 270 to 269 physical lines: a drawing frame replaces its manual `on` helper. Last light's beacon drawing goes from 374 to 376 lines, because the visible scope adds two lines while removing repeated world-position additions. That example is clearer in local coordinates rather than physically shorter. The 3D starter draws independent meshes and has no repeated local frame to remove.
+
+Six core cases check nested transforms, other 3D primitives, failure cleanup, invalid scale, an allocation-free scope and interpolation between fixed steps. Focused renderer and inspector cases check motion, bounds, shadows and picking against ordinary draws. All pass, as do twelve Last light cases and six Skates cases. Disabling frame composition makes the new core cases fail. The nonuniform-scale compiler refusal and guide marker check pass.
+
 Full repository verification remains pending CI. Picture and repeated frame-cost comparisons are recorded after all four changes.

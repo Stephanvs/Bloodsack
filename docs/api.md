@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 206 types and 534 functions, in the namespace `sack`.
+Every game has it. These are its 206 types and 535 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -130,6 +130,7 @@ Every game has it. These are its 206 types and 534 functions, in the namespace `
 | `ground_pages` | The small contract between a paged source and physics |
 | `inspection` | A tool can ask a resource for its editor without the engine knowing the package that owns it |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
+| `local_frame` | Draws appended in a local coordinate frame |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `on_screen` | What a player reads and presses, for a test |
 | `paint` | Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up |
@@ -4367,6 +4368,16 @@ pub fn Jobs.is_empty<T>(j: Jobs<T>) -> bool
 
 /// Frees a job that came back and that nobody wants any more, on a thread. For one that holds much memory that is worth it.
 pub fn Jobs.drop<T>(mut j: Jobs<T>, move job: T)
+```
+
+## `local_frame.blood`: Draws appended in a local coordinate frame
+
+```blood
+/// Draws in `place`: `scene.at(t) { mut local => local.model(sack.BOX, sack.Transform3 {}) }`.
+/// Frames nest. Positions, rotations and uniform scale compose with `Transform3`; per-model stretch stays local.
+/// Non-finite places are refused by name. Camera, sky, UI and 2D draws remain in their own coordinates.
+/// Only appended 3D draws are transformed, also if the callback fails. No allocation or persistent frame state is needed.
+pub fn Scene.at(mut s: Scene, place: Transform3, draw: (mut Scene) -> () fails E) fails E
 ```
 
 ## `old_saves.blood`: Save data that another version of the game wrote, and save data that is damaged
