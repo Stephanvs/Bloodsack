@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 
+from design_save import prepare_engine
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -21,22 +23,7 @@ def write(path, text):
 
 
 def prepare(sack, workspace):
-    if not (workspace / "workspace.blood").exists():
-        subprocess.run([str(sack), "new", str(workspace), "--3d"], cwd=ROOT,
-                       env={**os.environ, "BLOODSACK": str(ROOT)}, check=True)
-    pin = re.search(r'toolchain: "(.*?)"', (ROOT / "workspace.blood").read_text(encoding="utf-8")).group(1)
-    write(workspace / "workspace.blood", f'''Workspace {{
-    toolchain: "{pin}"
-    members: ["engine/*", "tools/*", "game"]
-}}
-''')
-    for package in ("worlds", "phys2", "phys3"):
-        if not (workspace / "engine" / package / "package.blood").exists():
-            subprocess.run([str(sack), "add", package], cwd=workspace,
-                           env={**os.environ, "BLOODSACK": str(ROOT)}, check=True)
-    for source in (ROOT / "engine/inspect").glob("*.blood"):
-        if not source.name.endswith("_tests.blood"):
-            shutil.copyfile(source, workspace / "engine/inspect" / source.name)
+    workspace, pin, _ = prepare_engine(sack, workspace, packages=("worlds", "phys2", "phys3"), three_d=True)
     hopper = workspace / "hopper"
     write(hopper / "hopper.blood", (ROOT / "examples/hopper/hopper.blood").read_text(encoding="utf-8"))
     write(hopper / "package.blood", '''Package {
@@ -71,6 +58,7 @@ def prepare(sack, workspace):
 ''')
     (workspace / "assets").mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "examples/hopper/assets/hollow.level", workspace / "assets/hollow.level")
+    return workspace
 
 
 def main():
@@ -82,7 +70,7 @@ def main():
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=True)
     workspace = ROOT / ".scratch/design_view_capture"
-    prepare(args.sack.resolve(), workspace)
+    workspace = prepare(args.sack.resolve(), workspace)
     if args.prepare_only:
         print(f"prepared {workspace}")
         return
