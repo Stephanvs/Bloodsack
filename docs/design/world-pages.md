@@ -826,20 +826,77 @@ Pending edit bytes and snapshot scratch count under the limit too. Incremental c
 or a named refusal before allocation, is needed if one whole snapshot does not fit; today's complete
 `Part` serialization is not a bounded page-save implementation.
 
-## Tiles and navigation
+## Square tile streams: next deliveries
 
-Reuse the page transport and transaction rules for `worlds.TileStream`. Keep the existing 32-cell
-chunks; add move-in/move-out operations that release their cells and repair the layer index.
-A 32 by 32 chunk is 4,096 bytes per layer. Bundle 4 by 4 chunks in a 128-cell file: 65,536 bytes
-per layer, or 67,600 with a one-cell halo. Share the tile set once. At one-metre square cells this
-is the same 128-metre page size; other grids have different physical extents.
+Plan, 2027-01-02. Deliver reading/drawing, collision, then editing/saving separately. The existing
+`TileMap` and its public names stay. `TileStream` uses the same `TileSet`, layer properties, cell
+flips/turns, animation, sorting, parallax and standing-tile light behaviour.
 
-For the first tile piece, support square grids and name unsupported layouts rather than changing
-ordinary `TileMap`. Camera requirements include the existing standing-tile shadow margin and each
-layer's parallax. Update collision only for changed chunks, with ghost neighbors at chain ends so
-a rolling body does not catch on page edges. Keep cell transforms, animation and draw ordering.
-Cross-page auto-tiling and edits use the same transaction. An absent sparse page known by the index
-to be empty differs from an unread page.
+The proposed author calls follow the ordinary map:
+
+```blood
+let map = worlds.TileStream.open("mine.tile-index")
+// Or TileStream.open_saved("mine.tile-index", "slot-1").
+map.follow(mut cx, how) // update, after setting the cameras
+let stroke = map.set(0, 5, -2, worlds.Cell.of(rock))
+let area = map.fill(0, 8, -4, 12, -1, worlds.Cell.of(rock))
+let fitted = map.paint(0, 6, -2, ground)
+map.draw(mut cx.scene, cx.time.now, how)
+```
+
+For a map stored in `w.worlds.tile_map`, keep the existing fixed-update call:
+`w.phys.stand_on_tiles(mut w.worlds.tile_map, w.transform, layer: 0)`, before `phys2.step`.
+Without physics, `map.finish_edits(mut cx)` commits ready edits. Stream edits return tickets;
+queries distinguish `Ready(Cell)`, `Waiting`, `Outside` and `Failed`.
+
+**Reading and drawing.** Keep 32x32-cell chunks. Bundle 4x4 chunks in each 128-cell layer-page:
+130x130 packed u32 cells including a one-cell halo, 67,600 payload bytes plus a bounded header.
+Reuse `Files` page requests and the existing 187,008-byte host reservation. One bounded index
+holds square cell size, finite signed cell bounds, shared set/layer metadata and sorted present
+page identities. Initially cap it at 16 layers and 21,845 total present pages; encoded index bytes
+and decoded set metadata have their own caps, which can admit fewer entries. Missing indexed
+entries inside the bounds mean known empty; unread present pages mean Waiting. Name unsupported
+grids, bad cells and incompatible indices. No whole-world cell scan or allocation.
+
+Own a bounded resident `TileMap`; move chunks in/out, release their cells and repair layer indices.
+Reuse its drawing and lighting. `follow` reads the whole/split cameras from `Ctx` in one call.
+Union every camera's requirements with each layer's offset/parallax
+and the existing standing-tile caster margin. Adopt replies in fixed order with fixed work counts.
+Until the collision delivery, streamed collision is refused.
+
+**Collision.** Implement the existing `sack.TileGround` and extend `engine/phys2/tiles.blood` at its
+stream-admission comment. Reuse its ghost-aware edges and chunk/rim marks; interior edits do not
+rebuild neighbours. Supply `tile_info`, `pin_tiles` and fixed-boundary `commit_tiles`. Pin every
+enabled body's swept/contact/joint group, including sleepers and bodies added directly to Space.
+Waiting data holds the whole affected group before solving, preserving its old collision, poses,
+velocity and joints. Resume without accumulated impulses. Name missing follow, wrong layers or
+transforms, failures and refused reservations. There is one tile collision adapter.
+
+**Budgets.** Default source allowance: 64 MiB. Count actual retained cell/halo/index capacities,
+replies, host buffers, collision reservations, queued/staged versions and checkpoint scratch.
+Bound resident chunks/pages, requests, dirty keys and metadata explicitly. Refuse admission before
+allocation if the complete required union cannot fit; never evict a pinned or unacknowledged page.
+Shared atlas images, game bodies and frame targets retain their existing separate costs. Ordinary
+`TileMap` allocates no stream state, sends no I/O and keeps its current paths.
+
+**Editing and saving.** Keep `set/fill/paint/erase/fit` arguments familiar. Bounded FIFO tickets
+reserve every touched page and auto-tile/outline halo, stage against old input and publish one
+whole fixed-step group. Drawing, collision and lighting see that group together. Outlines stay
+bounded by requested chunks; unknown pages never mean empty. Reuse desktop/IndexedDB
+`OverlayJob`/root transactions, with canonical owned tile cores and reconstructed halos.
+Use the existing saved/status/flush/problem, copy/delete/hold, stale-ack, old-root, quota and
+replay/restore semantics. Unsaved sources keep edits in memory and refuse before losing their last copy.
+
+Each delivery compares a small streamed map with ordinary `TileMap`: negative coordinates,
+borders/corners, flips, auto-tiles, parallax, two viewers, outlines and light casters. A fake drive
+generates only requested data from a logical world larger than the cache; delayed/reordered,
+failed/oversized/stale replies and long walks/reversals must preserve bounds. Collision adds loose
+bodies, lamps, a rolling body at chain ends and a joint spanning a late page. Saving repeats atomic
+interruption, old-checkpoint and replay proofs on both hosts. Check an existing tile game for equal
+state/picture, I/O, allocations and repeated cost. Navigation attachment, distant routes and automatic
+persistence of arbitrary game entities remain later work.
+
+## Navigation later
 
 Do not turn 16 km into one `nav.Grid`, soup or mesh. Local navigation can use a bounded loaded
 window and existing tile rebuilds, but attaching/detaching pages and polygon generations still need
