@@ -1,9 +1,10 @@
 #include "output.slangh"
 // Builds clouds with four times the pixels that were marched, from this frame and the ones before.
 #include "air.slang"
+#include "float_map.slangh"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
-COMPUTE_SAMPLED(Sampler2D, far, 1);
+COMPUTE_SAMPLED(AIR_FLOAT_MAP, far, 1);
 COMPUTE_SAMPLED(Sampler2D, before, 2);
 COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), kept, 0);
 COMPUTE_WRITE(WRITE_ONLY_2D(float, "r32f"), kept_far, 1);
@@ -19,7 +20,7 @@ void cloud_keep_cs(uint3 id : SV_DispatchThreadID)
     float2 at = (float2(int2(id.xy) - turn) * 0.5 + 0.5) / small;
     float4 found = light.SampleLevel(at, 0);
     int2 near = clamp(int2(id.xy) / 2, 0, int2(small) - 1);
-    float distance = far.SampleLevel(texel(near, small), 0).r;
+    float distance = AIR_FLOAT_POINT(far, texel(near, small), 0).r;
     float4 low = 1e9, high = -1e9;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++)
     {
@@ -28,7 +29,7 @@ void cloud_keep_cs(uint3 id : SV_DispatchThreadID)
         low = min(low, c);
         high = max(high, c);
         // The nearest cloud around decides how the pixel moves, so edges move with their cloud.
-        distance = min(distance, far.SampleLevel(texel(q, small), 0).r);
+        distance = min(distance, AIR_FLOAT_POINT(far, texel(q, small), 0).r);
     }
     COMPUTE_STORE(kept_far, id.xy, distance);
     if (frame.old_eye.w > 0)

@@ -94,7 +94,51 @@ it is not a claim that the physical device exposes four buffers. Edge's
 experimental compatibility adapter exposes a separate existing SRGB canvas
 view-format refusal, so compatibility-adapter support is not established.
 
-## Timing and payload
+### Core-device correction
+
+The original proof covered the full-feature device and the below-threshold
+plain-sky path. It missed the full atmosphere on a core device with exactly
+eight storage buffers, four writable textures, 32 colour bytes per sample and
+no optional features. The accepted 3,438,255-byte delivery fails there:
+`sky_view_cs` filters an R32Float cloud-shadow map without `float32-filterable`.
+The host retries graphics recovery and then stops after more than five device
+failures in a minute. It does **not** settle into the named plain-sky fallback.
+[The failing control record](outdoors-browser/core/before-failure.json)
+includes the actual device request, enabled features and limits.
+
+WebGPU now stores the shared cloud-shadow map as RGBA16Float. Its red channel
+holds `exp(-depth)`, a share of light in [0,1], rather than a distance or height.
+Binary16 rounding adds at most 2^-12 absolute error to that share; the other
+channels carry zero. The 512-square map uses 1 MiB more GPU memory. Cloud
+distance maps remain R32Float: traced distances use point loads and composed
+distances use four explicit loads with bilinear interpolation. No distance in
+metres is rounded to half precision. Native formats and sampling are unchanged;
+[all 42 native Air payloads are byte-identical](outdoors-browser/core/native.json).
+
+A fresh muted Edge run requests `{requiredFeatures: [], requiredLimits: {}}`
+and asserts the actual 8/4/32 limits and absence of optional features at each
+hour. Noon, dusk and night all reach the full atmosphere, with a maximum
+difference of 1/255 from the existing Direct3D12 references and zero pixels
+beyond 6/255. No GPU errors, problems or device recoveries occur. Fog history
+starts at zero and resumes at one. These are the corrected core-device pictures:
+
+![Core Edge noon](outdoors-browser/core/noon.png)
+![Core Edge dusk](outdoors-browser/core/dusk.png)
+![Core Edge night](outdoors-browser/core/night.png)
+
+[Core results](outdoors-browser/core/baseline.json),
+[full-feature regression](outdoors-browser/core/full.json) and
+[below-threshold regression](outdoors-browser/core/small.json) retain the device
+and picture evidence. The below-threshold run still enforces four buffers
+through the ABI on an actual eight-buffer device; it proves the named fallback,
+not physical four-buffer support. The corrected WASM is 3,440,211 bytes, an
+increase of 1,956 bytes. Startup and frame timing were not repeated for this
+repair.
+
+## Previous delivery timing and payload
+
+The following measurements belong to the earlier delivery and do not measure
+the core-device correction above.
 
 | Median time from navigation | Plain control | Outdoors |
 |---|---:|---:|
@@ -113,10 +157,10 @@ later haze transitions was added afterwards and checked by its retained-state
 regression and WebAssembly compilation; the fixed-weather timing scenarios
 retain the same preparation and drawing work.
 
-The final WASM is 3,438,255 bytes, versus 3,321,758 for the same-yard plain
+That delivery's WASM is 3,438,255 bytes, versus 3,321,758 for the same-yard plain
 control: 116,497 optional bytes, or 3.51%.
 
-Final measurements and per-run values are in
+Its measurements and per-run values are in
 [results.json](outdoors-browser/results.json) and
 [timing.json](outdoors-browser/timing.json). Each mode uses a fresh muted Edge
 profile, then a same-profile warm HTTP-cache visit. Mode order alternates
@@ -145,6 +189,9 @@ optional payload is measured separately against that control.
 - The browser copy/presentation suite passes 18 tests. Browser inventory,
   pass ownership, generated API and shader stamps pass their dedicated checks.
 - The ordinary `sack build examples/web_air --web` succeeds on the final source.
+- The core-format allocation regression passes (one test). Actual core and
+  full-feature Edge pictures pass at all three hours; the below-threshold
+  fallback regression passes after the correction.
 
 Reproduce the GPU and browser checks with:
 
@@ -152,6 +199,7 @@ Reproduce the GPU and browser checks with:
 blood test examples/wgpu_check/outdoors_tests.blood --show-output
 blood run sack_tool.main -- build examples/web_air --web
 node tools/web/outdoors-prove.mjs build/web/web_air proof --native .scratch/wgpu-outdoors
+node tools/web/outdoors-prove.mjs build/web/web_air proof-core --baseline --native .scratch/wgpu-outdoors
 node tools/web/outdoors-prove.mjs build/web/web_air proof-small --small
 ```
 

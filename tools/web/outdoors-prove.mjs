@@ -5,7 +5,7 @@ import {createServer} from 'node:http';
 import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {resolve,join,extname,sep} from 'node:path';
 import {withEdge,decodePNG} from './edge.mjs';
-const [delivery,destination]=process.argv.slice(2),small=process.argv.includes('--small');
+const [delivery,destination]=process.argv.slice(2),small=process.argv.includes('--small'),baseline=process.argv.includes('--baseline');
 const nativeAt=process.argv.indexOf('--native'),native=nativeAt<0?null:resolve(process.argv[nativeAt+1]);
 assert(delivery&&destination,'need delivery and output');
 const root=resolve(delivery),out=resolve(destination);mkdirSync(out,{recursive:true});
@@ -50,13 +50,13 @@ try{await withEdge(async c=>{
  await c.call('Page.addScriptToEvaluateOnNewDocument',{source:`(${observe.toString()})(${small})`});
  const pictures=[],runs=[];
  for(const [name,key] of [['noon','Digit1'],['dusk','Digit2'],['night','Digit3']]){
-  await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1`});
+  await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1${baseline?'&test-device=baseline':''}`});
   await until(c,'Boolean(window.sack?.ready)');
   await c.call('Input.dispatchKeyEvent',{type:'keyDown',code:key,key:key.slice(-1),windowsVirtualKeyCode:Number(key.slice(-1))+48});
   const end=Date.now()+90000;
   while(!await c.evaluate(small?'Boolean(skyTrace.firstGame)':'Boolean(skyTrace.firstFull)')){
    await c.evaluate('(async()=>{sack.pagePaused=false;sack.step();await sack.settled();await sack.renderer.presented;})()');
-   const state=await c.evaluate('({stopped:sack.stopped,gpu:sack.renderer.errors,problems:sack.problems})');assert(!state.stopped&&!state.gpu.length,JSON.stringify(state));assert(small||!state.problems.length,JSON.stringify(state));assert(Date.now()<end,'Outdoors readiness timeout');await wait(16);
+   const state=await c.evaluate('({stopped:sack.stopped,gpu:sack.renderer.errors,problems:sack.problems,wasmBytes:sack.wasmBytes,request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage,colorBytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample}})');if(state.stopped||state.gpu.length||!small&&state.problems.length)writeFileSync(join(out,'failure.json'),JSON.stringify(state,null,2));assert(!state.stopped&&!state.gpu.length,JSON.stringify(state));assert(small||!state.problems.length,JSON.stringify(state));assert(Date.now()<end,'Outdoors readiness timeout');await wait(16);
   }
   await c.call('Input.dispatchKeyEvent',{type:'keyUp',code:key,key:key.slice(-1),windowsVirtualKeyCode:Number(key.slice(-1))+48});
   await c.evaluate("sack.pagePaused=true;document.querySelector('#page-menu').style.visibility='hidden'");
@@ -65,7 +65,7 @@ try{await withEdge(async c=>{
   if(native&&!small){const expected=decodePNG(readFileSync(join(native,name+'-direct3d12.png')));let max=0,over6=0;assert.equal(expected.pixels.length,p.pixels.length);for(let i=0;i<p.pixels.length;i+=4){let delta=0;for(let k=0;k<3;k++)delta=Math.max(delta,Math.abs(expected.pixels[i+k]-p.pixels[i+k]));max=Math.max(max,delta);over6+=delta>6;}Object.assign(comparison,{max,over6});assert.equal(over6,0,name+' differs from native');}
   pictures.push({name,mean,...comparison});
   if(!small){for(let i=0;i<3;i++)await c.evaluate('sack.pagePaused=false;sack.step();sack.settled().finally(()=>sack.pagePaused=true)');}
-  runs.push(await c.evaluate('({trace:skyTrace,history:sack.renderer.skyHistory||[],problems:sack.problems,gpu:sack.renderer.errors,wasmBytes:sack.wasmBytes,features:[...sack.renderer.device.features],constrained:sack.renderer.smallStorageProof,limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage,colorBytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample}})'));
+  runs.push(await c.evaluate('({trace:skyTrace,history:sack.renderer.skyHistory||[],problems:sack.problems,gpu:sack.renderer.errors,recoveries:sack.recoveries,wasmBytes:sack.wasmBytes,request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],shadeFormats:[...sack.renderer.objects.values()].filter(o=>o.kind===2&&o.words[0]===512&&o.words[1]===512&&o.words[3]===0).map(o=>o.words[2]),constrained:sack.renderer.smallStorageProof,limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage,colorBytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample}})'));
   await c.evaluate('sack.close()');
  }
  const proof=runs[0];
@@ -73,7 +73,8 @@ try{await withEdge(async c=>{
  assert.deepEqual(proof.gpu,[]);assert.deepEqual(c.errors,[]);
  if(small){for(const run of runs){assert.equal(run.limits.textures,4);assert.equal(run.limits.colorBytes,32);assert.deepEqual(run.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(run.constrained,{textures:4,buffers:4});assert.equal(run.problems.length,1);assert(run.problems[0].includes('air.Outdoors plain-sky fallback'));assert(!run.trace.firstFull);assert(!run.trace.compiles.some(p=>p.entry==='fog_light_cs'));}}
  else {for(const run of runs){assert.deepEqual(run.problems,[]);assert.deepEqual(run.gpu,[]);assert(run.trace.frames[0].full===false,'the first playing picture must retain the plain sky');assert(run.history.length>=3);assert.equal(run.history[0].oldEyeW,0,'arrival used stale fog history');assert(run.history.some(h=>h.oldEyeW===1),'steady air never resumed history');}}
+ if(baseline)for(const run of runs){assert.deepEqual(run.request,{requiredFeatures:[],requiredLimits:{}});assert.deepEqual(run.features.filter(f=>f!=='core-features-and-limits'),[]);assert.deepEqual(run.limits,{textures:4,buffers:8,colorBytes:32});assert.deepEqual(run.recoveries,[]);assert(run.shadeFormats.length&&run.shadeFormats.every(f=>f===9),'cloud shadows must be core-filterable RGBA16Float');}
  assert(pictures.every(p=>Math.max(...p.mean)>1),'a fallback or atmosphere rendered black');
- writeFileSync(join(out,'outdoors.json'),JSON.stringify({status:'PASS',method:'Fresh muted Edge, separate manual startup at each hour before air preparation completes. Ordinary fixed steps until the first full atmosphere, with actual uniform upload observed. Screenshots perturb timing; no timing claim.',small,pictures,runs,...proof},null,2));
+ writeFileSync(join(out,'outdoors.json'),JSON.stringify({status:'PASS',method:'Fresh muted Edge, separate manual startup at each hour before air preparation completes. Ordinary fixed steps until the first full atmosphere, with actual uniform upload observed. Screenshots perturb timing; no timing claim.',small,baseline,pictures,runs,...proof},null,2));
  console.log(JSON.stringify({status:'PASS',small,pictures,history:proof.history.slice(0,3),limits:proof.limits,wasmBytes:proof.wasmBytes}));
 });}finally{await new Promise(r=>server.close(r));}

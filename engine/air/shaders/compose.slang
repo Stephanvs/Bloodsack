@@ -1,6 +1,7 @@
 #include "depth.slangh"
 // Puts the air over a picture of solid things: sky, haze, clouds and fog, from far to near.
 #include "air.slang"
+#include "float_map.slangh"
 FRAGMENT_UNIFORM(AirFrame, frame, 0);
 FRAGMENT_SAMPLED(Sampler2D, solid, 0);
 FRAGMENT_SAMPLED(DEPTH_MAP, depths, 1);
@@ -11,7 +12,7 @@ FRAGMENT_SAMPLED(Sampler3D, haze, 5);
 FRAGMENT_SAMPLED(Sampler3D, haze_through, 6);
 FRAGMENT_SAMPLED(Sampler3D, fog, 7);
 FRAGMENT_SAMPLED(Sampler2D, cloud, 8);
-FRAGMENT_SAMPLED(Sampler2D, cloud_far, 9);
+FRAGMENT_SAMPLED(AIR_FLOAT_MAP, cloud_far, 9);
 FRAGMENT_SAMPLED(Sampler2D, shade, 10);
 
 struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -207,7 +208,7 @@ float4 compose_fs(Out i) : SV_Target
         float4 c = sharp_at(cloud, i.uv, frame.cloud_size.zw);
         c.a = min(c.a, 1);
         // A cloud that a thing stands in covers it softly.
-        float over = empty ? 1 : saturate((depth * longer - cloud_far.SampleLevel(i.uv, 0).r * 1000) / 400);
+        float over = empty ? 1 : saturate((depth * longer - AIR_FLOAT_LINEAR(cloud_far, i.uv, 0).r * 1000) / 400);
         color = lerp(color, c.rgb + c.a * color, over);
     }
     Fogged g = fog_to(frame, fog, shade, i.uv, dir, depth * longer);
