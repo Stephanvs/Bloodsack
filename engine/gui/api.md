@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 173
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 70 types and 174
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -805,12 +805,19 @@ pub enum Event {
     ComposeRange { start: u32, length: u32 }
     /// The window lost the focus. Everything held is let go.
     FocusLost
+    /// Activates one enabled widget on the top layer by its exact label, including below the fold.
+    Press(str)
+    /// Replaces the whole value of one enabled text field by its exact label.
+    Fill { label: str, text: str }
 }
 ```
 
 ## `read.blood`: Reading a UI back: what a screen reader would say, where a widget is, and what is wrong
 
 ```blood
+/// Why a `Press` or `Fill` was refused in the last frame. Empty means neither was refused.
+pub fn Ui.refusal(u: Ui) -> str
+
 /// One widget as a screen reader needs it.
 pub struct Reading {
     pub role: Role

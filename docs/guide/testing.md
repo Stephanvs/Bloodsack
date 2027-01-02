@@ -264,6 +264,104 @@ step 1
 
 `sack run --inspect --offscreen --replay play.txt --hand hand.txt --png inspect.png` gives gameplay the first recording and the inspector the second. F2 stops the inspector, and the run ends with `hand.txt`.
 
+### Build a level with a hand file
+
+The inspector's `--hand` also accepts `press "Save level"` and `fill "Scale" 1.15`.
+Use the exact text of a button, tab or toggle, or the label of a field. Each of these
+lines runs one host frame, including while game time is stopped. Fields below the
+fold work too. A missing, ambiguous or unavailable target stops the run, names the
+hand-file line, and lists the controls that are there. Quoted labels and values use
+JSON escaping; `fill "Search" ""` clears a field. These commands belong only to
+the inspector's hand, never to `--replay` or the game's recording.
+
+Here is a whole 3D example. Run `sack new workshop --3d`, enter `workshop`, run
+`sack add worlds`, and replace `game/game.blood` with this, changing its namespace
+to `workshop`:
+
+<!-- program: hand_builder -->
+```blood
+namespace guide.hand_builder
+
+const LEVEL: sack.Asset = sack.Asset { path: "props.level" }
+
+/// A wooden crate that can be placed, turned and sized in a level.
+@derive(sack.Entity)
+pub struct Crate {
+    pub transform: sack.Transform3
+    pub mesh: sack.Mesh = sack.Mesh { model: sack.BOX, color: sack.Color.rgb(0.6, 0.3, 0.1) }
+}
+
+@derive(sack.World, worlds.Levels)
+pub struct Workshop {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
+    pub crates: sack.Spawns<Crate> = sack.Spawns.new()
+    pub worlds: worlds.Part = worlds.Part {}
+}
+
+impl sack.Game for Workshop {
+    fn start(mut cx: sack.Ctx) -> Workshop { Workshop {} }
+    fn update(mut w: Workshop, mut cx: sack.Ctx) { let _ = worlds.open_file(mut w, mut cx, LEVEL) }
+    fn draw(w: Workshop, mut cx: sack.Ctx) {
+        cx.scene.look(math.Vec3.new(6.0, 5.0, 9.0), math.Vec3.ZERO)
+        cx.scene.day(12.0)
+        sack.draw_meshes(mut cx, w.transform, w.mesh)
+    }
+}
+
+test "the hand example loads its named crate" {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(LEVEL.path.clone(), std.bytes.of_str("Crate first { at: [-2, 0, 0] }\n"))
+    let t = sack.headless<Workshop>(files: files)
+    t.step(5)
+    assert t.problem_text().is_empty() && t.world.transform.len() == 1
+}
+```
+
+Add its entry point to the same file:
+
+<!-- window: hand_builder -->
+```blood
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native } { platform.play<Workshop>("workshop") }
+}
+```
+
+Save `Crate first { at: [-2, 0, 0] }` in `assets/props.level`. Save this as
+`build-hand.txt`. It selects the existing crate from **All**, places another at
+the origin, sets its position, turn and size, reviews the changed source, then saves:
+
+```text
+sack recording 1
+seed 1
+movement 1
+step 5
+press "Stop  F2"
+press "All"
+press "Crate 0v1"
+press "Build level"
+press "Crate"
+press "Place at origin"
+fill "Position" 2, 0, 0
+fill "Turn (degrees)" 0, 30, 0
+fill "Scale" 1.15
+press "Apply numbers"
+step 1
+press "Review changes"
+press "Save level"
+step 2
+```
+
+Run `sack run --inspect --offscreen --hand build-hand.txt --png built.png`.
+`assets/props.level` keeps its first crate and gains the new crate with its authored
+pose. **Place at origin** selects the new thing and opens **Thing**. For another
+game, use the labels in its **All** list and builder palette. Games with pages
+still need `opening 1` and enough raw hand input to start Play, or a separate
+`--replay play.txt` as above.
+
+### Move and save a thing
+
 With `sack run --inspect`, press **Stop** and choose a thing to move it. Drag an
 arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a
 3D thing's rotation. **Turn** rotates a thing around the chosen axis. Hold Shift to snap to **Grid**

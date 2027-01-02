@@ -2,13 +2,14 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 37 types and 50
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 52
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
 |---|---|
 | `building` | Kinds, placement and structural gestures of a stopped authoring session |
 | `effects` | The live effect tab |
+| `hand` | Hand files belong to the inspector |
 | `handles` | Screen-sized placement handles |
 | `level_files` | File requests of the level editor |
 | `levels` | Source drafts are separate from gameplay and from the undo list of a stopped session |
@@ -71,6 +72,23 @@ pub struct EffectsBoard {
 
 /// Only changed lines, grouped by the emitter that originally contains them.
 pub fn effect_snippet(name: str, emitters: Vec<fx.EffectEmitter>) -> str
+```
+
+## `hand.blood`: Hand files belong to the inspector
+
+```blood
+/// A recording of the inspector's hands, with optional `press "Label"` and `fill "Label" value` lines.
+/// Each widget command runs one host frame, so the next command sees the changed panel.
+pub struct Hand {
+    pub input: sack.Recording = sack.Recording.of(1, [])
+    // private state
+}
+
+/// No scripted input or widget commands.
+pub fn Hand.new() -> Hand
+
+/// Reads ordinary recording input and inspector-only widget commands. Labels and quoted values use JSON strings.
+pub fn Hand.parse(text: str) -> Hand fails { sack.BadRecording }
 ```
 
 ## `handles.blood`: Screen-sized placement handles
@@ -256,7 +274,7 @@ pub enum Ask {
     PlaceNumber(u64, str), PlaceApply
     LevelPreview, LevelSave, LevelReload, LevelCopy
     ArrangeBuild, ArrangeSearch(str), ArrangeKind(u64), ArrangeFile(u64), ArrangeValue(str, str), ArrangeChoose(str)
-    ArrangeArm, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
+    ArrangeArm, ArrangeOrigin, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
     PaintTiles, PaintChoice(str), PaintTool(PaintTool), PaintEnd
     SculptGround, SculptTarget(str), SculptTool(SculptTool), SculptRadius(f32), SculptStrength(f32), SculptSoft(f32), SculptMaterial(u32)
     SculptEnd, SculptReview, SculptSave, SculptReload
@@ -521,6 +539,8 @@ pub struct How {
     pub replay: Option<sack.Recording> = .None
     /// Ends the run where the recording ends, because nobody is there to go on.
     pub ends: bool = false
+    /// Inspector-only widget commands, timed by host frames even while the game is stopped.
+    pub hand: Hand = Hand {}
 }
 
 /// The state of the inspector. Nothing of it is in the game, and the game cannot see it.

@@ -852,6 +852,45 @@ def profiler(program, tmp):
     return wrong
 
 
+def hand_builder(program, tmp):
+    """The testing page's hand selects, places, turns, sizes, reviews and saves without coordinates."""
+    page = read(f"{ROOT}/docs/guide/testing.md").split("### Build a level with a hand file", 1)[1]
+    source = re.search(r"<!-- program: hand_builder -->\s*```blood\n(.*?)\n```", page, re.S).group(1)
+    source += "\n" + re.search(r"<!-- window: hand_builder -->\s*```blood\n(.*?)\n```", page, re.S).group(1)
+    hand = re.search(r"```text\n(sack recording 1.*?)\n```", page, re.S).group(1)
+    code, out = sack(program, tmp, "new", "workshop", "--3d")
+    if code:
+        return [out]
+    folder = f"{tmp}/workshop"
+    code, out = sack(program, folder, "add", "worlds")
+    if code:
+        return [out]
+    source = source.replace("namespace guide.hand_builder", "namespace workshop")
+    # Starter tests belong to its old game; this example supplies its own test.
+    os.remove(f"{folder}/game/game_tests.blood")
+    write(f"{folder}/game/game.blood", source)
+    before = "Crate first { at: [-2, 0, 0] } // stays\n"
+    write(f"{folder}/assets/props.level", before)
+    write(f"{folder}/build-hand.txt", hand + "\n")
+    code, out = sack(program, folder, "run", "--inspect", "--offscreen", "--hand", "build-hand.txt", "--record", "game-run.txt")
+    if code:
+        return [f"the guide's hand failed:\n{out}"]
+    after = read(f"{folder}/assets/props.level")
+    if not after.startswith(before) or "scale: 1.15" not in after or not re.search(r"at: \[2(?:\.0)?, 0(?:\.0)?, 0(?:\.0)?\]", after):
+        return [f"the hand did not preserve the old crate and save the new pose:\n{after}\n{out}"]
+    if any(word in read(f"{folder}/game-run.txt") for word in ('press "', 'fill "', 'inspect.hand.parse')):
+        return ["widget commands escaped into the game recording"]
+    # A missing name must fail at the hand's own line, using the same executable.
+    write(f"{folder}/bad-hand.txt", 'sack recording 1\npress "Missing control"\n')
+    executable = f"{folder}/build/workshop-inspect.exe" if os.name == "nt" else f"{folder}/build/workshop-inspect"
+    run = subprocess.run([executable, "--offscreen", "--hand", "bad-hand.txt"], cwd=folder,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    if run.returncode == 0 or "line 2:" not in run.stdout or "Available widgets:" not in run.stdout:
+        return [f"missing control did not refuse clearly:\n{run.stdout}"]
+    print("prove: the complete guide hand selects, places, turns, sizes, reviews and saves; missing labels refuse; game recording has no widget commands")
+    return []
+
+
 def inspector(program, tmp):
     """The copy with the inspector compiles, and there it knows who changed what."""
     os.makedirs(f"{tmp}/looked")
@@ -885,7 +924,7 @@ def main():
         print(__doc__)
         sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
     program = os.path.abspath(sys.argv[1])
-    parts = [f for f in (planted, new_game, in_3d, first_hour, pictures, second_game, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    parts = [f for f in (planted, new_game, in_3d, first_hour, hand_builder, pictures, second_game, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(11) as pool:
         wrong = [w for part in pool.map(lambda f: f(program, tmp), parts) for w in part]
     for w in wrong:
