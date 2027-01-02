@@ -25,6 +25,73 @@ blue the full-strength centre. Drag, or hold the mouse still while pressing, to 
 - **Smooth** softens height changes using neighbouring samples.
 - **Material** paints one of the first four terrain materials, useful for a path.
 
+Name each material once, in `land.materials`; the brush uses those names. Give
+`ground.Style.layers` the pictures or colours in the **same order**. These describe
+different things: the terrain owns saved material identity and height/slope rules,
+while a drawing style can change between views without changing the saved ground.
+An empty palette shows the setup line to add and refuses a stroke until names exist.
+
+This complete game needs `sack add ground`. Run it with the inspector, Stop,
+choose Shape ground, then Material and **Path**. Paint, Review edits and Save edits.
+The next ordinary desktop or browser run loads `yard.edits` without the inspector.
+
+<!-- program: painted_ground -->
+```blood
+namespace guide.painted_ground
+
+@derive(sack.World)
+pub struct Yard {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+}
+
+impl sack.Game for Yard {
+    fn start(mut _cx: sack.Ctx) -> Yard {
+        let w = Yard {}
+        let e = w.ids.spawn()
+        let land = worlds.Terrain.with_edits(64, 0.5, "yard.edits")
+        land.materials = [worlds.Material { name: "Grass" }, worlds.Material { name: "Path", weight: 0.0 }]
+        w.terrain.add(e, move land)
+        w.transform.add(e, sack.Transform3.at(math.Vec3.new(-16.0, 0.0, -16.0)))
+        w
+    }
+    fn draw(w: Yard, mut cx: sack.Ctx) {
+        cx.scene.look(math.Vec3.new(20.0, 24.0, 28.0), math.Vec3.ZERO)
+        cx.scene.day(17.0)
+    }
+}
+
+/// Rendering slots follow the terrain's Grass, Path order; they need no duplicate names.
+pub fn style() -> ground.Style {
+    ground.Style { high: 100.0, layers: [
+        ground.Layer { color: sack.Color.rgb(0.14, 0.29, 0.19) }
+        ground.Layer { color: sack.Color.rgb(0.42, 0.29, 0.15) }
+    ] }
+}
+
+test "the named Path slot paints the same slot that drawing reads" {
+    let cx = sack.Ctx {}
+    let w = sack.Game.start<Yard>(mut cx)
+    let .Some(land) = w.terrain.one() else { return assert false }
+    let land = land.to_owned()
+    assert land.materials[1].name == "Path"
+    land.paint(16.25, 16.25, 1.0, .Some(1))
+    assert ground.weights(land, 16.25, 16.25, style()).y > 0.99
+}
+```
+
+<!-- window: painted_ground -->
+```blood
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, ground.Show } {
+        platform.play_with<Yard>("painted-yard", platform.DesktopOptions {}) { w =>
+            ground.show(w.terrain, w.transform, guide.painted_ground.style())
+        }
+    }
+}
+```
+
 One drag is one Undo. The stopped picture and terrain collision refresh without stepping the
 game. Brush heights round to 0.0001 metre in the terrain's local grid before they are displayed
 or recorded. Returning within that distance of an original base height restores that exact

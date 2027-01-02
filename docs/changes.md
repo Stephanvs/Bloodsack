@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **An empty ground material palette explains its setup.** The Material brush shows the exact `land.materials = [...]` line and refuses a silent stroke when no materials are named. The terrain guide includes a complete painted-ground game with names once and drawing layers in the same order.
+
 - **The first page works in 2D and 3D.** New projects include `move.txt`, which presses Play and moves right for half a second. Use `sack shot --replay move.txt` to compare the guide's speed edit without reaching the edge. `play.txt` keeps its stationary picture. The guide gives matching colour, speed and sun expressions for each starter.
 
 - **Ground with an edits file is made with its own name:** `worlds.Terrain.with_edits(64, 0.5, "yard.edits")` in the place of `Terrain.new(64, 0.5, edits: "yard.edits")`. So `worlds.Terrain.new(32, 1.0)` may again stand in the declaration of a world, which the compiler refuses for a call that leaves out an optional argument.
