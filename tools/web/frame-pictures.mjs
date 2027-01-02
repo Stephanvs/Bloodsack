@@ -1,5 +1,5 @@
 // Deterministic manual replay through the normal host, plus optional paced cache/recovery stress.
-// node tools/web/frame-pictures.mjs DELIVERY BEFORE_MODULE OUTPUT [--play] [--baseline] [--stress]
+// node tools/web/frame-pictures.mjs DELIVERY BEFORE_MODULE OUTPUT [--play] [--baseline] [--stress|--recover]
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
@@ -8,7 +8,8 @@ import {createHash} from 'node:crypto';
 import {withEdge,decodePNG} from './edge.mjs';
 import {snapshotFrameState} from './frame-state.mjs';
 const [delivery,beforeFile,destination]=process.argv.slice(2),root=resolve(delivery),output=resolve(destination);
-const play=process.argv.includes('--play'),baseline=process.argv.includes('--baseline'),stress=process.argv.includes('--stress');
+const play=process.argv.includes('--play'),baseline=process.argv.includes('--baseline'),stress=process.argv.includes('--stress'),recover=process.argv.includes('--recover');
+assert(!(stress&&recover),'Run stress and recovery separately to keep scheduler turns short');
 const sources={old:readFileSync(beforeFile),new:readFileSync(new URL('../../engine/web/wgpu.mjs',import.meta.url))};
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.gltf':'model/gltf+json','.png':'image/png'};
 const server=createServer((req,res)=>{try{
@@ -38,7 +39,7 @@ try{
     if(play)await c.evaluate("sack.send({kind:'down',button:'Enter'});sack.send({kind:'up',button:'Enter'});");
     await c.evaluate(`(async()=>{for(let i=0;i<60;i++){await new Promise(requestAnimationFrame);sack.step(16666667n);await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();}sack.inspect();if(${play}&&sack.snapshot.world.resources.front.page!=='Play')throw Error('fixture is not in Play');sack.exports.sack_web_live_picture(sack.id,0);if(!sack.exports.sack_web_redraw(sack.id))throw Error('exact warm redraw failed');await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();})()`);
     const row={variant,hash:hash(sources.new)};
-    if(!stress){
+    if(!stress&&!recover){
       const meta=await c.evaluate(`(async()=>{window.pictureVariants={old:(await import('/old-code.mjs')).WebGPUHost.prototype,new:(await import('/new/wgpu.mjs')).WebGPUHost.prototype};window.pictureState=await (${snapshotFrameState.toString()})(sack);return pictureState.meta;})()`);
       let first;
       for(const [index,which]of ['old','old','new'].entries()){
@@ -53,29 +54,41 @@ try{
     }
     if(stress){
       row.trace=await c.evaluate(`(async()=>{
-        const trace=[],sizes=[[320,180],[640,360],[480,270]];
+        const trace=[],sizes=[[320,180],[640,360],[480,270]];let changes=0;
+        sack.inspect();let shown=sack.snapshot.world.resources.shown;
         for(let cycle=1;cycle<=100;cycle++){
           for(let index=0;index<3;index++){
             const [w,h]=sizes[index];sack.canvas.style.width=w+'px';sack.canvas.style.height=h+'px';
             if(index<2){sack.send({kind:'down',button:'H'});sack.send({kind:'up',button:'H'});}
             for(let frame=0;frame<12;frame++){await new Promise(requestAnimationFrame);sack.step(0n);await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();}
+            if(sack.canvas.width!==w||sack.canvas.height!==h||!sack.renderer.lastSubmittedFrame?.basic)throw Error('resized picture is incomplete');
+            sack.inspect();if(index<2){if(sack.snapshot.world.resources.shown===shown)throw Error('scene toggle did not take effect');changes++;}else if(sack.snapshot.world.resources.shown!==shown)throw Error('scene changed without its toggle');shown=sack.snapshot.world.resources.shown;
           }
           if(cycle%10===0){if(sack.problems.length||sack.renderer.errors.length)throw Error(JSON.stringify({problems:sack.problems,errors:sack.renderer.errors,frames:sack.frames,paused:sack.pagePaused,stopped:sack.stopped,last:sack.renderer.lastSubmittedFrame&&{basic:sack.renderer.lastSubmittedFrame.basic,surface:!!sack.renderer.lastSubmittedFrame.surface,pipelines:[...sack.renderer.lastSubmittedFrame.pipelines].map(p=>p.vs.entry)},pending:[...(sack.renderer.pipelineCache?.values()||[])].filter(p=>p.state==='pending').length}));trace.push({cycle,...sack.renderer.cacheReport(),objects:sack.renderer.objects.size});}
         }
-        return trace;
+        if(changes!==200)throw Error('missing scene changes');return trace;
       })()`);
       const last=row.trace.slice(-5);for(const key of ['pipelines','groups','layouts','views','arenaBuffers','objects'])assert.equal(new Set(last.map(r=>r[key])).size,1,`cache grew or changed at stable checkpoints: ${key}`);
       row.stress={frames:3600,resizes:300,sceneChanges:200};
+    }
+    if(recover){
       row.recovery=await c.evaluate(`(async()=>{
         sack.inspect();const saved=sack.snapshotText,old=sack.renderer;old.device.destroy();
         const end=performance.now()+180000;
         while(sack.renderer===old||sack.recovery){if(sack.failed||sack.stopped||performance.now()>end)throw Error('device did not recover');await new Promise(r=>setTimeout(r,25));}
         await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();sack.inspect();
         if(sack.snapshotText!==saved||sack.problems.length||sack.renderer.errors.length||!sack.renderer.lastSubmittedFrame?.basic)throw Error(JSON.stringify({same:sack.snapshotText===saved,problems:sack.problems,errors:sack.renderer.errors}));
-        return{sameWorld:true,cache:sack.renderer.cacheReport(),attempts:sack.recoveries};
+        const retired=old.cacheReport();if(retired.groups||retired.pipelines||retired.views||retired.arenaBuffers||old.objects.size)throw Error('lost device retained resources');
+        return{sameWorld:true,cache:sack.renderer.cacheReport(),retired,attempts:sack.recoveries};
       })()`);
+      await c.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+      const png=Buffer.from((await c.call('Page.captureScreenshot',{format:'png'})).data,'base64'),decoded=decodePNG(png),colours=new Set();
+      for(let i=0;i<decoded.pixels.length;i+=4)colours.add(decoded.pixels.readUInt32LE(i));
+      assert(colours.size>64,'recovered canvas is blank');
+      writeFileSync(output.replace(/\.json$/,'.png'),png);
+      row.recovery.picture={sha256:hash(png),pixels:hash(decoded.pixels),size:[decoded.width,decoded.height],colours:colours.size};
     }
-    assert.deepEqual(c.errors,[]);if(stress){rows.push(row);await c.evaluate('sack.close()');}
+    assert.deepEqual(c.errors,[]);if(stress||recover){rows.push(row);await c.evaluate('sack.close()');}
   });
   const result={status:'PASS',baseline,hashes:{before:hash(sources.old),candidate:hash(sources.new)},wasm:hash(readFileSync(resolve(root,'game.wasm'))),rows};writeFileSync(output,JSON.stringify(result)+'\n');
   console.log(JSON.stringify(result));
