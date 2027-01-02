@@ -29,7 +29,7 @@ def write(path, text):
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=False, extra_members=(), customize=None):
+def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=False, extra_members=(), customize=None, bootstrap_dev=False, source_only=False):
     """Keep sack's manifests and generate the source-aware inspector before adding witnesses."""
     env = {**os.environ, "BLOODSACK": str(ROOT)}
     if not (fixture / "workspace.blood").exists():
@@ -67,6 +67,8 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
     if customize:
         customize(fixture)
     generated = fixture / "build/.inspect" / fixture.name
+    if source_only:
+        return generated, pin, env
     inputs = [p for p in (fixture / "engine").rglob("*") if p.is_file() and "vendor" not in p.parts and p.suffix in (".blood", ".in", ".slang", ".slangh", ".wgsl")]
     inputs.append(fixture / "game/package.blood")
     inputs += [p for name in extra_members for p in (fixture / name).rglob("*.blood")]
@@ -74,10 +76,11 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
         inputs += list((fixture / "game").rglob("*.blood"))
     inputs += [ROOT / "tools/sack" / name for name in ("profile.blood", "placements_copy.blood", "effects_copy.blood", "surfaces_copy.blood")]
     fingerprint = {str(p.relative_to(fixture) if p.is_relative_to(fixture) else p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
+    fingerprint["bootstrap-profile"] = "dev" if bootstrap_dev else "release"
     stamp = fixture / "design-save-source.json"
     previous = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     if fingerprint != previous or not (generated / "engine/platform/level_files.blood").exists():
-        subprocess.run(gpu_command([str(sack), "run", "--inspect", "--offscreen", "--frames", "2"]), cwd=fixture, env=env, check=True)
+        subprocess.run(gpu_command([str(sack), "run", "--inspect", *(["--dev"] if bootstrap_dev else []), "--offscreen", "--frames", "2"]), cwd=fixture, env=env, check=True)
         write(stamp, json.dumps(fingerprint, sort_keys=True))
     return generated, pin, env
 

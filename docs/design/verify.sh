@@ -1,7 +1,7 @@
 #!/bin/sh
 # Usage: docs/design/verify.sh [--write | --part NAME]
 # Parts: docs, root, sketches, refusals, tools, starts, platform. CI also uses tools-check,
-# proof-NAME, refusals-core-0 through refusals-core-5, refusals-net and refusals-render.
+# proof-NAME, authoring-live, authoring-build, refusals-core-0 through refusals-core-5, refusals-net and refusals-render.
 # With no option all parts run.
 #
 # Checks that code quoted through include markers in docs/design/*.md and
@@ -17,7 +17,7 @@
 # It checks that the compiled shaders of every package were made from the shaders beside them.
 # It also checks that every sketch workspace pins the same compiler as the root.
 # -h prints this text. With --write it rewrites the quoted code and the API listings from the sources.
-# Needs `blood` and `python3` on PATH.
+# Needs `blood`, `python3` and Node 24 or newer on PATH.
 #
 # A quoted block looks like this in a document:
 #
@@ -51,7 +51,7 @@ elif [ "$#" -ne 0 ]; then
 	exit 2
 fi
 case "$part" in
-	all|docs|root|root-[0-3]|sketches|refusals|tools|starts|platform|tools-check|refusals-core-[0-5]|refusals-net|refusals-render) ;;
+	all|docs|root|root-[0-3]|sketches|refusals|tools|starts|platform|tools-check|authoring-live|authoring-build|refusals-core-[0-5]|refusals-net|refusals-render) ;;
 	proof-planted|proof-new_game|proof-in_3d|proof-pictures|proof-second_game|proof-player|proof-split_game|proof-manifests|proof-newcomer|proof-profiler|proof-inspector) ;;
 	*) echo "verify: unknown part: $part" >&2; exit 2 ;;
 esac
@@ -133,6 +133,7 @@ refresh() {
 status=0
 if selected docs; then
 python3 .github/scripts/test_ci.py || status=1
+python3 .github/scripts/check_sources.py || status=1
 python3 docs/design/layer_state.py || status=1
 python3 docs/design/layer_edges_test.py || status=1
 python3 docs/design/layer_edges.py || status=1
@@ -140,6 +141,8 @@ python3 docs/design/pass_owners_test.py || status=1
 python3 docs/design/pass_owners.py || status=1
 python3 docs/design/float_dots.py || status=1
 python3 tools/web/layer_inventory_test.py || status=1
+# These are Node-only host/runtime tests; they need no browser, display or card.
+node --test --test-concurrency=2 tools/web/*.test.mjs || status=1
 tmp=$(mktemp)
 
 pin=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
@@ -270,7 +273,7 @@ finish guide
 fi
 
 # `sack check` reads what the tests above have compiled, and proves itself in workspaces of its own.
-if selected tools || [ "$part" = tools-check ] || [ "${part#proof-}" != "$part" ]; then
+if selected tools || [ "$part" = tools-check ] || [ "${part#proof-}" != "$part" ] || [ "$part" = authoring-live ] || [ "$part" = authoring-build ]; then
 start sack blood build sack_tool.main --dev -o "$jobs/sack.exe"
 finish sack
 if selected tools || [ "$part" = tools-check ]; then
@@ -287,6 +290,18 @@ finish sack-proof
 elif [ "${part#proof-}" != "$part" ]; then
 start sack-proof python3 tools/core/prove.py "$jobs/sack.exe" "${part#proof-}"
 finish sack-proof
+if [ "$part" = proof-inspector ]; then
+start frame-migration python3 tools/sack/frame_layers.py "$jobs/sack.exe"
+finish frame-migration
+fi
+fi
+if selected tools || [ "$part" = authoring-live ]; then
+start authoring-live python3 tools/core/design_live.py "$jobs/sack.exe" --bootstrap-dev
+finish authoring-live
+fi
+if selected tools || [ "$part" = authoring-build ]; then
+start authoring-build python3 tools/core/design_build.py "$jobs/sack.exe" --bootstrap-dev
+finish authoring-build
 fi
 fi
 if selected starts; then

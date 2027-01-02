@@ -22,13 +22,16 @@ def main():
     parser.add_argument("sack", type=Path)
     parser.add_argument("--fixture", type=Path, default=ROOT / ".scratch/design_live")
     parser.add_argument("-k", default="")
+    parser.add_argument("--bootstrap-dev", action="store_true", help="Use development for the initial offscreen picture; all live tests still run")
     args = parser.parse_args()
-    generated, _, env = prepare_engine(args.sack.resolve(), args.fixture.resolve(), packages=("worlds", "fx", "phys2", "phys3"))
+    generated, _, env = prepare_engine(args.sack.resolve(), args.fixture.resolve(), packages=("worlds", "fx", "phys2", "phys3"), bootstrap_dev=args.bootstrap_dev)
     for package in ("inspect", "fx"):
         for source in (ROOT / "engine" / package).glob("*_tests.blood"):
             shutil.copyfile(source, generated / "engine" / package / source.name)
     shutil.copyfile(ROOT / "engine/inspect/package.blood", generated / "engine/inspect/package.blood")
     wanted = sorted(p for p in ROOT.glob("engine/*/*_live_tests.blood.in") if p.parent.name not in ELSEWHERE)
+    if not wanted:
+        sys.exit("RED no whole-way authoring test templates were discovered")
     missing = [p.name for p in wanted if not (generated / p.relative_to(ROOT).with_suffix("")).exists()]
     if missing:
         sys.exit(f"RED the copy has no {', '.join(missing)}. Name it in tools/sack/placements_copy.blood")

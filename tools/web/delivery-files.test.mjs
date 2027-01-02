@@ -34,8 +34,8 @@ test('a delivered bake is preferred and a server missing that listed file can st
 test('the delivery file list is available to file requests made while the game opens',async()=>{
   const savedFetch=globalThis.fetch,savedLocation=globalThis.location,savedInstantiate=WebAssembly.instantiate,calls=[];
   globalThis.location={href:'https://example.test/game/'};
-  let pending;
-  const host={...fakeHost([]),saved:new Map(),renderer:{format:'rgba8unorm-srgb',flush:async()=>{}},watchRenderer(){},readStorage:async()=>{},readBakedManifest:Host.prototype.readBakedManifest,imports:()=>({}),withBytes:(values,fn)=>fn(0,0),settled:async()=>{},listen(){}};
+  let pending,audioPreparations=0;
+  const host={...fakeHost([]),saved:new Map(),renderer:{format:'rgba8unorm-srgb',flush:async()=>{}},watchRenderer(){},prepareAudio:async()=>{audioPreparations++;},readStorage:async()=>{},readBakedManifest:Host.prototype.readBakedManifest,imports:()=>({}),withBytes:(values,fn)=>fn(0,0),settled:async()=>{},listen(){}};
   globalThis.fetch=async url=>{
     const path=String(url);calls.push(path);
     if(path==='./baked.json')return new Response(JSON.stringify(['tile.png.color.baked']));
@@ -48,6 +48,7 @@ test('the delivery file list is available to file requests made while the game o
     await pending;
     assert.deepEqual(calls.filter(path=>path.includes('/assets/')),['https://example.test/game/assets/tile.png.color.baked']);
     assert.equal(host.ready,true);
+    assert.equal(audioPreparations,1);
   }finally{globalThis.fetch=savedFetch;WebAssembly.instantiate=savedInstantiate;if(savedLocation===undefined)delete globalThis.location;else globalThis.location=savedLocation;}
 });
 

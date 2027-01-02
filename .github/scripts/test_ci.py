@@ -20,6 +20,7 @@ def module(name, path):
     return value
 
 
+source_guards = module("source_guards", ".github/scripts/check_sources.py")
 coverage = module("coverage", "docs/design/test_coverage.py")
 installer = module("installer", ".github/scripts/install_blood.py")
 slang = module("slang_installer", ".github/scripts/install_slang.py")
@@ -29,6 +30,20 @@ windows_vulkan = module("windows_vulkan", ".github/scripts/windows_vulkan.py")
 
 
 class GateTests(unittest.TestCase):
+    def test_merge_marker_and_missing_game_replay_are_named(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            (root/'engine').mkdir();(root/'examples/game').mkdir(parents=True)
+            (root/'engine/broken.blood').write_text('<<<<<<< ours\nnamespace broken\n',encoding='utf-8')
+            (root/'examples/game/package.blood').write_text('Package {}',encoding='utf-8')
+            (root/'examples/game/game.blood').write_text('impl sack.Game for Game {}',encoding='utf-8')
+            wrong=source_guards.problems(root)
+            self.assertTrue(any('engine/broken.blood: unresolved merge marker' in x for x in wrong))
+            self.assertTrue(any('examples/game: game needs' in x for x in wrong))
+            (root/'engine/broken.blood').write_text('namespace broken\n',encoding='utf-8')
+            (root/'examples/game/game_tests.blood').write_text('test "replays" { sack.try_game<Game>() }',encoding='utf-8')
+            self.assertEqual(source_guards.problems(root),[])
+
     def test_archive_query_is_not_part_of_the_cached_filename(self):
         data = b"verified runtime archive fixture"
         expected = hashlib.sha256(data).hexdigest()

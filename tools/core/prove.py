@@ -899,8 +899,10 @@ def inspector(program, tmp):
     code, both = sack(program, folder, "run", "--inspect", "--profile")
     if code != 2 or "go one at a time" not in both:
         return [f"`sack run --inspect --profile` must end with 2. It ended with {code}:\n{both}"]
-    # A window needs Windows, so elsewhere the last step, the linker, fails. The copy is complete by then.
-    _, out = sack(program, folder, "run", "--inspect", "--offscreen", "--frames", "2")
+    # Keep one optimized inspector build and offscreen run in CI too.
+    code, out = sack(program, folder, "run", "--inspect", "--offscreen", "--frames", "2")
+    if code != 0:
+        return [f"the release inspector did not build and run (exit {code}):\n{out}"]
     copy = f"{folder}/build/.inspect/stars"
     if not os.path.exists(f"{copy}/engine/platform/begin.blood"):
         return [f"`sack run --inspect` made no copy:\n{out}"]

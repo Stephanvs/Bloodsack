@@ -17,11 +17,10 @@ from design_save import gpu_command, prepare_engine, write
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def prepare(sack, fixture, next_level=False):
+def prepare(sack, fixture, next_level=False, bootstrap_dev=False):
     # First, because `sack new` refuses a folder that holds something.
     manifest = fixture / "game/package.blood"
-    if not manifest.exists():
-        prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"))
+    prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"), source_only=True)
     # These are inputs to sack's real copy generator, so Hopper gets its automatic adapter.
     source = (ROOT / "examples/hopper/hopper.blood").read_text(encoding="utf-8")
     write(fixture / "hopper/hopper.blood", source.split("\npub fn main()", 1)[0] + "\n")
@@ -47,7 +46,7 @@ def prepare(sack, fixture, next_level=False):
             text = text.replace("    deps: [", f'    deps: [\n        Dep {{ name: "{package}" }}', 1)
     write(manifest, text)
     try:
-        generated, pin, env = prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"), extra_members=("hopper", "cases"))
+        generated, pin, env = prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"), extra_members=("hopper", "cases"), bootstrap_dev=bootstrap_dev)
     finally:
         write(manifest, original_manifest)
     template = "design-build-next-proof.blood.in" if next_level else "design-build-proof.blood.in"
@@ -70,11 +69,12 @@ def main():
     parser.add_argument("sack", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / ".scratch/design-view-step-three-proof")
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--bootstrap-dev", action="store_true", help="Use development for the initial offscreen picture; Save and ordinary replay proofs still run")
     parser.add_argument("--next", action="store_true", help="repeat the same target using persistent placement and group edits")
     parser.add_argument("--fixture", type=Path, default=ROOT / ".scratch/design_view_save")
     args = parser.parse_args()
     fixture = args.fixture.resolve()
-    generated, pin, env = prepare(args.sack.resolve(), fixture, args.next)
+    generated, pin, env = prepare(args.sack.resolve(), fixture, args.next, args.bootstrap_dev)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     if args.prepare_only:
