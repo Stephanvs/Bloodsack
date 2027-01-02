@@ -1471,6 +1471,8 @@ test "the hand carries an eligible body and throws it with momentum" {
 
 `sack add ground` brings the terrain renderer; `sack add phys3` brings collision. Keep `worlds.Terrain` in a component store and place each terrain with its `Transform3`. In `fixed_update`, call `w.phys.stand_on(w.terrain, w.transform)` before physics. In `main`, provide `ground.Show` after `platform.Native` and lend `ground.show(w.terrain, w.transform)` through `platform.play_with`. Those two calls use the same triangles and the same origin: the first height is at local X=0,Z=0. Put the terrain where you want it once; no separate drawing offset or `NamedModel` is needed.
 
+If your world also contains `worlds.Part` for levels, use its `worlds.ground` store instead of adding another `Store<worlds.Terrain>`.
+
 <!-- program: ground_heights -->
 ```blood
 namespace guide.ground_heights
@@ -1497,6 +1499,98 @@ test "the terrain's placed origin belongs to both drawing and collision" {
     w.terrain.edit(e) { mut t => t.dig_hole(5.0, 7.0, 2.0) }
     w.phys.stand_on(w.terrain, w.transform)
     assert w.phys.space.ray(point.add(math.Vec3.Y.scale(10.0)), point.sub(math.Vec3.Y)) is .None
+}
+```
+
+This island combines both recipes. Add `worlds`, `ground` and `phys3`. Save the text of `CRATES` as `assets/island.level`; the test supplies those same file bytes without a disk. The level chooses X and Z. After it opens, the game samples the terrain in its local coordinates and lifts each crate's centre half a metre above that surface. A tree whose origin is at its roots would use no half-metre offset. This also works when the terrain's placed origin is not zero.
+
+<!-- program: island_level -->
+```blood
+namespace guide.island_level
+
+const LEVEL: sack.Asset = sack.Asset { path: "island.level" }
+const ORIGIN: math.Vec3 = math.Vec3 { x: -16.0, y: 1.0, z: -16.0 }
+const CRATES: str = """
+Crate { at: [-3, 0, 1] }
+Crate { at: [4, 0, -2] }
+"""
+
+@derive(sack.Component)
+pub struct OnLand {}
+
+@derive(sack.Entity)
+pub struct Crate {
+    pub transform: sack.Transform3
+    pub on_land: OnLand = OnLand {}
+    pub mesh: sack.Mesh = sack.Mesh { model: sack.BOX, color: sack.Color.rgb(0.5, 0.25, 0.08) }
+}
+
+@derive(sack.World, worlds.Levels)
+pub struct Island {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
+    pub on_land: sack.Store<OnLand> = sack.Store.new()
+    pub crates: sack.Spawns<Crate> = sack.Spawns.new()
+    pub worlds: worlds.Part = worlds.Part {}
+    pub phys: phys3.Part = phys3.Part {}
+}
+
+impl sack.Game for Island {
+    fn start(mut cx: sack.Ctx) -> Island {
+        let w = Island {}
+        let land = worlds.Terrain.new(32, 1.0)
+        land.fill { x, z => std.f32.max(3.0 - ((x - 16.0) * (x - 16.0) + (z - 16.0) * (z - 16.0)) * 0.04, -4.0) }
+        let e = w.ids.spawn()
+        w.transform.add(e, sack.Transform3.at(ORIGIN))
+        w.worlds.ground.add(e, move land)
+        w
+    }
+    fn update(mut w: Island, mut cx: sack.Ctx) {
+        if worlds.open_file(mut w, mut cx, LEVEL) {
+            let .Some(land) = w.worlds.ground.one() else { return }
+            sack.each2(mut w.transform, w.on_land) { _, mut at, _ =>
+                let local = at.pos.sub(ORIGIN)
+                if land.height(local.x, local.z) is .Some(y) { at.pos.y = ORIGIN.y + y + 0.5 }
+            }
+        }
+    }
+    fn fixed_update(mut w: Island, mut cx: sack.Ctx) {
+        w.phys.stand_on(w.worlds.ground, w.transform)
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+    }
+    fn draw(w: Island, mut cx: sack.Ctx) {
+        cx.scene.look(math.Vec3.new(26.0, 22.0, 32.0), math.Vec3.ZERO)
+        cx.scene.day(12.0)
+        cx.scene.model(sack.BOX, sack.Transform3.at(math.Vec3.new(0.0, -0.2, 0.0)), stretch: math.Vec3.new(50.0, 0.2, 50.0), color: sack.Color.rgb(0.03, 0.2, 0.3))
+        sack.draw_meshes(mut cx, w.transform, w.mesh)
+    }
+}
+
+test "the file props rest on the same placed terrain that drawing and physics use" {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(LEVEL.path.clone(), std.bytes.of_str(CRATES))
+    let t = sack.headless<Island>(files: files)
+    t.step(5)
+    assert t.world.worlds.ground.len() == 1
+    assert t.world.on_land.len() == 2
+    let .Some(land) = t.world.worlds.ground.one() else { return assert false }
+    sack.read2(t.world.on_land, t.world.transform) { _, _, at =>
+        let local = at.pos.sub(ORIGIN)
+        let .Some(y) = land.height(local.x, local.z) else { return assert false }
+        assert (at.pos.y - ORIGIN.y - y - 0.5).abs() < 0.0001
+        assert t.world.phys.space.ray(at.pos, at.pos.sub(math.Vec3.Y.scale(4.0))) is .Some(hit) && (hit.distance - 0.5).abs() < 0.001
+    }
+    assert t.problem_text() == ""
+}
+```
+
+<!-- window: island_level -->
+```blood
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, ground.Show } {
+        platform.play_with<Island>("island", platform.DesktopOptions {}) { w => ground.show(w.worlds.ground, w.transform) }
+    }
 }
 ```
 
