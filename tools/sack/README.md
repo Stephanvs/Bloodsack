@@ -19,6 +19,8 @@ The first command that needs missing Blood packages fetches the versions in `pac
 
 `sack build --web` makes `build/web/NAME`, a folder for any static HTTP server. It discovers the game's world and writes the browser exports in a copied workspace. Game source stays unchanged. `sack build examples/swarm --web --out build/site` selects an example and another output folder. Browser support is copied from the engine when needed. The engine's 2D painter and shaders run through the shared WebGPU driver; see [browser support and its proof](../web/README.md).
 
+`sack add path/to/my-game liquid fx` accepts a project folder as `sack run` does, including a path with spaces. It changes that project's engine copy and manifest; the calling terminal stays where it was. Without a folder, `sack add liquid fx` uses the current project. `sack add --help` explains both forms without changing files.
+
 ## Is the game in order?
 
 `sack check` answers with one command. It ends with 0 when all is well, and each complaint says where it is and what to do.
