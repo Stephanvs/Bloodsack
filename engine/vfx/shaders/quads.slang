@@ -118,6 +118,12 @@ float4 picture(uint layer, float2 t, float2 dx, float2 dy, uint own)
 float4 shaded(Out i)
 {
     uint kind = i.what.x & 15;
+#ifdef SACK_WGSL
+    // Every lane computes the footprint before smoke and depth can return early.
+    float2 t = float2(i.uv.x * 0.5 + 0.5, 0.5 - i.uv.y * 0.5);
+    float sharp = (i.what.x & SIX) != 0 ? 1.0 : kind == STREAK ? 0.3 : 0.45;
+    float2 dx = ddx(t) * sharp, dy = ddy(t) * sharp;
+#endif
     float gone = 1;
     float through = 0;
     if (kind == BALL)
@@ -136,10 +142,12 @@ float4 shaded(Out i)
         gone *= saturate(i.uv.w / max(show.ahead.w, 1e-4) - 0.5);
     }
     else gone = saturate((distance_of(i.pos.xy) - i.uv.w) * 20 + 1);
+#ifndef SACK_WGSL
     float2 t = float2(i.uv.x * 0.5 + 0.5, 0.5 - i.uv.y * 0.5);
     // Small sparks keep their bright middle: a smaller footprint than the pixel picks a sharper mip.
     float sharp = (i.what.x & SIX) != 0 ? 1.0 : kind == STREAK ? 0.3 : 0.45;
     float2 dx = ddx(t) * sharp, dy = ddy(t) * sharp;
+#endif
     if (gone <= 0) return 0;
     if (kind == BAND)
     {
