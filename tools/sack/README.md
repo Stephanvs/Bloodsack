@@ -24,7 +24,9 @@ Commands about a project accept its root as their first argument: `sack shot pat
 
 `sack add path/to/my-game liquid fx` changes that project's engine copy and manifest. Without a folder, `sack add liquid fx` uses the current project. `sack add --help` explains both forms without changing files.
 
-`sack find smoke`, `sack find chase`, `sack find save` and `sack find button` search public names and explanations by purpose. Results begin with a name, one line of explanation and a short code example when the source has one. `blood show NAME` then gives the full signature. The command reads the copied API and the small generated `docs/find.md`; it compiles nothing, changes no files and needs no network. The index includes examples for optional packages, so discovery works before `sack add PACKAGE` and when the original engine folder is gone. Engine-name failures printed by `sack` keep Blood's diagnostic and add a separate `Bloodsack lookup` hint.
+`sack find smoke`, `sack find chase`, `sack find save` and `sack find button` search public names and explanations by purpose. Several words work too, as in `sack find remove tile` and `sack find 2D lamp`. Results begin with a name, explanation and a short code example when the source has one. Types list their associated functions. `sack find worlds.Grid` shows that exact type, its fields and those functions; `blood show NAME` remains the compiler's full reference. A missing optional package says `sack add NAME`. A guess such as `phys2.Shape.box` points to `phys2.Shape.rect` and its 3D counterpart.
+
+Lookup compiles nothing and needs no network. It reads local API references, source comments, guide pages and example comments, keeping a disposable index in `build/sack-find.json`. Input names, sizes and modification times refresh the cache. The copied `docs/find.md` still supplies optional-package examples when the source package or original engine folder is absent. Engine-name failures printed by `sack` keep Blood's diagnostic and add a separate `Bloodsack lookup` hint.
 
 ## Is the game in order?
 

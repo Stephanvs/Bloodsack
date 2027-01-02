@@ -139,6 +139,8 @@ test "the small game holds together" { assert sack.try_game<Dot>() == "" }
 
 Use `blood run sack_tool.main -- find smoke` to search by purpose, then `blood show fx.smoke_column` to read its exact signature. `chase`, `save` and `button` work too. These lookups read the local API and need no network.
 
+An exact name works in the same command: `sack find worlds.Grid` shows the type and lists its associated functions. Types found by purpose list them too. A missing optional package says `sack add NAME`; `sack find phys2.Shape.box` points to the 2D rectangle and its 3D counterpart. The compiler's `blood show` remains available for a full reference.
+
 <!-- ready-made: begin -->
 | Ready made | Names from the source | Begin with |
 |---|---|---|
