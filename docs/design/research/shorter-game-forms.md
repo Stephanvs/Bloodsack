@@ -2,7 +2,7 @@
 
 This implements four proposals from [the boat-game review](newcomer-boat-shorter-forms.md), starting from joined `6ba6e9f5` with Blood 0.0.30. Terrain allocation, planar steering and first-pair queries remain proposals.
 
-The outstanding work was rebased onto joined `571a3c4b`, including its `Vfx.play` repair for direct consumers of automatically prepared orders. The final implementation measured below is `0251fdd8`.
+The outstanding work was rebased onto joined `77c9ab55`, including its `Vfx.play` repair for direct consumers of automatically prepared orders and its persistent level placement. The whole-frame witness uses `0251fdd8`. The isolated calls below measure `624ef6ef` and one later, withdrawn fast-path attempt.
 
 ## Effects prepare their picture
 
@@ -72,13 +72,30 @@ All six runs had zero pipeline misses. GPU median cost differs by -0.16%, within
 
 An additional [five-pair CPU-affinity diagnostic](shorter-game-forms/controlled-cpu.json) restricted only the test children to the same two allowed logical processors. Its CPU medians were 1.230 and 1.211 ms, a -1.50% difference, but constraining driver workers also produced large GPU stalls. It is not the normal rendering configuration and does not resolve a fine CPU-overhead bound. Those samples are retained rather than selected as a passing frame-time result. The ordinary GPU frame cost and picture agree; the claim of no measurable added CPU cost remains unproven. There is no new browser measurement.
 
+## Isolated CPU calls
+
+Whole-frame CPU timing on this shared machine could not answer the overhead question. The follow-up measures `sack.draw_meshes` alone with 10,000 meshes whose offset is zero, and picture handover alone with 150 single-emitter effects. The [harness](shorter-game-forms/cpu.blood) and [runner](shorter-game-forms/measure-cpu.py) build archived source revisions with Blood 0.0.30 in release mode. The before revision is `6ba6e9f5`; the retained implementation is `624ef6ef`, rebased onto `77c9ab55`.
+
+Thirty pairs alternate AB, BA, with 30 samples of each version. One mesh sample averages 1,024 separately timed draw calls; one handover sample averages 2,048 calls. Each process first warms each operation for 128 calls. Entity and effect construction, scene clearing, effect stepping and order construction, allocation-counter reads and assertions are outside every interval. Timing uses the standard performance clock immediately around each call. There is no GPU, driver, process-affinity change or concurrent test job from this worker. Draw buffers are reused. Output and order-story checksums agree between versions.
+
+| Isolated call | Before median, microseconds | After median, microseconds | Change | Most heap allocations per call, before / after |
+|---|---:|---:|---:|---:|
+| Draw 10,000 zero-offset meshes | 162.146 | 194.626 | +20.03% | 0 / 0 |
+| Explicit / automatic handover, 150 emitters | 8.943 | 9.319 | +4.21% | 0 / 0 |
+
+All [samples of the retained implementation](shorter-game-forms/cpu-before-repair.json) are kept. Mesh drawing adds 32.480 microseconds for this 10,000-mesh case, or 0.03248 ms. That exceeds the initial approximately 3% target. The handover difference is 0.377 microseconds and was accepted. Neither operation allocated in any measured call.
+
+One repair was tried at `1c9779f4`: scalar component comparisons replaced the call to derived `Vec3` equality visible in the release IR. The finite check and transform multiplication were already inside the nonzero branch. This did not change Mesh layout or its saved shape. The follow-up used the same method and the coordinator's revised approximately 5% acceptance limit. Its [complete samples](shorter-game-forms/cpu-attempt.json) show 214.688 to 285.055 microseconds for meshes (+32.78%) and 15.500 to 15.184 for handover (-2.04%), with zero allocations again. Absolute timing and ranges also differ across series on the shared machine. These results establish no improvement from the attempted repair. It was withdrawn, restoring the original measured mesh comparison; the added signed-zero and per-component non-finite regression coverage remains. There were no further timing runs or repair attempts.
+
+The retained mesh loop therefore has a measured 20.03% increase in this direct series, recorded in changes.md. No claim of zero CPU cost or a speedup is made. The whole-frame samples, including the affinity diagnostic and their limits, remain above. Full frame and platform coverage remains for CI.
+
 ## Final checks
 
 | Check | Result |
 |---|---|
-| Core package | 505 passed |
+| Core package | 508 unique tests covered: 495 passed in native release; 30 passed in four VM files, including all 13 cases native correctly refused for fiber interleaving; four mesh cases passed again after withdrawing the attempt |
 | Renderer package | 193 passed |
-| Inspector package | 94 passed |
+| Inspector package | 99 passed on the latest rebase |
 | Tool package | 187 passed, one Linux-only skip |
 | FX and Scenery packages | 106 passed |
 | Native GPU VFX example package | 45 passed through the approved card runner, including direct play between fixed steps |
@@ -88,4 +105,4 @@ An additional [five-pair CPU-affinity diagnostic](shorter-game-forms/controlled-
 | Guide and API | Moving-smoke program passed; all markers and generated API checks passed |
 | Compiler refusals | Missing Presents implementation and nonuniform frame scale both refused by name |
 
-The core, renderer, inspector, FX/Scenery and tool package counts are final runs on the rebased source. A freshly generated 3D starter passed its four cases again there. Other focused proofs were run alongside their changes, and their counts overlap package counts. Tests ran locally in two sequential lanes at most. GPU pictures and timing used the approved runner, with hidden windows and no audio device or desktop input. Full repository and platform verification remain pending CI.
+Core and inspector were checked again after rebasing onto `77c9ab55`; the final four mesh cases include signed-zero offsets and invalid X, Y and Z values. The rest of the core source is unchanged by withdrawing the one comparison attempt. A full VM rerun was stopped in favour of the four files needed to complete the native result. Renderer, FX/Scenery, tool, the native VFX package and the freshly generated 3D starter counts are from the preceding rebase at `0251fdd8`; their relevant implementation is unchanged here. Other focused proofs were run alongside their changes, and their counts overlap package counts. Tests ran locally in two lanes at most, with no test from this worker during timing. GPU pictures and timing used the approved runner, with hidden windows and no audio device or desktop input. Full repository and platform verification remain pending CI.
