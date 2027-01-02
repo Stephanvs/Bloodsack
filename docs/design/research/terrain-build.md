@@ -93,14 +93,17 @@ The focused cases are included in those 290. Reversing the triangle-index tie br
 four focused tests; removing the east border fold breaks three. Exact bound-bit checks
 also caught the missing signed-zero sort path before its repair.
 
-## Open contact-order defect
+## Contact-order defect, repaired separately
 
 A hull over rough ground produces 12 raw contact spots with a flat spatial traversal and
 9 with the current geometry-sorted traversal. The retained witness is seed 91517, terrain
 pattern 1, probe 179 in `terrain_grid_tests.blood`. Both traversals visit the same triangles
 with the same folds. `ground.blood` keeps at most twelve `Doubt` records for contacts that
-another triangle may suppress; that cap is a possible cause, not a confirmed diagnosis.
-This change preserves the current order and does not repair that solver behaviour.
+another triangle may suppress; that cap was a possible cause, not a confirmed diagnosis.
+The later [contact-order repair](ground-contact-order.md) finds only six doubtful groups in
+this witness. Reverse-order suppression, rather than overflow, caused its difference. It tests
+all groups against the untouched contact set, processes overflow and gives contact reduction
+a stable geometry order. The builder change above still preserves its original traversal.
 
 Full repository verification remains for CI. No drawing or audio device is needed for
 the builder and query measurements.
