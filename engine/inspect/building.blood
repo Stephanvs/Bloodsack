@@ -38,7 +38,7 @@ struct Building {
     actions: Vec<BuildAction> = []
     remove: Vec<str> = []
 }
-enum BuildAction { Pointer(math.Vec2), Duplicate, DescribeDelete, Delete, Adopt }
+enum BuildAction { Pointer(math.Vec2, bool), Duplicate, DescribeDelete, Delete, Adopt }
 enum BuildValueAsk { Text(str) }
 struct BuildInput { path: str, guest: gui.Guest<BuildValueAsk> }
 enum EditorInput { Effect(EffectNumber), Build(BuildInput) }
@@ -92,7 +92,7 @@ fn building_event(mut i: Inspector, event: sack.InputEvent, over: bool, typing: 
     }
     if event == .Down(.D) && i.placing.control { i.building.actions.push(.Duplicate); i.mine.push((.D, false)); return true }
     if event == .Down(.MouseLeft) && !over && i.building.armed {
-        i.building.actions.push(.Pointer(i.pointer))
+        i.building.actions.push(.Pointer(i.pointer, i.alt))
         if !i.shift { i.building.armed = false }
         i.mine.push((.MouseLeft, false))
         return true
@@ -112,6 +112,9 @@ fn build_pose_field(kind: BuildKind, path: str) -> bool {
 
 fn building_look<G: sack.World>(mut i: Inspector, mut world: G) {
     let signature = "${i.levels.sites.len()}:${std.text.join(i.levels.paths, ",")}"
+    let stamp = sack.Inspection { resource: "worlds.author", what: "stamp" }
+    sack.World.inspect(mut world, mut stamp)
+    if stamp.handled && !stamp.data.is_empty() { signature.push(":${stamp.data}") }
     if signature != i.building.signature {
         let q = sack.Inspection { resource: "worlds.author" }
         sack.World.inspect(mut world, mut q)
@@ -152,17 +155,19 @@ fn building_text(b: Building) -> str {
     "${kind.name} { ${std.text.join(values, ", ")} }"
 }
 
-fn building_point(i: Inspector, scene: sack.Scene, pointer: math.Vec2, dims: u32) -> Option<math.Vec3> {
+fn building_point<G: sack.World>(i: Inspector, mut world: G, scene: sack.Scene, pointer: math.Vec2, dims: u32) -> Option<math.Vec3> {
     let .Some((view, pixel)) = part_at(scene, math.Vec2.new(pointer.x / i.view.x, pointer.y / i.view.y)) else { return .None }
     if dims == 2 { return .Some(snapped_delta(view.camera.to_world(pixel).extend(0.0), i.placing.grid, true)) }
     let direction = ray(view, pixel)
     let far = std.f32.MAX
+    let ground = surface_ray(mut world, view.eye.pos, direction)
+    if ground.hit is .Some(at) { far = at.distance(view.eye.pos) }
     for d in scene.draws3 {
         if view.shows(d) && meets(d, box_of(scene, i.sizes, d), view.eye.pos, direction) is .Some(hit) && hit < far { far = hit }
     }
-    if far == std.f32.MAX && direction.y.abs() > 0.00001 { far = -view.eye.pos.y / direction.y }
+    if far == std.f32.MAX && !ground.known && direction.y.abs() > 0.00001 { far = -view.eye.pos.y / direction.y }
     if !far.is_finite() || far <= 0.0 || far == std.f32.MAX { return .None }
-    .Some(snapped_delta(view.eye.pos.add(direction.scale(far)), i.placing.grid, true))
+    .Some(view.eye.pos.add(direction.scale(far)))
 }
 
 fn building_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, base: G, mut preview: G, scene: sack.Scene) {
@@ -173,17 +178,22 @@ fn building_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, ba
         let request = BuildRequest { operation: "", file: i.building.file.clone(), text: building_text(i.building) }
         if i.picked is .Some(e) { request.entity = e.label() }
         let pos: Option<math.Vec3> = .None
+        let support = false
         match action {
-            .Pointer(at) => {
+            .Pointer(at, bare) => {
                 if i.building.selected >= i.building.info.kinds.len() { continue }
                 request.operation = "add"
                 let kind = i.building.info.kinds[i.building.selected]
-                pos = building_point(i, scene, at, kind.dims)
+                pos = building_point(i, mut preview, scene, at, kind.dims)
+                support = kind.dims == 3 && !bare
                 if pos.is_none() { i.board.said = "Point at the ground or a thing before placing it."; continue }
             }
             .Duplicate => {
                 request.operation = "duplicate"
-                if i.picked is .Some(e) && placement_pose(preview, e, i.docs) is .Some(p) { pos = .Some(p.pos.add(math.Vec3.X.scale(i.placing.grid))) }
+                if i.picked is .Some(e) && placement_pose(preview, e, i.docs) is .Some(p) {
+                    pos = if p.flat || i.alt { .Some(p.pos.add(math.Vec3.X.scale(i.placing.grid))) } else { surface_shift(mut preview, p.pos, p.pos.add(math.Vec3.X.scale(i.placing.grid))) }
+                    if pos.is_none() { i.board.said = "There is no loaded ground at the duplicate's place. Alt keeps its height."; continue }
+                }
             }
             .DescribeDelete => request.operation = "describe_delete"
             .Delete => request.operation = "delete"
@@ -208,6 +218,21 @@ fn building_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, ba
         if !q.handled || !q.why.is_empty() { i.board.said = if q.handled { q.why.clone() } else { "This game has no level placement adapter in this build." }; continue }
         let result = std.json.decode<BuildResult>(q.data) ?? BuildResult {}
         if action is .DescribeDelete { i.building.remove = result.names.clone(); i.board.tab = 5; continue }
+        if support {
+            for e in sack.World.live(trial) {
+                if e.label() != result.entity { continue }
+                let .Some(p) = placement_pose(trial, e, i.docs) else { continue }
+                let low = placement_lowest(trial, p, i.docs, i.sizes)
+                if low.abs() < 0.000001 { continue }
+                request.at[1] -= low
+                trial = preview.clone()
+                q = sack.Inspection { resource: "worlds.author", what: "apply", value: std.json.encode(request) }
+                sack.World.inspect(mut trial, mut q)
+                result = std.json.decode<BuildResult>(q.data) ?? BuildResult {}
+                break
+            }
+            if !q.handled || !q.why.is_empty() { i.board.said = q.why.clone(); continue }
+        }
         let edit = sack.arrangement(base, trial, result.editor) catch { why => { i.board.said = why.text(); continue } }
         let previous = i.late.edits.clone()
         let queue = previous.filter { e => !preview_edit(e) }
@@ -256,10 +281,11 @@ fn build_panel(b: Board, mut v: gui.View<Ask>, mut inputs: Vec<EditorInput>) {
                         if !p.chosen.contains(field.path) { v.button("Use this value", .ArrangeChoose(field.path.clone()), weight: .Quiet) }
                     }
                     v.row(gap: 5.0) { mut v =>
-                        v.button(if p.armed { "Click to place" } else { "Place on grid" }, .ArrangeArm, weight: .Main, off: !p.ready)
+                        v.button(if p.armed { "Click to place" } else if kind.dims == 3 { "Place on surface" } else { "Place on grid" }, .ArrangeArm, weight: .Main, off: !p.ready)
                         v.button("Adopt selected thing", .ArrangeAdopt, off: !p.ready || b.thing.is_none())
                     }
                     v.plain("Click the picture to place it. Hold Shift to place several. Escape stops placing.", size: 12.5, tone: .Dim, lines: 3)
+                    if kind.dims == 3 { v.plain("The prop rests on the surface. Alt puts its origin at the hit point.", size: 12.5, tone: .Dim, lines: 2) }
                     if p.armed { v.button("Stop placing", .ArrangeCancel) }
                 }
             }

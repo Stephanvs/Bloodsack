@@ -64,7 +64,7 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
     generated = fixture / "build/.inspect" / fixture.name
     inputs = [p for p in (fixture / "engine").rglob("*") if p.is_file() and "vendor" not in p.parts and p.suffix in (".blood", ".in", ".slang", ".slangh", ".wgsl")]
     inputs += [p for name in extra_members for p in (fixture / name).rglob("*.blood")]
-    inputs += [ROOT / "tools/sack" / name for name in ("profile.blood", "placements_copy.blood", "effects_copy.blood")]
+    inputs += [ROOT / "tools/sack" / name for name in ("profile.blood", "placements_copy.blood", "effects_copy.blood", "surfaces_copy.blood")]
     fingerprint = {str(p.relative_to(fixture) if p.is_relative_to(fixture) else p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     stamp = fixture / "design-save-source.json"
     previous = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
