@@ -70,7 +70,7 @@ widths = [1] if args.mode == 'one' else [width] if args.mode == 'all' else [1, w
 cases = [('heap', 2000, 1)] if args.smoke else [(scene, count, threads) for threads in widths for scene, count in [('heap', 2000), ('dolls', 160)]]
 started = time.perf_counter()
 deadline = started + 450
-report = dict(source=metadata['source'], compiler=metadata['compiler'],
+report = dict(source=metadata['source'], source_dirty=metadata.get('source_dirty', False), compiler=metadata['compiler'],
               executable_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
               method='240 steps at 1/60; both worlds retained, alternating 60-step blocks; block/round order reversed; CPU counter intervals exclude setup and quality',
               serial_mask=one_mask, parallel_mask=all_mask.value, rounds=1 if args.smoke else args.rounds, rows=[])

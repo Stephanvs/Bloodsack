@@ -42,7 +42,8 @@ for name in ['duel.blood', 'person.blood', 'paired.blood', 'package.blood']:
 pin = re.search(r'toolchain: "(.*?)"', (ROOT / 'workspace.blood').read_text(encoding='utf-8')).group(1)
 (dest / 'workspace.blood').write_text(f'Workspace {{ toolchain: "{pin}", members: ["ours/*", "bones/*", "duel"] }}\n', encoding='utf-8', newline='\n')
 shutil.copyfile(ROOT / 'package.lock', dest / 'package.lock')
-metadata = {'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), 'compiler': pin}
+changed = subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--', 'engine/phys3', 'engine/sack'], cwd=ROOT, text=True).strip()
+metadata = {'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(), 'source_dirty': bool(changed), 'compiler': pin}
 (dest / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8', newline='\n')
 (dest / 'input-fingerprints.json').write_text(json.dumps(fingerprints, indent=2) + '\n', encoding='utf-8', newline='\n')
 subprocess.run(['blood', 'build', 'duel.main', '--release', '-o', 'comparison-blocks.exe'], cwd=dest, check=True)

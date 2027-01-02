@@ -107,3 +107,30 @@ in release mode in an isolated `.scratch` workspace. Measurement reuses that
 binary and records its frozen source revision and executable checksum; changing
 the main checkout later does not change it. The comparison has a 450-second
 overall deadline and terminates its own child if that deadline is reached.
+
+## Attempt 1: inactive joint rows, discarded
+
+The first candidate returned the known zero result of a wholly inactive limit
+row before calculating its speed, spring and division. It still removed the
+cached impulse through the same tensor/axis arithmetic. No substep count,
+stiffness, joint order or thread scheduling changed.
+
+Three one-core rounds place the candidate between two frozen-baseline runs,
+reversing the order in round two. Every run still alternates ours and the
+reference in 60-step blocks. Gain compares candidate whole-step cycles with
+the geometric mean of its baseline bookends. Bookend drift is their absolute
+log ratio as a percentage; the table gives medians across the three rounds.
+
+| Workload | Whole-step cycle gain | Bookend drift | Decision |
+|---|---:|---:|---|
+| 2,000 mixed bodies | +0.65% | 5.52% | No demonstrated gain |
+| 160 ragdolls | -10.67% | 3.60% | Slower; discard |
+
+All three ragdoll rounds were slower. Full final solver digests and poses match
+the frozen source in all rounds. Separate per-step inspection retains the exact
+212.52654 mm peak joint gap, with no final body below the floor. The new inactive-row regression passes and a
+deliberately omitted cached-impulse removal fails its assertion. That test is
+retained; the branch in the solver is removed. This is the first consecutive
+attempt below the required five-percent gain.
+
+[Raw candidate/bookend blocks and complete-step counters](phys3-heap-ragdoll/attempt-inactive.json).
