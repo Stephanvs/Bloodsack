@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 23
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 24
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -39,6 +39,7 @@ functions of the package, in the namespace `web`.
 /// | 18 | A binary checkpoint made by the engine's ordinary snapshot writer |
 /// | 19 | A checkpoint or continuation could not be made, with its named reason |
 /// | 20 | Inspector-only painted widget centres for real pointer/touch proofs |
+/// | 21 | A bounded immutable-store request: eight-byte reply limit, then the binary overlay packet |
 pub extern service Browser {
     fn message(kind: u32, bytes: [u8]) = "sack_web_message";
     fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
@@ -120,6 +121,10 @@ pub fn continue_run<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.
 pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { CaptionPainter, gpu.Driver, Drawing }
+
+/// Best-effort pagehide exchange. One zero-time unfocused update flushes saved sources without a picture,
+/// sound output or graphics services. Closing the page may still abort its transaction; Save and quit polls saved().
+pub fn flush_saved<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
 ```
 
 ## `caption_painter.blood`: The build lends the shared Painter only to a game that uses wishes or menus

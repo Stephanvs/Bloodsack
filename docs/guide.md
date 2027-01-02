@@ -1810,8 +1810,8 @@ The queue and retained dirty pages are bounded. A request that cannot fit names 
 brush or larger source limit it needs. Edits and pending tickets survive snapshots and recorded
 replay. Ordinary `open` retains edited pages in this run. [Proof and measured costs](design/research/ground-edits.md).
 
-For durable desktop ground, use `worlds.GroundStream.open_saved("land.ground-index", "slot-1")`.
-Keep the same follow and physics calls. Digging applies without waiting for the disk; a background
+For saved ground on desktop or in a browser, use `worlds.GroundStream.open_saved("land.ground-index", "slot-1")`.
+Keep the same follow and physics calls. Digging applies without waiting for storage; a background
 group commit writes the newest dirty pages once and publishes one head for all completed strokes.
 `source.saved()` means everything is durable; `source.save_status(ticket)` answers for one recent
 ticket. `Done` from `edit_status` still means applied in memory.
@@ -1824,14 +1824,21 @@ so a crash usually loses less than a second of digging plus a slow write's delay
 eventually refuses new dirty pages by name; it never silently drops an accepted stroke.
 
 `with_saved(path, slot, source_options, worlds.GroundSaveOptions { history_bytes: 64 * 1024 * 1024 })`
-sets the history allowance. Desktop defaults to 64 MiB. Current and previous heads stay; oldest
+sets the history allowance. Desktop defaults to 64 MiB, browsers to 16 MiB. Current and previous heads stay; oldest
 other roots go first, with at most 64 retained roots. A checkpoint whose root has expired names
 `history_bytes`; raise it before keeping older checkpoints. `hold_saved()` protects the current
 root for one kept run; wait for its acknowledgement before `save.keep_run`. Automatic kept runs
 do not yet make that hold themselves. `copy_saved("slot-2")` copies to an empty slot;
 `delete_saved()` resets this slot once its reads and writes have finished. Wait for `saved()`
 after either request. Slot names use lowercase letters, digits, `-` and `_`.
-Browser persistence is the next delivery. [Storage proof and limits](design/research/ground-saving.md).
+The browser puts each complete group in one IndexedDB transaction, in a worker loaded only for
+saved ground. Another tab's stale write refuses and asks to reopen the slot. Blocked storage,
+quota and a database deleted while playing have named failures; digging stays in memory.
+Private windows discard their storage on close, and clearing site data removes it. A browser
+without a permanent-storage grant shows that limitation. Losing the graphics device does not
+cancel writes. Hiding the page asks for a flush once without waiting; closing it may abort that
+transaction. Use `flush()` and wait for `saved()` for Save and quit.
+[Storage proof and limits](design/research/ground-saving.md).
 
 ### A body that floats
 

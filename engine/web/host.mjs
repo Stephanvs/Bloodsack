@@ -214,7 +214,7 @@ export class Host {
     const gpu=Object.fromEntries(Object.keys(this.gpuImports).map(name=>[name,(...args)=>this.gpuImports[name](...args)]));
     return { env: {
       sack_web_message: (kind, p, n) => {
-        const text = kind===18||kind===7?'':this.text(p, n);
+        const text = kind===18||kind===7||kind===21?'':this.text(p, n);
         if (kind === 1) this.frames++;
         else if (kind === 2) this.save(JSON.parse(text));
         else if (kind === 3) void this.fetchFile(JSON.parse(text));
@@ -243,6 +243,7 @@ export class Host {
         else if (kind === 18) this.storeRun(this.bytes(p,n));
         else if (kind === 19) this.saveStatus(`The current run could not be saved or continued: ${text}`);
         else if (kind === 20) this.widgets=JSON.parse(text);
+        else if (kind === 21) void this.fetchOverlay(this.bytes(p,n));
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       sack_web_caption_bottom: () => this.captionBottom || 0,
@@ -428,6 +429,36 @@ export class Host {
     if (!this.stopped && (!model||generation===this.generation)) (model?this.modelFiles:this.files).push({ ...want, bytes, why });
     if(pending){this.modelFetches.delete(pending);finish();}
   }
+  async fetchOverlay(packet) {
+    let path,accepted=false;
+    try {
+      if(packet.length<18||packet.length>12846448+8)throw Error('Saved-ground request exceeds its byte reservation.');
+      const maxReply=Number(new DataView(packet.buffer,packet.byteOffset,8).getBigUint64(0,true));
+      if(maxReply<16||maxReply>12846448)throw Error('Invalid saved-ground reply reservation.');
+      let at=17,length=0,shift=0,b;
+      do{if(at>=packet.length||shift>14)throw Error('Invalid saved-ground request name.');b=packet[at++];length+=(b&127)*2**shift;shift+=7;}while(b&128);
+      if(length>384||at+length>packet.length)throw Error('Invalid saved-ground request name.');
+      path=decoder.decode(packet.subarray(at,at+length));
+      if(!path.startsWith('.ground-overlay/'))throw Error('Invalid saved-ground request name.');
+      this.overlayJobs ||= new Map();const room=packet.length+maxReply;
+      if(this.overlayJobs.has(path))return;
+      if(this.overlayJobs.size>=8||[...this.overlayJobs.values()].reduce((a,b)=>a+b,0)+room>32*1024*1024){this.files.push({path,bytes:new Uint8Array(),why:'The bounded browser ground-store queue is full. Retry after its current requests finish.'});return;}
+      this.overlayJobs.set(path,room);accepted=true;
+      const job=packet.slice(8);
+      if(!this.overlayClient){const {OverlayClient}=await import('./overlays.mjs');if(this.stopped){this.overlayJobs.delete(path);return;}this.overlayClient ||=new OverlayClient(location.pathname,this.name,words=>this.saveStatus(words));}
+      const bytes=await this.overlayClient.request(job,maxReply);
+      if(!this.stopped)this.files.push({path,bytes,why:'',overlay:true});else this.overlayJobs.delete(path);
+    }catch(error){
+      if(!this.stopped&&path)this.files.push({path,bytes:new Uint8Array(),why:error.message||'Browser saved-ground storage failed.',overlay:accepted});
+      else {if(accepted)this.overlayJobs.delete(path);if(!this.stopped)this.problem(error.message);}
+    }
+  }
+  deliverFiles() {
+    for(const f of this.files.splice(0)){
+      this.withBytes([f.path,f.baked||'',f.bytes,f.why],(...args)=>this.exports.sack_web_file(this.id,...args,f.look?1:0));
+      if(f.overlay)this.overlayJobs?.delete(f.path);
+    }
+  }
   deliverModelFiles() {
     for(const f of this.modelFiles?.splice(0)||[])this.withBytes([f.path,f.bytes,f.why],(...args)=>this.exports.sack_web_model_file(this.id,...args));
   }
@@ -513,6 +544,7 @@ export class Host {
     this.onWindow?.(this);
   }
   pauseForPage() {
+    if(!this.stopped&&this.overlayJobs&&this.id&&this.exports?.sack_web_flush_saved){try{this.deliverFiles();this.exports.sack_web_flush_saved(this.id);}catch(error){this.saveStatus(`Saved ground could not flush before hiding: ${error.message}`);}}
     this.checkpoint?.();
     this.stopRumbles();
     this.textInput?.cancel();
@@ -725,7 +757,7 @@ export class Host {
       this.resize();
       this.pollPads();
       this.deliverModelFiles();
-      for (const f of this.files.splice(0)) this.withBytes([f.path, f.baked || '', f.bytes, f.why], (...args) => this.exports.sack_web_file(this.id, ...args, f.look ? 1 : 0));
+      this.deliverFiles();
       if (this.queue.length) this.withBytes([JSON.stringify(this.queue.splice(0))], (p, n) => { if (!this.exports.sack_web_events(this.id, p, n)) throw Error('game refused input'); });
       this.renderer.lastSubmittedFrame=null;
       const code = this.exports.sack_web_frame(this.id, ns, this.canvas.width, this.canvas.height);
@@ -752,6 +784,7 @@ export class Host {
     this.stopped = true; cancelAnimationFrame(this.animation); this.abort.abort();
     this.silence?.();void this.syncWakeLock?.();
     this.gameStore?.close();
+    this.overlayClient?.close();this.overlayJobs?.clear();
     if(document.pointerLockElement===this.canvas)document.exitPointerLock();
     if(document.fullscreenElement===(this.canvas.parentElement || this.canvas))void document.exitFullscreen().catch(()=>{});
     if (!this.failed && this.id) this.exports.sack_web_close(this.id);
