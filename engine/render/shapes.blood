@@ -1,0 +1,201 @@
+/// Sparse shapes, shared by every copy of a model. Only vertices that change have a record.
+namespace render
+
+/// What a shape adds at weight 1. `weight` indexes `Model.shape_weights`.
+pub struct Shape { pub weight: u32, pub changes: Vec<ShapeChange> = [] }
+
+/// A change before skinning. The tangent's handedness stays as it was.
+@derive(Copy)
+pub struct ShapeChange {
+    pub vertex: u32
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.ZERO
+    pub tangent: math.Vec3 = math.Vec3.ZERO
+}
+
+/// The unused fourth word of `Instance.more`. Zero for an ordinary model; otherwise a row in `World.joints`.
+pub const SHAPES_AT: u64 = 35
+
+/// The ordinary vertex program stays unchanged for models without shapes.
+pub fn model_vertex(bends: bool, shapes: bool) -> gpu.Shader { if shapes { shaped_vs() } else if bends { bent_vs() } else { rigid_vs() } }
+/// The same shape path for the sun, every lamp, and a view from above.
+pub fn shadow_vertex(bends: bool, shapes: bool) -> gpu.Shader { if shapes { shaped_shadow_vs() } else if bends { bent_shadow_vs() } else { rigid_shadow_vs() } }
+
+/// The shared data of one loaded model. Ranges follow the same vertex numbering as the geometry buffers.
+struct ShapeData {
+    weights: Vec<f32> = []
+    reach: Vec<f32> = []
+    first: u32 = 0
+    rows: u32 = 0
+}
+
+fn Model.check_shapes(m: Model, name: str) fails { gpu.Error } {
+    for w in m.shape_weights { if !w.is_finite() { fail spoiled(name, "a shape weight is not finite") } }
+    for i in 0..m.parts.len() {
+        let p = m.parts[i]
+        for s in p.shapes {
+            if s.weight.to_u64() >= m.shape_weights.len() { fail spoiled(name, "part $i has shape ${s.weight}, and only ${m.shape_weights.len()} weights") }
+            let before: Option<u32> = .None
+            for c in s.changes {
+                if c.vertex.to_u64() >= p.positions.len() { fail spoiled(name, "part $i has a shape at vertex ${c.vertex}, and only ${p.positions.len()} vertices") }
+                if before is .Some(v) && c.vertex <= v { fail spoiled(name, "part $i must list each changed vertex once, in order") }
+                before = .Some(c.vertex)
+                for v in [c.pos, c.normal, c.tangent] { if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() { fail spoiled(name, "part $i has a shape change that is not finite") } }
+            }
+        }
+    }
+}
+
+/// CPU reference: adds every shape before any bone matrix, without limiting the weights.
+pub fn Part.shaped(p: Part, weights: [f32], vertex: u32) -> ShapeChange {
+    let k = vertex.to_u64()
+    let out = ShapeChange { vertex, pos: p.positions[k], normal: if p.normals.is_empty() { smooth_normals(p)[k] } else { p.normals[k] }, tangent: if p.tangents.is_empty() { math.Vec3.ZERO } else { p.tangents[k].truncate() } }
+    for s in p.shapes {
+        if s.weight.to_u64() >= weights.len() { continue }
+        let w = weights[s.weight.to_u64()]
+        if w == 0.0 { continue }
+        for c in s.changes { if c.vertex == vertex {
+            out.pos = out.pos.add(c.pos.scale(w))
+            out.normal = out.normal.add(c.normal.scale(w))
+            out.tangent = out.tangent.add(c.tangent.scale(w))
+        } }
+    }
+    out
+}
+
+/// Groups changes by vertex once. A draw visits its own sparse adjacency, not every target in the file.
+fn Model.pack_shapes(m: Model, mut p: Packed) {
+    if m.shape_weights.is_empty() { return }
+    p.shape_data.weights = m.shape_weights.clone()
+    p.shape_data.reach = Vec.filled(m.shape_weights.len(), 0.0)
+    for part in m.parts {
+        let by_vertex: Vec<Vec<(u32, ShapeChange)>> = Vec.filled(part.positions.len(), [])
+        for s in part.shapes { for c in s.changes {
+            if c.pos == math.Vec3.ZERO && c.normal == math.Vec3.ZERO && c.tangent == math.Vec3.ZERO { continue }
+            by_vertex[c.vertex.to_u64()].push((s.weight, c))
+            p.shape_data.reach[s.weight.to_u64()] = std.f32.max(p.shape_data.reach[s.weight.to_u64()], c.pos.length())
+        } }
+        for changes in by_vertex {
+            p.shape_ranges.push((p.shape_words.len() / 4).to_u32())
+            p.shape_ranges.push(changes.len().to_u32())
+            for (weight, c) in changes {
+                for w in [c.pos.x.to_bits(), c.pos.y.to_bits(), c.pos.z.to_bits(), weight, c.normal.x.to_bits(), c.normal.y.to_bits(), c.normal.z.to_bits(), 0, c.tangent.x.to_bits(), c.tangent.y.to_bits(), c.tangent.z.to_bits(), 0] { p.shape_words.push(w) }
+            }
+        }
+    }
+    // A normal-only or entirely empty shape still has a valid storage binding.
+    if p.shape_words.is_empty() { p.shape_words = [0u32; 4].to_vec() }
+}
+
+/// Binds the shape attributes explicitly. Vertex IDs have different base-vertex rules on the three backends.
+pub fn World.bind_model(w: World, mut p: gpu.RenderPass, bends: bool, shapes: bool, visible: gpu.Buffer) needs { gpu.Driver } {
+    if shapes {
+        p.vertices([w.vertices, w.bends, w.shape_ranges ?? w.bends, visible])
+        p.vertex_buffers([w.instances, w.joints, w.shape_words ?? w.joints])
+    } else {
+        if bends { p.vertices([w.vertices, w.bends, visible]) } else { p.vertices([w.vertices, visible]) }
+        p.vertex_buffers([w.instances, w.joints])
+    }
+    p.indices(w.indices, true)
+}
+
+fn World.take_shapes(mut w: World, rows: u32) -> u32 {
+    for i in 0..w.shape_free.len() {
+        let (first, count) = w.shape_free[i]
+        if count < rows { continue }
+        let _ = try w.shape_free.swap_remove(i)
+        if count > rows { w.shape_free.push((first + rows, count - rows)) }
+        return first
+    }
+    let first = w.shape_used
+    w.shape_used += rows
+    first
+}
+
+fn World.free_shapes(mut w: World, first: u32, rows: u32) {
+    let (a, n) = (first, rows)
+    let again = true
+    while again {
+        again = false
+        for i in 0..w.shape_free.len() {
+            let (b, m) = w.shape_free[i]
+            if a + n != b && b + m != a { continue }
+            a = std.num.min(a, b)
+            n += m
+            let _ = try w.shape_free.swap_remove(i)
+            again = true
+            break
+        }
+    }
+    if a + n == w.shape_used { w.shape_used = a } else { w.shape_free.push((a, n)) }
+}
+
+fn World.move_shapes(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, p: Packed, mut at: Progress, mut left: u64) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    if p.shape_ranges.is_empty() { if at.part < 6 { at.part = 6 }; return true }
+    if at.shapes.is_none() {
+        let size = (at.room.first_vertex.to_u64() + at.room.vertices) * 8
+        let ranges = w.shape_ranges ?? named(mut g, std.num.max(size, 16).to_u32(), GEOMETRY, "shape ranges")?
+        w.shape_ranges = .Some(grow_after(mut g, mut c, mut staging, ranges, ranges.bytes, size, GEOMETRY, "shape ranges")?)
+        at.shapes = .Some(w.take_shapes((p.shape_words.len() / 4).to_u32()))
+        let size = w.shape_used.to_u64() * 16
+        let words = w.shape_words ?? named(mut g, std.num.max(size, 16).to_u32(), TABLE, "shape changes")?
+        w.shape_words = .Some(grow_after(mut g, mut c, mut staging, words, words.bytes, size, TABLE, "shape changes")?)
+        if left < MOST_COPY && size > LARGE { return false }
+    }
+    if at.part == 4 && !move_words(g, mut staging, p.shape_ranges, w.shape_ranges ?? w.bends, at.room.first_vertex.to_u64() * 2, mut at, mut left) { return false }
+    if at.part == 5 && !move_words(g, mut staging, p.shape_words, w.shape_words ?? w.joints, (at.shapes ?? 0).to_u64() * 4, mut at, mut left) { return false }
+    true
+}
+
+fn shape_list_fits(data: ShapeData, scene: sack.Scene, d: sack.Draw3) -> bool {
+    if d.shape_count == 0 { return true }
+    let (a, n) = (d.first_shape.to_u64(), d.shape_count.to_u64())
+    if n != data.weights.len() || a > scene.shapes.len() || n > scene.shapes.len() - a { return false }
+    for k in a..a + n { if !scene.shapes[k].is_finite() { return false } }
+    true
+}
+
+/// A header and both sets of weights, in the same frame's joint table. No pointer outlives that table.
+fn shape_pose(data: ShapeData, scene: sack.Scene, d: sack.Draw3, old: u32, mut rows: Vec<f32>, last: [f32]) -> (u32, f32) {
+    let first = (REST * 3 + rows.len() / 4).to_u32()
+    let padded = (data.weights.len() + 3) / 4 * 4
+    let now = first + 1
+    let before = now + (padded / 4).to_u32()
+    for x in [data.first, data.weights.len().to_u32(), now, before] { rows.push(std.f32.from_bits(x)) }
+    let fits = shape_list_fits(data, scene, d)
+    let reach: f32 = 0.0
+    for k in 0..padded {
+        let weight = if k >= data.weights.len() { 0.0 } else if fits && d.shape_count > 0 { scene.shapes[d.first_shape.to_u64() + k] } else { data.weights[k] }
+        rows.push(weight)
+        if k < data.reach.len() { reach += weight.abs() * data.reach[k] }
+    }
+    let was = if old >= (REST * 3).to_u32() { (old.to_u64() - REST * 3 + 1) * 4 } else { last.len() }
+    let at = rows.len() - padded
+    for k in 0..padded { rows.push(if was + padded <= last.len() { last[was + k] } else { rows[at + k] }) }
+    (first, reach)
+}
+
+/// A conservative scale for deltas under arbitrary joint matrices, including stretched bones.
+fn shape_scale(rows: [f32], first: u32, count: u64) -> f32 {
+    if first < (REST * 3).to_u32() || count == 0 { return 1.0 }
+    let from_ = (first.to_u64() - REST * 3) * 4
+    let most: f32 = 1.0
+    for k in 0..count / 3 {
+        let at = from_ + k * 12
+        if at + 12 > rows.len() { break }
+        let sum: f32 = 0.0
+        for r in 0..3u64 { for c in 0..3u64 { let x = rows[at + r * 4 + c]; sum += x * x } }
+        most = std.f32.max(most, std.f32.sqrt(sum))
+    }
+    most
+}
+
+fn shape_weights_at(words: [u32], rows: [f32], slot: u64) -> [f32] from { rows } {
+    let header = words[slot * INSTANCE_WORDS + SHAPES_AT].to_u64()
+    if header < REST * 3 { return rows[0..0] }
+    let at = (header - REST * 3) * 4
+    if at + 4 > rows.len() { return rows[0..0] }
+    let count = rows[at + 1].to_bits().to_u64()
+    if count > rows.len() - at - 4 { return rows[0..0] }
+    rows[at + 4..at + 4 + count]
+}

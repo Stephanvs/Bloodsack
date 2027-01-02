@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 218 types and 561 functions, in the namespace `sack`.
+Every game has it. These are its 218 types and 562 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2572,6 +2572,9 @@ pub struct Draw3 {
     pub joint_rows: u32 = 0
     /// `Joints.of` of the pose.
     pub skeleton: u64 = 0
+    /// Shape weights in `Scene.shapes`. Empty keeps the model's rest weights.
+    pub first_shape: u32 = 0
+    pub shape_count: u32 = 0
 }
 
 /// One line of text in the world.
@@ -2745,6 +2748,8 @@ pub struct Scene {
     pub adapts: bool = true
     /// Three rows for each joint of every bent model.
     pub joints: Vec<math.Vec4> = []
+    /// Weights of shape-bearing draws, filled by `reshape`.
+    pub shapes: Vec<f32> = []
     pub cards: Vec<Card> = []
     pub bands: Vec<BandPoint> = []
     pub puffs: Vec<Puff> = []
@@ -2800,6 +2805,10 @@ pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyl
 /// Bends the model that was drawn last: three rows for each of its joints, as `anim` makes them. `of` is what
 /// `Joints.of` says.
 pub fn Scene.bend(mut s: Scene, rows: [math.Vec4], of: u64 = 0)
+
+/// Gives the last drawn model its shape weights, before its joints bend it. An empty list keeps the model's rest weights.
+/// Values below 0 and above 1 are kept. Give every weight; the renderer reports a short list or a non-finite value.
+pub fn Scene.reshape(mut s: Scene, weights: [f32])
 
 /// Adds a light at a place. A sun, a spot and a panel shine the way the place faces, so `place.look_at(goal)` aims them.
 /// Try: cx.scene.light(sack.Light.lamp(1000.0), sack.Transform3 {})

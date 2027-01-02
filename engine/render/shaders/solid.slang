@@ -10,7 +10,7 @@ struct Instance
     float4 last[3];    // the same one frame ago
     float4 ball;       // a sphere around it in the world
     uint4 ids;         // model, material override, and the key in two halves
-    uint4 more;        // first joint row now, first joint row last frame, flags (1: not there last frame, 2: mirrored), generation
+    uint4 more;        // first joint row now, first joint row last frame, flags (1: new, 2: mirrored), shape pose row (SHAPES_AT)
     float4 tint;
 };
 

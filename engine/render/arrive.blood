@@ -12,6 +12,9 @@ namespace render
 pub struct Packed {
     priv vertices: Vec<u32>
     priv bends: Vec<u32>
+    priv shape_ranges: Vec<u32> = []
+    priv shape_words: Vec<u32> = []
+    priv shape_data: ShapeData = ShapeData {}
     priv indices: Vec<u32>
     priv cuts: Vec<Cut>
     priv materials: Vec<Material>
@@ -38,7 +41,7 @@ pub struct Packed {
 
 /// A part of a packed model, counted from the model's own first vertex, index and material.
 @derive(Copy)
-priv struct Cut { first_index: u32, indices: u32, first_vertex: u32, material: u32, bends: bool }
+priv struct Cut { first_index: u32, indices: u32, first_vertex: u32, material: u32, bends: bool, shapes: bool = false }
 
 /// Something that waits for its turn: a model or an image.
 priv struct Arrival {
@@ -55,6 +58,7 @@ priv struct Progress {
     done: u64 = 0
     room: Room = Room {}
     textures: Vec<gpu.Texture> = []
+    shapes: Option<u32> = .None
 }
 
 /// The least that moves in a frame. A row of the widest texture is 65,536 bytes.
@@ -76,13 +80,14 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
     let (box, radius) = m.ball()
     let middle = box.center()
     let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: 0, middle, radius, box, levels: m.pack_levels(), level_base: 0 }
+    m.pack_shapes(mut out)
     if m.dense is .Some(x) { out.dense = .Some(Dense { lists: x.lists.clone(), parts: x.parts, error: x.error, distance: x.distance }) }
     for i in 0..m.rest.len() { if m.rest[i].distance([math.Vec4.X, math.Vec4.Y, math.Vec4.Z][i % 3]) > 1.0e-5 { out.rest = m.rest.clone(); break } }
     if out.materials.is_empty() { out.materials.push(Material {}) }
     for p in m.parts {
         out.cuts.push(Cut {
             first_index: out.indices.len().to_u32(), indices: p.indices.len().to_u32(), first_vertex: (out.vertices.len() / VERTEX_WORDS).to_u32()
-            material: if m.materials.is_empty() { 0 } else { p.material }, bends: !p.joints.is_empty()
+            material: if m.materials.is_empty() { 0 } else { p.material }, bends: !p.joints.is_empty() || !p.shapes.is_empty(), shapes: !p.shapes.is_empty()
         })
         // A bent model leaves its rest pose. Half again as large holds arms and tails that swing out.
         if !p.joints.is_empty() { out.radius = radius * 1.5 }
@@ -118,7 +123,7 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
 priv fn Arrival.bytes(a: Arrival) -> u64 {
     let n: u64 = 4096
     if a.model is .Some(p) {
-        n += (p.vertices.len() + p.bends.len() + p.indices.len()) * 4 + p.materials.len() * 96
+        n += (p.vertices.len() + p.bends.len() + p.indices.len() + p.shape_ranges.len() + p.shape_words.len()) * 4 + p.materials.len() * 96
         for u in p.uses { n += p.pictures[u.0.to_u64()].rgba.len() + 1024 }
     }
     if a.image is .Some(x) { n += x.rgba.len() }
@@ -215,9 +220,10 @@ priv fn World.move_model(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut 
     if at.part == 1 && !move_words(g, mut staging, p.vertices, w.vertices, at.room.first_vertex.to_u64() * VERTEX_WORDS, mut at, mut left) { return false }
     if at.part == 2 && !move_words(g, mut staging, p.bends, w.bends, at.room.first_vertex.to_u64() * 2, mut at, mut left) { return false }
     if at.part == 3 && !move_words(g, mut staging, p.indices, w.indices, at.room.first_index.to_u64(), mut at, mut left) { return false }
-    while at.part - 4 < p.uses.len() {
-        let u = p.uses[at.part - 4]
-        if !move_picture(mut g, mut staging, p.pictures[u.0.to_u64()], if u.1 { .Colors } else { .Numbers }, at.part - 3, mut at, mut left, mut whole, name)? { return false }
+    if !w.move_shapes(mut g, mut c, mut staging, p, mut at, mut left)? { return false }
+    while at.part - 6 < p.uses.len() {
+        let u = p.uses[at.part - 6]
+        if !move_picture(mut g, mut staging, p.pictures[u.0.to_u64()], if u.1 { .Colors } else { .Numbers }, at.part - 5, mut at, mut left, mut whole, name)? { return false }
     }
     w.settle(mut g, p, at, name)
     true
@@ -352,7 +358,7 @@ pub fn World.read_back(w: World, g: gpu.Gpu, model: u64) -> Packed needs { gpu.D
         out.cuts.push(Cut { first_index: out.indices.len().to_u32(), indices: x.indices, first_vertex: (out.vertices.len() / VERTEX_WORDS).to_u32(), material: 0, bends: x.bends })
         for v in g.read_u32(w.vertices, x.base_vertex.to_u32() * VERTEX_WORDS.to_u32(), (most + 1) * VERTEX_WORDS.to_u32())? { out.vertices.push(v) }
         // Only a model that stands otherwise than its vertices needs its joints for the place of a corner.
-        if m.rest_rows > 0 { for v in g.read_u32(w.bends, x.base_vertex.to_u32() * 2, (most + 1) * 2)? { out.bends.push(v) } }
+        if m.rest_rows > 0 || m.shapes.is_some() { for v in g.read_u32(w.bends, x.base_vertex.to_u32() * 2, (most + 1) * 2)? { out.bends.push(v) } }
         for i in ids { out.indices.push(i) }
     }
     out
@@ -406,7 +412,7 @@ priv fn World.settle(mut w: World, mut g: gpu.Gpu, p: Packed, at: Progress, name
         }
         w.pieces.push(Piece {
             first_index: at.room.first_index + cut.first_index, indices: cut.indices, base_vertex: (at.room.first_vertex + cut.first_vertex).to_i32()
-            material: first_material + cut.material, bends: cut.bends, two_sided: x.two_sided, mode, cutoff, thin: p.thin[cut.material.to_u64()], alpha: x.color.a
+            material: first_material + cut.material, bends: cut.bends, shapes: cut.shapes, two_sided: x.two_sided, mode, cutoff, thin: p.thin[cut.material.to_u64()], alpha: x.color.a
             scale: x.scale, offset: x.offset, maps, mean: p.means[cut.material.to_u64()]
         })
         bent = bent || cut.bends
@@ -426,6 +432,10 @@ priv fn World.settle(mut w: World, mut g: gpu.Gpu, p: Packed, at: Progress, name
     let rest = w.rests.len() / 4
     for r in p.rest { for v in [r.x, r.y, r.z, r.w] { w.rests.push(v) } }
     w.models.push(Loaded { first, count: p.cuts.len(), middle: p.middle, radius: p.radius, bends: bent, box: p.box, room: at.room, skeleton: p.skeleton, joint_rows: p.joint_rows, rest, rest_rows: p.rest.len(), older, mark: p.levels.mark, finer: if p.dense is .Some(x) { x.parts } else { 0 }, rough_by: if p.dense is .Some(x) { x.error } else { 0.0 } })
+    if at.shapes is .Some(base) {
+        w.models[new].shapes = .Some(w.shape_data.len())
+        w.shape_data.push(ShapeData { weights: p.shape_data.weights.clone(), reach: p.shape_data.reach.clone(), first: base, rows: (p.shape_words.len() / 4).to_u32() })
+    }
     if p.dense is .Some(x) { w.models[new].shape_error = x.distance ?? x.error }
     w.settle_steps(new, p.levels, at.room.first_index + p.level_base)
     let _ = w.names.put(name.clone(), new)
@@ -444,6 +454,7 @@ fn World.clear_out(mut w: World, model: u64, by: u64) {
     w.models[model].older = .None
     w.models[model].steps = 0
     w.models[model].taken = false
+    if old.shapes is .Some(i) { w.free_shapes(w.shape_data[i].first, w.shape_data[i].rows); w.shape_data[i] = ShapeData {} }
     w.dense.retain { x => x.0 != model }
     w.refresh_model_kinds()
     w.free_room(old.room)

@@ -22,6 +22,7 @@ pub struct Piece {
     /// Its row in the material buffer.
     pub material: u32
     pub bends: bool
+    pub shapes: bool = false
     pub two_sided: bool
     /// 0 solid, 1 cut out, 2 faded, 3 glass.
     pub mode: u32
@@ -60,6 +61,7 @@ priv struct Loaded {
     middle: math.Vec3
     radius: f32
     bends: bool
+    shapes: Option<u64> = .None
     box: math.Aabb = math.Aabb.EMPTY
     room: Room = Room {}
     /// `Model.skeleton`, the rows that a pose for it has at least, and its rows at rest in `World.rests`.
@@ -173,7 +175,7 @@ const HIDDEN_AT: u32 = 8
 /// Whether an instance, `INSTANCE_WORDS` of `World.words`, may have another pose in each frame. A model with joints that
 /// nobody bends has rows too, and they never change.
 @inline
-pub fn is_bent(words: [u32]) -> bool { words[32] != 0 && words[34] & AT_REST == 0 }
+pub fn is_bent(words: [u32]) -> bool { words[SHAPES_AT] != 0 || (words[32] != 0 && words[34] & AT_REST == 0) }
 
 /// The shape of a grid of fog before the camera. The part `s` of its depth, from 0 to 1, is `reach * (exp(steep * s) - 1) / (exp(steep) - 1)`
 /// metres away along the ray through a pixel.
@@ -231,6 +233,13 @@ pub struct World {
     pub vertices: gpu.Buffer
     /// 8 bytes a vertex, at the same places: four joints and four weights.
     pub bends: gpu.Buffer
+    /// Two words per vertex: first sparse row and change count. Allocated only for models with shapes.
+    pub shape_ranges: Option<gpu.Buffer> = .None
+    /// Three rows per changed vertex and shape: position and weight slot, normal, tangent.
+    pub shape_words: Option<gpu.Buffer> = .None
+    priv shape_data: Vec<ShapeData> = []
+    priv shape_used: u32 = 0
+    priv shape_free: Vec<(u32, u32)> = []
     /// `u32`, from each piece's own first vertex.
     pub indices: gpu.Buffer
     /// 96 bytes a material.
@@ -484,6 +493,8 @@ pub fn World.solid_kinds(w: World, mirrored: bool = false) -> [u64] from { w } {
 
 /// A loaded model has joints, including an older version still used by a pose.
 pub fn World.has_bending(w: World) -> bool { w.model_bends }
+/// A loaded model changes its shape.
+pub fn World.has_shapes(w: World) -> bool { w.models.any({ m => m.count > 0 && m.shapes.is_some() }) }
 /// A loaded model contains glass.
 pub fn World.has_panes(w: World) -> bool { w.model_panes }
 /// A loaded model contains glass or faded material.
@@ -493,7 +504,7 @@ pub fn World.has_dense(w: World) -> bool { w.model_dense }
 
 // Models change only on arrival, replacement and retirement. Drawing borrows the cached answer.
 fn World.refresh_model_kinds(mut w: World) {
-    let used: [bool; 8] = [false; 8]
+    let used: [bool; 32] = [false; 32]
     w.model_bends = false
     w.model_panes = false
     w.model_transparent = false
@@ -514,8 +525,8 @@ fn World.refresh_model_kinds(mut w: World) {
     }
     w.model_kinds.clear()
     w.mirrored_model_kinds.clear()
-    for i in 0..8u64 { if used[i] { w.model_kinds.push(i); w.mirrored_model_kinds.push(i) } }
-    for i in 0..8u64 { if used[i] { w.mirrored_model_kinds.push(i + 8) } }
+    for i in 0..32u64 { if i & 8 == 0 && used[i] { w.model_kinds.push(i); w.mirrored_model_kinds.push(i) } }
+    for i in 0..32u64 { if i & 8 == 0 && used[i] { w.mirrored_model_kinds.push(i + 8) } }
 }
 
 fn World.loaded_solid_kinds(w: World, scene: sack.Scene) -> Vec<u64> {
@@ -556,20 +567,25 @@ fn World.name_of(w: World, model: u64) -> str {
 /// The first instance that is bent in another way than in the last frame, or `.None` while every pose is as it was. It takes
 /// longer the more joints there are, so ask only when it matters.
 pub fn World.bends_anew(w: World) -> Option<u64> {
-    if w.rows == w.last_rows { return .None }
-    let at: u64 = 0
-    while at < w.rows.len() && at < w.last_rows.len() && w.rows[at] == w.last_rows[at] { at += 1 }
-    // Its rows begin at or before this one, and no other's begin between.
-    let row = at / 4 + REST * 3
-    let (found, first): (Option<u64>, u64) = (.None, 0)
-    for slot in 0..w.firsts.len() {
-        let f = w.firsts[slot].to_u64()
-        if f > first && f <= row {
-            first = f
-            found = .Some(slot)
-        }
+    // Shape history includes previous weights too. Only current poses decide whether something changed now.
+    for slot in 0..w.count {
+        let at = slot * INSTANCE_WORDS
+        let own = w.words.view_of()[at..at + INSTANCE_WORDS]
+        if !is_bent(own) { continue }
+        let past = w.pasts[slot]
+        if past == NO_PAST { return .Some(slot) }
+        let before = past.to_u64()
+        if shape_weights_at(w.words, w.rows, slot) != shape_weights_at(w.last_words, w.last_rows, before) { return .Some(slot) }
+        let first = w.firsts[slot].to_u64()
+        let old = w.last_firsts[before].to_u64()
+        if first < REST * 3 && old < REST * 3 { continue }
+        if first < REST * 3 || old < REST * 3 { return .Some(slot) }
+        let n = w.models[own[28].to_u64()].joint_rows * 4
+        let (a, b) = ((first - REST * 3) * 4, (old - REST * 3) * 4)
+        if a + n > w.rows.len() || b + n > w.last_rows.len() { return .Some(slot) }
+        if w.rows.view_of()[a..a + n] != w.last_rows.view_of()[b..b + n] { return .Some(slot) }
     }
-    found
+    .None
 }
 
 /// The pieces of a model: the first, and how many.
@@ -710,6 +726,9 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
         let slot = p.next[id]
         p.next[id] += 1
         let m = w.models[id]
+        if m.shapes is .Some(i) && !shape_list_fits(w.shape_data[i], scene, d) {
+            w.note_line("`${scene.models[d.model.to_u64()].path}` needs ${w.shape_data[i].weights.len()} finite shape weights, and received ${d.shape_count}; it keeps its rest weights")
+        }
         let at = slot * INSTANCE_WORDS
         let rows = rows_of(d.pos, d.rotation, d.stretch.scale(d.scale))
         let out: [u32] = w.words.items.slice_mut(at, at + INSTANCE_WORDS)
@@ -774,6 +793,16 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
         }
         out[32] = first
         out[33] = first
+        out[SHAPES_AT] = 0
+        if m.shapes is .Some(i) {
+            let old_shape = if before is .Some(b) && w.last_words[b * INSTANCE_WORDS + 28] == id.to_u32() { w.last_words[b * INSTANCE_WORDS + SHAPES_AT] } else { 0 }
+            let (header, extra) = shape_pose(w.shape_data[i], scene, d, old_shape, mut w.rows, w.last_rows)
+            out[SHAPES_AT] = header
+            if first == 0 { first = 3; out[32] = first; out[33] = first }
+            radius += extra * shape_scale(w.rows, first, m.joint_rows) * d.scale.abs() * std.num.max(d.stretch.x.abs(), std.num.max(d.stretch.y.abs(), d.stretch.z.abs()))
+            out[27] = radius.to_bits()
+            w.balls[slot].w = radius
+        }
         if first != 0 && old != 0 { p.had.push((slot, old)) }
         // Each axis along which the size is below 0 turns its corners around once more.
         let size = d.stretch.scale(d.scale)
@@ -784,7 +813,6 @@ fn World.place(mut w: World, scene: sack.Scene, steady: bool) {
             out[34] |= d.hidden_from.to_u32() << HIDDEN_AT
             w.hiding = true
         }
-        out[35] = out[31]
         out[36] = w.tones.light(d.color.r).to_bits()
         out[37] = w.tones.light(d.color.g).to_bits()
         out[38] = w.tones.light(d.color.b).to_bits()

@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Models can change shape before their bones bend them.** `render.Part.shapes` stores sparse position, normal and tangent changes; `render.Model.shape_weights` gives their rest weights and `scene.reshape(weights)` sets each copy. Signed weights are kept. Colour, depth, sun and lamp shadows, glass and ray geometry use the same sum, with previous weights for motion vectors. Shaped parts keep their full topology at every distance until simplification can bound their deformation. [Details](design/model-shapes.md).
+
 - **Empty compute dispatches stay off the card.** A zero X, Y or Z workgroup count sends no dispatch to the driver. The browser host also skips empty commands from existing command streams, including their binding work. Empty particle-budget passes no longer produce zero-workgroup warnings.
 
 - **Copied engines can be updated with a way back.** `sack update --from ENGINE --dry-run` shows a plan; omit `--dry-run` to back up and apply it. Author-only edits and deletions stay; overlapping changes refuse the whole update unless `--keep-mine` is requested. `--undo` refuses later conflicting edits, and `--resume` can finish an interrupted update. New copies record their installed bytes in `.sack-engine.json`; older copies can use `--record --from ORIGINAL_ENGINE`. The tool updates an unchanged compiler-pin line while preserving the workspace members list, game code, assets and saves.

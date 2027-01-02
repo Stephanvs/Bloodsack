@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-One scene for all rays. The comment in [`package.blood`](package.blood) says how to begin. These are the 25 types and 46
+One scene for all rays. The comment in [`package.blood`](package.blood) says how to begin. These are the 25 types and 47
 functions of the package, in the namespace `rays`.
 
 | File | What it holds |
@@ -187,6 +187,9 @@ pub fn picture_fs() -> gpu.Shader
 
 /// `refit_cs` of `shaders/refit.slang`.
 pub fn refit_cs() -> gpu.Shader
+
+/// `shape_bend_cs` of `shaders/shape_bend.slang`.
+pub fn shape_bend_cs() -> gpu.Shader
 ```
 
 ## `shape.blood`: Shapes that rays can meet, and how they become shells: triangles in the order of a tree, and the tree

@@ -1,0 +1,116 @@
+namespace render
+
+priv fn shaped_box() -> Model {
+    let m = Model.box()
+    m.shape_weights = [0.25, 0.0]
+    let changes: Vec<ShapeChange> = []
+    for k in 0..m.parts[0].positions.len() {
+        if m.parts[0].positions[k].x > 0.0 { changes.push(ShapeChange { vertex: k.to_u32(), pos: math.Vec3.new(4.0, 0.0, 0.0), normal: math.Vec3.Y, tangent: math.Vec3.Z }) }
+    }
+    m.parts[0].shapes = [Shape { weight: 0, changes }, Shape { weight: 1, changes: [ShapeChange { vertex: 0, pos: math.Vec3.Z }] }]
+    m
+}
+
+@tag("model-shapes")
+test "sparse shapes add positions normals and tangents with signed unclamped weights before skinning" {
+    let p = Part { positions: [math.Vec3.new(1.0, 2.0, 3.0)], indices: [0, 0, 0], normals: [math.Vec3.Z], tangents: [math.Vec4.X], shapes: [
+        Shape { weight: 0, changes: [ShapeChange { vertex: 0, pos: math.Vec3.X, normal: math.Vec3.Y, tangent: math.Vec3.Z }] }
+        Shape { weight: 1, changes: [ShapeChange { vertex: 0, pos: math.Vec3.Y, normal: math.Vec3.X, tangent: math.Vec3.Y }] }
+    ] }
+    let v = p.shaped([-0.5, 2.0], 0)
+    assert v.pos == math.Vec3.new(0.5, 4.0, 3.0)
+    assert v.normal == math.Vec3.new(2.0, -0.5, 1.0) && v.tangent == math.Vec3.new(1.0, 2.0, -0.5)
+    let rows = [math.Vec4.new(0.0, -2.0, 0.0, 3.0), math.Vec4.new(2.0, 0.0, 0.0, 0.0), math.Vec4.new(0.0, 0.0, 2.0, 0.0)]
+    assert moved_by(rows, [0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0], v.pos) == math.Vec3.new(-5.0, 1.0, 6.0)
+}
+
+@tag("model-shapes")
+test "packing keeps only nonzero changes and ranges explicitly name their own vertices" {
+    let m = shaped_box()
+    m.parts[0].shapes[0].changes.push(ShapeChange { vertex: 999 })
+    assert (try m.pack("bad")) is .Err(_)
+    let p = shaped_box().pack("face")?
+    assert p.shape_ranges.len() == p.vertices.len() / VERTEX_WORDS * 2
+    let count: u64 = 0
+    for i in 0..p.shape_ranges.len() / 2 { count += p.shape_ranges[i * 2 + 1].to_u64() }
+    assert p.shape_words.len() == count * 12
+    assert count < p.shape_ranges.len()
+    let bad = shaped_box()
+    bad.shape_weights = [1.0]
+    assert (try bad.pack("short")) is .Err(_)
+    bad.shape_weights = [std.f32.from_bits(0x7FC00000), 0.0]
+    assert (try bad.pack("NaN")) is .Err(_)
+    bad.shape_weights = [1.0, 0.0]
+    bad.parts[0].shapes[0].changes[0].normal.x = std.f32.INFINITY
+    assert (try bad.pack("bad delta")) is .Err(_)
+}
+
+@tag("model-shapes")
+test "two shaped models at nonzero bases keep instancing distinct weights bounds and history" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        defer r.close(g)
+        let t = target(mut g)?
+        for path in ["face one", "face two"] { r.add_model(mut g, path, shaped_box())? }
+        let scene = sack.Scene.new()
+        for (i, weight) in [(0u64, -2.0f32), (1, 3.0), (2, 0.5)] {
+            scene.model(sack.Model { path: if i == 2 { "face two" } else { "face one" } }, sack.Transform3 {}, key: i + 1)
+            scene.reshape([weight, 0.0])
+        }
+        for _ in 0..2 { assert try_draw(mut r, mut g, scene, t)? is .None }
+        let w = r.frame.world
+        assert w.count == 3 && w.has_shapes() && w.has_bending()
+        for slot in 0..w.count {
+            let own = w.words.view_of()[slot * INSTANCE_WORDS..(slot + 1) * INSTANCE_WORDS]
+            let id = own[28].to_u64()
+            let p = w.pieces[w.models[id].first]
+            assert p.base_vertex > 0 && p.shapes && p.bends
+            let h = own[SHAPES_AT]
+            let header = g.read_u32(w.joints, h * 4, 4)?
+            let now = g.read_f32(w.joints, header[2] * 4, 2)?
+            let before = g.read_f32(w.joints, header[3] * 4, 2)?
+            assert now == before && now == [if slot == 0 { -2.0 } else if slot == 1 { 3.0 } else { 0.5 }, 0.0]
+            assert w.balls[slot].w >= now[0].abs() * 4.0
+            let range = g.read_u32(w.shape_ranges ?? w.bends, p.base_vertex.to_u32() * 2, 2)?
+            assert range[1] > 0
+        }
+        assert w.bends_anew().is_none()
+        scene.shapes[0] = 4.0
+        assert try_draw(mut r, mut g, scene, t)? is .None
+        let w = r.frame.world
+        assert w.bends_anew() == .Some(0)
+        let header = g.read_u32(w.joints, w.words[SHAPES_AT] * 4, 4)?
+        assert g.read_f32(w.joints, header[2] * 4, 1)? == [4.0] && g.read_f32(w.joints, header[3] * 4, 1)? == [-2.0]
+        let first = w.words[28].to_u64()
+        assert w.starts[first + 1] - w.starts[first] == 2
+    }
+}
+
+@tag("model-shapes")
+test "ordinary games allocate no shape buffer and request no shape programs" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        defer r.close(g)
+        let p = r.preparation_for(sack.Scene.new())
+        assert !p.shapes && r.frame.world.shape_ranges.is_none() && r.frame.world.shape_words.is_none()
+        for want in p.wants { if want is .Drawing { spec, .. } { assert spec.vertex.name != "shaped_vs" && spec.vertex.name != "shaped_shadow_vs" } }
+        assert model_vertex(false, false) == rigid_vs() && model_vertex(true, false) == bent_vs()
+        assert shadow_vertex(false, false) == rigid_shadow_vs() && shadow_vertex(true, false) == bent_shadow_vs()
+    }
+}
+
+@tag("model-shapes")
+test "unbounded shape weights keep the shaped part whole at every distance" {
+    let m = shaped_box()
+    m.parts[0].levels = [Level { indices: m.parts[0].indices[0..6].to_vec(), error: 0.0001 }]
+    assert m.pack_levels().is_empty()
+    let plain = Model.box().parts[0].clone()
+    plain.levels = [Level { indices: plain.indices[0..6].to_vec(), error: 0.0001 }]
+    m.parts.push(plain)
+    let levels = m.pack_levels()
+    assert !levels.is_empty() && levels.ranges[0] == (WHOLE, 0) && levels.ranges[1].1 == 6
+}

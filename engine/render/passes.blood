@@ -125,34 +125,32 @@ priv fn overlay(mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } {
 }
 
 /// Where a draw's numbers come from: a vertex, its joints if it bends, and which instance it is.
-priv fn slots_of(bends: bool) -> Vec<gpu.VertexSlot> {
+pub fn model_slots(bends: bool, shapes: bool = false) -> Vec<gpu.VertexSlot> {
     let out: Vec<gpu.VertexSlot> = [gpu.VertexSlot { attributes: [.F32x3, .F32x2, .Snorm16x2, .Snorm16x4] }]
-    if bends { out.push(gpu.VertexSlot { attributes: [.U8x4, .Unorm8x4] }) }
+    if bends || shapes { out.push(gpu.VertexSlot { attributes: [.U8x4, .Unorm8x4] }) }
+    if shapes { out.push(gpu.VertexSlot { attributes: [.U32x2] }) }
     out.push(gpu.VertexSlot { attributes: [.U32], per_instance: true })
     out
 }
 
 /// Binds the buffers that every draw of models shares.
-priv fn bind_geometry(mut p: gpu.RenderPass, w: World, bends: bool) needs { gpu.Driver } {
-    if bends { p.vertices([w.vertices, w.bends, w.visible]) } else { p.vertices([w.vertices, w.visible]) }
-    p.indices(w.indices, true)
-    p.vertex_buffers([w.instances, w.joints])
+priv fn bind_geometry(mut p: gpu.RenderPass, w: World, bends: bool, shapes: bool) needs { gpu.Driver } {
+    w.bind_model(mut p, bends, shapes, w.visible)
 }
 
 /// Draws into maps that hold depth alone, for things that stand still or bend, with holes or without.
-@derive(Copy)
-priv struct MapDrawing { plain: gpu.Pipeline, bent: gpu.Pipeline, cut: gpu.Pipeline, bent_cut: gpu.Pipeline }
+priv struct MapDrawing { kinds: Vec<gpu.Pipeline> }
 
 priv fn map_drawing(mut g: gpu.Gpu, mut f: Frame, format: gpu.Format = .Depth32) -> MapDrawing needs { gpu.Driver } fails { gpu.Error } {
-    let kinds = f.world.solid_kinds()
+    let loaded = f.world.solid_kinds()
     let name = if format == .Depth16 { "far shadow" } else { "shadow" }
     let plain = f.pipeline(mut g, name) { => shadow_spec(false, false, format) }?
-    // Unused entries are never drawn. Keep one valid handle there without requesting an absent model family.
-    MapDrawing {
-        plain, bent: if kinds.any({ k => k & 3 == 1 }) { f.pipeline(mut g, "$name, bent") { => shadow_spec(true, false, format) }? } else { plain }
-        cut: if kinds.any({ k => k & 3 == 2 }) { f.pipeline(mut g, "$name, cut") { => shadow_spec(false, true, format) }? } else { plain }
-        bent_cut: if kinds.any({ k => k & 3 == 3 }) { f.pipeline(mut g, "$name, bent and cut") { => shadow_spec(true, true, format) }? } else { plain }
+    let kinds: Vec<gpu.Pipeline> = []
+    for i in 0..8u64 {
+        let present = loaded.any { k => (k & 3) | ((k & 16) >> 2) == i }
+        kinds.push(if i == 0 || !present { plain } else { f.pipeline(mut g, "$name $i") { => shadow_spec(i & 1 != 0, i & 2 != 0, format, i & 4 != 0) }? })
     }
+    MapDrawing { kinds }
 }
 
 /// Draws the depth of all that one look touches.
@@ -165,10 +163,11 @@ priv fn MapDrawing.draw(x: MapDrawing, mut c: gpu.Commands, f: Frame, move pass:
         for k in d.first_piece..d.first_piece + d.pieces {
             let q = f.world.pieces[k]
             if q.see_through() { continue }
-            let want = if q.mode == 1 { if q.bends { x.bent_cut } else { x.cut } } else if q.bends { x.bent } else { x.plain }
+            let kind: u64 = (if q.bends { 1 } else { 0 }) + (if q.mode == 1 { 2 } else { 0 }) + (if q.shapes { 4 } else { 0 })
+            let want = x.kinds[kind]
             if bound != .Some(want) {
                 p.bind(want)
-                bind_geometry(mut p, f.world, q.bends)
+                bind_geometry(mut p, f.world, q.bends, q.shapes)
                 bound = .Some(want)
             }
             if q.mode == 1 {
@@ -218,26 +217,26 @@ priv fn above(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dri
 
 /// The depth in the maps has nothing added to it. `shadow.slangh` knows the plane of what it shades, so
 /// surfaces do not shade themselves without it either.
-fn shadow_spec(bends: bool, cut: bool, format: gpu.Format = .Depth32) -> gpu.GraphicsSpec {
+fn shadow_spec(bends: bool, cut: bool, format: gpu.Format = .Depth32, shapes: bool = false) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
-        vertex: if bends { bent_shadow_vs() } else { rigid_shadow_vs() }, fragment: if cut { cut_shadow_fs() } else { gpu.depth_fs() }
-        slots: slots_of(bends), depth: .Some(gpu.DepthTest { format, pass: .LessEqual })
+        vertex: shadow_vertex(bends, shapes), fragment: if cut { cut_shadow_fs() } else { gpu.depth_fs() }
+        slots: model_slots(bends, shapes), depth: .Some(gpu.DepthTest { format, pass: .LessEqual })
     }
 }
 
 /// The formats of `hdr`, `ambient`, `surface`, `albedo` and `motion`.
 const SURFACES: [gpu.Format; 5] = [.Rgba16Float, .Rgba16Float, .Rgba16Float, .Rgba8, .Rg16Float]
 
-fn solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool) -> gpu.GraphicsSpec {
+fn solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool, shapes: bool = false) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
-        vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: if cut { cut_fs() } else { solid_fs() }
-        slots: slots_of(bends), outputs: [gpu.Output { format: x } for x in SURFACES], depth: .Some(gpu.DepthTest { pass: .GreaterEqual })
+        vertex: model_vertex(bends, shapes), fragment: if cut { cut_fs() } else { solid_fs() }
+        slots: model_slots(bends, shapes), outputs: [gpu.Output { format: x } for x in SURFACES], depth: .Some(gpu.DepthTest { pass: .GreaterEqual })
         cull: if two_sided { .None } else { .Back }, mirrored
     }
 }
 
-fn split_solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool, surface: bool) -> gpu.GraphicsSpec {
-    let spec = solid_spec(bends, cut, two_sided, mirrored)
+fn split_solid_spec(bends: bool, cut: bool, two_sided: bool, mirrored: bool, surface: bool, shapes: bool = false) -> gpu.GraphicsSpec {
+    let spec = solid_spec(bends, cut, two_sided, mirrored, shapes)
     spec.fragment = if surface { if cut { surface_cut_fs() } else { surface_solid_fs() } } else { if cut { lit_cut_fs() } else { lit_solid_fs() } }
     let formats: Vec<gpu.Format> = if surface { [.Rgba16Float, .Rgba8, .Rg16Float] } else { [.Rgba16Float, .Rgba16Float] }
     spec.outputs = [gpu.Output { format } for format in formats]
@@ -251,18 +250,18 @@ const SEE_THROUGH: u64 = 6
 /// A pipeline for see-through models. Those that fade cover what is behind them. Glass first multiplies it by what it lets
 /// through, with `veil_fs`, and then adds its own light.
 fn glass_spec(kind: u64, blend: gpu.Blend, move light: gpu.Shader) -> gpu.GraphicsSpec {
-    let (bends, side) = (kind & 1 != 0, kind % SEE_THROUGH / 2)
+    let (bends, side, shapes) = (kind & 1 != 0, kind % 6 / 2, kind >= 12)
     gpu.GraphicsSpec {
-        vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: move light
-        slots: slots_of(bends), outputs: [gpu.Output { format: .Rgba16Float, blend }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
-        cull: if side == 0 { .None } else if side == 1 { .Back } else { .Front }, mirrored: kind >= SEE_THROUGH
+        vertex: model_vertex(bends, shapes), fragment: move light
+        slots: model_slots(bends, shapes), outputs: [gpu.Output { format: .Rgba16Float, blend }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
+        cull: if side == 0 { .None } else if side == 1 { .Back } else { .Front }, mirrored: kind % 12 >= SEE_THROUGH
     }
 }
 
 /// The kinds of pipelines that draw a see-through piece, in their order. Glass with two sides is drawn in two rounds, because
 /// the near side dims what the far side sends. A mirrored one takes those `SEE_THROUGH` later.
 priv fn glass_kinds(x: Piece) -> Vec<u64> {
-    let bends: u64 = if x.bends { 1 } else { 0 }
+    let bends: u64 = (if x.bends { 1 } else { 0 }) + (if x.shapes { 12 } else { 0 })
     if x.mode != 3 { [bends] } else if x.two_sided { [4 + bends, 2 + bends] } else { [2 + bends] }
 }
 
@@ -271,8 +270,8 @@ pub fn Frame.glass_pipelines(mut f: Frame, mut g: gpu.Gpu, name: str, light: () 
     let out: Vec<gpu.Pipeline> = []
     // Few games mirror anything, and the others make no pipelines for it.
     let bends = f.world.has_bending()
-    for i in 0..if f.world.mirrored > 0 { SEE_THROUGH * 2 } else { SEE_THROUGH } {
-        out.push(if i & 1 != 0 && !bends { out[i - 1] } else { f.pipeline(mut g, "$name $i") { => glass_spec(i, if i % SEE_THROUGH < 2 { .Alpha } else { .Add }, light()) }? })
+    for i in 0..if f.world.has_shapes() { 24 } else if f.world.mirrored > 0 { SEE_THROUGH * 2 } else { SEE_THROUGH } {
+        out.push(if (i & 1 != 0 && !bends) || (i >= 12 && !f.world.has_shapes()) || (i % 12 >= 6 && f.world.mirrored == 0) { out[0] } else { f.pipeline(mut g, "$name $i") { => glass_spec(i, if i % 6 < 2 { .Alpha } else { .Add }, light()) }? })
     }
     out
 }
@@ -302,10 +301,10 @@ priv fn opaque(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dr
     p.end()
 }
 
-fn solid_kind(x: Piece, changes: bool) -> u64 { (if x.bends { 1u64 } else { 0 }) + (if x.mode == 1 || changes { 2 } else { 0 }) + (if x.two_sided { 4 } else { 0 }) }
+fn solid_kind(x: Piece, changes: bool) -> u64 { (if x.bends { 1u64 } else { 0 }) + (if x.mode == 1 || changes { 2 } else { 0 }) + (if x.two_sided { 4 } else { 0 }) + (if x.shapes { 16 } else { 0 }) }
 
-fn Frame.solid_used(f: Frame) -> [bool; 16] {
-    let used: [bool; 16] = [false; 16]
+fn Frame.solid_used(f: Frame) -> [bool; 32] {
+    let used: [bool; 32] = [false; 32]
     for d in f.world.drawn_by(f.view.look.to_u64()) {
         for k in d.first_piece..d.first_piece + d.pieces {
             let x = f.world.pieces[k]
@@ -320,19 +319,19 @@ fn Frame.solid_used(f: Frame) -> [bool; 16] {
 
 fn solid_name(kind: u64, edges: bool, samples: u32) -> str { if edges { "edges $kind, $samples" } else { "opaque $kind" } }
 fn solid_for(kind: u64, edges: bool, samples: u32) -> gpu.GraphicsSpec {
-    if edges { edges_spec(kind & 1 != 0, kind & 2 != 0, kind & 4 != 0, kind & 8 != 0, samples) }
-    else { solid_spec(kind & 1 != 0, kind & 2 != 0, kind & 4 != 0, kind & 8 != 0) }
+    if edges { edges_spec(kind & 1 != 0, kind & 2 != 0, kind & 4 != 0, kind & 8 != 0, samples, kind & 16 != 0) }
+    else { solid_spec(kind & 1 != 0, kind & 2 != 0, kind & 4 != 0, kind & 8 != 0, kind & 16 != 0) }
 }
 
-fn Frame.solid_pipelines(mut f: Frame, mut g: gpu.Gpu, edges: bool, samples: u32) -> [Option<gpu.Pipeline>; 16] needs { gpu.Driver } fails { gpu.Error } {
+fn Frame.solid_pipelines(mut f: Frame, mut g: gpu.Gpu, edges: bool, samples: u32) -> [Option<gpu.Pipeline>; 32] needs { gpu.Driver } fails { gpu.Error } {
     let used = f.solid_used()
-    let out: [Option<gpu.Pipeline>; 16] = [.None; 16]
+    let out: [Option<gpu.Pipeline>; 32] = [.None; 32]
     let split = !edges && f.own.order.passes.any({ p => p.name == "opaque surfaces" })
     let surface = f.name == "opaque surfaces"
-    for i in 0..16u64 {
+    for i in 0..32u64 {
         if !used[i] { continue }
         let name = if split { "${f.name} $i split" } else { solid_name(i, edges, samples) }
-        let made = try f.pipeline(mut g, name) { => if split { split_solid_spec(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, surface) } else { solid_for(i, edges, samples) } }
+        let made = try f.pipeline(mut g, name) { => if split { split_solid_spec(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0, surface, i & 16 != 0) } else { solid_for(i, edges, samples) } }
         match made {
             .Ok(p) => out[i] = .Some(p)
             .Err(e) => if e.why != gpu.PIPELINE_WAIT { fail e.clone() }
@@ -349,7 +348,7 @@ fn Frame.solid_pipelines(mut f: Frame, mut g: gpu.Gpu, edges: bool, samples: u32
 }
 
 /// Draws visible solid pieces whose pipeline or a safe substitute is ready.
-priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, kinds: [Option<gpu.Pipeline>; 16], light: [gpu.Sampled; 4]) needs { gpu.Driver } {
+priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, kinds: [Option<gpu.Pipeline>; 32], light: [gpu.Sampled; 4]) needs { gpu.Driver } {
     let bound: Option<u64> = .None
     for d in f.world.drawn_by(f.view.look.to_u64()) {
         let r = d.run
@@ -362,7 +361,7 @@ priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, k
                 let .Some(pipeline) = kinds[kind] else { continue }
                 if bound != .Some(kind) {
                     p.bind(pipeline)
-                    bind_geometry(mut p, f.world, x.bends)
+                    bind_geometry(mut p, f.world, x.bends, x.shapes)
                     p.buffers([f.world.materials, f.world.lights])
                     bound = .Some(kind)
                 }
@@ -459,7 +458,7 @@ pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: T
         }
         shine.push(f.veil())
         let bends = f.world.has_bending()
-        for i in 0..kinds.len() { veils.push(if i % SEE_THROUGH < 2 || (i & 1 != 0 && !bends) { .None } else { .Some(f.pipeline(mut g, "veil $i") { => glass_spec(i, .Multiply, veil_fs()) }?) }) }
+        for i in 0..kinds.len() { veils.push(if i % 6 < 2 || (i & 1 != 0 && !bends) || (i >= 12 && !f.world.has_shapes()) || (i % 12 >= 6 && f.world.mirrored == 0) { .None } else { .Some(f.pipeline(mut g, "veil $i") { => glass_spec(i, .Multiply, veil_fs()) }?) }) }
     }
     let (one_card, one_band): (Vec<gpu.Pipeline>, Vec<gpu.Pipeline>) = ([], [])
     if range.cards && f.cards.runs.any({ r => !r.filters }) {
@@ -489,13 +488,13 @@ pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: T
             let kind = side + turned
             if veils[kind] is .Some(veil) {
                 p.bind(veil)
-                bind_geometry(mut p, f.world, x.bends)
+                bind_geometry(mut p, f.world, x.bends, x.shapes)
                 p.buffers([f.world.materials, f.world.lights])
                 bind_material(mut c, mut p, f, x, light)
                 p.draw_indexed(x.indices, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: place)
             }
             p.bind(kinds[kind])
-            bind_geometry(mut p, f.world, x.bends)
+            bind_geometry(mut p, f.world, x.bends, x.shapes)
             p.buffers(buffers)
             bind_material(mut c, mut p, f, x, shine)
             p.draw_indexed(x.indices, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: place)

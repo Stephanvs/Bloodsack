@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 240
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 71 types and 248
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -29,6 +29,7 @@ functions of the package, in the namespace `render`.
 | `preparation` | The pipelines a game's provided layers can need, before play begins |
 | `renderer` | The renderer: it turns a `sack.Scene` into a picture |
 | `shaders` | `shaders` |
+| `shapes` | Sparse shapes, shared by every copy of a model |
 | `steps` | Which simpler version of its model each copy shows: a step, 0 for the whole model |
 | `thin` | How a cut-out picture keeps its thickness in its smaller copies |
 | `view` | Where the picture is seen from, and the parts of the view that the sun's shadow maps cover |
@@ -805,6 +806,8 @@ pub struct Model {
     /// For which joints it is made: any number that differs between skeletons. A pose that says the same number in
     /// `sack.Joints.of` fits, and one with another number is for another version of the file. 0 for a model that does not say.
     pub skeleton: u64 = 0
+    /// The rest weight of each shape. A scene can replace them with `Scene.reshape`.
+    pub shape_weights: Vec<f32> = []
     /// What a layer draws in the place of the first parts, for a model of very many triangles.
     pub dense: Option<Dense> = .None
 }
@@ -827,6 +830,8 @@ pub struct Part {
     pub material: u32 = 0
     /// Simpler versions, the finest first, for where the model looks small. `engine/detail` makes them.
     pub levels: Vec<Level> = []
+    /// Sparse changes, added before the joints bend this part.
+    pub shapes: Vec<Shape> = []
 }
 
 /// Pixels of four bytes, the top row first.
@@ -909,6 +914,9 @@ pub fn Model.ball_of(radius: f32 = 0.5, rows: u32 = 24, material: Material = Mat
 
 ```blood
 pub layer Standard: Passes needs { Passes, gpu.Driver }
+
+/// Where a draw's numbers come from: a vertex, its joints if it bends, and which instance it is.
+pub fn model_slots(bends: bool, shapes: bool = false) -> Vec<gpu.VertexSlot>
 
 /// Adds the renderer's models to the sun's maps, for a surface layer that returns them after a GPU refusal.
 /// Its pass writes `shadow` and clears any maps that it needs to replace before calling this.
@@ -1319,6 +1327,8 @@ pub struct Preparation {
     pub models_known: bool = false
     /// A loaded model bends, including one not yet drawn by the scene.
     pub bends: bool = true
+    /// A loaded model has sparse shapes. No shape programs are requested otherwise.
+    pub shapes: bool = false
     /// A loaded model has a clustered form, including one not yet drawn by the scene.
     pub dense: bool = true
     /// A diagnostic texture view can replace the game picture.
@@ -1638,6 +1648,12 @@ pub fn puff_vs() -> gpu.Shader
 /// `puff_fs` of `shaders/puff.slang`.
 pub fn puff_fs() -> gpu.Shader
 
+/// `shaped_vs` of `shaders/shapes.slang`.
+pub fn shaped_vs() -> gpu.Shader
+
+/// `shaped_shadow_vs` of `shaders/shapes.slang`.
+pub fn shaped_shadow_vs() -> gpu.Shader
+
 /// `show_fs` of `shaders/show.slang`.
 pub fn show_fs() -> gpu.Shader
 
@@ -1685,6 +1701,37 @@ pub fn surface_cut_fs() -> gpu.Shader
 
 /// `tone_fs` of `shaders/tone.slang`.
 pub fn tone_fs() -> gpu.Shader
+```
+
+## `shapes.blood`: Sparse shapes, shared by every copy of a model
+
+```blood
+/// What a shape adds at weight 1. `weight` indexes `Model.shape_weights`.
+pub struct Shape { pub weight: u32, pub changes: Vec<ShapeChange> = [] }
+
+/// A change before skinning. The tangent's handedness stays as it was.
+@derive(Copy)
+pub struct ShapeChange {
+    pub vertex: u32
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.ZERO
+    pub tangent: math.Vec3 = math.Vec3.ZERO
+}
+
+/// The unused fourth word of `Instance.more`. Zero for an ordinary model; otherwise a row in `World.joints`.
+pub const SHAPES_AT: u64 = 35
+
+/// The ordinary vertex program stays unchanged for models without shapes.
+pub fn model_vertex(bends: bool, shapes: bool) -> gpu.Shader
+
+/// The same shape path for the sun, every lamp, and a view from above.
+pub fn shadow_vertex(bends: bool, shapes: bool) -> gpu.Shader
+
+/// CPU reference: adds every shape before any bone matrix, without limiting the weights.
+pub fn Part.shaped(p: Part, weights: [f32], vertex: u32) -> ShapeChange
+
+/// Binds the shape attributes explicitly. Vertex IDs have different base-vertex rules on the three backends.
+pub fn World.bind_model(w: World, mut p: gpu.RenderPass, bends: bool, shapes: bool, visible: gpu.Buffer) needs { gpu.Driver }
 ```
 
 ## `steps.blood`: Which simpler version of its model each copy shows: a step, 0 for the whole model
@@ -1915,6 +1962,7 @@ pub struct Piece {
     /// Its row in the material buffer.
     pub material: u32
     pub bends: bool
+    pub shapes: bool = false
     pub two_sided: bool
     /// 0 solid, 1 cut out, 2 faded, 3 glass.
     pub mode: u32
@@ -2056,6 +2104,10 @@ pub struct World {
     pub vertices: gpu.Buffer
     /// 8 bytes a vertex, at the same places: four joints and four weights.
     pub bends: gpu.Buffer
+    /// Two words per vertex: first sparse row and change count. Allocated only for models with shapes.
+    pub shape_ranges: Option<gpu.Buffer> = .None
+    /// Three rows per changed vertex and shape: position and weight slot, normal, tangent.
+    pub shape_words: Option<gpu.Buffer> = .None
     /// `u32`, from each piece's own first vertex.
     pub indices: gpu.Buffer
     /// 96 bytes a material.
@@ -2168,6 +2220,9 @@ pub fn World.solid_kinds(w: World, mirrored: bool = false) -> [u64] from
 
 /// A loaded model has joints, including an older version still used by a pose.
 pub fn World.has_bending(w: World) -> bool
+
+/// A loaded model changes its shape.
+pub fn World.has_shapes(w: World) -> bool
 
 /// A loaded model contains glass.
 pub fn World.has_panes(w: World) -> bool
