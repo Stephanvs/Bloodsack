@@ -2,9 +2,9 @@ ISSUES
 
 # Author repairs after the newcomer trial
 
-The requested repairs are on `feature/author-usability`, based on `fbfdf1f744b14b6da3ebc7183f4db14428bc04e918e7195a67afd58f257ca48c`. The compiler pin remains 0.0.30. Each numbered repair has its own commit; the search method and its ten documentation gaps have separate commits too. Nothing was pushed.
+The requested repairs are on `feature/author-usability`, originally based on `fbfdf1f744b14b6da3ebc7183f4db14428bc04e918e7195a67afd58f257ca48c`. The compiler pin remains 0.0.30. Each numbered repair has its own commit; the search method and its ten documentation gaps have separate commits too. Nothing was pushed. Sections 2 through 5 and the first validation below record the initial handover; the review follow-up records the current result.
 
-The search method, cache measurements, frozen questions and every miss remain in [the search report](author-usability-search.md). Its independent method result is still 19 useful top-three answers out of 30, below the requested aim of 24. The thirty questions are spent; there was no third scoring round or further ranking tuning. The next newcomer supplies the next independent measurement. Whole-game slow motion belongs to separate work.
+The search method, cache measurements, frozen questions and every miss remain in [the search report](author-usability-search.md). Its independent method result is still 19 useful top-three answers out of 30, below the requested aim of 24. The thirty questions are spent; there was no third scoring round or further ranking tuning. The next newcomer supplies the next independent measurement. The coordinator supplied whole-game slow motion separately; it is now in the joined base.
 
 ## 2. A name explains what an author can call
 
@@ -49,4 +49,37 @@ The three focused guide programs passed three tests. Six separate changes failed
 - `JOBS=2 python docs/guide.py`: 41 programs and 62 tests passed, three window programs compiled, and all five intended compiler refusals matched.
 - `git diff --check`: passed.
 
-The complete guide checker runs with two lanes, separately from the changed-package test run. No repository-wide build, test or verification script was run. Full verification remains pending until CI reports it. The known search coverage and the unexercised real-browser delivery above are limits of this handover.
+The complete guide checker runs with two lanes, separately from the changed-package test run. No repository-wide build, test or verification script was run. Full verification remains pending until CI reports it. Real-browser validation was still pending at this initial handover; the review follow-up below supplies it.
+
+## Review follow-up on the joined branch
+
+The five commits after the search method were rebased onto `swarm/joined` at `f2709ef34d502fae4db185bfa0367c1b2ac1d886afe1d96c1761a3d09aef3c13`. The coordinator's slow-motion recipe, terrain-shaping guide and change entries are retained. The joined tile-source validation remains in `check_after_tests`, with its own immediate phase announcement.
+
+The initial `files.json` was too broad for streamed worlds. It is replaced by `baked.json`, listing only delivered names ending in `.baked`. A raw-only build writes the two bytes `[]`. Full output ownership and copying still use the same complete asset list, and images retain their own list. A test supplies 21,845 world page names plus two bakes and proves that only the two bakes enter the startup inventory. The host still reads it before instantiation and keeps raw fallback for a listed bake that a server lost. Size reporting recognizes the new manifest and historical deliveries.
+
+All 13 guide search hints now use `<!-- find: ... -->`. The index reads their vocabulary without HTML markup, preserving the previous text used for ranking. The guide checker refuses a visible `Find:` line even on an unselected page. Ranking weights and the recorded independent scores are unchanged.
+
+A fresh unchanged 2D starter was generated with the current tool and built once for the browser. The delivered `baked.json` is `[]`, there is no `files.json`, and the game has no baked asset. [The real Edge report](author-usability-browser.json) records one functional run with a fresh muted headless Edge profile, real WebGPU and real CDP keyboard events. Title and Play appear, 30 fixed steps advance, and holding D moves the basket from 0 to 7.749999 metres. All nine HTTP responses are 200, including the raw star image; no `.baked` request occurs. There are no game problems, GPU errors, JavaScript exceptions or failed network loads.
+
+The proof emits these browser console diagnostics after checking the corresponding state:
+
+```text
+delivery proof: Title reached
+delivery proof: Play reached; 30 fixed steps; basket x 0 -> 7.749999
+delivery proof: HTTP 404 responses=0; raw star.png loaded; baked.json=[]
+delivery proof: game problems=0; GPU errors=0; JavaScript exceptions=0
+```
+
+Edge also emits its existing Windows warning that `powerPreference` is ignored. Every console line and HTTP answer is kept in the JSON report. The single first-picture timestamp there is a functional diagnostic, not a performance measurement.
+
+Four focused deliberate breaks were caught: listing every page instead of just bakes, ignoring hidden-hint markup, allowing visible hints and requesting unlisted bakes. A fifth negative run changed only the disposable built host to restore the old unconditional bake request. Real Edge then requested `star.png.color.baked` twice, received two 404s and failed the browser proof. The built host and every source mutation were restored.
+
+Review validation:
+
+- The changed-package run passed 239 tests with one Linux-only skip. One new test was initially refused for a fixed-array annotation; after correcting it to `Vec<str>`, its focused rerun passed. All 240 selected tests therefore have passing results.
+- All 93 JavaScript tests and nine Python guide-checker tests passed.
+- `python docs/api.py --check` and the guide marker/link check passed.
+- `JOBS=2 python docs/guide.py`: 43 programs and 65 tests passed, four window programs compiled, and all five intended compiler refusals matched.
+- The current tool and real 2D browser starter build passed, followed by the positive and negative Edge proofs above.
+
+Full repository verification still belongs to CI. The next newcomer remains the next independent search measurement.

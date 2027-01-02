@@ -185,7 +185,7 @@ export class Host {
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
     this.images = new Map();
-    this.assetFiles = new Set();
+    this.bakedFiles = new Set();
     this.modelFiles=[];this.modelFetches=new Set();this.modelReports=new Map();
     this.sounds = new Map();
     this.thumbs=new ThumbInput(this);this.lastInput='keys';this.quality='auto';
@@ -269,7 +269,7 @@ export class Host {
   async load(url = './game.wasm', seed = 1n, {resume=true} = {}) {
     this.renderer ||= await WebGPUHost.open(this.canvas, () => this.exports.memory, {baseline:this.baseline});
     this.watchRenderer(this.renderer);
-    const [response] = await Promise.all([fetch(url, { signal: this.abort.signal }), this.readAssetManifest()]);
+    const [response] = await Promise.all([fetch(url, { signal: this.abort.signal }), this.readBakedManifest()]);
     if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
     const bytes = await response.arrayBuffer(); this.wasmBytes = bytes.byteLength;
     this.build=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -285,12 +285,12 @@ export class Host {
     if(resume)this.restoreRun();
     this.listen(); this.ready = true; return this;
   }
-  async readAssetManifest() {
-    const response = await fetch('./files.json', { signal: this.abort.signal });
-    if (!response.ok) throw Error(`could not read the delivery's files.json: HTTP ${response.status}. Rebuild and serve the whole web folder.`);
+  async readBakedManifest() {
+    const response = await fetch('./baked.json', { signal: this.abort.signal });
+    if (!response.ok) throw Error(`could not read the delivery's baked.json: HTTP ${response.status}. Rebuild and serve the whole web folder.`);
     const paths = await response.json();
-    if (!Array.isArray(paths) || paths.some(path => typeof path !== 'string')) throw Error('the delivery has an invalid files.json; rebuild the web folder');
-    this.assetFiles = new Set(paths);
+    if (!Array.isArray(paths) || paths.some(path => typeof path !== 'string')) throw Error('the delivery has an invalid baked.json; rebuild the web folder');
+    this.bakedFiles = new Set(paths);
   }
   watchRenderer(renderer) {
     this.gpuImports=renderer.imports();
@@ -429,7 +429,7 @@ export class Host {
     try {
       let response;
       const read=async path=>{const url=assetURL(path,location.href),response=await fetch(url,{signal:this.abort.signal,...(model?{redirect:'error'}:{})});if(response.url&&new URL(response.url).origin!==url.origin)throw Error('asset redirect leaves this host');return response;};
-      if (want.baked && this.assetFiles?.has(want.baked)) response = await read(want.baked);
+      if (want.baked && this.bakedFiles?.has(want.baked)) response = await read(want.baked);
       if (!response?.ok) response = await read(want.path);
       if (!response.ok) throw Error(`HTTP ${response.status}`);
       bytes = await fileResponseBytes(response, want.max_bytes || 0);

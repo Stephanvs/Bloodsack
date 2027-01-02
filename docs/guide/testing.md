@@ -71,7 +71,7 @@ Both `headless.files` and `shot` read the disk, so these lines stand in `provide
 
 ### A helper for tests that load files
 
-Find: test with assets, load files in a test, file-loading helper.
+<!-- find: test with assets, load files in a test, file-loading helper. -->
 
 `sack add headless` brings the file collector. It belongs in `test_deps`, with `.Fs`, `.Stdio`, `.Env` and `.Scheduler` in both its dependency grant and `test_caps`; a new game's first test already has this setup. This helper gives a simulation the asset folder under the same relative names as a real run. Call it inside `provide { std.sys.Host }` in a disk-backed test. The complete example below uses an in-memory folder, so the guide itself needs no external file.
 
@@ -354,7 +354,7 @@ If you replace the starter game, replace its `game/game_tests.blood` too: those 
 
 ## Go back in a recording
 
-Find: rewind a recording, seek an earlier frame, inspect recorded gameplay.
+<!-- find: rewind a recording, seek an earlier frame, inspect recorded gameplay. -->
 
 `sack shot --replay play.txt --at 2.5` shows one earlier moment without changing the file. `sack add replay` brings `replay.Playback` for a tool that needs the world: `seek_frame` and `seek` go in either direction by rebuilding from the recording's seed, saves and files. Pass the same asset bytes when opening a run that used files.
 
@@ -387,7 +387,7 @@ test "seeking backward restores the earlier world" {
 
 ## Measure a frame
 
-Find: track frame time, profile a frame, find the slow system.
+<!-- find: track frame time, profile a frame, find the slow system. -->
 
 Run the same input when comparing frame costs:
 
@@ -415,7 +415,7 @@ test "the report keeps the longest frame rather than the sum" {
 
 ## Bring a game to a newer engine
 
-Find: update the engine, upgrade a copied game, newer Bloodsack version.
+<!-- find: update the engine, upgrade a copied game, newer Bloodsack version. -->
 
 A game made by `sack new` keeps local copies of `engine/`, `tools/` and the guide. There is currently no engine-update command. `sack add` fills missing packages and does not replace existing ones. Use a fresh project to review an update:
 

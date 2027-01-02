@@ -143,6 +143,9 @@ def read_blocks(root=ROOT, only=()):
     seen, windows = {}, {}
     for path in guide_paths(root):
         page = path.read_text(encoding="utf-8")
+        for found in re.finditer(r"(?im)^[ \t]*find:", page):
+            place = f"{path.relative_to(root).as_posix()}:{page.count(chr(10), 0, found.start()) + 1}"
+            wrong.append(f"{place}: visible Find: line; put search words in <!-- find: ... -->")
         for found in BLOCK.finditer(page):
             kind, what, text = found.groups()
             place = f"{path.relative_to(root).as_posix()}:{page.count(chr(10), 0, found.start()) + 1}"

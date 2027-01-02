@@ -147,7 +147,7 @@ Storage validation: 207 `sack_tool` tests pass, one platform-specific skip. Thre
 
 ## Recipes after the evaluation
 
-The thirty questions are spent. Ten misses describe existing capabilities that now have short checked guide recipes with author-worded `Find:` lines:
+The thirty questions are spent. Ten misses describe existing capabilities that now have short checked guide recipes with author-worded search hints, kept in `<!-- find: ... -->` comments:
 
 | Task | Guide page |
 |---|---|
@@ -162,7 +162,7 @@ The thirty questions are spent. Ten misses describe existing capabilities that n
 | Go backward in a recording | [Testing](../../guide/testing.md#go-back-in-a-recording) |
 | Read CPU frame measurements | [Testing](../../guide/testing.md#measure-a-frame) |
 
-A single speed setting for the whole game clock, fixed steps, physics, effects and animation is absent from this tree. That global slow-motion capability is separate work, and is not implemented here. Per-system time steps and animation speeds already exist. GPU pass timing is also not implemented; the frame recipe explicitly reports CPU costs.
+A single speed setting for the whole game clock, fixed steps, physics, effects and animation was absent at the original method handover. The coordinator supplied it separately, and the joined base now includes [slow motion and hit stop](../../guide/components.md#slow-motion-and-a-hit-stop). Per-system time steps and animation speeds already existed. GPU pass timing is not implemented; the frame recipe explicitly reports CPU costs.
 
 The ten affected guide programs compile and pass 12 tests. One batched mutation run broke each recipe's essential operation; all ten changes produced their intended assertion failure. This documentation work was not followed by another search-scoring round.
 

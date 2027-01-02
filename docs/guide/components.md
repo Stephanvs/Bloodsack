@@ -789,7 +789,7 @@ test "Blow holds together" { assert sack.try_game<Blow>() == "" }
 
 ## Patrol a route
 
-Find: enemy patrol, repeated route, waypoints.
+<!-- find: enemy patrol, repeated route, waypoints. -->
 
 `sack add nav` brings the steering functions. Keep the next waypoint in the enemy's component. Call this in `fixed_update`, put the returned wish in its velocity, and let movement or physics move it. This direct route needs clear ground; a route around walls uses `nav.Walker.go` and the navigation systems instead.
 
@@ -813,7 +813,7 @@ test "the route advances and wraps without a separate timer" {
 
 ## Shoot a bullet
 
-Find: shoot a bullet, fire a projectile, spawn ammunition.
+<!-- find: shoot a bullet, fire a projectile, spawn ammunition. -->
 
 A bullet is an ordinary entity. Put `sack.Spawns<Bullet>` and stores for its components in your world. Queue it when the action is pressed, then call `sack.move2` in `fixed_update`. Draw the bullet as a shape or give it a sprite; add a collider and your game's damage rule when it needs to hit things.
 

@@ -465,7 +465,7 @@ The owner can listen with `blood run aloud.main`. It reads a page, moves the foc
 
 ## Choose the window size
 
-Find: change resolution, resize the window, set a display size.
+<!-- find: change resolution, resize the window, set a display size. -->
 
 Request a desktop window size through `cx.window`. These are window points; the host's pixel density is `window.scale`, and the camera's pixel size is `camera.view`. A browser follows its canvas and page layout instead of resizing the browser window. Fit the camera to the play area when the visible area should stay the same.
 

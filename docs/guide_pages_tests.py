@@ -99,6 +99,15 @@ class GuidePages(unittest.TestCase):
             workspace(pure, {"pure_tests": 'namespace guide.pure\ntest "pure" { assert true }'})
             self.assertNotIn("test_caps:", (pure / "guide/package.blood").read_text(encoding="utf-8"))
 
+    def test_search_words_are_hidden_even_on_unselected_pages(self):
+        self.write("docs/guide.md", program("chosen"))
+        page = self.write("docs/guide/hints.md", "# A passage\n\n<!-- find: hidden keyhole. -->\n")
+        self.assertEqual(read_blocks(self.root, only={"chosen"})[3], [])
+        page.write_text("# A passage\n\nFind: hidden keyhole.\n", encoding="utf-8")
+        wrong = "\n".join(read_blocks(self.root, only={"chosen"})[3])
+        self.assertIn("docs/guide/hints.md:3: visible Find:", wrong)
+        self.assertIn("<!-- find: ... -->", wrong)
+
 
 if __name__ == "__main__":
     unittest.main()

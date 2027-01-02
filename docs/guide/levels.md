@@ -152,7 +152,7 @@ test "the door opens for walking and light while the carpet stays on the floor" 
 
 ### A small 2D cave
 
-Find: 2D cave, lamp and darkness, dig a tile, small scaled effect.
+<!-- find: 2D cave, lamp and darkness, dig a tile, small scaled effect. -->
 
 `sack add worlds fx` brings these two packages. One cell is one metre; this passage fits a small character such as the Hero above. Solid-colour tiles need no atlas. The standing layer casts shadows, low ambient light makes the cave dark, and a lamp follows the place you pass to `picture`. Digging opens one tile and bursts a flat impact effect at one tenth of its authored size. `Transform3.scale` scales the whole effect; `fx.Params.size` changes its particle sizes alone.
 

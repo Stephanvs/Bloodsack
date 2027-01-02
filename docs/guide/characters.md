@@ -217,7 +217,7 @@ impl sack.Game for Matching {
 
 ## Switch the animation with gameplay
 
-Find: switch animation state, idle to walk, change the clip.
+<!-- find: switch animation state, idle to walk, change the clip. -->
 
 For `figure`, choose the named clip before `figure.step`. Use names from `people.clips(model.path)`; a missing name is a problem, not an invented animation. Calling this every step keeps the current clip going. Set `once` and call `again()` for a fresh one-shot action.
 
@@ -241,7 +241,7 @@ test "movement chooses a looping walk and stopping chooses idle" {
 
 ## A weapon in a hand
 
-Find: attach a weapon, hand socket, hold a sword on an animated joint.
+<!-- find: attach a weapon, hand socket, hold a sword on an animated joint. -->
 
 `sack add anim` brings the pose-level functions. Find the hand once with `rig.skeleton.joint("Hand")`, or `people.joint(model.path, "Hand")` after the file arrives. After animation has advanced, its pose gives the hand in model space. Compose that with the character's place. This draws an unskinned prop at the hand; the prop's authored origin is its grip. The joint's scale becomes the prop's stretch.
 

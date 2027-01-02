@@ -14,6 +14,14 @@ to the page and game. Web Audio starts on the first key or pointer press and
 drops samples until then, so it cannot build a backlog before a gesture.
 File requests use fetch inside `assets/` and arrive as later-frame input.
 
+`baked.json` contains only the delivered `.baked` asset names, or `[]` for a
+raw-only build. The host reads it before opening the game. World page files
+stay out of this startup list. A missing listed bake can still use its raw file.
+For a fresh unchanged 2D starter, `node tools/web/delivery-prove.mjs DELIVERY`
+starts isolated, muted headless Edge, presses Play and moves the basket with
+real keyboard input. Its report keeps every HTTP status and browser console
+line and refuses missing files, game problems, GPU errors or script exceptions.
+
 Existing `cx.haptics.rumble` output reaches the matching browser gamepad, or all
 connected pads when no player is named. Dual actuators keep the two motors;
 legacy pulse actuators get their larger value. Each request is capped at five

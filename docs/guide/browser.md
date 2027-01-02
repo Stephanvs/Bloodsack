@@ -9,7 +9,7 @@ python -c "from http.server import SimpleHTTPRequestHandler as H, test; H.extens
 
 Open `http://localhost:8000/`. Keep the server running while you play; Ctrl+C stops it. A missing or refused module now shows what to check on the page. A startup that has not finished after five seconds names the files or graphics it is waiting for.
 
-Keep `files.json`, `images.json` and the asset folder with the rest of the delivery. The build's file list names exactly the assets it copied. The host reads it before the game opens and requests a preferred `.baked` file only when the delivery includes it; an ordinary image-only build reads the original image directly.
+Keep `baked.json`, `images.json` and the asset folder with the rest of the delivery. The baked list names only `.baked` assets the build copied; it is `[]` when there are none. The host reads it before the game opens and requests a preferred bake only when the delivery includes it; an ordinary image-only build reads the original image directly. World page files do not enlarge this startup list.
 
 Browser games load the same glTF and GLB model files as the desktop. Keep their buffers and images in the served asset folder; relative references can move between its subfolders, but cannot leave it or name another host. Loading waits for their files and programs, and graphics recovery brings them back. A missing or broken model names its path. [The model proof](../design/trials/browser-models.md) covers animated skinning, ordinary file models and device loss.
 

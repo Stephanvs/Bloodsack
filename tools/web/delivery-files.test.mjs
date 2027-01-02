@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Host} from '../../engine/web/host.mjs';
 
-const fakeHost = paths => ({generation:0,abort:new AbortController(),assetFiles:new Set(paths),files:[],modelFiles:[],modelFetches:new Set()});
+const fakeHost = paths => ({generation:0,abort:new AbortController(),bakedFiles:new Set(paths),files:[],modelFiles:[],modelFetches:new Set()});
 
 test('a delivery with raw pictures never requests an unmade colour bake',async()=>{
   const savedFetch=globalThis.fetch,savedLocation=globalThis.location,calls=[];
   globalThis.location={href:'https://example.test/game/'};
   globalThis.fetch=async url=>{calls.push(String(url));return new Response(new Uint8Array([7,9]));};
   try{
-    const host=fakeHost(['tile.png']);
+    const host=fakeHost([]);
     await Host.prototype.fetchFile.call(host,{path:'tile.png',baked:'tile.png.color.baked'});
     assert.deepEqual(calls,['https://example.test/game/assets/tile.png']);
     assert.deepEqual([...host.files[0].bytes],[7,9]);
@@ -22,7 +22,7 @@ test('a delivered bake is preferred and a server missing that listed file can st
   globalThis.location={href:'https://example.test/game/'};
   try{
     for(const missing of [false,true]){
-      const calls=[],host=fakeHost(['tile.png','tile.png.color.baked']);
+      const calls=[],host=fakeHost(['tile.png.color.baked']);
       globalThis.fetch=async url=>{calls.push(String(url));return missing&&String(url).endsWith('.baked')?new Response('',{status:404}):new Response(new Uint8Array([4,2]));};
       await Host.prototype.fetchFile.call(host,{path:'tile.png',baked:'tile.png.color.baked'});
       assert.deepEqual(calls,missing?['https://example.test/game/assets/tile.png.color.baked','https://example.test/game/assets/tile.png']:['https://example.test/game/assets/tile.png.color.baked']);
@@ -35,10 +35,10 @@ test('the delivery file list is available to file requests made while the game o
   const savedFetch=globalThis.fetch,savedLocation=globalThis.location,savedInstantiate=WebAssembly.instantiate,calls=[];
   globalThis.location={href:'https://example.test/game/'};
   let pending;
-  const host={...fakeHost([]),saved:new Map(),renderer:{format:'rgba8unorm-srgb',flush:async()=>{}},watchRenderer(){},readStorage:async()=>{},readAssetManifest:Host.prototype.readAssetManifest,imports:()=>({}),withBytes:(values,fn)=>fn(0,0),settled:async()=>{},listen(){}};
+  const host={...fakeHost([]),saved:new Map(),renderer:{format:'rgba8unorm-srgb',flush:async()=>{}},watchRenderer(){},readStorage:async()=>{},readBakedManifest:Host.prototype.readBakedManifest,imports:()=>({}),withBytes:(values,fn)=>fn(0,0),settled:async()=>{},listen(){}};
   globalThis.fetch=async url=>{
     const path=String(url);calls.push(path);
-    if(path==='./files.json')return new Response(JSON.stringify(['tile.png','tile.png.color.baked']));
+    if(path==='./baked.json')return new Response(JSON.stringify(['tile.png.color.baked']));
     if(path==='./images.json')return new Response('[]');
     return new Response(new Uint8Array([4,2]));
   };
@@ -56,7 +56,7 @@ test('missing or malformed delivery lists name the rebuild instead of starting w
   try{
     for(const response of [new Response('',{status:404}),new Response('{}'),new Response('[1]')]){
       globalThis.fetch=async()=>response;
-      await assert.rejects(Host.prototype.readAssetManifest.call(fakeHost([])),/files\.json|rebuild/i);
+      await assert.rejects(Host.prototype.readBakedManifest.call(fakeHost([])),/baked\.json|rebuild/i);
     }
   }finally{globalThis.fetch=savedFetch;}
 });

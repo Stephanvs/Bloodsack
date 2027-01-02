@@ -22,7 +22,7 @@ test "a kept score survives a worse result" {
 
 ## 9. Save the whole run and go on later
 
-Find: checkpoint the game, save and continue, resume the complete run.
+<!-- find: checkpoint the game, save and continue, resume the complete run. -->
 
 `sack.snapshot` turns the world and the context into bytes. `sack.restore` reads them back, and the run goes on as if it had never stopped. A snapshot from another build of the game is refused, and the message names the field that changed.
 

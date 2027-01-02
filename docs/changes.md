@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Guide search words stay out of the reader's way.** Recipe vocabulary lives in hidden HTML comments, which the local search index reads. The guide checker refuses a visible `Find:` line.
+
 - **A flat game has two more milliseconds in every frame.** The host asked in each frame whether the picture needs 3D, and the layers listed all their programs to answer. They no longer do. A layer of your own with a long `prepare` may return early while `p.only_asks`.
 - **Sculpted heights use readable tenths of a millimetre.** Brushes round a changed local height to 0.0001 metre before previewing, recording and saving it. A result returning within that distance of its base restores the exact original height and removes the authored record; the base is never rounded. [Shaping ground while it stands still](guide/terrain.md#shaping-ground-while-it-stands-still) explains the five brushes, Save, play's craters, base changes and limits. Shape ground now shares a wrapping row with Build level and stays quiet while unarmed.
 
@@ -13,13 +15,13 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 - **The guide joins a small cave together.** One checked 2D recipe combines dark ambient light, a lamp, a tile opened for walking and shadows, and a flat effect at one tenth of its authored size. Whole-effect scale belongs on `Transform3`; `fx.Params.size` changes particle size alone. The guide also shows a file-loading test helper, inclusive fill bounds, replay's starting saves and the current manual engine-update path. An update command is proposed, not implemented.
 
-- **Browser deliveries know their asset files.** `sack build --web` writes `files.json` from the exact list it copies. The host reads it before opening the game and tries a preferred baked asset only when that file was delivered. Raw-only builds no longer make speculative `.color.baked` requests. A listed bake that a server lost can still fall back to its raw source.
+- **Browser deliveries know their baked assets.** `sack build --web` writes `baked.json` from the `.baked` files it copies, or `[]` when there are none. World pages stay out of this startup list. The host reads it before opening the game and tries a preferred baked asset only when that file was delivered. Raw-only builds no longer make speculative `.color.baked` requests. A listed bake that a server lost can still fall back to its raw source.
 
 - **A check says what follows its tests.** `sack check` announces terrain, determinism, system reachability, asset and inspector work before each phase starts. Status goes to stderr; compiler answers and the final result keep their output. A failed proof still lets the later checks name their own problems.
 
 - **An exact lookup explains the type and its functions.** `sack find worlds.Grid` prints its public declaration, comment and associated function names. Types found by purpose list their functions too. Optional names say `sack add NAME` when the game lacks the dependency, including copied examples in a moved game. `phys2.Shape.box` points to the 2D rectangle and names the 3D counterpart. Blood's own `blood show` is unchanged.
 
-- **More author tasks have checked recipes.** The guide now shows patrol routes, ordinary bullet entities, animation switching, a prop in an animated hand, facing a target, terrain material painting, window size, checkpoints, backward playback and reading CPU frame costs. Each has a `Find:` line. Ten affected guide programs pass 12 tests, and ten deliberate breaks are caught. The independent search scores remain the recorded first results; there is no third scoring round.
+- **More author tasks have checked recipes.** The guide now shows patrol routes, ordinary bullet entities, animation switching, a prop in an animated hand, facing a target, terrain material painting, window size, checkpoints, backward playback and reading CPU frame costs. Each has hidden search words. Ten affected guide programs pass 12 tests, and ten deliberate breaks are caught. The independent search scores remain the recorded first results; there is no third scoring round.
 
 - **Purpose search reads whole comments and guide sections.** Its local corpus also includes public fields and example-game comments. Word forms, general game vocabulary, rarity, nearby words and document length help natural questions. The first independent method evaluation reaches 19 of 30 useful top-three answers; search tuning stops there, and [the report](design/trials/author-usability-search.md) keeps every miss. The tool builds a disposable index in `build/sack-find.json`, refreshed by input names, sizes and modification times. New games copy the small vocabulary source; older games keep the Markdown lookup fallback. No generated corpus is tracked or copied.
 

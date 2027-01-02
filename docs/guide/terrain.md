@@ -425,7 +425,7 @@ transaction. Use `flush()` and wait for `saved()` for Save and quit.
 
 ### Paint a terrain material
 
-Find: paint ground textures, paint terrain materials, blend the ground surface.
+<!-- find: paint ground textures, paint terrain materials, blend the ground surface. -->
 
 `sack add worlds` brings the terrain source. Its four material slots are numbered 0 through 3. Queue a soft brush in source-local metres, keep its ticket, and poll it. `None` erases the override toward automatic placement. For a four-way blend use `paint_weights`. The existing `stand_on_pages`, or `finish_edits` without physics, commits it in `fixed_update`; follow the source in `update` so missing pages can arrive.
 
