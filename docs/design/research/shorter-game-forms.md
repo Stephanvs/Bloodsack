@@ -21,7 +21,7 @@ Physical source lines before and after this change:
 
 The 3D starter contains no effects or effect bookkeeping, so this change adds no dependency or lines to it. Standalone GPU test drivers that manage their own stages can still hand over explicitly.
 
-The combined ordinary FX and Scenery run checked 104 cases. An existing randomized test caught a change to empty manual handovers; preserving that behaviour made its focused rerun pass. Six new presentation cases, four source-copy cases and all sixteen focused preview and changed-snapshot cases in a real generated inspector copy pass. Removing the world's preparation call, its no-op guard or the renderer diagnostic each makes a relevant new case fail. A marked resource without `sack.Presents` is refused by name. Processor and restored-stage cases are included.
+The combined ordinary FX and Scenery run checked 104 cases. An existing randomized test caught a change to empty manual handovers; preserving that behaviour made its focused rerun pass. Eight focused presentation cases, four source-copy cases and all sixteen focused preview and changed-snapshot cases in a real generated inspector copy pass. A positive split-view case also caught a diagnostic that looked for resource names instead of effect-pass names; the corrected diagnostic recognises both the first view's effect pass and later views' quad passes. A pre-aged effect started in late_update is handed over before the picture. Removing the world's preparation call, its no-op guard, preview preparation or the renderer diagnostic each makes a relevant new case fail, as does preparing before late_update. A marked resource without `sack.Presents` is refused by name. Processor and restored-stage cases are included.
 
 ## A local drawing frame
 
@@ -51,4 +51,34 @@ Last light's source goes from 376 to 375 physical lines: one `keep_min` replaces
 
 Seven record cases pass: signed minima, unsigned extrema, floating values, ties and worse values, an incompatible old value with its preserved copy, draw refusal, a host-entry round trip and non-finite floating values that cannot retain their type in JSON. Removing strict tie handling or reversing the maximum comparison makes a relevant case fail.
 
-Full repository verification remains pending CI. Picture and repeated frame-cost comparisons are recorded after all four changes.
+## Picture and frame-cost method
+
+The before executable uses joined `6ba6e9f5`; the after executable uses `277871fd`. Both build `last_light.pictures.main` for release with Blood 0.0.30. The case is rain, seed 4, at 1280 by 720. Pictures use the same exact frame and are captured separately from timing.
+
+Before collecting timing samples, the comparison bound is set at a 5% increase in median frame cost. Three pairs alternate before/after, after/before, before/after. Each executable warms for 210 frames, then collects 120 CPU frame samples and 60 hardware GPU frame samples through the existing native Vulkan witness. Queue idle and query readback stay outside the measured CPU interval. Every run must have zero pipeline misses. Per-run medians and the median of those three medians are reported; this is one example, not a bound for every game.
+
+The before and after PNG files are byte-identical, with SHA256 `902c43d3fc5fd96c6f8c39a5575fbbd5b9d10ccb2252e6cdc27b5134835fc662`. [The common picture](shorter-game-forms/rain.png) and [all samples](shorter-game-forms/results.json) are retained.
+
+| Frame cost | Before median, ms | After median, ms | Range of before run medians | Range of after run medians |
+|---|---:|---:|---:|---:|
+| CPU | 1.855 | 1.474 | 1.664 to 2.527 | 1.412 to 1.808 |
+| Hardware GPU | 2.477 | 2.476 | 2.475 to 2.493 | 2.474 to 2.486 |
+
+All six runs had zero pipeline misses. GPU median cost differs by -0.05%, within the predeclared 5% regression bound. No paired CPU median increased. CPU variation is too large to claim a speedup or a fine CPU-overhead bound from these samples. The result is no observed added frame cost in this example, with an identical picture; it is not a universal performance claim or a new browser measurement.
+
+## Final checks
+
+| Check | Result |
+|---|---|
+| Core package | 505 passed |
+| Renderer package | 193 passed |
+| Inspector package | 88 passed |
+| Tool package | 185 passed, one Linux-only skip |
+| FX and Scenery packages | 104 cases verified through the package run and corrected-case rerun, plus the later split-view and late-update cases |
+| Real generated inspector | 16 focused preview and changed-snapshot cases passed; rooted-crown builder catalogue, Add and Duplicate case passed |
+| Changed examples | 12 Last light and six Skates cases passed; the changed Last light win/relaunch case passed again; rooted-tree level example passed |
+| Freshly generated 3D starter | Four tests passed |
+| Guide and API | Moving-smoke program passed; all markers and generated API checks passed |
+| Compiler refusals | Missing Presents implementation and nonuniform frame scale both refused by name |
+
+Targeted follow-up counts overlap package counts. Tests ran locally in two sequential lanes at most. GPU pictures and timing used the approved runner, with hidden windows and no audio device or desktop input. Full repository and platform verification remain pending CI.
