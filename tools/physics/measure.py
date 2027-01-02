@@ -73,9 +73,16 @@ deadline = started + 450
 report = dict(source=metadata['source'], source_dirty=metadata.get('source_dirty', False), compiler=metadata['compiler'],
               executable_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
               method='240 steps at 1/60; both worlds retained, alternating 60-step blocks; block/round order reversed; CPU counter intervals exclude setup and quality',
+              digest_scope='body pose/velocity/spin only; complete archive comparisons are separate',
               serial_mask=one_mask, parallel_mask=all_mask.value, rounds=1 if args.smoke else args.rounds, rows=[])
 fingerprints = json.loads((exe.parent / 'input-fingerprints.json').read_text(encoding='utf-8'))
-report['input_trees_sha256'] = {group: hashlib.sha256(json.dumps({key: value for key, value in fingerprints.items() if key.startswith(group + '/')}, sort_keys=True).encode()).hexdigest() for group in ['ours', 'bones']}
+fingerprints = {key.replace('\\', '/'): value for key, value in fingerprints.items()}
+report['input_trees_sha256'] = {}
+for group in ['ours', 'bones']:
+    entries = {key: value for key, value in fingerprints.items() if key.startswith(group + '/')}
+    if not entries:
+        raise RuntimeError(f'The prepared {group} source fingerprint is empty')
+    report['input_trees_sha256'][group] = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
 for round_no in range(report['rounds']):
     for scene, count, threads in (cases if round_no % 2 == 0 else list(reversed(cases))):
         child = subprocess.Popen([str(exe), 'paired', scene, str(count), str(round_no)], cwd=exe.parent,
@@ -110,10 +117,10 @@ for scene in {case[0] for case in cases}:
         rows = [row for row in report['rows'] if row['scene'] == scene and row['engine'] == who]
         if who == 'ours':
             assert len({row['positions_sha256'] for row in rows}) == 1, (scene, who, 'different final positions')
-            assert len({row['digest'] for row in rows}) == 1, (scene, 'different full solver digests')
+            assert len({row['digest'] for row in rows}) == 1, (scene, 'different body digests')
         else:
             for threads in {row['threads'] for row in rows}:
                 assert len({row['positions_sha256'] for row in rows if row['threads'] == threads}) == 1, (scene, who, threads, 'different repeat positions')
 report['elapsed_seconds'] = time.perf_counter() - started
 args.out.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
-print(f"PASS phys3 states match across rounds/widths; reference repeats match within width; elapsed {report['elapsed_seconds']:.1f}s", flush=True)
+print(f"PASS phys3 body digests/poses match across rounds/widths; reference repeats match within width; elapsed {report['elapsed_seconds']:.1f}s", flush=True)

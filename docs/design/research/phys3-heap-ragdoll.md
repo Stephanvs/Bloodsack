@@ -72,7 +72,7 @@ not a claim of equivalent physical quality or a universal engine speed ratio.
 Separate per-step inspection on the identical starts records a **212.52654 mm**
 maximum ragdoll joint gap over the first four seconds. The heap has no joints.
 No moving body is below the floor in either engine’s final state. The current
-engine’s full solver digest matches across all rounds and the earlier busy
+engine's body pose/velocity/spin digest matches across all rounds and the earlier busy
 one/all-thread controls. Those controls establish state equality only; their
 run-by-run timings are excluded from this baseline.
 
@@ -80,7 +80,7 @@ Cross-machine execution and complete regression verification remain pending.
 The 200-body ground protection, stack duration and ragdoll-gap checks must pass
 again for any accepted solver change. No solver source has changed at this stage.
 
-Retained reference tree fingerprint: `44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`.
+Retained reference tree fingerprint: `852c408ee9d0405e7f0192bbb89cf9c09426c82c1e363c5613c4a3876eb555a8`.
 It identifies the local retained snapshot, not today’s Bones HEAD. The exact input
 file fingerprints and executable hash are retained below.
 
@@ -126,11 +126,116 @@ log ratio as a percentage; the table gives medians across the three rounds.
 | 2,000 mixed bodies | +0.65% | 5.52% | No demonstrated gain |
 | 160 ragdolls | -10.67% | 3.60% | Slower; discard |
 
-All three ragdoll rounds were slower. Full final solver digests and poses match
+All three ragdoll rounds were slower. Final body digests and poses match
 the frozen source in all rounds. Separate per-step inspection retains the exact
 212.52654 mm peak joint gap, with no final body below the floor. The new inactive-row regression passes and a
 deliberately omitted cached-impulse removal fails its assertion. That test is
 retained; the branch in the solver is removed. This is the first consecutive
 attempt below the required five-percent gain.
 
+`Space.digest()` hashes body poses, velocities and spin. It does not cover
+cached contact/joint impulses. The initial label describing it as a complete
+solver-state comparison was too broad; complete archive checks are separate
+and required before accepting a solver change.
+
 [Raw candidate/bookend blocks and complete-step counters](phys3-heap-ragdoll/attempt-inactive.json).
+
+## Attempt 2: uniform joint batches, discarded
+
+The second candidate kept hinge and non-hinge joints in separate eight-wide
+batches within the existing independent colours. A uniform hinge batch skipped
+the unused three-axis friction inverse and solve; a non-hinge batch skipped
+hinge friction. The same zero-impulse tensor operations were retained. No
+colour dependency, thread schedule, stiffness or substep count changed.
+The independent scalar oracle was expanded to uniform and mixed full/partial
+batches and passed all eight test seeds.
+
+The same three reversed-order, candidate-between-bookends rounds give:
+
+| Workload | Whole-step cycle gain | Bookend drift | Decision |
+|---|---:|---:|---|
+| 2,000 mixed bodies | +7.05% | 14.47% | No demonstrated gain; joint code is unused here |
+| 160 ragdolls | +1.90% | 2.82% | Below five percent and within drift; discard |
+
+The crowd gains by round are +5.05%, -5.10% and +1.90%. Final body digests and
+poses match in all comparison runs. This is the second consecutive attempt
+below the required gain on its intended workload. Stop optimization here.
+Both trial solver edits are removed; the production solver remains byte-identical
+to the joined baseline. The broader scalar oracle is retained.
+
+[Raw second-trial counters](phys3-heap-ragdoll/attempt-uniform.json) and
+[exact rejected source diff and hashes](phys3-heap-ragdoll/trial-uniform-source.json).
+
+## Complete saved-state comparison
+
+The archive witness writes `Space.to_bytes()` after each step, including bodies,
+shapes, contacts, joint impulses, sleep and pending state. The Python reader
+compares every byte and keeps only one pair of archives at a time; it writes no
+archive files. This is distinct from the body-only digest used during timing.
+
+```sh
+python tools/physics/build_archives.py BASE_FIXTURE CANDIDATE_FIXTURE
+python tools/physics/archives.py --base BASE_FIXTURE --candidate CANDIDATE_FIXTURE --widths 1,2,3,all --out .scratch/archive-check.json
+```
+
+Archive executables are built separately from the already frozen performance
+executables, without copying or changing either fixture's solver sources.
+The completed results and release proof counts are recorded below.
+
+The retained input metadata originally used Windows path separators. The initial
+slash-only tree grouping was empty; keys and aggregate fingerprints are corrected
+and the original values retained in the raw report. Timing/counter samples are unchanged.
+
+## All-thread baseline and one repeat
+
+The coordinator held its next verification round while these runs used the shared
+measurement runner. Other workers could still compile. Each set has three rounds,
+32 available logical threads and the same 60-step interleaving as the one-core run.
+The actual measured sets took 9.2 and 11.4 seconds, excluding the runner queue wait.
+
+The first set exceeded the agreed 15% threshold: heap run-median wall spread was
+48.04%, while its cycle spread was 14.09%. One complete repeat was requested and
+performed. The repeat still has 36.23% heap wall spread, and crowd spreads of 30.16%
+in wall time and 28.23% in cycles. Both sets are retained; no further repeat or
+selection of a favourable set is used. These are noisy baseline observations.
+
+Spread is `100 * (maximum / minimum - 1)` across the three run medians or cycle costs.
+CPU milliseconds are Windows process accounting, not critical-path elapsed time.
+
+| Set | Scene | Engine | Median wall, ms | Fastest run, ms | Mcycles/step | CPU ms/step | Wall spread | Cycle spread |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | heap | ours | 3.049 | 2.816 | 53.671 | 15.169 | 48.04% | 14.09% |
+| 1 | heap | bones | 1.804 | 1.730 | 38.479 | 11.393 | 14.50% | 11.89% |
+| 1 | dolls | ours | 5.527 | 5.353 | 44.951 | 13.411 | 9.53% | 8.56% |
+| 1 | dolls | bones | 1.404 | 1.376 | 29.456 | 10.547 | 2.58% | 4.45% |
+| 2 | heap | ours | 4.586 | 3.528 | 63.947 | 16.992 | 36.23% | 13.35% |
+| 2 | heap | bones | 2.295 | 2.028 | 45.081 | 10.026 | 14.68% | 10.71% |
+| 2 | dolls | ours | 7.398 | 6.238 | 56.965 | 16.146 | 30.16% | 28.23% |
+| 2 | dolls | bones | 1.673 | 1.536 | 34.124 | 8.919 | 22.70% | 14.15% |
+
+[First all-thread set](phys3-heap-ragdoll/baseline-all-1.json) and
+[one requested repeat](phys3-heap-ragdoll/baseline-all-2.json).
+
+## Verification and disposition
+
+- Release `phys3`: **302/302** tests pass; no failures, skips or refusals.
+- Release `phys3_check`: **78/78** tests pass, including ground, stacks and threads;
+  no failures, skips or refusals.
+- The first discarded trial matches the frozen serial archive after each of 240
+  heap and crowd steps. The second matches on 1, 2, 3 and 32 threads.
+- In total, **2,400 complete saved-state pairs**,
+  **5,665,080,140 bytes**, compare exactly.
+  This includes contacts and joint impulses, not just body digests.
+- Peak ragdoll stretch remains **212.52654 mm** on the retained 240-step start.
+- All **49** non-test/non-benchmark `phys3` source files match the joined baseline
+  byte for byte. No runtime optimization or recording change is retained.
+
+[First trial archives](phys3-heap-ragdoll/archives-inactive.json),
+[second trial archives](phys3-heap-ragdoll/archives-uniform.json) and
+[complete production source identity](phys3-heap-ragdoll/production-source-identity.json).
+
+The speed targets remain unmet. Two consecutive attempts on the intended crowd
+workload failed to demonstrate a five-percent cycle gain, so optimization stopped
+as requested. Cross-machine execution and whole-repository verification remain for CI.
+The next piece is a separate reading/counting account of the cycle gap; it changes
+no solver algorithm.

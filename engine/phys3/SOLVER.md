@@ -328,6 +328,11 @@ bad pile. A worst case by itself is not a quality gate for a chaotic scene.
 
 ## Speed
 
+The [2 January 2027 measurement record](../../docs/design/research/phys3-heap-ragdoll.md)
+repeats the retained heap and crowd comparison on current source, with one-core
+cycles, noisy all-thread observations and two rejected solver experiments. No
+runtime change from those experiments is retained.
+
 A step of 5,000 boxes goes through about 10 MB of data. The arithmetic is quick. The wait for memory is what costs, and all the more when other programs use the same cache. Most of the points below are about that.
 
 - **Eight at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD. So is what each body needs before the solver and after it.
