@@ -241,7 +241,8 @@ priv fn rebuild(mut t: Tree) {
     for x in leaves { boxes.push(t.nodes[x.to_u64()].bounds) }
     let order: Vec<u32> = []
     for i in 0..leaves.len() { order.push(i.to_u32()) }
-    t.root = build(mut t, boxes, leaves, mut order, 0, leaves.len(), NONE)
+    let ordered_zeroes = mixed_zeroes(boxes)
+    t.root = build(mut t, boxes, leaves, mut order, 0, leaves.len(), NONE, ordered_zeroes)
 }
 
 /// Hands every item whose box overlaps `bounds` to `f`.
@@ -304,14 +305,28 @@ fn Tree.of(boxes: Vec<Bounds>) -> Tree {
         order.push(i.to_u32())
         leaves.push(take_node(mut t, Node { bounds: boxes[i], parent: NONE, left: NONE, right: 0, item: i.to_u32(), height: 0 }))
     }
-    t.root = build(mut t, boxes, leaves, mut order, 0, boxes.len(), NONE)
+    let ordered_zeroes = mixed_zeroes(boxes)
+    t.root = build(mut t, boxes, leaves, mut order, 0, boxes.len(), NONE, ordered_zeroes)
     t.count = boxes.len()
     t
 }
 
+@inline
+priv fn mixed_zeroes(boxes: [Bounds]) -> bool {
+    let positive: u32 = 0; let negative: u32 = 0
+    for b in boxes {
+        let values = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        for axis in 0..6u64 {
+            let bits = values[axis].to_bits(); let mask = 1u32 << axis.to_u32()
+            if bits == 0 { positive |= mask } else if bits == 0x80000000 { negative |= mask }
+        }
+    }
+    (positive & negative) != 0
+}
+
 /// Builds the node over `order[from..to]`, splitting at the middle item along the widest axis. Item `i` has
 /// the box `boxes[i]` and the leaf `leaves[i]`.
-priv fn build(mut t: Tree, boxes: Vec<Bounds>, leaves: Vec<u32>, mut order: Vec<u32>, from: u64, to: u64, parent: u32) -> u32 {
+priv fn build(mut t: Tree, boxes: Vec<Bounds>, leaves: Vec<u32>, mut order: Vec<u32>, from: u64, to: u64, parent: u32, ordered_zeroes: bool) -> u32 {
     let first = order[from]
     if to - from == 1 {
         t.nodes[leaves[first.to_u64()].to_u64()].parent = parent
@@ -328,21 +343,52 @@ priv fn build(mut t: Tree, boxes: Vec<Bounds>, leaves: Vec<u32>, mut order: Vec<
     }
     let wide = hi.sub(lo)
     let axis: u32 = if wide.x >= wide.y && wide.x >= wide.z { 0 } else if wide.y >= wide.z { 1 } else { 2 }
-    let part = order.slice(from, to)
-    part.sort_by { a, b =>
-        let ka = along_axis(boxes[a.to_u64()].center(), axis)
-        let kb = along_axis(boxes[b.to_u64()].center(), axis)
-        if ka < kb { .Less } else if kb < ka { .Greater } else { a.cmp(b) }
-    }
-    for i in from..to { order[i] = part[i - from] }
     let mid = from + (to - from) / 2
+    if ordered_zeroes { sort_boxes(boxes, mut order, from, to, axis) }
+    else { split_boxes(boxes, mut order, from, to, mid, axis) }
     let at = take_node(mut t, Node { bounds, parent, left: NONE, right: NONE, item: NONE, height: 0 })
-    let left = build(mut t, boxes, leaves, mut order, from, mid, at)
-    let right = build(mut t, boxes, leaves, mut order, mid, to, at)
+    let left = build(mut t, boxes, leaves, mut order, from, mid, at, ordered_zeroes)
+    let right = build(mut t, boxes, leaves, mut order, mid, to, at, ordered_zeroes)
     t.nodes[at.to_u64()].left = left
     t.nodes[at.to_u64()].right = right
     t.nodes[at.to_u64()].height = 1 + std.num.max(t.nodes[left.to_u64()].height, t.nodes[right.to_u64()].height)
     at
+}
+
+@inline
+priv fn box_before(boxes: [Bounds], a: u32, b: u32, axis: u32) -> bool {
+    let ka = along_axis(boxes[a.to_u64()].center(), axis); let kb = along_axis(boxes[b.to_u64()].center(), axis)
+    ka < kb || (!(kb < ka) && a < b)
+}
+
+/// Only the two halves matter: children choose their own axis next. Median selection gives exactly
+/// the old sorted child sets, including the item-number tie break, without one allocation per node.
+priv fn split_boxes(boxes: [Bounds], mut order: Vec<u32>, from: u64, to: u64, mid: u64, axis: u32) {
+    let low = from; let high = to
+    for _ in 0..64 {
+        if high - low <= 1 { return }
+        let a = order[low]; let b = order[low + (high - low) / 2]; let c = order[high - 1]
+        let pivot = if box_before(boxes, a, b, axis) {
+            if box_before(boxes, b, c, axis) { b } else if box_before(boxes, a, c, axis) { c } else { a }
+        } else { if box_before(boxes, a, c, axis) { a } else if box_before(boxes, b, c, axis) { c } else { b } }
+        let at = low
+        for i in low..high { if order[i] == pivot { at = i; break } }
+        let end = order[high - 1]; order[high - 1] = pivot; order[at] = end
+        let first = low
+        for i in low..high - 1 { if box_before(boxes, order[i], pivot, axis) { let held = order[first]; order[first] = order[i]; order[i] = held; first += 1 } }
+        order[high - 1] = order[first]; order[first] = pivot
+        if first == mid { return }
+        if first < mid { low = first + 1 } else { high = first }
+    }
+    // Adversarial input remains bounded by the existing library sort and the same exact ordering.
+    sort_boxes(boxes, mut order, low, high, axis)
+}
+
+/// Equal zeroes can have different signs. Preserve the old reduction order for those inputs.
+/// Slice sorting uses stack index planes for small nodes, without copying their elements.
+priv fn sort_boxes(boxes: [Bounds], mut order: Vec<u32>, from: u64, to: u64, axis: u32) {
+    let part = order.items.slice_mut(from, to)
+    part.sort_by { a, b => if box_before(boxes, a, b, axis) { .Less } else if box_before(boxes, b, a, axis) { .Greater } else { .Equal } }
 }
 
 @inline

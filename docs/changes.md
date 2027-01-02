@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- Digging in terrain with a 6 m brush costs about 2.5 ms a step instead of 7 to 12 ms, and building collision for any mesh is quicker. [Measurements and limits](design/research/terrain-build.md).
+
 - **The inspector builds file-level arrangements.** Build level searches kinds and their comments, marks required values and places on a grid; Shift repeats. Duplicate or Ctrl+D keeps authored values. Delete names children and Undo restores components and links. Source lines follow the last of their kind in its writing style. Adoption uses current declared-kind values and warns about the code spawn. Three Turn rings choose their axes, and obscured selected bounds show faintly. `BuildBoard`, `BuildKind` and `BuildField` describe the new panel; the generated inspector-only `worlds.editor_world` adapter needs no game registration. Guarded `arrange 1` input replays in ordinary games; unsupported outside owners, cached terrain, streamed levels and games with `fx.Stage` refuse by name. [Proof and limits](design/research/design-view-step-three.md).
 - **Browser particles have a distinct arithmetic contract.** WGSL cannot preserve native `precise` float operations. Browser GPU particles are visual state and need not be bit-equal to CPU or native particles; their integer budget remains enforced. Gameplay reads a separate CPU stage on every platform. GPU readback through `vfx.Vfx.read` and `counts` remains a test/tool operation.
 
