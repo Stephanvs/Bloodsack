@@ -1,3 +1,4 @@
+#include "words.slang"
 #include "output.slangh"
 // Writes the particles that are balls of smoke into a fog grid, and works out how much sun reaches
 // into them.
@@ -30,7 +31,7 @@ COMPUTE_READ(StructuredBuffer<uint>, looks, 4);
 COMPUTE_READ(StructuredBuffer<Particle>, pool, 5);
 COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), out_a, 0);
 COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), out_b, 1);
-COMPUTE_WRITE(RWStructuredBuffer<uint>, puffs, 2);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, puffs, 2);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 3);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, args, 4);   // A dispatch over the box, and what a parallel sum asks.
 
@@ -74,16 +75,16 @@ Puff puff_at(uint i)
 {
     uint o = PUFF_AT + i * PUFF_WORDS;
     Puff p;
-    p.pos = asfloat(uint3(puffs[o], puffs[o + 1], puffs[o + 2]));
-    p.r = asfloat(puffs[o + 3]);
-    p.color = asfloat(uint3(puffs[o + 4], puffs[o + 5], puffs[o + 6]));
-    p.density = asfloat(puffs[o + 7]);
+    p.pos = asfloat(uint3(VFX_LOAD(puffs[o]), VFX_LOAD(puffs[o + 1]), VFX_LOAD(puffs[o + 2])));
+    p.r = asfloat(VFX_LOAD(puffs[o + 3]));
+    p.color = asfloat(uint3(VFX_LOAD(puffs[o + 4]), VFX_LOAD(puffs[o + 5]), VFX_LOAD(puffs[o + 6])));
+    p.density = asfloat(VFX_LOAD(puffs[o + 7]));
     return p;
 }
-float3 box_low() { return float3(disordered(puffs[1]), disordered(puffs[2]), disordered(puffs[3])); }
-float3 box_high() { return float3(disordered(puffs[4]), disordered(puffs[5]), disordered(puffs[6])); }
-uint3 box_cells() { return uint3(puffs[7], puffs[8], puffs[9]); }
-float box_cell() { return asfloat(puffs[10]); }
+float3 box_low() { return float3(disordered(VFX_LOAD(puffs[1])), disordered(VFX_LOAD(puffs[2])), disordered(VFX_LOAD(puffs[3]))); }
+float3 box_high() { return float3(disordered(VFX_LOAD(puffs[4])), disordered(VFX_LOAD(puffs[5])), disordered(VFX_LOAD(puffs[6]))); }
+uint3 box_cells() { return uint3(VFX_LOAD(puffs[7]), VFX_LOAD(puffs[8]), VFX_LOAD(puffs[9])); }
+float box_cell() { return asfloat(VFX_LOAD(puffs[10])); }
 
 // The slopes to the left and to the right of all that a circle covers, for somebody at the origin who looks along the second axis.
 float2 slopes(float2 at, float r)
@@ -174,11 +175,11 @@ void collect_puffs_cs(uint3 thread : SV_DispatchThreadID)
     // What is out of the picture throws its shade into it all the same.
     [unroll] for (uint i = 0; i < 3; i++)
     {
-        InterlockedMin(puffs[1 + i], ordered(at[i] - q.r));
-        InterlockedMax(puffs[4 + i], ordered(at[i] + q.r));
+        ATOMIC_MIN(puffs[1 + i], ordered(at[i] - q.r));
+        ATOMIC_MAX(puffs[4 + i], ordered(at[i] + q.r));
     }
     if (!blocks_of(q, lo, hi)) return;
-    for (uint z = lo.z; z <= hi.z; z++) for (uint y = lo.y; y <= hi.y; y++) for (uint x = lo.x; x <= hi.x; x++) InterlockedAdd(puffs[COUNT_AT + (z * BLOCKS.y + y) * BLOCKS.x + x], 1);
+    for (uint z = lo.z; z <= hi.z; z++) for (uint y = lo.y; y <= hi.y; y++) for (uint x = lo.x; x <= hi.x; x++) ATOMIC_ADD(puffs[COUNT_AT + (z * BLOCKS.y + y) * BLOCKS.x + x], 1);
 }
 
 // Divides the box into cubes, as small as their number allows.
@@ -186,7 +187,7 @@ void collect_puffs_cs(uint3 thread : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void size_box_cs()
 {
-    bool none = puffs[1] == 0xffffffffu;
+    bool none = VFX_LOAD(puffs[1]) == 0xffffffffu;
     float3 size = none ? 1 : max(box_high() - box_low(), 1e-3);
     float cell = max(pow(size.x * size.y * size.z / float(MOST_SHADED), 1.0 / 3), max(size.x, max(size.y, size.z)) / float(SHADE - 1));
     uint3 n = none ? 0 : clamp(uint3(ceil(size / cell)), 1, SHADE - 1);
@@ -205,15 +206,15 @@ void count_box_cs(uint3 thread : SV_DispatchThreadID)
     if (p.density == 0) return;
     uint3 lo, hi;
     parts_of(p, lo, hi);
-    for (uint z = lo.z; z <= hi.z; z++) for (uint y = lo.y; y <= hi.y; y++) for (uint x = lo.x; x <= hi.x; x++) InterlockedAdd(puffs[COUNT_AT + VIEW_BLOCKS + (z * BOX.y + y) * BOX.x + x], 1);
+    for (uint z = lo.z; z <= hi.z; z++) for (uint y = lo.y; y <= hi.y; y++) for (uint x = lo.x; x <= hi.x; x++) ATOMIC_ADD(puffs[COUNT_AT + VIEW_BLOCKS + (z * BOX.y + y) * BOX.x + x], 1);
 }
 
 void list(uint block, uint i)
 {
     uint left;
-    InterlockedAdd(puffs[COUNT_AT + block], 0xffffffffu, left);
-    uint at = puffs[FIRST_AT + block] + left - 1;
-    if (at < MOST_LISTED) puffs[LIST_AT + at] = i; else InterlockedAdd(puffs[11], 1);
+    VFX_ADD_OLD(puffs[COUNT_AT + block], 0xffffffffu, left);
+    uint at = VFX_LOAD(puffs[FIRST_AT + block]) + left - 1;
+    if (at < MOST_LISTED) puffs[LIST_AT + at] = i; else ATOMIC_ADD(puffs[11], 1);
 }
 
 [shader("compute")]
@@ -249,10 +250,10 @@ void box_density_cs(uint3 id : SV_DispatchThreadID)
     uint3 b = min(id * BOX / n, BOX - 1);
     uint block = VIEW_BLOCKS + (b.z * BOX.y + b.y) * BOX.x + b.x;
     uint4 sum = 0;
-    uint end = min(puffs[FIRST_AT + block + 1], MOST_LISTED);
-    for (uint k = puffs[FIRST_AT + block]; k < end; k++)
+    uint end = min(VFX_LOAD(puffs[FIRST_AT + block + 1]), MOST_LISTED);
+    for (uint k = VFX_LOAD(puffs[FIRST_AT + block]); k < end; k++)
     {
-        Puff p = puff_at(puffs[LIST_AT + k]);
+        Puff p = puff_at(VFX_LOAD(puffs[LIST_AT + k]));
         if (p.density < 0) continue;
         float r = max(p.r, cell * 1.2), thin = p.r / r;
         float3 d = at - p.pos;
@@ -292,10 +293,10 @@ void box_light_cs(uint3 id : SV_DispatchThreadID)
     float3 at = box_low() + cell * (float3(id) + 0.5);
     uint3 b = min(id * BOX / n, BOX - 1);
     uint block = VIEW_BLOCKS + (b.z * BOX.y + b.y) * BOX.x + b.x;
-    uint end = min(puffs[FIRST_AT + block + 1], MOST_LISTED);
+    uint end = min(VFX_LOAD(puffs[FIRST_AT + block + 1]), MOST_LISTED);
     uint4 sum = 0;
-    for (uint k = puffs[FIRST_AT + block]; k < end; k++) {
-        Puff p = puff_at(puffs[LIST_AT + k]);
+    for (uint k = VFX_LOAD(puffs[FIRST_AT + block]); k < end; k++) {
+        Puff p = puff_at(VFX_LOAD(puffs[LIST_AT + k]));
         if (p.density <= 0) continue;
         float r = max(p.r, cell * 1.2), thin = p.r / r;
         float3 d = at - p.pos;
@@ -325,7 +326,7 @@ void fill_fog_cs(uint3 id : SV_DispatchThreadID)
     float grain = 1;
     uint3 b = min(uint3(uvw * float3(BLOCKS)), BLOCKS - 1);
     uint block = (b.z * BLOCKS.y + b.y) * BLOCKS.x + b.x;
-    uint k = puffs[FIRST_AT + block], end = min(puffs[FIRST_AT + block + 1], MOST_LISTED);
+    uint k = VFX_LOAD(puffs[FIRST_AT + block]), end = min(VFX_LOAD(puffs[FIRST_AT + block + 1]), MOST_LISTED);
     if (k < end)
     {
         float2 s = (uvw.xy * 2 - 1) * float2(1, -1) * show.size.xy * 0.5 * show.right.w;
@@ -339,7 +340,7 @@ void fill_fog_cs(uint3 id : SV_DispatchThreadID)
         float2 smoke = float2(ends.y, ends.x);
         for (; k < end; k++)
         {
-            Puff p = puff_at(puffs[LIST_AT + k]);
+            Puff p = puff_at(VFX_LOAD(puffs[LIST_AT + k]));
             float3 to = p.pos - show.eye.xyz;
             float along = dot(to, ray), r = max(p.r, cell * 1.2), thin = p.r / r;
             float around = 1 - max(dot(to, to) - along * along, 0) / (r * r);

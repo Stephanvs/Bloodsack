@@ -1,3 +1,4 @@
+#include "words.slang"
 // The light that particles cast, and the lists of lights for each cell of the view.
 #include "sdl.slangh"
 #include "exact.slang"
@@ -16,8 +17,8 @@ COMPUTE_READ(StructuredBuffer<uint>, book, 0);
 COMPUTE_READ(StructuredBuffer<uint>, looks, 1);
 COMPUTE_READ(StructuredBuffer<Particle>, pool, 2);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, lamps, 0);
-COMPUTE_WRITE(RWStructuredBuffer<uint>, merged, 1);
-COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 2);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, merged, 1);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, work, 2);
 
 // Lights close to one another become one. Each place in `merged` stands for a cell of space, and
 // takes in every light in it. Whole numbers add up to the same in any order. A light that finds no
@@ -50,7 +51,7 @@ void clear_lamps_cs(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void merge_lamps_cs(uint3 thread : SV_DispatchThreadID)
 {
-    if (thread.x >= work[0]) return;
+    if (thread.x >= VFX_LOAD(work[0])) return;
     Particle p = pool[thread.x];
     if (p.slot == NONE || looks[p.slot * 32] == 0) return;
     uint slot = p.slot, row = looks[slot * 32 + 1], flat = looks[slot * 32 + 2];
@@ -77,7 +78,7 @@ void merge_lamps_cs(uint3 thread : SV_DispatchThreadID)
     for (uint k = 0; k < 32; k++)
     {
         uint was;
-        InterlockedCompareExchange(merged[place * WORDS], 0, key, was);
+        VFX_COMPARE_OLD(merged[place * WORDS], 0, key, was);
         if (was == 0 || was == key) break;
         if (k < 31) place = (place + 1) % PLACES;
     }
@@ -86,20 +87,20 @@ void merge_lamps_cs(uint3 thread : SV_DispatchThreadID)
     float strong = max(color.r, max(color.g, color.b));
     uint w = uint(clamp(strong * 64, 1.0, 4095.0));
     uint3 light = uint3(min(color, 1000.0) * 256 + 0.5);
-    InterlockedAdd(merged[o + 1], light.r);
-    InterlockedAdd(merged[o + 2], light.g);
-    InterlockedAdd(merged[o + 3], light.b);
-    InterlockedAdd(merged[o + 4], w);
-    InterlockedAdd(merged[o + 5], uint(inside.x) * w);
-    InterlockedAdd(merged[o + 6], uint(inside.y) * w);
-    InterlockedAdd(merged[o + 7], uint(inside.z) * w);
-    InterlockedMax(merged[o + 8], uint(range * 256));
+    ATOMIC_ADD(merged[o + 1], light.r);
+    ATOMIC_ADD(merged[o + 2], light.g);
+    ATOMIC_ADD(merged[o + 3], light.b);
+    ATOMIC_ADD(merged[o + 4], w);
+    ATOMIC_ADD(merged[o + 5], uint(inside.x) * w);
+    ATOMIC_ADD(merged[o + 6], uint(inside.y) * w);
+    ATOMIC_ADD(merged[o + 7], uint(inside.z) * w);
+    ATOMIC_MAX(merged[o + 8], uint(range * 256));
     // All that share a key share these.
     merged[o + 9] = asuint(float(at.x) * cell);
     merged[o + 10] = asuint(float(at.y) * cell);
     merged[o + 11] = asuint(float(at.z) * cell);
     uint n;
-    InterlockedAdd(work[2], 1, n);
+    VFX_ADD_OLD(work[2], 1, n);
 }
 
 // Adds the merged lights behind those the game gave.
@@ -111,15 +112,15 @@ void list_lamps_cs()
     for (uint i = 0; i < PLACES && n < MOST_LAMPS; i++)
     {
         uint m = i * WORDS;
-        if (merged[m] == 0 || merged[m + 4] == 0) continue;
-        float range = float(merged[m + 8]) / 256;
+        if (VFX_LOAD(merged[m]) == 0 || VFX_LOAD(merged[m + 4]) == 0) continue;
+        float range = float(VFX_LOAD(merged[m + 8])) / 256;
         float cell = exp2(floor(log2(max(range * 0.35, 1e-3))));
-        float w = float(merged[m + 4]);
+        float w = float(VFX_LOAD(merged[m + 4]));
         uint o = LAMP_AT + n * LAMP_WORDS;
         for (uint k = 0; k < 3; k++)
         {
-            lamps[o + k] = asuint(asfloat(merged[m + 9 + k]) + float(merged[m + 5 + k]) / w / 255 * cell);
-            lamps[o + 4 + k] = asuint(float(merged[m + 1 + k]) / 256);
+            lamps[o + k] = asuint(asfloat(VFX_LOAD(merged[m + 9 + k])) + float(VFX_LOAD(merged[m + 5 + k])) / w / 255 * cell);
+            lamps[o + 4 + k] = asuint(float(VFX_LOAD(merged[m + 1 + k])) / 256);
         }
         lamps[o + 3] = asuint(range);
         lamps[o + 7] = asuint(1.0);

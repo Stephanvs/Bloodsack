@@ -1,3 +1,4 @@
+#include "words.slang"
 // The passes that run once for each particle or birth. Every formula is the one of `engine/fx`, in
 // the same order, so the result has the same bits.
 #include "layout.slang"
@@ -5,7 +6,7 @@
 COMPUTE_SAMPLED(Sampler2D, scene_depth, 0);
 COMPUTE_READ(StructuredBuffer<uint>, book, 1);
 COMPUTE_READ(StructuredBuffer<uint>, orders, 2);
-COMPUTE_WRITE(RWStructuredBuffer<uint>, state, 0);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, state, 0);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 1);
 COMPUTE_WRITE(RWStructuredBuffer<Particle>, a, 2);
 COMPUTE_WRITE(RWStructuredBuffer<Particle>, b, 3);
@@ -394,7 +395,7 @@ void hit_scene(inout Particle p, inout Strike s, float scale, float3 force, floa
 void move_cs(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
-    if (i >= state[G_EXTENT]) return;
+    if (i >= VFX_LOAD(state[G_EXTENT])) return;
     Particle p = a[i];
     if (p.slot == NONE) { work[u.marks + i] = 0; return; }
     uint bed = bed_of(p.slot);
@@ -402,7 +403,7 @@ void move_cs(uint3 id : SV_DispatchThreadID)
     uint row = of_bed(bed, B_ROW), flat = of_bed(bed, B_FLAT);
     bool plane = (of_bed(bed, B_FLAGS) & IN_PLANE) != 0;
     float3 center = bed_f3(bed, B_CENTER);
-    float keep = asfloat(state[row_of(p.slot) + S_KEEP]);
+    float keep = asfloat(VFX_LOAD(state[row_of(p.slot) + S_KEEP]));
     p.was = p.pos;
 
     float3 force_sum = bed_f3(bed, B_BASE);
@@ -486,7 +487,7 @@ void move_cs(uint3 id : SV_DispatchThreadID)
     if (s.hit && (raises & ON_HIT) != 0)
     {
         uint at;
-        InterlockedAdd(state[G_EVENTS], 1, at);
+        VFX_ADD_OLD(state[G_EVENTS], 1, at);
         Event e;
         e.pos = s.pos; e.late = s.late; e.vel = s.vel; e.normal = s.normal;
         e.spare0 = 0; e.spare1 = 0;
@@ -504,12 +505,12 @@ void move_cs(uint3 id : SV_DispatchThreadID)
 void mark_cs(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
-    if (i >= state[G_EXTENT]) return;
+    if (i >= VFX_LOAD(state[G_EXTENT])) return;
     uint slot = a[i].slot;
     uint mark = 0;
     if (slot != NONE)
     {
-        float keep = asfloat(state[row_of(slot) + S_KEEP]);
+        float keep = asfloat(VFX_LOAD(state[row_of(slot) + S_KEEP]));
         if (keep >= 1.0 || stays(of_bed(bed_of(slot), B_KEY), a[i].id, keep)) mark = STAYS;
     }
     work[u.marks + i] = mark;
@@ -519,7 +520,7 @@ void give_back(uint trail)
 {
     if (trail == NONE) return;
     uint at;
-    InterlockedAdd(state[G_TRAILS], 1, at);
+    VFX_ADD_OLD(state[G_TRAILS], 1, at);
     trails[at] = trail;
 }
 
@@ -528,13 +529,13 @@ void give_back(uint trail)
 void drop_cs(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
-    if (i >= state[G_EXTENT]) return;
+    if (i >= VFX_LOAD(state[G_EXTENT])) return;
     uint slot = a[i].slot;
     if (slot == NONE) return;
     uint s = row_of(slot);
-    if (state[s + S_CLEAR] == 0) return;
-    uint rank = work[u.sums + i] - work[u.sums + state[s + S_BASE]];
-    if ((work[u.marks + i] & STAYS) != 0 && rank < state[s + S_LIMIT]) return;
+    if (VFX_LOAD(state[s + S_CLEAR]) == 0) return;
+    uint rank = work[u.sums + i] - work[u.sums + VFX_LOAD(state[s + S_BASE])];
+    if ((work[u.marks + i] & STAYS) != 0 && rank < VFX_LOAD(state[s + S_LIMIT])) return;
     give_back(a[i].trail);
     a[i].slot = NONE;
 }
@@ -550,7 +551,7 @@ uint find_bed(uint x, uint word)
     while (lo + 1 < hi)
     {
         uint mid = (lo + hi) / 2;
-        if (state[row_of(orders[list + mid]) + word] <= x) lo = mid; else hi = mid;
+        if (VFX_LOAD(state[row_of(orders[list + mid]) + word]) <= x) lo = mid; else hi = mid;
     }
     return orders[list + lo];
 }
@@ -599,16 +600,16 @@ Origin origin_of(uint slot, uint bed, uint item)
     float2 many = book_f2(row + E_COUNT);
     Particle from;
     uint mark = STAYS;
-    if (fed_on != ON_BIRTH && item < state[p + S_EXTENT])
+    if (fed_on != ON_BIRTH && item < VFX_LOAD(state[p + S_EXTENT]))
     {
-        mark = work[u.marks + state[p + S_BASE] + item];
+        mark = work[u.marks + VFX_LOAD(state[p + S_BASE]) + item];
         if (fed_on == ON_ALONG ? (mark & STAYS) == 0 : fed_on == ON_DEATH ? (mark & DIED) == 0 : (mark >> 2) == 0) return o;
-        from = a[state[p + S_BASE] + item];
+        from = a[VFX_LOAD(state[p + S_BASE]) + item];
     }
     else
     {
-        if (fed_on != ON_BIRTH) item -= state[p + S_EXTENT];
-        from = b[state[p + S_BORN_AT] + item];
+        if (fed_on != ON_BIRTH) item -= VFX_LOAD(state[p + S_EXTENT]);
+        from = b[VFX_LOAD(state[p + S_BORN_AT]) + item];
     }
     o.first = from.id;
     if (fed_on == ON_ALONG)
@@ -697,11 +698,11 @@ bool wanted(Origin o, uint bed, float keep, uint k, out uint id, out float late,
 void count_cs(uint3 thread : SV_DispatchThreadID)
 {
     uint i = thread.x;
-    if (i >= state[G_ITEMS]) return;
+    if (i >= VFX_LOAD(state[G_ITEMS])) return;
     uint slot = find_bed(i, S_ITEM_AT);
     uint bed = bed_of(slot), s = row_of(slot);
-    Origin o = origin_of(slot, bed, i - state[s + S_ITEM_AT]);
-    float keep = asfloat(state[s + S_KEEP]);
+    Origin o = origin_of(slot, bed, i - VFX_LOAD(state[s + S_ITEM_AT]));
+    float keep = asfloat(VFX_LOAD(state[s + S_KEEP]));
     uint n = 0, id;
     float late, life;
     for (uint k = 0; k < o.count; k++) if (wanted(o, bed, keep, k, id, late, life)) n++;
@@ -830,16 +831,16 @@ void spot(uint row, uint flat, bool plane, uint flags, uint key, uint id, float 
 [numthreads(64, 1, 1)]
 void bear_cs(uint3 thread : SV_DispatchThreadID)
 {
-    uint at = state[G_LEVEL_BORN] + thread.x;
-    if (at >= state[G_BORN]) return;
+    uint at = VFX_LOAD(state[G_LEVEL_BORN]) + thread.x;
+    if (at >= VFX_LOAD(state[G_BORN])) return;
     uint slot = find_bed(at, S_BORN_AT);
     uint bed = bed_of(slot), s = row_of(slot);
-    float keep = asfloat(state[s + S_KEEP]);
+    float keep = asfloat(VFX_LOAD(state[s + S_KEEP]));
 
     // The item that holds this birth, and which of the item's births it is.
-    uint lo = state[s + S_ITEM_AT], hi = lo + state[s + S_ITEMS];
+    uint lo = VFX_LOAD(state[s + S_ITEM_AT]), hi = lo + VFX_LOAD(state[s + S_ITEMS]);
     uint item_at = lo;
-    uint rank = work[u.totals + lo] + at - state[s + S_BORN_AT];
+    uint rank = work[u.totals + lo] + at - VFX_LOAD(state[s + S_BORN_AT]);
     while (lo + 1 < hi)
     {
         uint mid = (lo + hi) / 2;
@@ -921,7 +922,7 @@ void bear_cs(uint3 thread : SV_DispatchThreadID)
     if ((book[row + E_RAISES] & ON_BIRTH) != 0)
     {
         uint e_at;
-        InterlockedAdd(state[G_EVENTS], 1, e_at);
+        VFX_ADD_OLD(state[G_EVENTS], 1, e_at);
         Event e;
         e.pos = start; e.vel = v; e.late = late; e.normal = float3(0, 1, 0);
         e.spare0 = 0; e.spare1 = 0;
@@ -953,7 +954,7 @@ void note_place(Particle p, uint bed)
 void keep_cs(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
-    if (i >= state[G_ITEMS]) return;
+    if (i >= VFX_LOAD(state[G_ITEMS])) return;
     if ((work[u.marks + i] & STAYS) == 0)
     {
         if (a[i].slot != NONE) give_back(a[i].trail);
@@ -961,13 +962,13 @@ void keep_cs(uint3 id : SV_DispatchThreadID)
     }
     Particle p = a[i];
     note_place(p, bed_of(p.slot));
-    b[work[u.sums + i] + state[row_of(p.slot) + S_SHIFT]] = p;
+    b[work[u.sums + i] + VFX_LOAD(state[row_of(p.slot) + S_SHIFT])] = p;
 }
 
 uint take_trail()
 {
-    uint n, have = state[G_TRAILS];
-    InterlockedAdd(state[G_POPPED], 1, n);
+    uint n, have = VFX_LOAD(state[G_TRAILS]);
+    VFX_ADD_OLD(state[G_POPPED], 1, n);
     return n < have ? trails[have - 1 - n] : NONE;
 }
 
@@ -976,7 +977,7 @@ uint take_trail()
 void join_cs(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
-    if (i >= state[G_BORN]) return;
+    if (i >= VFX_LOAD(state[G_BORN])) return;
     Particle p = a[i];
     uint bed = bed_of(p.slot);
     uint points = of_bed(bed, B_POINTS);
@@ -985,7 +986,7 @@ void join_cs(uint3 id : SV_DispatchThreadID)
         p.trail = take_trail();
         if (p.trail != NONE) for (uint k = 0; k < points; k++) write_point(p.trail, k, p.pos);
     }
-    b[i + state[row_of(p.slot) + S_JOIN]] = p;
+    b[i + VFX_LOAD(state[row_of(p.slot) + S_JOIN])] = p;
 }
 
 // Takes in particles that the processor made. They follow all others in the pool.
@@ -1005,5 +1006,5 @@ void arrive_cs(uint3 id : SV_DispatchThreadID)
         if (p.trail != NONE) for (uint k = 0; k < points; k++)
             for (uint c = 0; c < 3; c++) trails[point_at(p.trail, k) + c] = orders[past + k * 3 + c];
     }
-    a[state[G_EXTENT] - u.arriving + i] = p;
+    a[VFX_LOAD(state[G_EXTENT]) - u.arriving + i] = p;
 }

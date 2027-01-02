@@ -27,6 +27,14 @@ Work in progress on Blood 0.0.30. Full verification belongs to CI and remains pe
 
 ## Candidate and source
 
+Further confirmed blockers, still before a complete effects picture:
+
+- WGSL rejected twelve packed-word atomic entries after the precision macro: `move_cs`, `drop_cs`, `bear_cs`, `keep_cs`, `join_cs`, `arrive_cs`, `editor_reset_cs`, `merge_lamps_cs`, `collect_puffs_cs`, `count_box_cs`, `list_puffs_cs` and `solids_cs`. The minimal learned bank above reaches them without a burst. Vfx-local atomic word buffers and explicit loads now translate all 54 entries; all 108 native shader payloads still match the joined base byte for byte.
+- Browser sprite-array mip generation refuses `browser mipmaps and blit currently require 2D textures`. The learned bank prepares its flipbooks before it plays, so this also needs no burst. The smallest host reproducer is an array texture with more than one mip followed by `g.mipmaps`.
+- Both quad fragment programs fail real WGSL validation: `ddx` and `ddy` occur after the smoke-ball early return. A sphere-smoke particle beside an ordinary card suffices; the prepared bank's pipeline inventory already reaches the refusal without visible particles.
+
+An open native WebGPU point is separate: the same sprite-array preparation refuses `WebGPU blit currently needs flat textures` in `engine/wgpu`. Repair it after the browser proof, with a slice/mip test. Native Direct3D12 is the count oracle while the actual browser performs WGSL execution.
+
 Scenery rendering proof is still pending. The first complete inventory after the registry repair found `precise` arithmetic and packed word atomics unsupported by WGSL. A Vfx-local `VFX_PRECISE` macro follows the sea's existing contract: empty only for WGSL, native `precise` unchanged. All 108 DXIL/SPIR-V constant payloads compare byte-identically after regeneration. Translating all 54 Vfx entries together then passes 42 and names twelve remaining atomic refusals, rather than discovering them one frame at a time. Budget, identity, finite-value and picture proofs must precede acceptance.
 
 `examples/last_light` is a copy of the supplied read-only game. Its original assets folder is empty. Scene geometry, terrain, particles and game sounds are defined in code; sound uses the engine's synthesized `sack/click`, `sack/boom`, `sack/hit` and `sack/jump`. The engine's existing font assets retain their own notices.

@@ -7,7 +7,7 @@ void editor_reset_cs(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.x;
     // begin_cs reserved the new arrivals, but arrive_cs has not written them yet.
-    if (i >= state[G_EXTENT] - u.arriving) return;
+    if (i >= VFX_LOAD(state[G_EXTENT]) - u.arriving) return;
     uint slot = a[i].slot;
     if (slot == NONE) return;
     for (uint j = 0; j < head(13); j++)
@@ -16,7 +16,7 @@ void editor_reset_cs(uint3 id : SV_DispatchThreadID)
         if (orders[row] != slot) continue;
         give_back(a[i].trail);
         a[i].slot = NONE;
-        InterlockedAdd(state[G_ALIVE], 0u - 1u);
+        ATOMIC_ADD(state[G_ALIVE], 0u - 1u);
         return;
     }
 }

@@ -1,3 +1,4 @@
+#include "words.slang"
 // Lists the particles that are solid models, by model.
 #include "sdl.slangh"
 #include "exact.slang"
@@ -18,7 +19,7 @@ COMPUTE_READ(StructuredBuffer<uint>, book, 0);
 COMPUTE_READ(StructuredBuffer<uint>, looks, 1);
 COMPUTE_READ(StructuredBuffer<Particle>, pool, 2);
 COMPUTE_WRITE(RWStructuredBuffer<Solid>, solids, 0);
-COMPUTE_WRITE(RWStructuredBuffer<uint>, args, 1);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, args, 1);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 2);
 
 float book_f(uint at) { return asfloat(book[at]); }
@@ -55,8 +56,8 @@ void solids_cs(uint3 thread : SV_DispatchThreadID)
     // Outside of the view, with room for a model that is a unit wide.
     [unroll] for (uint k = 0; k < 5; k++) if (dot(show.planes[k].xyz, at) + show.planes[k].w < -size) return;
     uint n;
-    InterlockedAdd(args[model * 5 + 1], 1, n);
-    if (n >= room.y) { InterlockedAdd(args[model * 5 + 1], uint(-1)); return; }
+    VFX_ADD_OLD(args[model * 5 + 1], 1, n);
+    if (n >= room.y) { ATOMIC_ADD(args[model * 5 + 1], uint(-1)); return; }
     Solid s;
     s.place = float4(at, size);
     float half_angle = angle * PI;
