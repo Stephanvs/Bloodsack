@@ -1,0 +1,286 @@
+# Tests, pictures and finding mistakes
+
+## See a game without a window
+
+Windows and Linux can open a window. On a build server without a graphics card, or for an agent that needs a picture without opening one, use:
+
+```sh
+sack shot                                  # game.png after two seconds
+sack shot --frames 600 --png wave.png      # after ten, in a file of your choice
+sack shot --replay play.txt --at 12.5      # a moment of a recording
+```
+
+A new game stands still behind its title until somebody presses a button, so `sack shot` shows the title. `sack shot --replay play.txt` presses Play first. A recording can be written by hand: `down D`, `step 60`, `up D`. For a game with pages, put `opening 1` after its `seed` line, as the current `play.txt` does. That chooses the order in which the first page holds gameplay. Old recordings must be made again. `sack shot --help` lists the other switches.
+
+2D and menus look as they do in a window. 3D is a sketch: everything stands in its place and has its size, its colour, its light and its shadow. There are no reflections, no fog and no smooth edges. A line on the console names what is missing, such as `not drawn: 3 cards, fog`, menus that it did not find, and a picture in which nothing shows. A pink square stands in for a file that is not there.
+
+A test can keep such a picture, and then it notices when the game looks different. This is one, with its game:
+
+<!-- file: engine/shot/shop_tests.blood -->
+```blood
+/// A shop over a small meadow, and a test that knows how it looks. The guide shows this file.
+namespace shop
+
+@derive(sack.World)
+pub struct Shop {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub ui: gui.Ui = gui.Ui.new()
+}
+
+impl sack.Game for Shop {
+    fn start(mut cx: sack.Ctx) -> Shop { Shop {} }
+
+    fn update(mut w: Shop, mut cx: sack.Ctx) {
+        let _ = w.ui.show<str>(mut cx) { mut v =>
+            v.col(at: .Center, w: .Px(320.0), surface: .Panel, gap: 8.0) { mut v =>
+                v.heading("Seeds")
+                for name in ["Wheat 3", "Carrot 5", "Pumpkin 9"] { v.button(name, name.clone()) }
+            }
+        }
+    }
+
+    fn draw(w: Shop, mut cx: sack.Ctx) {
+        cx.scene.background = sack.Color.rgb(0.35, 0.6, 0.3)
+        cx.scene.shape(sack.Shape2.circle(math.Vec2.new(-420.0, 180.0), 60.0), color: sack.Color.YELLOW)
+    }
+}
+
+test "the shop looks as it did" {
+    let t: sack.Sim<Shop> = sack.headless()
+    t.step(60)
+    let told = provide { std.sys.Host } { shot.of(t, t.world.ui).check("engine/shot/shots/shop.png") }
+    assert told == ""
+}
+```
+
+The first run writes `shop.png` and fails, so that somebody looks at it. When the game looks different later, the message says how many pixels differ and where. `shop.new.png` beside it is the new picture, and `shop.diff.png` shows the places in red. If the new one is right, rename it to `shop.png`. A game without a `gui.Ui` writes `shot.plain(t)`.
+
+In a project of your own, `sack add shot` names the package in `game/package.blood` and prints such a test for your game. Two things are different there. **A game with pages stands still behind its title, so the test presses Play first**, and its UI is `t.world.front.ui`. And a test has no files unless you give it some, so without `files` every picture from a file is pink:
+
+```text
+let t = sack.headless<World>(files: headless.files()?)
+t.step(5)
+t.tap(.Enter)        // Play
+t.step(60)
+assert shot.of(t, t.world.front.ui).check("game/shots/play.png") == ""
+```
+
+Both `headless.files` and `shot` read the disk, so these lines stand in `provide { std.sys.Host } { .. }`. `blood test --show-output` prints a long answer whole.
+
+## The checks of a game
+
+One command runs them all in a project that `sack new` made. `sack check examples/my_game` does the same for a package somewhere else.
+
+```sh
+sack check
+```
+
+```
+ok: everything compiles
+ok: 4 tests pass
+ok: `World` depends on the seed, the saves and the input alone. The compiler proves that, except for `image.image_try_write_out_u8`, `image.png_decode_frame_into`, `image.png.inflate_rows_into`, `image.tiff_check_chain`, which come with Blood. Somebody has read them
+ok: a hook calls every system, 4 systems in all
+ok: 1 file that the source names is in the asset folder
+ok: all is well
+```
+
+| Line | What it means |
+|---|---|
+| `everything compiles` | `blood check` passes, also for what no test reaches |
+| `4 tests pass` | `blood test` ran them, with `sack.try_game` among them. `sack check --quick` runs only those that play the game |
+| `a hook calls every system` | No function with `@derive(System)` is forgotten. For a module that the game names in its `package.blood`, a note lists the systems that it does not call |
+| `1 file that the source names ..` | Every picture, sound, model and other `sack.Asset` that the game names lies in `assets` |
+| `note: in .. nothing shows` | Somebody has played the game for a moment without a window, and the picture has one colour, or none of the models is in it. The line says where the camera is and where the first thing is |
+| `note: in ..` | What the inspector cannot change in a component, and why. That is no mistake |
+| `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one. It names what it cannot prove and a person has read, as here for a game that loads pictures itself |
+
+It ends with 0 when all is well, and with 1 when there is something to correct. Each complaint says where it is and what to do.
+
+## What goes wrong, and what the message means
+
+Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.
+
+### A plain struct in a store
+
+<!-- refused: a store holds a component, and `guide.mistake.Speed` is not one: add `@derive(sack.Component)` to `Speed` -->
+```blood
+namespace guide.mistake
+
+pub struct Speed { pub x: f32 = 0.0 }
+
+@derive(sack.World)
+pub struct Race { pub ids: sack.Entities = sack.Entities.new(), pub speed: sack.Store<Speed> = sack.Store.new() }
+```
+
+A struct in a `sack.Spawns` queue needs `@derive(sack.Entity)` in the same way. For a resource the message is `no impl of sack.Dump for ..`, and its hint tells you to write an `impl`. Put `@derive(sack.Dump)` on the struct instead.
+
+### A world without entities
+
+<!-- refused: a world needs one `sack.Entities` field: add `pub ids: sack.Entities = sack.Entities.new()` -->
+```blood
+namespace guide.mistake
+
+@derive(sack.World)
+pub struct Race { pub laps: u64 = 0 }
+```
+
+### A call to a system that has no derive
+
+<!-- refused: unbound_name: System_for_drive -->
+```blood
+namespace guide.mistake
+
+@derive(sack.World)
+pub struct Race { pub ids: sack.Entities = sack.Entities.new(), pub laps: u64 = 0 }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Race, mut cx: sack.Ctx) }
+
+fn drive(mut laps: u64) { laps += 1 }
+
+impl sack.Game for Race {
+    fn start(mut cx: sack.Ctx) -> Race { Race {} }
+    fn fixed_update(mut w: Race, mut cx: sack.Ctx) { System_for_drive(mut w, mut cx) }
+}
+```
+
+`System_for_drive` exists once `drive` has `@derive(System)`.
+
+### The clock in a hook
+
+<!-- refused: service_wiring -->
+```blood
+namespace guide.mistake
+
+@derive(sack.World)
+pub struct Race { pub ids: sack.Entities = sack.Entities.new(), pub began: u64 = 0 }
+
+impl sack.Game for Race {
+    fn start(mut cx: sack.Ctx) -> Race { Race {} }
+    fn update(mut w: Race, mut cx: sack.Ctx) { w.began = std.sys.Clock.now() }
+}
+```
+
+The hint tells you to add `needs { std.sys.Clock }`. A hook cannot have that, because a game is a function of its seed, its saves and its input. Use `cx.time.now` for the time and `cx.rng` for chance. What grew while nobody played is `cx.save.away()`, in seconds. A few functions of Blood, such as `std.perf.now_ns()`, pass `blood check` all the same. `sack check` finds them, and names the function and the line:
+
+```
+game/game.blood:101: `my_game.drop_stars` calls `std.perf.now_ns`, which reads a clock. Two runs with the same input can differ. Use `cx.time.now` or `cx.time.tick`
+```
+
+### The same store twice in one join
+
+<!-- refused: argument 2 uses the same place argument 1 lends `mut` -->
+```blood
+namespace guide.mistake
+
+@derive(Copy, sack.Component)
+pub struct Speed { pub x: f32 = 0.0 }
+
+fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a, b => a.x -= b.x } }
+```
+
+`sack.each(mut speed)` is enough to change a store by its own values. To compare entities with each other, first copy what you need into a `Vec`.
+
+### Other surprises
+
+| What you see | Why |
+|---|---|
+| `no impl of std.Eq for view ..` | `store.get(e)` was compared, and the component has no `Eq`. Add it to the derives, or write `if s.get(e) is .Some(x) && x.n == 12` |
+| Nothing happens after `new_things.add(..)` | The entity arrives when the hook returns. In a test, call `t.step(1)` or `sack.World.flush(mut t.world)` |
+| Text that `update` writes never shows | Every picture starts empty, and only `draw` fills it. The terminal and `sack.try_game` say so |
+| A press seems to be ignored in the first step after `t.tap(..)` | `update` runs after `fixed_update` of the same step |
+| A hero seen from the side runs slower while W is held | `input.move_dir()` has a length of at most 1, for games seen from above. Take `input.move_side()` |
+| A sprite fills the screen in a game in metres | One pixel is one unit. Write `scale: sack.pixels(48.0)` when 48 pixels make a metre |
+| The mouse turns the camera only until it is at the edge of the window | Nothing holds it. Write `cursor: .Captured` in the `pages.Look`, or `cx.window.cursor = .Captured`, and read `input.pointer_delta()` |
+| A listener hears an event one step late | Every hook hears it in its next run |
+| `a + b` is refused for two vectors | Write `a.add(b)`, `a.sub(b)` and `a.scale(2.0)`. `blood map --sig 'math.Vec2*'` lists the rest |
+| Two joins visit the same things in another order | A join follows the store with the fewest entities. Keep the id, and do not match two joins by their place |
+| `the integer literal has no type` | Write `[30u64, 60]` or `let n: u64 = 30` |
+| `sack.try_game` says that a field cannot be saved | Its type writes `sack.Dump` by hand. Add `save`, `load` and `shape`, or call `sack.try_game<G>(snapshots: false)` until it has them |
+
+## Find out what a game does
+
+| Question | Answer |
+|---|---|
+| Which system reads and writes what, and in which order? | `sack.design<G>().table()` |
+| What is in the world now? | `sack.brief(t.world)`, one line for each entity, without default values |
+| Are two runs equal? | `a.dump() == b.dump()` |
+| Why does this thing not do what I think? | `sack run --inspect`, and a click on it. The panel shows its values, which system changed them in the last step, which ran and left them alone, and which did not run |
+| Where does my code think that something is? | `scene.line3(a, b)` in a system that draws in 3D, or `debug.arrow(t.pos, f.goal)` in any system that takes `mut debug: sack.Debug`, in 2D and in 3D. `sack run --show nav,phys3` draws what these packages know. A packed game has nothing of it |
+| Which system takes how long, and how much memory? | `sack profile` plays the game without a window, with random input, and prints a table. `sack profile --replay run.txt` plays a recording. `sack run --profile` shows the costliest systems over the game, and F8 hides them |
+| Did I forget to call a system? | `sack check` |
+| Can this level be finished, and where do players get stuck? | `sack play`. It plays by itself and keeps the run that won |
+
+An offscreen inspector can take recorded panel input with `--hand`. For a game with pages, this recording also needs `opening 1`; driving only the inspector does not change the game's opening order. Save this as `hand.txt`:
+
+```text
+sack recording 1
+seed 1
+opening 1
+step 15
+tap F2
+step 1
+```
+
+`sack run --inspect --offscreen --replay play.txt --hand hand.txt --png inspect.png` gives gameplay the first recording and the inspector the second. F2 stops the inspector, and the run ends with `hand.txt`.
+
+With `sack run --inspect`, press **Stop** and choose a thing to move it. Drag an
+arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a
+3D thing's rotation. **Turn** rotates a thing around the chosen axis. Hold Shift to snap to **Grid**
+or **Degrees**. Escape cancels a drag; Ctrl+Z and Ctrl+Y undo and redo. A second
+click at the same place chooses the thing behind it, within that player's view.
+The panel shows the parent chain; moving a child changes its local offset.
+In 3D, click the red, green or blue Turn ring to choose X, Y or Z. Selected
+model bounds shine faintly where another model hides them.
+Game time and physics stay stopped. **Go** or **Step** applies the changes as
+recorded input, teleports moved physics bodies, and ends this undo list.
+
+Type **Position**, **Turn (degrees)** and **Scale**, then **Apply numbers**.
+Idle numbers show at most three decimals; untouched values and **Copy code** stay
+exact. Scale changes uniform `Transform3.scale` or **Picture scale** for a
+`Sprite`. Colliders keep their size.
+
+A `.level` loaded with `worlds.open_file` shows its filename. **Review changes**
+shows old and new lines; **Save level** writes the selected file. Comments,
+spacing, line endings and unrelated placements stay as they were. Child changes
+save local offsets; prefab changes write an override on that instance. Only
+edits you made are saved, never positions changed by the running game.
+
+**Undo** after saving makes the draft dirty again and leaves disk alone.
+**Reload and restart** discards that file's unsaved changes and starts new
+history. Save the changes to another level before restarting. A changed, missing
+or read-only original refuses Save and keeps your draft; **Save copy** writes a
+new `level-copy-#.level` in the recording folder. **Copy level file** copies the
+whole file with your changes. Code-made things and inline levels still offer
+**Copy code** for the exact transform or local offset. Their code is not rewritten.
+
+**Build level** lists the loaded level's declared kinds, with their comments and
+a search. Choose a file and kind, confirm any marked required values, then
+**Place on grid** and click the picture. Hold Shift to place several; Escape
+stops. In 2D the pointer gives the place; in 3D it meets a model's bounds or the
+ground plane. A new placement follows the last of its kind, using its writing
+style, or goes at the end of the file.
+
+**Duplicate** or Ctrl+D copies every authored value, including pending pose
+edits. **Delete...** names the things that go too; selecting an internal prefab
+member deletes its whole instance. Undo restores components, children and links
+without advancing physics. **Adopt selected thing** uses the declared kind's
+current writable values; its code spawn still needs removing in code before
+restart. Structural changes join the same guarded source review and Save.
+
+Streamed levels, cached 3D terrain and unknown outside ownership refuse deletion
+by name and suggest editing the file and restarting. Effects support structural
+authoring: deleting an emitter's owner ends it, and Undo brings it back. The
+inspector's descriptions and previews stay out of the game's saved shape.
+
+In **Effects**, the inspector lists effects learned with `stage.learn(my_effect())`. Type, use Up/Down, or drag to tune rates, ranges and colour stops. Invalid text keeps the last good effect. Numbers show at most three decimals when idle; untouched values and exported Blood stay exact. Colour rows show linear RGB and an editable sRGB hex value. Revert appears for changed rows. Copy and Save export only changed lines for the original `fx.Emitter`. Real numeric changes follow Back, ordinary desktop replay and snapshots. Browser playback currently refuses changed-effect recordings, changed-effect snapshots and deletion of active GPU effect owners by name. The preview loops after a half-second pause and waits with a stopped game; it has its own stage and consumes no game seeds or particle budget. Layout, shapes, forces and looks stay fixed.
+
+A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once, and that a file is missing when it has `files`:
+
+`assert t.problem_text() == ""`
+
+`sack.try_game` does that too. A system of your own adds a line with `mut problems: sack.Problems` and `problems.note("game", "the door has no key")`.
+
+## What next
+
+[Back to the first hour](../guide.md), or continue with [Components and systems](components.md).
