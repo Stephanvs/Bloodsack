@@ -42,7 +42,8 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
     members: [{members}]
 }}
 ''')
-    for package in packages:
+    # Repository-only inspector fixtures use these optional packages. Ordinary game copies do not take the fixtures.
+    for package in dict.fromkeys((*packages, "worlds", "phys3")):
         if not (fixture / "engine" / package / "package.blood").exists():
             subprocess.run([str(sack), "add", package], cwd=fixture, env=env, check=True)
     # Keep the manifests sack wrote: their test-only dependencies have been removed.

@@ -228,6 +228,8 @@ pub enum Ask {
     LevelPreview, LevelSave, LevelReload, LevelCopy
     ArrangeBuild, ArrangeSearch(str), ArrangeKind(u64), ArrangeFile(u64), ArrangeValue(str, str), ArrangeChoose(str)
     ArrangeArm, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
+    /// Sets whether an inspector section is folded. It changes no game state.
+    Fold(str, bool)
 }
 
 /// More fields than any component has.
@@ -284,6 +286,7 @@ pub struct Thing {
 
 /// Everything that the panel shows.
 pub struct Board {
+    pub folds: Map<str, bool> = Map.new()
     pub levels: LevelsBoard = LevelsBoard {}
     pub build: BuildBoard = BuildBoard {}
     pub effects: EffectsBoard = EffectsBoard {}
