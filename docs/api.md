@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 216 types and 551 functions, in the namespace `sack`.
+Every game has it. These are its 217 types and 554 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2502,8 +2502,16 @@ pub struct SheetCell {
     pub size: math.Vec2
 }
 
+/// Called by tile-map drawing to retain shared raster edges. Ordinary draws leave it alone.
+@derive(Copy)
+pub struct TileEdges {
+    // private state
+}
+
 /// One 2D draw, ready for an instance buffer.
 pub struct Draw2 {
+    /// Set by tile-map drawing; ordinary shapes keep smooth edges.
+    pub tile_edges: TileEdges = TileEdges {}
     pub look: Look2
     pub pos: math.Vec2 = math.Vec2.ZERO
     pub rotation: f32 = 0.0
@@ -2732,6 +2740,12 @@ pub fn Scene.shape_over(mut s: Scene, part: u64, shape: Shape2, color: Color)
 
 /// A filled shape: debug views, and art before there is art.
 pub fn Scene.shape(mut s: Scene, shape: Shape2, how: ShapeStyle = ShapeStyle {})
+
+/// Called by tile-map drawing: solid cells share the sharp raster edges of picture tiles.
+pub fn Scene.tile_rectangle(mut s: Scene, shape: Shape2, how: ShapeStyle = ShapeStyle {})
+
+/// Called by the renderer and inspector: only tile-map draws use shared sharp rectangle edges.
+pub fn Draw2.has_tile_edges(d: Draw2) -> bool
 
 @derive(Copy)
 pub struct TextStyle {
@@ -5041,6 +5055,9 @@ pub fn Views.give_to_film(mut v: Views, steps: u64)
 /// The next picture is that of `cx.camera` again, and `cx.seen_camera()` knows it from now on. The window stays with a film as long as it was
 /// given. `cine.show2` says it.
 pub fn Views.end_film(mut v: Views)
+
+/// Called by tools: a draw-only copy of these cameras, without changing the run or a film.
+pub fn Views.for_picture(v: Views, shown: [SceneView]) -> Views
 
 /// Shows the next picture from here, in the whole window. `cx.camera` stays as the game has it, and it goes on meanwhile. Only `draw` finds this
 /// view there. `nudge` is a shake of the film, and one that the game says of `cx.camera` comes on top. `cine.show2` says it for each picture of a

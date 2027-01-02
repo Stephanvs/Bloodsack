@@ -1558,8 +1558,8 @@ pub struct Slots {
 /// is in slot `i`, and an empty slot builds nothing. `send` gets a `gui.Move`.
 pub fn View.slots<Msg>(mut v: View<Msg>, grid: u32, count: u64, send: fn(move Move) -> Msg, how: Slots = Slots {}, body: (mut View<Msg>, u64) -> ())
 
-/// An image, `w` by `h` units.
-pub fn View.image<Msg>(mut v: View<Msg>, image: sack.Image, w: Size, h: Size, tint: sack.Color = sack.Color.WHITE)
+/// An image, `w` by `h` units. `part` selects a normalized rectangle of the source, such as one tile of an atlas.
+pub fn View.image<Msg>(mut v: View<Msg>, image: sack.Image, w: Size, h: Size, tint: sack.Color = sack.Color.WHITE, part: Rect = Rect { w: 1.0, h: 1.0 })
 
 /// A picture for a border: its corners keep their size, and the rest is stretched.
 @derive(Copy)

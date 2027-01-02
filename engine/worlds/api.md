@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 83 types and 198
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 84 types and 199
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -14,6 +14,7 @@ functions of the package, in the namespace `worlds`.
 | `collapse` | Wave function collapse: fills a map so that every two neighbours fit, after rules or after an example |
 | `collision` | What is solid in a layer as few shapes: boxes for square grids, and outlines for every grid |
 | `draw` | Tile pictures, with their image sizes left to the host and their work bounded by the cameras |
+| `draw_boxes` | Solid square cells draw through a marked tile path; ordinary rectangles keep their smooth edges |
 | `erosion` | Rain and landslides that wear ground down |
 | `grid` | The three grids a tile map can have, and the way between cells and places in the world |
 | `ground_budget` | Pure lifetime allowances shared by source admission, drawing and paged collision |
@@ -343,9 +344,10 @@ pub struct Box2 { pub min: math.Vec2, pub max: math.Vec2 }
 /// The full cells of a square grid as boxes that do not overlap and cover exactly those cells. Many cells
 /// become few boxes. Tiles with a shape of their own are in `TileMap.shapes`. Other grids have no boxes along
 /// the axes and return none. Use `outlines` for them.
+/// For drawing full cells use `draw_boxes`; these boxes remain geometry for lights, physics and a game's own use.
 pub fn TileMap.boxes(m: TileMap, layer: u64) -> Vec<Box2>
 
-/// `boxes` for the cells of one chunk, to build again after `Chunk.version` changed.
+/// `boxes` for the cells of one chunk, to build again after `Chunk.version` changed. Use `draw_boxes` for drawing.
 pub fn TileMap.chunk_boxes(m: TileMap, layer: u64, chunk_x: i32, chunk_y: i32) -> Vec<Box2>
 
 /// `boxes` for the cells from `(x0, y0)` to `(x1, y1)`, both included.
@@ -384,6 +386,28 @@ pub struct TileStyle {
 /// within the box. A layer's `offset` is in map units; `parallax` follows `scene.camera` relative to the map's origin.
 /// All cameras contribute to visibility. In the dark, nearby standing tiles stay too, to cast shadows into the view.
 pub fn TileMap.draw(m: TileMap, mut scene: sack.Scene, now: f64, how: TileStyle = TileStyle {})
+```
+
+## `draw_boxes.blood`: Solid square cells draw through a marked tile path; ordinary rectangles keep their smooth edges
+
+```blood
+/// The solid look of a square tile map. Scale is local, then rotation and translation, as in TileStyle.
+@derive(Copy)
+pub struct TileBoxStyle {
+    pub place: sack.Transform2 = sack.Transform2 {}
+    pub scale: math.Vec2 = math.Vec2.ONE
+    /// Tints the tile's own colour, or white when it has none.
+    pub color: sack.Color = sack.Color.WHITE
+    /// Added to the chosen map layer's drawing order.
+    pub layer: i32 = 0
+    /// Extends full cells at the map's outer bounds by this many local world units.
+    pub outside: f32 = 0.0
+}
+
+/// Draws full solid square cells, merging a uniform set in each visible chunk. Tile.color is the default look.
+/// Axis-aligned shared edges are sharp, like atlas tiles, even when a map moves or its camera scrolls slowly.
+/// Ordinary Scene.shape rectangles keep smooth partial-pixel coverage. Shaped tiles are not boxes.
+pub fn TileMap.draw_boxes(m: TileMap, mut scene: sack.Scene, layer: u64 = 0, how: TileBoxStyle = TileBoxStyle {})
 ```
 
 ## `erosion.blood`: Rain and landslides that wear ground down
@@ -1548,6 +1572,8 @@ pub enum PropertyValue { Flag(bool), Number(f64), Text(str) }
 pub struct Tile {
     pub name: str = ""
     pub solid: Solid = Solid.No
+    /// Its own colour for solid `draw_boxes` and the palette. Pictures retain their own colours.
+    pub color: Option<sack.Color> = .None
     /// Its boundary is a platform that a mover may drop through. The shape stays one-sided ground.
     pub one_way: bool = false
     /// Overrides the layer's shadow casting. Floors leave this alone; a standing wall can say `true`.

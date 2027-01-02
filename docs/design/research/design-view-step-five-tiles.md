@@ -7,6 +7,11 @@ line. Each drag is one Undo step, even across many pointer frames. Escape,
 lost focus, a hidden inspector or a resized view cancels an active gesture.
 Go keeps accepted edits and ends painting.
 
+Markers now prefer the tile's cropped atlas cell, then `Tile.color` or a colour
+matched from that map's visible shape draws. Only a tile with neither keeps an
+invented marker; the panel names that fallback. [Drawing follow-up and pixel
+proof](tile-drawing-joins.md) records the corrected Hopper pictures.
+
 The same bounded `cells1` input works without the inspector. A packet identifies
 one entity, guards the previous plan's content revision and carries sorted
 source-local cells with tile names. It has at most 4096 cells and no map or world

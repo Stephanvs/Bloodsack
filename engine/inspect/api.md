@@ -218,9 +218,12 @@ pub fn shown(json: str) -> str
 @derive(Copy, Eq)
 pub enum PaintTool { Brush, Line, Rectangle, Fill }
 
-/// A palette item supplied by the tile package. Colours distinguish its names without loading art in the panel.
+/// A palette item supplied by the tile package, with an atlas picture or a colour matched from the selected map.
 @derive(std.Json)
-pub struct PaintChoice { pub name: str, pub sign: str = "", pub automatic: bool = false, pub color: Vec<f32> = [] }
+pub struct PaintChoice {
+    pub name: str, pub sign: str = "", pub automatic: bool = false, pub color: Vec<f32> = []
+    pub color_known: bool = false, pub image: str = "", pub part: Vec<f32> = [], pub sample: Vec<f32> = []
+}
 
 /// Tile controls for the selected TilePlan. This is inspector state, never saved in a game.
 pub struct PaintBoard {
