@@ -11,6 +11,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 - **Slow motion for the whole game.** `cx.time.slow(0.0, 0.08)` is a hit stop and `cx.time.slow(0.2, 1.5)` a slow moment; both count real time and end by themselves. `cx.time.speed` stays as it is set, from 0 to 4. Steps come less or more often, so physics, effects, animation and timers follow together, and recordings play the same. `cx.time.dt` in `update` is the time that the game lives through and `cx.time.real_dt` the length of the frame.
 
+- **Browser deliveries know their asset files.** `sack build --web` writes `files.json` from the exact list it copies. The host reads it before opening the game and tries a preferred baked asset only when that file was delivered. Raw-only builds no longer make speculative `.color.baked` requests. A listed bake that a server lost can still fall back to its raw source.
+
 - **A check says what follows its tests.** `sack check` announces terrain, determinism, system reachability, asset and inspector work before each phase starts. Status goes to stderr; compiler answers and the final result keep their output. A failed proof still lets the later checks name their own problems.
 
 - **An exact lookup explains the type and its functions.** `sack find worlds.Grid` prints its public declaration, comment and associated function names. Types found by purpose list their functions too. Optional names say `sack add NAME` when the game lacks the dependency, including copied examples in a moved game. `phys2.Shape.box` points to the 2D rectangle and names the 3D counterpart. Blood's own `blood show` is unchanged.
