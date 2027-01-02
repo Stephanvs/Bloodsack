@@ -16,20 +16,20 @@ Falls are out of 120 tower starts; restless bowls out of 36 means no `rest_step`
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | baseline | 0 | 0 | 0.379 | 4.608 | 327.775 | 65042.6 | 147955.1 | 217175.6 | 1274.1 |
 | threshold15 | 0 | 0 | 0.461 | 8.089 | 285.545 | 44951.2 | 133091.7 | 217250.7 | 1267.7 |
-| threshold20 | 4 | 0 | 19.246 | 8.132 | 277.369 | â€” | â€” | â€” | â€” |
-| relative | 1 | 0 | 17.375 | 9.633 | 364.593 | â€” | â€” | â€” | â€” |
+| threshold20 | 4 | 0 | 19.246 | 8.132 | 277.369 | — | — | — | — |
+| relative | 1 | 0 | 17.375 | 9.633 | 364.593 | — | — | — | — |
 | cap2048 | 0 | 0 | 0.379 | 4.608 | 262.022 | 65042.6 | 146276.9 | 217175.6 | 1274.1 |
 | cap4096 | 0 | 0 | 0.379 | 4.608 | 262.022 | 65042.6 | 146276.9 | 217175.6 | 1274.1 |
-| calm-flat | 2 | 0 | 0.379 | 4.608 | 341.114 | â€” | â€” | â€” | â€” |
-| grow-slow | 23 | 0 | 0.423 | 9.485 | 273.851 | â€” | â€” | â€” | â€” |
+| calm-flat | 2 | 0 | 0.379 | 4.608 | 341.114 | — | — | — | — |
+| grow-slow | 23 | 0 | 0.423 | 9.485 | 273.851 | — | — | — | — |
 | threshold15-cap2048 | 0 | 0 | 0.461 | 8.089 | 348.859 | 44951.2 | 141431.2 | 217250.7 | 1267.7 |
 | threshold15-cap4096 | 0 | 0 | 0.461 | 8.089 | 348.859 | 44951.2 | 141431.2 | 217250.7 | 1267.7 |
 
-Heap overlap is the largest cached `Space.measure().overlap` during the first 240 steps, including the initial fall. It is not a fresh post-step geometric penetration query. Tower overlap is the deepest final contact, not cumulative top sag; comparing the maxima of two policies is different from the worst matched-start delta. Bowl peak overlap is 38.646862 mm under both old and selected rules; worst bowl joint gap is 10.588139 â†’ 10.734782 mm. Every bowl sleeps by 17.75 s before and 17.6833 s after. Full-minute tower displacement is 29.79994 â†’ 37.958656 mm, mostly settling drift; late-ten-second sway is 0.37886867 â†’ 0.46134207 mm, and late peak top speed is 0.63449776 â†’ 0.7592438 mm/s. All five unslept towers remain standing.
+Heap overlap is the largest cached `Space.measure().overlap` during the first 240 steps, including the initial fall. It is not a fresh post-step geometric penetration query. Tower overlap is the deepest final contact, not cumulative top sag; comparing the maxima of two policies is different from the worst matched-start delta. Bowl peak overlap is 38.646862 mm under both old and selected rules; worst bowl joint gap is 10.588139 → 10.734782 mm. Every bowl sleeps by 17.75 s before and 17.6833 s after. Full-minute tower displacement is 29.79994 → 37.958656 mm, mostly settling drift; late-ten-second sway is 0.37886867 → 0.46134207 mm, and late peak top speed is 0.63449776 → 0.7592438 mm/s. All five unslept towers remain standing.
 
-Tower kinds are `(crate count, top load in crate weights)` = `(20,0), (30,0), (20,10), (3,100), (10,100)`, with seeds 1â€“24, unit-metre crates of 300 kg and 1,200 steps per start. The old/new tower table is maintained in [SOLVER.md](../../../engine/phys3/SOLVER.md#towers-and-heavy-loads).
+Tower kinds are `(crate count, top load in crate weights)` = `(20,0), (30,0), (20,10), (3,100), (10,100)`, with seeds 1–24, unit-metre crates of 300 kg and 1,200 steps per start. The old/new tower table is maintained in [SOLVER.md](../../../engine/phys3/SOLVER.md#towers-and-heavy-loads).
 
-Other quality rows per policy: bowl seeds 1â€“36, light crates of 3 or 30 kg under 300 kg (seeds 1â€“8 each), the five-tower minute, the 200-body ridge/peak fall for 1,800 steps, retained mixed heap2000 for 240 steps, and the 160-ragdoll crowd for 240 steps. That is 176 observations Ã— ten policies = 1,760, plus ten late-motion observations. Every original minute digest and full-sway value matches its late-motion rerun.
+Other quality rows per policy: bowl seeds 1–36, light crates of 3 or 30 kg under 300 kg (seeds 1–8 each), the five-tower minute, the 200-body ridge/peak fall for 1,800 steps, retained mixed heap2000 for 240 steps, and the 160-ragdoll crowd for 240 steps. That is 176 observations × ten policies = 1,760, plus ten late-motion observations. Every original minute digest and full-sway value matches its late-motion rerun.
 
 ## Rejected rules
 
@@ -41,7 +41,7 @@ The focused regression uses the smallest tower kind that fell at 6/20 mm, ten cr
 
 ## Why a few requests cover nearly the whole heap
 
-In 240 steps, heap2000 exceeds the 1,024 cap 182 times; the whole space runs at 2Ã— on 73 steps and 4Ã— on 109. The first request is step 58. Mean effective substeps are 10.6667, despite only 205.18 bodies directly requesting help per step on average: the marked connected closure has median 1,969 and maximum 1,978. Body-step shares at 2Ã—/4Ã— are 30.4167%/45.4167%.
+In 240 steps, heap2000 exceeds the 1,024 cap 182 times; the whole space runs at 2× on 73 steps and 4× on 109. The first request is step 58. Mean effective substeps are 10.6667, despite only 205.18 bodies directly requesting help per step on average: the marked connected closure has median 1,969 and maximum 1,978. Body-step shares at 2×/4× are 30.4167%/45.4167%.
 
 Heap1000 never exceeds the cap but its marked closure has median 993 and maximum 995, versus 76.32 direct requests per step. Mean effective substeps are 9.37297. With selected thresholds the heap2000 mean is 9.550; raised caps alone 10.415, combinations 10.017. Rain remains effectively four substeps.
 
@@ -79,7 +79,7 @@ python tools/physics/finer_sway.py --root .scratch/finer-repro --quality .scratc
 python tools/physics/finer_work.py --root .scratch/finer-repro --source-ref HEAD --out .scratch/finer-repro/work.json
 ```
 
-The full quality runner resumes completed rows only while executable hashes match, and limits itself to two single-threaded jobs. After building, baseline plus selected policy can be rerun with `--variants baseline threshold15`; ten policies are the default. Eight fresh standalone witness runs (tower seed2/case4, bowl seed1, heap and crowd for both policies) reproduce every retained field exactly.
+The full quality runner resumes completed rows only while executable hashes match, and limits itself to two single-threaded jobs. After building, baseline plus selected policy can be rerun with `--variants baseline threshold15`; ten policies are the default. Eight fresh standalone witness runs (tower seed2/case4, bowl seed1, heap and crowd for both policies) reproduce every retained field exactly. A fresh standalone baseline exact-count carrier also reproduces every heap1000 per-step count and final digest.
 
 To regenerate the census, prepare `--variant baseline --census`, build `duel.finer.main` as `census.exe` inside that fixture, then run `finer_census.py --fixture FOLDER --out FILE`. To compare complete saved states, build with `build_archives.py FOLDER`, then `archives.py --base FOLDER --candidate FOLDER --cases heap:1000,heap:2000,dolls:160 --out FILE`; widths default to 1,2,3,all. No archive files are kept; bytes are compared as streams after every step.
 
