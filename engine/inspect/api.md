@@ -287,6 +287,7 @@ pub struct Thing {
 /// Everything that the panel shows.
 pub struct Board {
     pub folds: Map<str, bool> = Map.new()
+    pub selected: u64 = 0
     pub levels: LevelsBoard = LevelsBoard {}
     pub build: BuildBoard = BuildBoard {}
     pub effects: EffectsBoard = EffectsBoard {}
@@ -441,6 +442,7 @@ pub fn on_screen(scene: sack.Scene, part: sack.SceneView, p: Place) -> Option<ma
 ```blood
 /// The placement controls shown beside the selected component's numbers.
 pub struct PlacementBoard {
+    pub count: u64 = 1
     pub ready: bool = false
     pub flat: bool = true
     pub chain: str = ""

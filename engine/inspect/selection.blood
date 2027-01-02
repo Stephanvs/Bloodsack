@@ -1,0 +1,140 @@
+/// Selection belongs to the stopped viewer, never to the world or recording.
+namespace inspect
+
+struct SelectBox { start: math.Vec2, at: math.Vec2, add: bool, empty: bool = false, ended: bool = false }
+struct SelectOutline { part: u64, low: math.Vec2, high: math.Vec2 }
+struct Selecting { entities: Vec<sack.Id> = [], drag: Option<SelectBox> = .None, add: bool = false, outlines: Vec<SelectOutline> = [] }
+
+fn selection_entities(i: Inspector) -> Vec<sack.Id> {
+    let .Some(e) = i.picked else { return [] }
+    if i.selecting.entities.contains(e) { i.selecting.entities.clone() } else { [e] }
+}
+
+fn selection_set(mut i: Inspector, entities: Vec<sack.Id>) {
+    i.selecting.entities = entities.clone()
+    i.picked = if entities.is_empty() { .None } else { .Some(entities[entities.len() - 1]) }
+    i.drawn_at = .None
+    if i.picked is .Some(e) { i.choose(e, true) }
+}
+
+fn selection_poses<G: sack.World>(i: Inspector, world: G) -> Vec<PlacementPose> {
+    let chosen = selection_entities(i)
+    let links = placement_links(world)
+    let out: Vec<PlacementPose> = []
+    for e in chosen {
+        let parent = placement_parent(links, e)
+        let carried = false
+        for _ in 0..128 {
+            let .Some(above) = parent else { break }
+            if chosen.contains(above) { carried = true; break }
+            parent = placement_parent(links, above)
+        }
+        if !carried && placement_pose(world, e, i.docs) is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+fn selection_center(poses: Vec<PlacementPose>) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for p in poses { sum = sum.add(p.pos) }
+    sum.scale(1.0 / std.num.max(poses.len(), 1).to_f32())
+}
+
+fn selection_pivot<G: sack.World>(i: Inspector, world: G) -> math.Vec3 {
+    let poses: Vec<PlacementPose> = []
+    for e in selection_entities(i) { if placement_pose(world, e, i.docs) is .Some(p) { poses.push(p.clone()) } }
+    selection_center(poses)
+}
+
+fn selection_edits<G: sack.World>(world: G, poses: Vec<PlacementPose>, pivot: math.Vec3, delta: math.Vec3, rotation: math.Quat, angle: f32, turn: bool, docs: Vec<sack.ComponentInfo>) -> Vec<sack.Edit> {
+    let edits: Vec<sack.Edit> = []
+    for before in poses {
+        let p = before.clone()
+        p.pos = (if turn { pivot.add(rotation.mul_vec3(before.pos.sub(pivot))) } else { before.pos }).add(delta)
+        if turn { p.rotation = rotation.mul(before.rotation).normalize_or_identity(); p.flat_turn += angle }
+        if !turn || poses.len() > 1 || p.pos.distance(before.pos) > 0.000001 { for edit in placement_edits(world, p, docs, false) { edits.push(edit.clone()) } }
+        if turn { for edit in placement_edits(world, p, docs, true) { edits.push(edit.clone()) } }
+    }
+    edits
+}
+
+fn selection_event(mut i: Inspector, event: sack.InputEvent, over: bool, typing: bool) -> bool {
+    if event == .FocusLost { i.selecting.drag = .None; return false }
+    if !i.open || i.runs() || !i.board.clicks { return false }
+    if event is .Pointer(at) && i.selecting.drag is .Some(d) {
+        i.pointer = at
+        i.selecting.drag = .Some(SelectBox { at, ..d.clone() })
+        return true
+    }
+    if event == .Up(.MouseLeft) && i.selecting.drag is .Some(d) {
+        i.selecting.drag = .Some(SelectBox { ended: true, ..d.clone() })
+        i.mine.retain { x => x.0 != .MouseLeft }
+        return true
+    }
+    if event == .Down(.Escape) && i.selecting.drag.is_some() {
+        i.selecting.drag = .None; i.mine.push((.Escape, false)); return true
+    }
+    if event == .Down(.MouseLeft) && !over && !typing && !i.building.armed {
+        i.selecting.drag = .Some(SelectBox { start: i.pointer, at: i.pointer, add: i.shift })
+    }
+    false
+}
+
+fn selection_rectangle(i: Inspector, scene: sack.Scene, d: SelectBox) -> Option<(u64, sack.SceneView, math.Vec2, math.Vec2)> {
+    let .Some((v, start)) = part_at(scene, math.Vec2.new(d.start.x / i.view.x, d.start.y / i.view.y)) else { return .None }
+    let n = scene.parts().find_index { p => p.from_ == v.from_ && p.to == v.to } ?? 0
+    let span = v.to.sub(v.from_)
+    let end = math.Vec2.new((d.at.x / i.view.x - v.from_.x) / span.x * v.camera.view.x, (d.at.y / i.view.y - v.from_.y) / span.y * v.camera.view.y)
+    let low = math.Vec2.new(std.num.max(0.0, std.num.min(start.x, end.x)), std.num.max(0.0, std.num.min(start.y, end.y)))
+    let high = math.Vec2.new(std.num.min(v.camera.view.x, std.num.max(start.x, end.x)), std.num.min(v.camera.view.y, std.num.max(start.y, end.y)))
+    .Some((n, v.clone(), low, high))
+}
+
+fn selection_finish<G: sack.Game + sack.World + std.Clone + std.Storable>(mut i: Inspector, world: G, cx: sack.Ctx, scene: sack.Scene) {
+    if i.runs() { i.selecting.drag = .None }
+    if i.selecting.drag is .Some(d) && d.empty && d.ended {
+        i.selecting.drag = .None
+        if !d.add { i.selecting.entities.clear(); i.picked = .None }
+        if d.start.distance(d.at) > 4.0 && selection_rectangle(i, scene, d) is .Some((_, view, low, high)) {
+            for e in sack.World.live(world) {
+                let at = place_in(e, components(text_of(world, e)))
+                let drawn = drawn_for(world, cx, scene, e)
+                let .Some((a, b)) = frame_of(scene, view, i.sizes, drawn, at) else { continue }
+                let center = a.add(b).scale(0.5)
+                if center.x >= low.x && center.x <= high.x && center.y >= low.y && center.y <= high.y { i.choose(e, true) }
+            }
+        }
+        i.drawn_at = .None
+    }
+    let live = sack.World.live(world)
+    i.selecting.entities.retain { e => live.contains(e) }
+    i.board.selected = selection_entities(i).len()
+    i.selecting.outlines.clear()
+    if i.board.selected <= 1 || i.runs() { return }
+    let parts = scene.parts()
+    for e in selection_entities(i) {
+        let at = place_in(e, components(text_of(world, e)))
+        let drawn = drawn_for(world, cx, scene, e)
+        for n in 0..parts.len() {
+            if frame_of(scene, parts[n], i.sizes, drawn, at) is .Some((low, high)) { i.selecting.outlines.push(SelectOutline { part: n, low, high }) }
+        }
+    }
+}
+
+fn selection_border(mut scene: sack.Scene, part: u64, low: math.Vec2, high: math.Vec2) {
+    let parts = scene.parts()
+    if part >= parts.len() { return }
+    let c = parts[part].camera
+    let bars: [(f32, f32, f32, f32); 4] = [((low.x + high.x) * 0.5, low.y, high.x - low.x, 2.0), ((low.x + high.x) * 0.5, high.y, high.x - low.x, 2.0), (low.x, (low.y + high.y) * 0.5, 2.0, high.y - low.y), (high.x, (low.y + high.y) * 0.5, 2.0, high.y - low.y)]
+    for (x, y, w, h) in bars {
+        scene.shape_over(part, sack.Shape2.rect(c.to_world(math.Vec2.new(x, y)), w / c.zoom, h / c.zoom), sack.Color.rgb(1.0, 0.8, 0.2))
+    }
+}
+
+fn selection_draw(i: Inspector, mut scene: sack.Scene) {
+    if !i.open || i.runs() { return }
+    for box in i.selecting.outlines { selection_border(mut scene, box.part, box.low, box.high) }
+    if i.selecting.drag is .Some(d) && d.empty && d.start.distance(d.at) > 4.0 && selection_rectangle(i, scene, d) is .Some((part, _, low, high)) {
+        selection_border(mut scene, part, low, high)
+    }
+}
