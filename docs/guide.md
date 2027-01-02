@@ -29,6 +29,8 @@ From another folder, `sack run path/to/my-game` accepts the project root made by
 
 **Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../engine/pages/package.blood) says how to change them.
 
+If you replace the starter game, replace its `game/game_tests.blood` too: those tests name the starter's components and rules. Keep tests for the game you actually made, including `sack.try_game`.
+
 **The time of the game stands still on every page, before the first fixed step too.** A world with `pages.Front` opens with a hold that `front.show` gives back when Play begins; no guard is needed in `fixed_update`. If nobody shows that field, `problems()` names it after a second and says to call `show` in `update`. So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game. New page recordings include `opening 1`; recordings from the earlier opening order are refused by name and must be recorded again. Games without pages keep their order and recordings.
 
 **In a browser**, `sack build --web` makes `build/web/my_game`. Serve that whole folder with a static server over HTTPS, or HTTP on localhost for testing. Modules (`.mjs`) need `text/javascript` (or `application/javascript`); `.wasm` needs `application/wasm`. A server that sends modules as `text/plain` cannot start the game. With Python installed, this command explicitly sets both types, including on Windows:
@@ -2634,6 +2636,19 @@ Both `headless.files` and `shot` read the disk, so these lines stand in `provide
 | Which system takes how long, and how much memory? | `sack profile` plays the game without a window, with random input, and prints a table. `sack profile --replay run.txt` plays a recording. `sack run --profile` shows the costliest systems over the game, and F8 hides them |
 | Did I forget to call a system? | `sack check` |
 | Can this level be finished, and where do players get stuck? | `sack play`. It plays by itself and keeps the run that won |
+
+An offscreen inspector can take recorded panel input with `--hand`. For a game with pages, this recording also needs `opening 1`; driving only the inspector does not change the game's opening order. Save this as `hand.txt`:
+
+```text
+sack recording 1
+seed 1
+opening 1
+step 15
+tap F2
+step 1
+```
+
+`sack run --inspect --offscreen --replay play.txt --hand hand.txt --png inspect.png` gives gameplay the first recording and the inspector the second. F2 stops the inspector, and the run ends with `hand.txt`.
 
 With `sack run --inspect`, press **Stop** and choose a thing to move it. Drag an
 arrow or plane handle, or use the arrow keys to nudge. **Local axes** follows a

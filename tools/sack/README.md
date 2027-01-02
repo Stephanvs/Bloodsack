@@ -127,6 +127,20 @@ What the engine and the packages said about the entity stands above that. When i
 - `Save run` writes the run up to here as a recording, each into a file of its own in `moments`. `--record FILE` writes it at the end. Both have the changes in them, as lines such as `edit 3v1 Health.left 5` that you can read and write. So `sack run --replay FILE` shows the same run, with or without the inspector.
 - What the panel gets, such as a click on it, is not in the recording. After going back, the recording goes on from there, and the save data in the file is as it was then.
 - `--hand FILE` plays a recording on the inspector in place of a person. With `--offscreen --png shot.png` a script can look into a game.
+
+For a game with pages, a hand recording needs `opening 1` too, even though its input drives the panel. This `hand.txt` stops the inspector after fifteen frames:
+
+```text
+sack recording 1
+seed 1
+opening 1
+step 15
+tap F2
+step 1
+```
+
+Run `sack run --inspect --offscreen --replay play.txt --hand hand.txt --png inspect.png`. The game gets `play.txt`, the inspector gets `hand.txt`, and the run ends with the hand recording.
+
 - A click finds what is drawn there, in 2D and in 3D, and a second click the thing behind it. The game says nothing about whose a draw is, and need not. The inspector draws the picture again from copies in which some entities are missing, and sees with which one the thing is gone. A floor is nobody's. Something without a look or a place is in the list of all things.
 - With several players in one window, a click looks through the camera of the part that it is in, and finds only what that player sees. The frame around the thing is in every part that shows it.
 - `sack run FOLDER --inspect` looks into another package of the workspace, such as `examples/harbour`.
