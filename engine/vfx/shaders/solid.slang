@@ -1,5 +1,6 @@
 // Draws solid particles with the light of the scene. They write depth, so draw them with the scene.
 #include "sdl.slangh"
+#include "depth.slangh"
 #include "show.slang"
 
 VERTEX_UNIFORM(Show, view, 0);
@@ -21,7 +22,7 @@ Out solid_vs(float3 pos : TEXCOORD0, float3 normal : TEXCOORD1, float4 place : T
 }
 
 FRAGMENT_UNIFORM(Show, show, 0);
-FRAGMENT_SAMPLED(Sampler2D, shadow_map, 0);
+FRAGMENT_SAMPLED(DEPTH_MAP, shadow_map, 0);
 FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 1);
 #include "light.slang"
 

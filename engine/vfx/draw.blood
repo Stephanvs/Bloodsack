@@ -54,6 +54,7 @@ struct Painter {
     smooth: gpu.Sampler
     point: gpu.Sampler
     dark: gpu.Texture
+    depth_dark: Option<gpu.Texture> = .None
     /// Air that takes nothing and adds nothing.
     no_air: gpu.Texture
     /// The targets of weighted blending, made when it is first used.
@@ -74,6 +75,7 @@ struct Brushes {
 fn Painter.open(mut g: gpu.Gpu, sim: Sim, format: gpu.Format, most: u32) -> Painter needs { gpu.Driver } fails { gpu.Error } {
     let words = HEAD + (sim.room + 4) * 2 + BLOCKS + sim.slots + (most / 512 + 2) * 32 + 8
     let glow: gpu.Format = if g.supports(.Rg11b10Float, gpu.TextureUse { sampled: true, target: true }) { .Rg11b10Float } else { .Rgba16Float }
+    let typed_depth = g.caps().driver == "webgpu"
     let p = Painter {
         format, most, weighted_glow: glow, room: sim.room, slots: sim.slots
         quads: g.buffer(most * QUAD, storage: true, compute_write: true)?
@@ -92,7 +94,8 @@ fn Painter.open(mut g: gpu.Gpu, sim: Sim, format: gpu.Format, most: u32) -> Pain
         pictures: g.texture(picture_array(1, 1, 1, .Rgba8Srgb))?
         smooth: g.sampler()?
         point: g.sampler(smooth: false)?
-        dark: g.texture(gpu.TextureSpec { width: 1, height: 1, format: .R32Float })?
+        dark: g.texture(gpu.TextureSpec { width: 1, height: 1, format: if typed_depth { .Rgba8 } else { .R32Float } })?
+        depth_dark: if typed_depth { .Some(g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Depth32, uses: gpu.TextureUse { sampled: true, target: true } })?) } else { .None }
         no_air: g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Rgba8, shape: .Volume, layers: 1 })?
         layers: [], owned: 0
         shaders: Brushes {
@@ -116,9 +119,10 @@ fn picture_array(side: u32, layers: u32, mips: u32, format: gpu.Format) -> gpu.T
 }
 
 fn Painter.close(mut g: gpu.Gpu, move p: Painter) needs { gpu.Driver } {
-    let Painter { quads, keys, other, work, tally, args, looks, lamps, merged, staging, shapes, lit_front, lit_back, pictures, dark, no_air, layers, .. } = move p
+    let Painter { quads, keys, other, work, tally, args, looks, lamps, merged, staging, shapes, lit_front, lit_back, pictures, dark, depth_dark, no_air, layers, .. } = move p
     for x in [quads, keys, other, work, tally, args, looks, lamps, merged] { g.release_buffer(x) }
     for x in [shapes, lit_front, lit_back, pictures, dark, no_air] { g.release_texture(x) }
+    if depth_dark is .Some(x) { g.release_texture(x) }
     for x in layers { g.release_texture(x) }
     g.release_staging(move staging)
 }
@@ -129,6 +133,7 @@ fn Painter.paint_shapes(mut p: Painter, mut g: gpu.Gpu) needs { gpu.Driver } fai
     let shape = g.pipeline(shape_spec())?
     let light = g.pipeline(puff_light_spec())?
     let c = g.commands()?
+    if p.depth_dark is .Some(depth) { c.render([], .Some(gpu.DepthTarget { texture: depth, clear: .Some(0.0), keep: true })).end() }
     p.staging.image(g, p.dark, [0, 0, 0, 0])
     p.staging.image(g, p.no_air, [0, 0, 0, 255])
     p.staging.image(g, p.pictures, [255, 255, 255, 255])
@@ -216,7 +221,7 @@ fn Painter.show_of(p: Painter, v: View, around: Around, style: Style) -> Vec<f32
     for x in [p.most, counts, sums, blocks, modes, style.lowest.to_u32(), style.highest.to_u32(), blocks + BLOCKS] { out.push(std.f32.from_bits(x)) }
     push4(mut out, around.sun, if around.shadow is .Some(_) { 1.0 } else { 0.0 })
     for (c, w) in [(around.sun_color, 0.0f32), (around.sky, style.smoke.x), (around.ground, style.smoke.y)] { for x in [c.r, c.g, c.b, w] { out.push(x) } }
-    let shadow = if around.shadow is .Some(s) { s } else { Shadow { map: p.dark, to_clip: math.Mat4.IDENTITY } }
+    let shadow = if around.shadow is .Some(s) { s } else { Shadow { map: p.depth_dark ?? p.dark, to_clip: math.Mat4.IDENTITY } }
     for x in gpu.matrix(shadow.to_clip) { out.push(x) }
     for x in [1.0 / shadow.map.width.to_f32(), shadow.bias, shadow.soft, 1.0] { out.push(x) }
     if around.smoke is .Some(l) {
@@ -280,7 +285,7 @@ fn Painter.look<S: fx.Playable>(mut p: Painter, mut g: gpu.Gpu, mut c: gpu.Comma
         pass.end()
     }
 
-    let map = if around.shadow is .Some(s) { s.map } else { p.dark }
+    let map = if around.shadow is .Some(s) { s.map } else { p.depth_dark ?? p.dark }
     p.quads_pass(mut c, sim, x.size_up, map)
     p.add_up(mut c, counts, sums, blocks, 0, 1)
     c.compute_uniform(0, frame)
@@ -378,7 +383,7 @@ fn Painter.quads_into(p: Painter, mut pass: gpu.RenderPass, x: gpu.Pipeline, beh
     pass.vertex_buffers([p.quads])
     pass.textures([
         gpu.Sampled { texture: p.shapes, sampler: p.smooth }, gpu.Sampled { texture: p.lit_front, sampler: p.smooth }, gpu.Sampled { texture: p.lit_back, sampler: p.smooth }
-        gpu.Sampled { texture: p.pictures, sampler: p.smooth }, gpu.Sampled { texture: behind.depth ?? p.dark, sampler: p.point }, gpu.Sampled { texture: shadow ?? p.dark, sampler: p.point }
+        gpu.Sampled { texture: p.pictures, sampler: p.smooth }, gpu.Sampled { texture: behind.depth ?? p.depth_dark ?? p.dark, sampler: p.point }, gpu.Sampled { texture: shadow ?? p.depth_dark ?? p.dark, sampler: p.point }
         gpu.Sampled { texture: behind.air ?? p.no_air, sampler: p.smooth }, gpu.Sampled { texture: p.smoke_color ?? p.dark, sampler: p.smooth }
     ])
     pass.buffers([p.lamps])

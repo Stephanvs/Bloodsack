@@ -1,12 +1,13 @@
 #include "output.slangh"
 // The light of the column along a ray. Cards keep their own extinction and sample this projected source.
 #include "sdl.slangh"
+#include "depth.slangh"
 #include "show.slang"
 COMPUTE_UNIFORM(Show, show, 0);
 COMPUTE_SAMPLED(Sampler3D, density_in, 0);
 COMPUTE_SAMPLED(Sampler3D, source_in, 1);
 COMPUTE_SAMPLED(Sampler2D, cloud_map, 2);
-COMPUTE_SAMPLED(Sampler2D, shadow_map, 3);
+COMPUTE_SAMPLED(DEPTH_MAP, shadow_map, 3);
 COMPUTE_READ(StructuredBuffer<uint>, puffs, 4);
 COMPUTE_READ(StructuredBuffer<uint>, lamps, 5);
 COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), projected, 0);

@@ -1,5 +1,6 @@
 // Turns particles into quads: first how many each one needs, then the quads and their distance.
 #include "sdl.slangh"
+#include "depth.slangh"
 #include "exact.slang"
 #include "show.slang"
 
@@ -12,7 +13,7 @@ struct Particle
 };
 
 COMPUTE_UNIFORM(Show, show, 0);
-COMPUTE_SAMPLED(Sampler2D, shadow_map, 0);
+COMPUTE_SAMPLED(DEPTH_MAP, shadow_map, 0);
 COMPUTE_READ(StructuredBuffer<uint>, book, 1);
 COMPUTE_READ(StructuredBuffer<uint>, looks, 2);
 COMPUTE_READ(StructuredBuffer<Particle>, pool, 3);

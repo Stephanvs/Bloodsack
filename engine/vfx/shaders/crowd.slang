@@ -2,8 +2,9 @@
 // The passes that run once for each particle or birth. Every formula is the one of `engine/fx`, in
 // the same order, so the result has the same bits.
 #include "layout.slang"
+#include "kept_depth.slangh"
 
-COMPUTE_SAMPLED(Sampler2D, scene_depth, 0);
+COMPUTE_SAMPLED(KEPT_DEPTH_MAP, scene_depth, 0);
 COMPUTE_READ(StructuredBuffer<uint>, book, 1);
 COMPUTE_READ(StructuredBuffer<uint>, orders, 2);
 COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, state, 0);
@@ -318,7 +319,7 @@ float3 seen_at(uint v, float2 uv)
 {
     float2 pixel = seen.of[v].size.xy, from = seen.of[v].part.zw;
     uv = clamp((floor(uv / pixel) + 0.5) * pixel, pixel * 0.5, 1 - pixel * 0.5);
-    float d = scene_depth.SampleLevel(float2(seen.of[v].part.x + uv.x * seen.of[v].part.y, uv.y), 0).r;
+    float d = KEPT_DEPTH_LEVEL(scene_depth, float2(seen.of[v].part.x + uv.x * seen.of[v].part.y, uv.y), 0).r;
     if (d <= 0 || d >= 1) return 1e8;
     // `keep_depth_fs` took this pixel of the picture. With its own middle a flat floor is flat, however far away.
     uv = (floor(uv * from - 0.25) + 0.5) / from;

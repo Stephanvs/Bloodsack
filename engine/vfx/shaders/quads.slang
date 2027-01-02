@@ -1,5 +1,6 @@
 // Draws the quads.
 #include "sdl.slangh"
+#include "depth.slangh"
 #include "exact.slang"
 #include "show.slang"
 #include "veil.slangh"
@@ -86,8 +87,8 @@ FRAGMENT_SAMPLED(Sampler2DArray, shapes, 0);
 FRAGMENT_SAMPLED(Sampler2DArray, lit_front, 1);     // Smoke lit from the right, from above and from the viewer,
 FRAGMENT_SAMPLED(Sampler2DArray, lit_back, 2);      // and from the left, from below and from behind.
 FRAGMENT_SAMPLED(Sampler2DArray, pictures, 3);
-FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
-FRAGMENT_SAMPLED(Sampler2D, shadow_map, 5);
+FRAGMENT_SAMPLED(DEPTH_MAP, scene_depth, 4);
+FRAGMENT_SAMPLED(DEPTH_MAP, shadow_map, 5);
 FRAGMENT_SAMPLED(Sampler3D, air, 6);
 FRAGMENT_SAMPLED(Sampler2D, smoke_source, 7);
 FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 8);
@@ -97,7 +98,7 @@ FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 8);
 float distance_of(float2 pixel)
 {
     if ((show.modes.x & HAS_DEPTH) == 0) return 1e9;
-    float d = scene_depth.SampleLevel(pixel * show.size.zw, 0).r;
+    float d = DEPTH_LEVEL(scene_depth, pixel * show.size.zw, 0).r;
     float x = show.depth.x * d + show.depth.y;
     return show.depth.z != 0 ? 1 / max(x, 1e-9) : x;
 }

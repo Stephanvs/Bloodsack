@@ -31,7 +31,7 @@ float sun_at(float3 p, float turned)
     [unroll] for (uint i = 0; i < 8; i++)
     {
         float a = (float(i) + turned) * 2.39996323, r = sqrt((float(i) + 0.5) / 8.0) * show.shadow.z * show.shadow.x;
-        float d = shadow_map.SampleLevel(uv + float2(cos(a), sin(a)) * r, 0).r;
+        float d = DEPTH_LEVEL(shadow_map, uv + float2(cos(a), sin(a)) * r, 0).r;
         lit += q.z - show.shadow.y <= d ? 1.0 : 0.0;
     }
     return lit / 8;
