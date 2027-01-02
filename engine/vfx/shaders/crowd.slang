@@ -97,7 +97,12 @@ float3 curl3(float3 p, Moment m)
 {
     float3 c = floor(p);
     float3 f = minus(p, c);
+#ifdef SACK_WGSL
+    // The lattice key is integer state; rounding a float offset must not change its hash.
+    uint3 cell = uint3(int3(c)) + 1048576u;
+#else
     float3 cell = plus(c, 1048576.0);
+#endif
     uint base = uint(cell.x) * 0x9e3779b1u + uint(cell.y) * 0x85ebca77u + uint(cell.z) * 0xc2b2ae3du;
     float3 s = float3(fading(f.x), fading(f.y), fading(f.z));
     float3 g = float3(slope_of(f.x), slope_of(f.y), slope_of(f.z));
@@ -128,7 +133,11 @@ float3 curl2(float3 p, Moment m)
 {
     float3 c = floor(p);
     float3 f = minus(p, c);
+#ifdef SACK_WGSL
+    uint3 cell = uint3(int3(c)) + 1048576u;
+#else
     float3 cell = plus(c, 1048576.0);
+#endif
     uint base = uint(cell.x) * 0x9e3779b1u + uint(cell.y) * 0x85ebca77u;
     float2 s = float2(fading(f.x), fading(f.y));
     float2 g = float2(slope_of(f.x), slope_of(f.y));
