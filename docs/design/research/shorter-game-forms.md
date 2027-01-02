@@ -2,6 +2,8 @@
 
 This implements four proposals from [the boat-game review](newcomer-boat-shorter-forms.md), starting from joined `6ba6e9f5` with Blood 0.0.30. Terrain allocation, planar steering and first-pair queries remain proposals.
 
+The outstanding work was rebased onto joined `571a3c4b`, including its `Vfx.play` repair for direct consumers of automatically prepared orders. The final implementation measured below is `0251fdd8`.
+
 ## Effects prepare their picture
 
 Declare `fx.Part.for_picture()` or `fx.Stage.for_picture()`, keep `fx.step3` or `Stage.step` explicit, and lend the stage to Scenery. `for_picture` names the purpose; `on_card` would name an implementation detail. Processor stages remain the default.
@@ -41,6 +43,8 @@ This adds a saved component field. Worlds containing `sack.Mesh` have a new save
 
 Four core cases and one inspector case pass, covering the transform, stretch independence, saved shape and round trip, default bits, invalid values, mirrored picking, selection bounds, builder surface hits and the unchanged root. A real generated builder case exposes `mesh.offset` in its catalogue, adds and duplicates rooted crowns, and saves ground-level roots with their original comment. Removing the offset application or the mirrored-picking repair makes a relevant case fail.
 
+After rebasing onto the new terrain placer, clearance also includes the rotated and scaled mesh offset before comparing the prop's bottom with its collider. A new case failed at -2 instead of 0 without this integration, then passed for a rooted crown, collider minimum, rotated scale and negative scale. The surface-hit test now supplies the world required by the joined placement API.
+
 The new 28-line `examples/worlds_check/mesh_origin_tests.blood` shows one default offset instead of compensating every tree position in level text. Existing examples have centred colliders or already rooted file models, with no repeated visual-origin correction to remove. The 3D starter's basket uses its centre for catch distance; its 413-line template is unchanged here, preserving that rule rather than moving its gameplay root.
 
 ## Typed saved records
@@ -53,7 +57,7 @@ Seven record cases pass: signed minima, unsigned extrema, floating values, ties 
 
 ## Picture and frame-cost method
 
-The before executable uses joined `6ba6e9f5`; the after executable uses `277871fd`. Both build `last_light.pictures.main` for release with Blood 0.0.30. The case is rain, seed 4, at 1280 by 720. Pictures use the same exact frame and are captured separately from timing.
+The before executable uses joined `6ba6e9f5`; the after executable uses `0251fdd8`. Both build `last_light.pictures.main` for release with Blood 0.0.30. The case is rain, seed 4, at 1280 by 720. Pictures use the same exact frame and are captured separately from timing.
 
 Before collecting timing samples, the comparison bound is set at a 5% increase in median frame cost. Three pairs alternate before/after, after/before, before/after. Each executable warms for 210 frames, then collects 120 CPU frame samples and 60 hardware GPU frame samples through the existing native Vulkan witness. Queue idle and query readback stay outside the measured CPU interval. Every run must have zero pipeline misses. Per-run medians and the median of those three medians are reported; this is one example, not a bound for every game.
 
@@ -61,10 +65,12 @@ The before and after PNG files are byte-identical, with SHA256 `902c43d3fc5fd96c
 
 | Frame cost | Before median, ms | After median, ms | Range of before run medians | Range of after run medians |
 |---|---:|---:|---:|---:|
-| CPU | 1.855 | 1.474 | 1.664 to 2.527 | 1.412 to 1.808 |
-| Hardware GPU | 2.477 | 2.476 | 2.475 to 2.493 | 2.474 to 2.486 |
+| CPU | 1.459 | 1.549 | 1.410 to 1.539 | 1.348 to 1.892 |
+| Hardware GPU | 2.493 | 2.489 | 2.486 to 2.493 | 2.487 to 2.491 |
 
-All six runs had zero pipeline misses. GPU median cost differs by -0.05%, within the predeclared 5% regression bound. No paired CPU median increased. CPU variation is too large to claim a speedup or a fine CPU-overhead bound from these samples. The result is no observed added frame cost in this example, with an identical picture; it is not a universal performance claim or a new browser measurement.
+All six runs had zero pipeline misses. GPU median cost differs by -0.16%, within the predeclared 5% regression bound. CPU medians differ by +6.14%, with paired changes of +9.82%, +29.68% and -12.44%. The CPU bound is not established by these inconsistent samples. The earlier series had the opposite aggregate CPU direction, so neither series supports a speedup claim.
+
+An additional [five-pair CPU-affinity diagnostic](shorter-game-forms/controlled-cpu.json) restricted only the test children to the same two allowed logical processors. Its CPU medians were 1.230 and 1.211 ms, a -1.50% difference, but constraining driver workers also produced large GPU stalls. It is not the normal rendering configuration and does not resolve a fine CPU-overhead bound. Those samples are retained rather than selected as a passing frame-time result. The ordinary GPU frame cost and picture agree; the claim of no measurable added CPU cost remains unproven. There is no new browser measurement.
 
 ## Final checks
 
@@ -72,13 +78,14 @@ All six runs had zero pipeline misses. GPU median cost differs by -0.05%, within
 |---|---|
 | Core package | 505 passed |
 | Renderer package | 193 passed |
-| Inspector package | 88 passed |
-| Tool package | 185 passed, one Linux-only skip |
-| FX and Scenery packages | 104 cases verified through the package run and corrected-case rerun, plus the later split-view and late-update cases |
-| Real generated inspector | 16 focused preview and changed-snapshot cases passed; rooted-crown builder catalogue, Add and Duplicate case passed |
+| Inspector package | 94 passed |
+| Tool package | 187 passed, one Linux-only skip |
+| FX and Scenery packages | 106 passed |
+| Native GPU VFX example package | 45 passed through the approved card runner, including direct play between fixed steps |
+| Earlier real generated inspector proofs | 16 focused preview and changed-snapshot cases passed; rooted-crown builder catalogue, Add and Duplicate case passed |
 | Changed examples | 12 Last light and six Skates cases passed; the changed Last light win/relaunch case passed again; rooted-tree level example passed |
 | Freshly generated 3D starter | Four tests passed |
 | Guide and API | Moving-smoke program passed; all markers and generated API checks passed |
 | Compiler refusals | Missing Presents implementation and nonuniform frame scale both refused by name |
 
-Targeted follow-up counts overlap package counts. Tests ran locally in two sequential lanes at most. GPU pictures and timing used the approved runner, with hidden windows and no audio device or desktop input. Full repository and platform verification remain pending CI.
+The core, renderer, inspector, FX/Scenery and tool package counts are final runs on the rebased source. A freshly generated 3D starter passed its four cases again there. Other focused proofs were run alongside their changes, and their counts overlap package counts. Tests ran locally in two sequential lanes at most. GPU pictures and timing used the approved runner, with hidden windows and no audio device or desktop input. Full repository and platform verification remain pending CI.
