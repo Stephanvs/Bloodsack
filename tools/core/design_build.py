@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Build Hopper's next level through inspector controls, save, reopen and replay.
 
-Usage: python tools/core/design_build.py SACK [--out DIR] [--prepare-only]
+Usage: python tools/core/design_build.py SACK [--out DIR] [--prepare-only] [--next]
 The retained fixture opens no window and sends no audio to a device.
 """
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ from design_save import gpu_command, prepare_engine, write
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def prepare(sack, fixture):
+def prepare(sack, fixture, next_level=False):
     # First, because `sack new` refuses a folder that holds something.
     manifest = fixture / "game/package.blood"
     if not manifest.exists():
@@ -49,7 +50,8 @@ def prepare(sack, fixture):
         generated, pin, env = prepare_engine(sack, fixture, packages=("worlds", "phys2", "play", "fx"), extra_members=("hopper", "cases"))
     finally:
         write(manifest, original_manifest)
-    write(generated / "proof/main.blood", (ROOT / "tools/core/design-build-proof.blood.in").read_text(encoding="utf-8"))
+    template = "design-build-next-proof.blood.in" if next_level else "design-build-proof.blood.in"
+    write(generated / "proof/main.blood", (ROOT / "tools/core" / template).read_text(encoding="utf-8"))
     write(generated / "proof/package.blood", '''Package {
     name: "design_build_proof"
     caps: [.Fs, .Stdio, .Env, .Scheduler]
@@ -68,10 +70,11 @@ def main():
     parser.add_argument("sack", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / ".scratch/design-view-step-three-proof")
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--next", action="store_true", help="repeat the same target using persistent placement and group edits")
     parser.add_argument("--fixture", type=Path, default=ROOT / ".scratch/design_view_save")
     args = parser.parse_args()
     fixture = args.fixture.resolve()
-    generated, pin, env = prepare(args.sack.resolve(), fixture)
+    generated, pin, env = prepare(args.sack.resolve(), fixture, args.next)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     if args.prepare_only:
@@ -100,7 +103,22 @@ def main():
     after = (out / "after.level").read_text(encoding="utf-8")
     if after.count("Coin {") - before.count("Coin {") != 7 or after.count("Spike {") - before.count("Spike {") != -1 or after.count("Ledge {") - before.count("Ledge {") != 2:
         raise RuntimeError("the saved kind counts differ from the tool exercise")
+    work = {}
+    if args.next:
+        # Entity names assigned to additions are immaterial; every line and value must match.
+        def layout(text):
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            props = re.compile(r"^(Coin|Ledge|Spike)(?: [^ {]+)? \{")
+            fixed = [line for line in lines if not props.match(line)]
+            placed = sorted(re.sub(r"^(Coin|Ledge|Spike) [^ {]+ ", r"\1 ", line) for line in lines if props.match(line))
+            return fixed, placed
+        expected = (ROOT / "tools/core/fixtures/design-view-next.level").read_text(encoding="utf-8")
+        if layout(after) != layout(expected):
+            raise RuntimeError("the repeated layout differs from the accepted target")
+        work = json.loads((out / "work.json").read_text(encoding="utf-8"))
     report = {"compiler": pin, "added": 10, "removed": 2, "moved": 3, "save_restart": "passed", "ordinary_replay": "passed", "fx_stage": "ordinary snapshot restore passed", "desktop_input": False, "speaker_audio": False}
+    if args.next:
+        report.update({"baseline_activations": 46, "work": work, "identical_target": "passed"})
     write(out / "result.json", json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))
 
