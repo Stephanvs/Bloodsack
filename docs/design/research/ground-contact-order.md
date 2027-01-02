@@ -48,6 +48,9 @@ continue identically for 240 steps after a snapshot.
 
 The baseline fixture is `cd59d17d9fdf42106594f04a575b498a4354c11be2550bacd66c8d6ed1e9187b`,
 based on joined `c3665515a6c1b4f90db36fc847bcd2b6e4a06ebdb894f3a37eee5841558fa79f`.
+The repair is `2339212f2c7d4c8be168f5dec18a09db7441e18b8c0e437216dfa1971cff1363`.
+[Raw repeated runs and checks](ground-contact-order.json) retain both the final stable-sort data
+and the superseded unstable-sort attempt; [the chart](ground-contact-order.html) shows the final data.
 Both executables use Blood 0.0.30 release. Each fixture has 27 awake bodies on triangle ground,
 256 warmup steps and 2,048 measured complete fixed steps per run. Four runs per version alternate
 ABBA BAAB. These are observations on a shared computer, not frame-time guarantees.
