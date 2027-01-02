@@ -26,14 +26,21 @@ export async function prove() {
     const fs = shader(1,'f','@group(3) @binding(0) var<uniform> color:vec4f; @fragment fn f()->@location(0) vec4f{return color;}',1);
     const pipe = h.create(5,[vs,fs,0,1,0,0,0,0,0,0,1,0,0,0,2,0],[]);
     const red = h.create(2,[4,4,2,0,1,1,1,3],[]), green = h.create(2,[4,4,2,0,1,1,1,3],[]);
-    const commands = [], push = (op,args=[])=>commands.push(op,args.length,...args);
-    const pass = (target,uniform) => { push(4,[1,0,uniform,16]); push(5,[1,0,0,f(1),0,0,target,0,0,1,0,0,0,f(1),0]); push(7,[pipe]); push(15,[3,1,0,0]); push(6); };
+    const commands = [];
+    const pass = (target,uniform,out=commands) => { const push=(op,args=[])=>out.push(op,args.length,...args);push(4,[1,0,uniform,16]); push(5,[1,0,0,f(1),0,0,target,0,0,1,0,0,0,f(1),0]); push(7,[pipe]); push(15,[3,1,0,0]); push(6); };
     pass(red,0); pass(green,256);
     const data = new Uint8Array(272); new Float32Array(data.buffer,0,4).set([1,0,0,1]); new Float32Array(data.buffer,256,4).set([0,1,0,1]);
     h.submit(commands,data); data.fill(0);
     await read(2,red,[0,0],[255,0,0,255]); await read(2,green,[0,0],[0,255,0,255]);
+    // Both lists are submitted before yielding; their source bytes and uniform offsets must stay independent.
+    const first=[],second=[],redBytes=new Uint8Array(16),greenBytes=new Uint8Array(16);
+    new Float32Array(redBytes.buffer).set([1,0,0,1]);new Float32Array(greenBytes.buffer).set([0,1,0,1]);
+    pass(red,0,first);pass(green,0,second);
+    h.submit(first,redBytes);first.fill(99);redBytes.fill(0);
+    h.submit(second,greenBytes);second.fill(99);greenBytes.fill(0);
+    await read(2,red,[0,0],[255,0,0,255]);await read(2,green,[0,0],[0,255,0,255]);
     await h.device.queue.onSubmittedWorkDone(); await new Promise(r=>setTimeout(r,0));
     check(h.errors.length === 0, h.errors.join('\n'));
-    return { orderedUploads:true, distinctUniformSnapshots:true, asynchronousPackedReadback:true, errors:h.errors };
+    return { orderedUploads:true, distinctUniformSnapshots:true, orderedSubmissions:true, asynchronousPackedReadback:true, errors:h.errors };
   } finally { h.close(); }
 }

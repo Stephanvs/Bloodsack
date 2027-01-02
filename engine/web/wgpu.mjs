@@ -9,6 +9,9 @@ const bits = new DataView(new ArrayBuffer(4));
 const f32 = n => { bits.setUint32(0, n, true); return bits.getFloat32(0, true); };
 const aligned = (n, to = 4) => Math.ceil(n / to) * to;
 const block = format => format >= 16 && format <= 22 ? 4 : 1;
+const sameBinding = (a,b) => a.binding === b.binding && (a.resource === b.resource || a.resource.buffer && a.resource.buffer === b.resource.buffer && a.resource.offset === b.resource.offset && a.resource.size === b.resource.size);
+const KEPT_GROUPS = 32;
+const KEPT_VIEWS = 64;
 // Matches gpu.PIPELINE_WAIT. This goes through the error return, never the developer problem list.
 export const PIPELINE_WAIT = 'its pipeline is still being prepared';
 class PipelinePending extends Error { constructor() { super(PIPELINE_WAIT); } }
@@ -171,7 +174,14 @@ export class WebGPUHost {
   }
   view(t, mip = 0, layer = 0, single = false) {
     this.resolveBorrowed(t);
-    return t.texture.createView({ format: formats[t.words[2]], dimension: t.words[3] === 2 ? '3d' : single || t.words[3] === 0 ? '2d' : t.words[3] === 3 ? 'cube' : '2d-array', baseMipLevel: mip, mipLevelCount: single ? 1 : t.words[5] - mip, ...(t.words[3] === 2 ? {} : { baseArrayLayer: layer, arrayLayerCount: single ? 1 : t.words[4] }) });
+    const views=t.views ||= new Map(),actualLayer=t.words[3]===2?0:layer,key=`${mip}:${actualLayer}:${single}`;
+    if(!views.has(key)){
+      const view=t.texture.createView({ format: formats[t.words[2]], dimension: t.words[3] === 2 ? '3d' : single || t.words[3] === 0 ? '2d' : t.words[3] === 3 ? 'cube' : '2d-array', baseMipLevel: mip, mipLevelCount: single ? 1 : t.words[5] - mip, ...(t.words[3] === 2 ? {} : { baseArrayLayer: layer, arrayLayerCount: single ? 1 : t.words[4] }) });
+      (this.viewOwners ||= new WeakMap()).set(view,t.texture);
+      if(views.size===KEPT_VIEWS)views.delete(views.keys().next().value);
+      views.set(key,view);
+    }
+    return views.get(key);
   }
   create(kind, words, data) {
     const w = Array.from(words), d = this.device;
@@ -292,7 +302,10 @@ export class WebGPUHost {
   }
   drop(kind, id) {
     if (!kind && !id) { this.close(); return; }
-    const o = this.object(id, kind); if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.delete(id);
+    const o = this.object(id, kind);
+    if(kind===5 || kind===6)this.bindingCache?.delete(o.pipeline);
+    if(!o.borrowed && (kind===1 || kind===2 || kind===3))this.forgetBindings(new Set([o.buffer,o.texture,o.sampler,o.view,...(o.views?.values()||[])].filter(Boolean)));
+    if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.delete(id);
   }
   acquire(id) {
     const surface = this.object(id, 7), { width, height } = this.canvas;
@@ -306,24 +319,46 @@ export class WebGPUHost {
     const buffer = this.device.createBuffer({ size: Math.max(4, aligned(bytes.length)), usage, mappedAtCreation: true });
     new Uint8Array(buffer.getMappedRange()).set(bytes); buffer.unmap(); return buffer;
   }
+  frameUpload(bytes) {
+    const size=Math.max(4,aligned(bytes.length)),d=this.device;
+    const owned=this.arenaBuffers ||= new Set();
+    if(!this.arena || this.arena.size<size){
+      const old=this.arena;
+      const capacity=Math.max(size,Math.min(2**Math.ceil(Math.log2(size)),d.limits?.maxBufferSize||size));
+      const buffer=d.createBuffer({size:capacity,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.UNIFORM});
+      this.arena={buffer,size:capacity};owned.add(buffer);
+      if(old){
+        const release=()=>{if(owned.delete(old.buffer)){this.forgetBindings(new Set([old.buffer]));old.buffer.destroy();}};
+        void d.queue.onSubmittedWorkDone().then(release,release);
+      }
+    }
+    if(bytes.length){
+      const data=bytes.length%4?new Uint8Array(aligned(bytes.length)):bytes;
+      if(data!==bytes)data.set(bytes);
+      // Only this source arena is written here. Target uploads remain encoder copies at their recorded positions.
+      // Queue writes snapshot the borrowed bytes now and follow earlier submissions before this arena is read again.
+      d.queue.writeBuffer(this.arena.buffer,0,data);
+    }
+    return this.arena.buffer;
+  }
   submit(words, bytes) {
     // Blood still returns its linear command list after a refused draw. Never present its partial work.
     if (this.discardNext) { this.discardNext = false; return this.keep(8, { state: 1, bytes: new Uint8Array() }); }
-    // Both are copied now. No pending promise retains a wasm view after this function returns.
-    const stream = Uint32Array.from(words), data = Uint8Array.from(bytes), frame=this.frameInfo(stream);this.lastSubmittedFrame=frame;
+    // Encoding consumes both borrowed ranges now. Only GPU resources survive this synchronous call.
+    const stream = Array.isArray(words)?Uint32Array.from(words):words, data = bytes, frame=this.frameInfo(stream);this.lastSubmittedFrame=frame;
     return frame.guarded?this.checked('draw the browser picture',()=>this.encode(stream,data,frame)):this.encode(stream,data,frame);
   }
   encode(stream,data,frame) {
     const resources=[];this.activeFrame=frame;
     try {
     const encoder = this.device.createCommandEncoder();
-    const upload = this.upload(data, GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM); resources.push(upload);
+    const upload = this.frameUpload(data);
     const state = { encoder, upload, stages: Array.from({ length: 3 }, () => ({ uniforms: new Map(), sampled: [], textures: [], buffers: [] })), writes: [], writeBuffers: [], pass: null, compute: false, pipeline: null, width: 0, height: 0 };
     for (let offset = 0; offset < stream.length;) {
       if (offset + 2 > stream.length) throw Error('truncated command header');
       const op = stream[offset++], n = stream[offset++]; if (offset + n > stream.length) throw Error('truncated command');
       const w = stream.subarray(offset, offset + n); offset += n;
-      if (op === 1) { const b = this.object(w[0], 1); encoder.copyBufferToBuffer(upload, w[2], b.buffer, w[1], w[3]); }
+      if (op === 1) { if(w[2]+w[3]>data.length)throw Error('invalid buffer upload');const b = this.object(w[0], 1); encoder.copyBufferToBuffer(upload, w[2], b.buffer, w[1], w[3]); }
       else if (op === 2) {
         const t = this.object(w[0], 2), width = Math.max(1, t.words[0] >> w[1]), format = t.words[2], rows = Math.ceil(w[4] / block(format)), row = Math.ceil(width / block(format)) * texelBytes[format], pitch = aligned(row, 256);
         if (row * rows > w[6] || w[5] + w[6] > data.length) throw Error('invalid texture upload');
@@ -395,7 +430,29 @@ export class WebGPUHost {
       if (shader.bindings.has(1)) groups.set(1, shader.bindings.get(1).map(binding => { const resource = resources.get(binding); if (!resource) throw Error(`missing compute output ${binding}`); return { binding, resource }; }));
     } else { stage(p.vs, 0, 0, 1); stage(p.fs, 1, 2, 3); }
     const highest = Math.max(-1, ...p.vs.bindings.keys(), ...(s.compute ? [] : p.fs.bindings.keys()));
-    for (let group = 0; group <= highest; group++) s.pass.setBindGroup(group, this.device.createBindGroup({ label:`${p.vs.entry}${s.compute?'':' / '+p.fs.entry}, group ${group}`,layout: p.pipeline.getBindGroupLayout(group), entries: groups.get(group) || [] }));
+    for (let group = 0; group <= highest; group++) s.pass.setBindGroup(group,this.boundGroup(p.pipeline,group,groups.get(group)||[],`${p.vs.entry}${s.compute?'':' / '+p.fs.entry}, group ${group}`));
+  }
+  boundGroup(pipeline,number,entries,label) {
+    const all=this.bindingCache ||= new Map();let cache=all.get(pipeline);
+    if(!cache){cache={layouts:[],groups:new Map()};all.set(pipeline,cache);}
+    const kept=cache.groups.get(number)||[];
+    const found=kept.find(old=>old.entries.length===entries.length && old.entries.every((entry,i)=>sameBinding(entry,entries[i])));
+    if(found)return found.group;
+    const layout=cache.layouts[number] ||= pipeline.getBindGroupLayout(number);
+    const group=this.device.createBindGroup({label,layout,entries});
+    if(kept.length===KEPT_GROUPS)kept.shift();
+    kept.push({entries,group});cache.groups.set(number,kept);return group;
+  }
+  forgetBindings(resources) {
+    for(const cache of this.bindingCache?.values()||[])for(const [number,groups] of cache.groups){
+      cache.groups.set(number,groups.filter(group=>!group.entries.some(entry=>resources.has(entry.resource)||resources.has(entry.resource.buffer)||resources.has(this.viewOwners?.get(entry.resource)))));
+    }
+  }
+  cacheReport() {
+    let groups=0,layouts=0,views=0;
+    for(const cache of this.bindingCache?.values()||[]){layouts+=cache.layouts.filter(Boolean).length;for(const list of cache.groups.values())groups+=list.length;}
+    for(const object of this.objects.values())views+=object.views?.size||0;
+    return {pipelines:this.bindingCache?.size||0,groups,layouts,views,arenaBuffers:this.arenaBuffers?.size||0,groupsPerPipelineSlot:KEPT_GROUPS,viewsPerTexture:KEPT_VIEWS};
   }
   read(kind, id, w) {
     const encoder = this.device.createCommandEncoder(); let size, row = 0, pitch = 0, height = 0, source;
@@ -435,5 +492,5 @@ export class WebGPUHost {
       pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
     }
   }
-  close() { if (this.closed) return; this.closed = true; this.finishClosing();this.pending.clear();this.background.clear();this.moduleCache?.clear();this.pipelineCache?.clear();for (const o of this.objects.values()) if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.clear(); this.context.unconfigure(); this.device.destroy(); }
+  close() { if (this.closed) return; this.closed = true; this.finishClosing();this.pending.clear();this.background.clear();this.moduleCache?.clear();this.pipelineCache?.clear();this.bindingCache?.clear();for(const buffer of this.arenaBuffers||[])buffer.destroy();this.arenaBuffers?.clear();for (const o of this.objects.values()) if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.clear(); this.context.unconfigure(); this.device.destroy(); }
 }

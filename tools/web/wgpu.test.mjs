@@ -23,7 +23,7 @@ function pictureHost(validated) {
     pushErrorScope(){calls.push('scope');},popErrorScope(){return new Promise(r=>checks.push(r));},
     createBuffer({size}){return {getMappedRange:()=>new ArrayBuffer(size),unmap(){},destroy(){}};},
     createCommandEncoder(){return {beginRenderPass:()=>pass,copyTextureToTexture(){calls.push('copy');},finish:()=>({})};},
-    queue:{submit(){calls.push('submit');},onSubmittedWorkDone:()=>Promise.resolve()}
+    queue:{submit(){calls.push('submit');},writeBuffer(){},onSubmittedWorkDone:()=>Promise.resolve()}
   }});
   const surface={texture,width:480,height:270};
   const target=host.keep(2,{borrowed:true,surface,words:[480,270,3,0,1,1,1,2]});

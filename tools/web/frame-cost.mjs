@@ -65,7 +65,7 @@ try{await withEdge(async c=>{
   }
   await c.evaluate('frameCost.run(60,true)');
   const gpu=await c.evaluate('frameCost.finish()');
-  const picture=await c.evaluate(`(()=>{sack.inspect();return{world:sack.snapshot.world,tick:sack.snapshot.tick,quality:sack.sceneQuality,canvas:[sack.canvas.width,sack.canvas.height],pipelines:[...new Set([...sack.renderer.lastSubmittedFrame.pipelines].flatMap(p=>[p.vs?.entry,p.fs?.entry].filter(Boolean)))]}})()`);
+  const picture=await c.evaluate(`(()=>{sack.inspect();return{origin:performance.timeOrigin,world:sack.snapshot.world,tick:sack.snapshot.tick,quality:sack.sceneQuality,canvas:[sack.canvas.width,sack.canvas.height],pipelines:[...new Set([...sack.renderer.lastSubmittedFrame.pipelines].flatMap(p=>[p.vs?.entry,p.fs?.entry].filter(Boolean)))]}})()`);
   for(const p of [cpu,gpu]){assert(!p.failed&&!p.stopped);assert.deepEqual(p.errors,[]);assert.deepEqual(p.problems,[]);assert(p.samples.every(s=>s.basic),'measured a loading or partial picture');}
   assert.deepEqual(c.errors,[]);
   if(rays)assert(picture.pipelines.includes('mirror_scene_cs'),'rays did not change over');
