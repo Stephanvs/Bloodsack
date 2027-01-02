@@ -710,6 +710,11 @@ the normal diagnostics, and `sack check` validates the index and referenced page
 
 ### Writable ground: implementation plan
 
+Part A is implemented: [atomic edit proof, limits and costs](research/ground-edits.md).
+The implementation uses a 64-stroke FIFO, bounded ready batches and incremental rectangles;
+the initial single-stroke estimates below are retained as planning history. B and C remain the
+desktop and browser persistence deliveries.
+
 Plan, 2027-01-02, from `fb346d0a90f71310eb27a399de020006b498101bf5ed6f0a90f61ced67bc8b2d`.
 The three deliveries are A, atomic edits in memory; B, durable desktop overlays; C, the same
 transactions in IndexedDB. This is a plan, not an implemented or measured guarantee.

@@ -28,6 +28,11 @@ page and is charged under a fixed edit allowance. It is absent before editing, o
 state, rebuilt from checked bytes after restore, and omitted from drawing copies. Resident page
 records and their wire format retain their original sizes.
 
+The immutable wire header contains the validated payload checksum. Its small identity invalidates
+reused reductions, including when a page is replaced. Each final revised page computes its whole
+wire checksum once; publication reuses that value. Coarse edits require their fine children and
+refuse the finest-page method rather than silently discarding their error bounds.
+
 Parents borrow their sixteen core and halo children; no child payload is copied. Geometry-only
 chunk marks read validated height and hole words directly. Only intersecting chunks are checked,
 and only changed live collision meshes rebuild. Paint changes no collision bytes. Every changed
@@ -43,6 +48,7 @@ casters; edits do not restart those maps every picture.
 Dirty pages never evict their last copy. The union of body pins, viewer centres, dependencies and
 dirty pages remains within 384 slots. Further edits refuse by name when it cannot fit. This is
 bounded current-run retention, not persistent saving or an unlimited explored-world checkpoint.
+The saved stream shape is 5; older shapes are refused before reading their different layout.
 
 ## Correctness evidence
 
@@ -57,6 +63,11 @@ missing commits, an update request checkpointed before its first fixed tick, exa
 continued smoothing after a warm-cache checkpoint. Cache replacements publish only with the whole
 accepted batch.
 
+Both outer world corners compare with ordinary terrain too. Different source branches at the same
+edit count have different collision identities; actual rays follow a replaced branch. A stroke and
+an authored placement move unchanged live chunks in the same call. An out-of-world no-op at the
+front of a ready batch retains the following real stroke's upload reservation.
+
 Native tests read the actual edited shader's border heights, normals, holes and painted coverage
 on Direct3D12 and Vulkan. Motion readback sees the one-picture history rejection and then ordinary
 history. Rays match ordinary terrain across the corner; paint preserves exact collision bytes;
@@ -66,8 +77,12 @@ the shadow after a complete scheduled far-map round. The checked sun direction h
 about sixteen degrees, within the existing fifteen-degree caster-selection assumption.
 
 The simulated upload test checks every atlas byte, parent bounds and shadow identity, then holds
-the whole old publication while its fence is busy. Final rebased results and deliberate-fault
-checks are recorded with the handover. Full repository verification remains for CI.
+the whole old publication while its fence is busy. Before editing, its publication ledger and edit
+staging remain empty. Final focused results are 33/33 CPU oracles and existing paged-physics checks,
+plus 6/6 native integration checks. Eight deliberate faults are caught: stale bounds (two tests),
+stale parent errors, wrong smoothing input, early fence publication, aliased branch revisions,
+lost saved queues (three tests), missing picture-history rejection and missing cache invalidation.
+Full repository verification remains for CI.
 
 ## Processor cost
 
@@ -77,13 +92,29 @@ Each sample is one whole fixed step on flat 256-cell terrain, alternating positi
 the first reduction-cache build remains in the first brush sample. Ordinary and paged cases use
 the same fixture and builder, in ordinary/paged/paged/ordinary order, fifty samples per run.
 
-Preliminary rectangle medians on Blood 0.0.30 were 0.433 / 0.584 ms for a 6 m paged stroke alone
-and 3.198 / 3.948 ms for its complete step, beside ordinary 2.667 / 3.139 ms. The 38 m stroke alone
-was 1.457 / 1.499 ms, with complete steps 9.509 / 9.569 ms beside ordinary 8.227 / 8.069 ms.
-The original paged 6 m step was about 27 ms, including about 15 ms of page regeneration.
-Collision is now the main cost. These shared-computer observations are not hard frame deadlines.
+Measured game source is
+`f152414c27e5e1f8bc1bd4a33347652a83cd3728cf1f7b09410513e2c9cfce6c`, based on
+`241f7c2d81fd75238373cd454f80591d57f17d07d00a990c09a9fe6f300cce7a`, with Blood 0.0.30.
+[Raw samples, stage times and cold steps](ground-edits.json) retain the complete observations.
+
+| Radius | Ordinary stroke, ms | Paged stroke, ms | Ordinary whole step, ms | Paged whole step, ms | Paged observed maximum, ms |
+|---|---:|---:|---:|---:|---:|
+| 6 m | 0.0508 / 0.0482 | 0.4765 / 0.2770 | 2.5939 / 2.4188 | 3.7732 / 2.2065 | 6.8396 / 3.8895 |
+| 38 m | 0.3074 / 0.2888 | 1.4643 / 1.0518 | 7.8442 / 7.7315 | 9.0743 / 6.4905 | 12.4826 / 10.2239 |
+
+The first paged steps, including cold reductions, are 4.0087 / 3.0581 ms for 6 m and
+7.5458 / 10.2239 ms for 38 m. The original paged 6 m step was about 27 ms, including about
+15 ms of page regeneration. Collision is now the main cost. These shared-computer observations
+are not hard frame deadlines; a lower paged sample does not establish that it is faster than
+ordinary terrain.
 
 The no-edit release fixture compares the joined read-only engine with writable pages using
 identical code: follow and a fixed step, with one resting body. Each run warms 8,192 steps and
 measures 65,536. It reports allocations, source capacities, source identity, solver digest and
-diagnostics as well as time. Final matched values are recorded after the dormant-path check.
+diagnostics as well as time. Ordinary before/after/after/before and reversed balanced order give
+four runs per version. Before medians are 10.3, 10.0, 10.2 and 10.2 microseconds; after medians
+are 9.5, 10.1, 10.6 and 10.3. The median of run medians is 10.2 microseconds for both versions.
+Every run has the same 1,223,512 source bytes, source identity, solver digest, zero diagnostics
+and 131,072 allocations (the existing two per complete update). There are no added allocations
+or capacities in this fixture and no measured whole-step increase. Raw stage times and scheduler
+outliers remain available; instruction-level identity and a general GPU-time bound are not claimed.
