@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 239
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 240
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -521,6 +521,10 @@ pub fn Frame.pipeline_when_ready(mut f: Frame, mut g: gpu.Gpu, name: str, build:
 
 /// The compute form of `pipeline_when_ready`.
 pub fn Frame.compute_pipeline_when_ready(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.Shader) -> Option<gpu.ComputePipeline> needs { gpu.Driver } fails { gpu.Error }
+
+/// Requests a complete retained family without making backend inputs in the draw. Checks every member, with at most two pending requests.
+/// Scheduled hosts take missing jobs through `Renderer.take_pipeline_requests`; exact and unmanaged pictures prepare at once.
+pub fn Frame.pipelines_when_ready(mut f: Frame, mut g: gpu.Gpu, family: str, jobs: [gpu.PipelineJob]) -> bool needs { gpu.Driver } fails { gpu.Error }
 
 /// How `Frame.cover` draws.
 pub struct CoverSpec {
@@ -1067,6 +1071,12 @@ pub struct Limits {
     pub samples: Vec<u32> = [2, 4, 8]
     /// Writable storage textures that a shader stage may bind on this card.
     pub storage_textures: u32 = 8
+    /// Storage buffers that a shader stage may bind on this card.
+    pub storage_buffers: u32 = 8
+    /// Whether the host can wait for GPU work and synchronous pipeline preparation.
+    pub waits: bool = true
+    /// The opened device; retained layers use it to discard old preparation state.
+    pub device: u64 = 0
 }
 
 /// The light of a frame that comes from far away, and how far its camera opens. It is what the scene says. A layer that knows
@@ -1298,6 +1308,10 @@ pub struct Preparation {
     pub color_bytes_per_sample: u32 = 128
     /// Writable storage textures available to one shader stage.
     pub storage_textures: u32 = 8
+    /// Storage buffers available to one shader stage.
+    pub storage_buffers: u32 = 8
+    /// Whether this host can prepare pipelines synchronously.
+    pub waits: bool = true
     /// Whether RG11B10Float may be a colour target.
     pub packed_float_targets: bool = true
     pub space: bool = false

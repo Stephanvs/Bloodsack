@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Sky and air: a real sky with a sun, a moon, stars and clouds, haze over distance, and fog with the light of the sun and of lamps in it. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 108
+Sky and air: a real sky with a sun, a moon, stars and clouds, haze over distance, and fog with the light of the sun and of lamps in it. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 110
 functions of the package, in the namespace `air`.
 
 | File | What it holds |
@@ -417,6 +417,12 @@ pub enum Tier { High, Medium, Low }
 @derive(Copy)
 pub struct Options { pub tier: Tier = Tier.High }
 
+/// Keeps Outdoors across a host's separate frame exports. Give the layer the same options.
+pub fn keep_outdoors(how: Options = Options {}) -> u64 fails { gpu.Error }
+
+/// Releases retained Outdoors after the GPU and its provide scopes have closed.
+pub fn drop_outdoors(kept: u64)
+
 /// The sky of the scene in the numbers of this package.
 pub fn Weather.of(sky: sack.Sky) -> Weather
 
@@ -424,7 +430,7 @@ pub fn Weather.of(sky: sack.Sky) -> Weather
 pub const BALANCE: math.Vec3 = math.Vec3 { x: 0.937, y: 1.011, z: 1.098 }
 
 /// Name it in `main` after `platform.Native`.
-pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver }
+pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver, render.LayerState }
 ```
 
 ## `passes.blood`: The passes on the GPU
@@ -512,8 +518,8 @@ pub fn Passes.cloud_trace(p: Passes, mut c: gpu.Commands, f: Frame, depth: gpu.T
 /// Builds the clouds up over frames.
 pub fn Passes.cloud_keep(p: Passes, mut c: gpu.Commands, f: Frame, to: CloudTextures) needs { gpu.Driver }
 
-/// Lights the fog. `shadow` is the shadow map, or any array when the frame has none, and `smoke` any volumes.
-pub fn Passes.fog(p: Passes, mut c: gpu.Commands, f: Frame, shadow: gpu.Texture, shade: gpu.Texture, smoke: Smoke, to: FogGrid) needs { gpu.Driver }
+/// Lights the fog. `shadow` is a depth array, `depth` a depth buffer even without walls, and `smoke` any volumes.
+pub fn Passes.fog(p: Passes, mut c: gpu.Commands, f: Frame, shadow: gpu.Texture, depth: gpu.Texture, shade: gpu.Texture, smoke: Smoke, to: FogGrid) needs { gpu.Driver }
 
 /// Draws the solid picture with all the air over it into `to`. `solid` holds light times the frame's
 /// exposure.

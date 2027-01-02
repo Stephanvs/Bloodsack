@@ -48,10 +48,18 @@ struct Kept {
     cut: bool
     air: Option<Air>
     frame: Option<Frame>
+    /// Full sky was visible in the preceding picture of this view.
+    on: bool = false
 }
 
 /// What it keeps for all of them.
 struct Held {
+    how: Options = Options {}
+    lapsed: bool = false
+    fallback_noted: bool = false
+    pipeline_device: u64 = 0
+    pipelines_ready: bool = false
+    jobs: Option<Vec<gpu.PipelineJob>> = .None
     /// The device that all of this is on.
     device: u64
     passes: Option<Passes>
@@ -69,8 +77,76 @@ struct Held {
 /// and there is room for one more from then on.
 const FIRST_VIEWS: u64 = 4
 
-fn hold() -> std.sync.Shared<std.sync.Mutex<Held>> { std.sync.Shared.new_mutex(Held { device: 0, passes: .None, views: [], most: FIRST_VIEWS, gone: [], old: [], count: 0 }) }
+fn Held.new(how: Options = Options {}) -> Held { Held { how, device: 0, passes: .None, views: [], most: FIRST_VIEWS, gone: [], old: [], count: 0 } }
+fn hold() -> std.sync.Shared<std.sync.Mutex<Held>> { std.sync.Shared.new_mutex(Held.new()) }
 fn let_go(move held: std.sync.Shared<std.sync.Mutex<Held>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Keeps Outdoors across a host's separate frame exports. Give the layer the same options.
+pub fn keep_outdoors(how: Options = Options {}) -> u64 fails { gpu.Error } { render.keep(Held.new(how))? }
+/// Releases retained Outdoors after the GPU and its provide scopes have closed.
+pub fn drop_outdoors(kept: u64) { render.drop<Held>(kept) }
+
+fn hold_outdoors(how: Options) -> std.sync.Shared<std.sync.Mutex<Held>> needs { render.LayerState } {
+    let kept = render.layer_handle("air.Outdoors")
+    let lapsed = !render.kept<Held>(kept)
+    render.hold<Held>(kept) { => Held { lapsed, ..Held.new(how) } }
+}
+
+/// The listed fog variant needs six storage buffers; all air stages fit two writable textures.
+fn fits_air(textures: u32, buffers: u32) -> bool { textures >= 2 && buffers >= 6 }
+
+fn list_outdoors(mut h: Held, mut plan: render.Plan) -> bool {
+    if h.lapsed { plan.refuse("air.Outdoors kept state was closed or belongs to another layer"); return false }
+    if !plan.space { return false }
+    let i = h.find(plan.view)
+    if !fits_air(plan.limits.storage_textures, plan.limits.storage_buffers) {
+        plan.shows_fog = true
+        if !h.fallback_noted { plan.note("air.Outdoors plain-sky fallback: full atmosphere needs two writable textures and six storage buffers per shader stage; this device allows ${plan.limits.storage_textures} and ${plan.limits.storage_buffers}. Clouds and volumetric fog are off"); h.fallback_noted = true }
+        h.views[i].on = false
+        h.views[i].now = .None
+        return false
+    }
+    if !plan.limits.waits {
+        if h.pipeline_device != plan.limits.device {
+            h.pipeline_device = plan.limits.device
+            h.pipelines_ready = false
+            h.jobs = .None
+            for k in mut h.views { k.on = false }
+        }
+        // CPU tables advance by a row while the plain picture plays too. A cut at arrival must not rebuild them all.
+        let weather = Weather.of(plan.outside.sky)
+        if !h.views[i].on { h.views[i].above.follow(weather.planet()) }
+        let tables_ready = h.views[i].on || h.views[i].above.tables.planet.same(weather.planet())
+        if !h.pipelines_ready {
+            plan.pass("air preparation", at: .Prepare, by: .Compute)
+            plan.shows_fog = true
+            h.views[i].on = false
+            h.views[i].now = .None
+            return false
+        }
+        if !tables_ready {
+            plan.shows_fog = true
+            h.views[i].on = false
+            h.views[i].now = .None
+            return false
+        }
+    }
+    h.look_up(mut plan)
+}
+
+fn Held.check_pipelines(mut h: Held, mut g: gpu.Gpu, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if h.jobs.is_none() {
+        // A later first burst must never compile smoke programs inside the playing frame.
+        let p = render.Preparation { space: true, smoke: true }
+        prepare_air(mut p)
+        h.jobs = .Some(p.jobs_through(g, .Later))
+    }
+    if h.jobs is .Some(jobs) && !f.pipelines_when_ready(mut g, "air.Outdoors", jobs)? { return }
+    let p = h.ready(mut g)?
+    p.prepare_smoke(mut g)?
+    h.passes = .Some(p)
+    h.pipelines_ready = true
+}
 
 /// Where the view with this number is in the list. It gets a place when it has none.
 fn Held.find(mut h: Held, view: u64) -> u64 {
@@ -200,12 +276,15 @@ fn picked(x: f32) -> f32 { if x <= 0.0031308 { std.f32.max(x, 0.0) * 12.92 } els
 /// Works out the light of this frame and gives it to everything that draws. False when the scene has no sky of its own.
 fn Kept.look_up(mut k: Kept, mut plan: render.Plan) -> bool {
     k.now = .None
-    if !plan.space { return false }
+    if !plan.space { k.on = false; return false }
     plan.shows_fog = true
     let .Some(h) = heights_of(plan.outside) else {
         if plan.outside.sky.fog > 0.0 { plan.note("The scene has fog but neither a sun nor an hour, so the simple sky without fog is drawn. Call `scene.day(12.0)` or `scene.sun(..)` in `draw`") }
+        k.on = false
         return false
     }
+    if !k.on { plan.cut = true }
+    k.on = true
     if trouble_of(plan.outside.sky) is .Some(why) { plan.note("$why. The sky is drawn with the nearest number that there is, or with the default") }
     let w = Weather.of(plan.outside.sky)
     // In a time lapse the light changes faster than a camera adapts, and a sunrise would be glaring. An hour in a second
@@ -258,13 +337,24 @@ fn Kept.look_up(mut k: Kept, mut plan: render.Plan) -> bool {
 }
 
 /// Name it in `main` after `platform.Native`.
-pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver } {
-    fn prepare(mut p: render.Preparation) { p.air = true; render.Passes.prepare(mut p); prepare_air(mut p) }
-    let held: std.sync.Shared<std.sync.Mutex<Held>> = hold();
+pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Driver, render.LayerState } {
+    fn prepare(mut p: render.Preparation) {
+        if fits_air(p.storage_textures, p.storage_buffers) { p.air = true }
+        render.Passes.prepare(mut p)
+        if fits_air(p.storage_textures, p.storage_buffers) {
+            if !p.waits { p.smoke = true }
+            // The retained family requests a bounded number at a time after the first plain picture.
+            prepare_air(mut p, if p.waits { .Later } else { .Last })
+        }
+    }
+    let held: std.sync.Shared<std.sync.Mutex<Held>> = hold_outdoors(how);
     defer let_go(move held);
 
     fn list(mut plan: render.Plan) {
-        let on = std.sync.Shared.with_mutex(held) { mut h => h.look_up(mut plan) }
+        let on = std.sync.Shared.with_mutex(held) { mut h =>
+            if h.how.tier != how.tier { plan.refuse("air.Outdoors kept state has different options. Keep it with the same options as the layer, or make a new handle"); false }
+            else { list_outdoors(mut h, mut plan) }
+        }
         if on { plan.smoke_reach = FOG_REACH }
         render.Passes.list(mut plan)
         if !on { return }
@@ -281,6 +371,7 @@ pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Drive
 
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
         let done = match f.name {
+            "air preparation" => std.sync.Shared.with_mutex(held) { mut h => try h.check_pipelines(mut g, mut f) }
             "air sky" => std.sync.Shared.with_mutex(held) { mut h => try h.draw_sky(how, mut g, mut c, mut f) }
             "air smoke ready" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].prepare_smoke(mut g) } }
             "air around" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); try h.views[i].gather(mut g, mut c, mut f) } }
@@ -330,7 +421,7 @@ priv fn Held.draw_sky(mut h: Held, how: Options, mut g: gpu.Gpu, mut c: gpu.Comm
 priv fn Kept.draw_sky(mut k: Kept, how: Options, passes: Passes, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
     let .Some(now) = k.now else { return }
     if k.air is .None {
-        let air = Air.open_with(mut g, passes, f.view.width, f.view.height, how.tier.grain())?
+        let air = Air.open_under(mut g, passes, f.view.width, f.view.height, how.tier.grain(), k.above)?
         // The plan keeps the passes in order, and `Renderer.measure` runs each many times.
         air.checks_order = false
         k.air = .Some(move air)

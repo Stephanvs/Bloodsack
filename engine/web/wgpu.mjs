@@ -66,7 +66,7 @@ export class WebGPUHost {
       if(at+2>stream.length)throw Error('truncated command header');
       const op=stream[at++],n=stream[at++];if(at+n>stream.length)throw Error('truncated command');
       if(op===7 || op===19)pipelines.add(this.object(stream[at],op===7?5:6));
-      if(op===23 || op===24){const target=this.object(stream[at+(op===24?1:0)],2);if(!this.stretchPipelines?.has(formats[target.words[2]]))newCopy=true;}
+      if(op===23 || op===24){const target=this.object(stream[at+(op===24?1:0)],2),exact=op===24&&this.copySize(this.object(stream[at],2),target,0,0);if(!exact&&!this.stretchPipelines?.has(formats[target.words[2]]))newCopy=true;}
       at+=n;
     }
     const size=`${this.canvas?.width||0}x${this.canvas?.height||0}`;
@@ -410,9 +410,17 @@ export class WebGPUHost {
     return idOut;
   }
   take(id, out) { const t = this.object(id, 8); if (t.state !== 1) throw Error('readback is not ready'); if (out.length < t.bytes.length) throw Error('readback output is too small'); out.set(t.bytes); this.objects.delete(id); return t.bytes.length; }
+  copySize(source,target,fromMip,toMip) {
+    if(source.borrowed||target.borrowed)return;
+    if(source.words[3]!==0||target.words[3]!==0||source.words[2]!==target.words[2])return;
+    const width=Math.max(1,source.words[0]>>fromMip),height=Math.max(1,source.words[1]>>fromMip);
+    if(width===Math.max(1,target.words[0]>>toMip)&&height===Math.max(1,target.words[1]>>toMip))return [width,height,1];
+  }
   stretch(encoder, source, target, fromMip, toMip) {
     if(target.borrowed && this.activeFrame)this.activeFrame.surface=target;
     if (source.words[3] !== 0 || target.words[3] !== 0) throw Error('browser mipmaps and blit currently require 2D textures');
+    const size=this.copySize(source,target,fromMip,toMip);
+    if(size){if(source.texture!==target.texture||fromMip!==toMip)encoder.copyTextureToTexture({texture:source.texture,mipLevel:fromMip},{texture:target.texture,mipLevel:toMip},size);return;}
     const format = formats[target.words[2]]; let pipeline = this.stretchPipelines.get(format);
     if (!pipeline) {
       const code = `@group(0) @binding(0) var t:texture_2d<f32>; @group(0) @binding(1) var s:sampler; struct O{@builtin(position) p:vec4f,@location(0) uv:vec2f} @vertex fn v(@builtin(vertex_index) i:u32)->O{let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));var o:O;o.p=vec4f(p[i],0.,1.);o.uv=vec2f((p[i].x+1.)*.5,(1.-p[i].y)*.5);return o;} @fragment fn f(i:O)->@location(0) vec4f{return textureSample(t,s,i.uv);}`;

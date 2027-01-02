@@ -1,0 +1,130 @@
+namespace air
+
+priv layer BrowserAir: gpu.Driver needs { gpu.Driver } {
+    fn caps(device: u64) -> gpu.Caps { let c = gpu.Driver.caps(device); c.waits = false; c }
+    ..
+}
+priv layer SmallAir: gpu.Driver needs { gpu.Driver } {
+    fn caps(device: u64) -> gpu.Caps { let c = gpu.Driver.caps(device); c.storage_textures = 4; c.storage_buffers = 4; c.waits = false; c }
+    ..
+}
+priv fn outdoors_scene() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.day(12.0)
+    s.sky.fog = 0.25
+    s.sky.clouds = 0.55
+    s.model(sack.BOX, sack.Transform3 {})
+    s
+}
+priv fn outdoors_draw(mut r: render.Renderer, mut g: gpu.Gpu, target: gpu.Texture) needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, outdoors_scene(), target)
+    c.submit()?
+    drawn?
+}
+
+test "Outdoors retains its air and cloud history across host frame scopes" {
+    provide { gpu.Sim, render.Engine } {
+        let how = Options { tier: .Low }
+        let kept = keep_outdoors(how)?; defer drop_outdoors(kept)
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let t = g.texture(gpu.TextureSpec { width: 96, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let first: u64 = 0
+        for frame in 1..=3u32 {
+            provide { render.Retained([("air.Outdoors", kept)]), Outdoors(how) } { outdoors_draw(mut r, mut g, t)? }
+            let held = render.hold<Held>(kept) { => Held.new(how) }
+            std.sync.Shared.with_mutex(held) { mut h =>
+                assert h.views.len() == 1
+                let .Some(a) = h.views[0].air else { assert false; return }
+                if first == 0 { first = a.sky.view.id() }
+                assert a.sky.view.id() == first && a.frames == frame
+            }
+            std.sync.Shared.release_mutex(move held)
+            assert r.problems().is_empty()
+        }
+    }
+}
+
+test "Outdoors refuses stale wrong-type and mismatched retained options by name" {
+    let how = Options { tier: .Low }
+    let stale = keep_outdoors(how)?; drop_outdoors(stale)
+    let wrong = render.keep(17u64)?; defer render.drop<u64>(wrong)
+    let different = keep_outdoors()?; defer drop_outdoors(different)
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let t = g.texture(gpu.TextureSpec { width: 96, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for (kept, message) in [(stale, "closed or belongs to another layer"), (wrong, "closed or belongs to another layer"), (different, "different options")] {
+            r.clear_problems()
+            provide { render.Retained([("air.Outdoors", kept)]), Outdoors(how) } {
+                let result = try outdoors_draw(mut r, mut g, t)
+                assert result is .Err(e) && e.why.contains(message)
+            }
+            assert r.problems().any { p => p.contains("air.Outdoors") && p.contains(message) }
+        }
+    }
+}
+
+test "the browser keeps a plain sky until every air program is ready and then cuts history once" {
+    provide { gpu.Sim, BrowserAir, render.Engine } {
+        let how = Options { tier: .Low }
+        let kept = keep_outdoors(how)?; defer drop_outdoors(kept)
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let t = g.texture(gpu.TextureSpec { width: 96, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        provide { render.Retained([("air.Outdoors", kept)]), Outdoors(how) } {
+            let inventory = r.preparation_for(outdoors_scene())
+            let first = inventory.jobs_through(g, .First)
+            for job in first { assert g.prepare_job(job) }
+            r.scheduled(true, first)
+            g.defer_pipelines(true)
+            g.count_pipeline_misses(true)
+            outdoors_draw(mut r, mut g, t)?
+            assert r.plan().contains("air preparation") && r.plan().contains("sky") && !r.plan().contains("air sky")
+            let jobs = r.take_pipeline_requests()
+            assert jobs.len() == 2
+            let family = render.Preparation { space: true, smoke: true }
+            prepare_air(mut family)
+            let all = family.jobs_through(g, .Later)
+            assert all.len() == 20
+            // Even the final program holds back the whole atmosphere.
+            for i in 0..all.len() - 1 { assert g.prepare_job(all[i]) }
+            outdoors_draw(mut r, mut g, t)?
+            assert r.plan().contains("sky") && !r.plan().contains("air sky")
+            assert r.take_pipeline_requests().len() == 1
+            outdoors_draw(mut r, mut g, t)?
+            assert r.take_pipeline_requests().is_empty()
+            assert g.prepare_job(all[all.len() - 1])
+            outdoors_draw(mut r, mut g, t)?
+            assert !r.plan().contains("air sky")
+            // The CPU tables finish their rows too, without forcing a complete rebuild at arrival.
+            for _ in 0..128 { outdoors_draw(mut r, mut g, t)?; if r.plan().contains("air sky") { break } }
+            assert r.plan().contains("air sky") && !r.plan().contains("air preparation")
+            assert !r.frame.view.steady
+            outdoors_draw(mut r, mut g, t)?
+            assert r.frame.view.steady
+            // Once visible, changing haze keeps the full sky while its replacement CPU tables advance.
+            let changed = outdoors_scene(); changed.sky.haze = 0.8
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, changed, t)
+            c.submit()?; drawn?
+            assert r.plan().contains("air sky") && !r.plan().contains("air preparation")
+            assert g.pipeline_misses() == 0 && g.take_unprepared().is_empty() && r.problems().is_empty()
+        }
+    }
+}
+
+test "a four-buffer device names its plain-sky fallback and never requests unsupported air" {
+    provide { gpu.Sim, SmallAir, render.Engine, Outdoors(Options { tier: .Low }) } {
+        let g = gpu.simulated(); defer g.close()
+        let r = render.Renderer.open(mut g)?; defer r.close(g)
+        let inventory = r.preparation_for(outdoors_scene())
+        assert inventory.storage_buffers == 4 && inventory.storage_textures == 4 && !inventory.air
+        assert !inventory.wants.any { p => match p { .Drawing { name, .. } | .Computing { name, .. } => name.starts_with("air ") } }
+        let t = g.texture(gpu.TextureSpec { width: 96, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        outdoors_draw(mut r, mut g, t)?
+        assert r.plan().contains("sky") && !r.plan().contains("air ") && r.take_pipeline_requests().is_empty()
+        assert r.problems().len() == 1 && r.problems()[0].contains("air.Outdoors plain-sky fallback")
+    }
+}

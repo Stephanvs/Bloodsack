@@ -13,6 +13,7 @@ WEB = {
     'lens.SceneReflections': ('engine/lens/scene_rays.blood', 'SceneReflections'),
     'light2.Lamps': ('engine/light2/lamps.blood', 'Lamps'),
     'light.Dynamic': ('engine/light/light.blood', 'Dynamic'),
+    'air.Outdoors': ('engine/air/outdoors.blood', 'Outdoors'),
     'lens.Film': ('engine/lens/passes.blood', 'Lens'),
     'ground.Show': ('engine/ground/ground.blood', 'Show'),
     'liquid.Show': ('engine/liquid/look.blood', 'Show'),
@@ -21,7 +22,6 @@ WEB = {
     'sack_probe.Captioned': ('engine/web/captions.blood.in', 'CaptionPrograms'),
 }
 NATIVE = {
-    'air.Outdoors': ('engine/air/outdoors.blood', 'Outdoors'),
     'paths.Traced': ('engine/paths/tracer.blood', 'Traced'),
     'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
     'vgeo.Clustered': ('engine/vgeo/clustered.blood', 'Clustered'),

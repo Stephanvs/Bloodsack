@@ -2,6 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { shaderBindings, WebGPUHost, PIPELINE_WAIT } from '../../engine/web/wgpu.mjs';
 
+test('equal-sized blits preserve float texels with a copy and need no lazy pipeline',()=>{
+  const host=new WebGPUHost(),copies=[];
+  const source={words:[128,64,9,0,1,2],texture:{}},target={words:[64,32,9,0,1,1],texture:{}};
+  host.stretch({copyTextureToTexture:(...args)=>copies.push(args)},source,target,1,0);
+  assert.deepEqual(copies,[[{texture:source.texture,mipLevel:1},{texture:target.texture,mipLevel:0},[64,32,1]]]);
+  host.stretch({copyTextureToTexture:()=>assert.fail('an identical subresource must be a no-op')},source,source,0,0);
+  assert.equal(host.copySize(source,{...target,words:[64,32,3,0,1,1]},1,0),undefined);
+  assert.equal(host.copySize(source,target,0,0),undefined);
+  assert.equal(host.copySize(source,{...target,borrowed:true},1,0),undefined);
+  Object.assign(host,{canvas:{width:64,height:32},validationNeeded:false,validatedSize:'64x32',objects:new Map(),next:0});
+  const a=host.keep(2,target),b=host.keep(2,{...target,texture:{}});
+  assert.equal(host.frameInfo(Uint32Array.from([24,2,a,b])).guarded,false);
+});
+
 function pictureHost(validated) {
   const calls=[],checks=[],host=new WebGPUHost(),texture={createView:()=>({}),destroy(){}};
   const pass={setPipeline(){},draw(){},end(){}};
