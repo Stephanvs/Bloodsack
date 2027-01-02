@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 211 types and 550 functions, in the namespace `sack`.
+Every game has it. These are its 216 types and 550 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -140,6 +140,7 @@ Every game has it. These are its 211 types and 550 functions, in the namespace `
 | `sheets` | The same image rectangles for native drawing and a CPU picture |
 | `sky` | The sky of the 3D picture, and the time of day |
 | `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
+| `tile_ground` | Tile collision shared by map authors and physics, without a dependency on either package |
 | `views` | Several players in one window: who has which part of it, and the camera of each |
 | `wishes` | What a player wishes of the picture and the sound: larger letters, less motion, quieter effects |
 
@@ -4914,6 +4915,57 @@ pub fn make_sound(s: Sound, how: SmallHow = SmallHow {}) -> Option<Vec<f32>>
 
 /// The samples of a tone that slides: one channel at `SAMPLE_RATE`. It begins and ends in silence, and is as loud as each of the six.
 pub fn make_slide(how: SlideHow) -> Vec<f32>
+```
+
+## `tile_ground.blood`: Tile collision shared by map authors and physics, without a dependency on either package
+
+```blood
+/// A 32-cell chunk in a tile map, including negative cells.
+@derive(Copy, Eq, Hash, Saved, Dump)
+pub struct TileChunkKey { pub x: i32 = 0, pub y: i32 = 0 }
+
+/// One boundary edge. Its open side is on the left from a to b. Before and after are ghost
+/// neighbours, including across chunk ends; they guide contact normals and never collide themselves.
+@derive(Copy)
+pub struct TileEdge {
+    pub before: math.Vec2
+    pub a: math.Vec2
+    pub b: math.Vec2
+    pub after: math.Vec2
+    /// Movers may drop through this edge, as through a one-way collider.
+    pub one_way: bool = false
+}
+
+/// An unread chunk is distinct from a ready empty chunk.
+pub enum TileChunkRead { Ready(Vec<TileEdge>), Waiting, Outside, Failed(str) }
+
+/// Optional paging facts. Bounds are inclusive fine cell coordinates; an inverted bound is empty.
+@derive(Copy)
+pub struct TilePagingInfo {
+    pub cell: math.Vec2 = math.Vec2.ONE
+    pub offset: math.Vec2 = math.Vec2.ZERO
+    pub bounds: (i32, i32, i32, i32)
+    pub followed: Option<u64> = .None
+    pub room: u64 = 0
+    /// Source-declared upper bound for one chunk's retained collision and builder input.
+    pub chunk_bytes: u64 = 0
+}
+
+/// Resident fine tile collision. A streaming source can supply the same chunks without exposing its storage.
+pub trait TileGround {
+    /// Commits queued source edits at the fixed tick, before any marks or edges are read.
+    fn commit_tiles(mut g: Self) {}
+    /// Ordinary maps need no paging metadata or reservation work.
+    fn tile_info(g: Self, layer: u64) -> Option<TilePagingInfo> { .None }
+    /// Reserves source pins and collision bytes before any geometry is built. False retains the old collision.
+    fn pin_tiles(mut g: Self, layer: u64, keys: [TileChunkKey], collision_bytes: u64) -> bool { true }
+    /// Every available chunk of a layer, with a geometry mark that includes its one-cell halo.
+    /// Replacing a component with different geometry must change the mark too. This call allocates nothing.
+    fn tile_chunks(g: Self, layer: u64, each: (TileChunkKey, u64) -> ());
+    /// Only this chunk's boundary edges, in source-local units. Its one-cell halo supplies ghost neighbours.
+    /// No artificial side is added at a chunk border. Empty chunks return no edges.
+    fn tile_edges(g: Self, layer: u64, chunk: TileChunkKey) -> TileChunkRead;
+}
 ```
 
 ## `views.blood`: Several players in one window: who has which part of it, and the camera of each

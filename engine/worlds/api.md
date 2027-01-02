@@ -1528,6 +1528,8 @@ pub enum PropertyValue { Flag(bool), Number(f64), Text(str) }
 pub struct Tile {
     pub name: str = ""
     pub solid: Solid = Solid.No
+    /// Its boundary is a platform that a mover may drop through. The shape stays one-sided ground.
+    pub one_way: bool = false
     /// Overrides the layer's shadow casting. Floors leave this alone; a standing wall can say `true`.
     pub casts: Option<bool> = .None
     /// The pictures it goes through, or none for a tile that stands still.

@@ -1,0 +1,202 @@
+namespace phys2
+
+/// A small game's source exercises the contract without a dependency on worlds.
+@derive(sack.Component)
+struct TileFloor { pub height: f32 = 1.0, pub hole: bool = false, pub mark: u64 = 1, pub one_way: bool = false }
+impl sack.TileGround for TileFloor {
+    fn tile_chunks(g: TileFloor, layer: u64, each: (sack.TileChunkKey, u64) -> ()) {
+        if layer != 0 { return }
+        each(sack.TileChunkKey {}, g.mark ^ g.height.to_bits().to_u64())
+        each(sack.TileChunkKey { x: 1 }, g.height.to_bits().to_u64())
+    }
+    fn tile_edges(g: TileFloor, _layer: u64, chunk: sack.TileChunkKey) -> sack.TileChunkRead {
+        let x = (chunk.x * 32).to_f32()
+        if chunk.x == 0 && g.hole { return .Ready([
+            sack.TileEdge { before: math.Vec2.new(-1.0, g.height), a: math.Vec2.new(0.0, g.height), b: math.Vec2.new(10.0, g.height), after: math.Vec2.new(10.0, g.height - 1.0), one_way: g.one_way }
+            sack.TileEdge { before: math.Vec2.new(12.0, g.height - 1.0), a: math.Vec2.new(12.0, g.height), b: math.Vec2.new(32.0, g.height), after: math.Vec2.new(33.0, g.height), one_way: g.one_way }
+        ]) }
+        .Ready([sack.TileEdge { before: math.Vec2.new(x - 1.0, g.height), a: math.Vec2.new(x, g.height), b: math.Vec2.new(x + 32.0, g.height), after: math.Vec2.new(x + 33.0, g.height), one_way: g.one_way }])
+    }
+}
+@derive(sack.World)
+struct TileRoom {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub maps: sack.Store<TileFloor> = sack.Store.new()
+    pub phys: Part = Part {}
+}
+impl sack.Game for TileRoom {
+    fn start(mut _cx: sack.Ctx) -> TileRoom {
+        let w = TileRoom {}; let floor = w.ids.spawn()
+        w.transform.add(floor, sack.Transform2 {}); w.maps.add(floor, TileFloor {})
+        w.phys.stand_on_tiles(mut w.maps, w.transform)
+        w
+    }
+    fn fixed_update(mut w: TileRoom, mut cx: sack.Ctx) {
+        w.phys.stand_on_tiles(mut w.maps, w.transform)
+        step(mut w.phys, mut w.transform, mut cx)
+    }
+}
+
+test "tile collision is placed owns its queries and changes nothing or allocates nothing when unchanged" {
+    let t = sack.headless<TileRoom>()
+    let floor = t.world.maps.entities()[0]
+    t.world.transform.edit(floor) { mut at => at.pos = math.Vec2.new(2.0, 3.0) }
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform, layer: 0)
+    let .Some(hit) = t.world.phys.space.ray(math.Vec2.new(6.0, 8.0), math.Vec2.new(6.0, 0.0)) else { return assert false }
+    assert t.world.phys.entity_of(hit.body) == .Some(floor) && (hit.distance - 4.0).abs() < 0.001
+    let before = t.world.phys.space.to_bytes()
+    let count = std.perf.heap_allocs()
+    for _ in 0..100 { t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform) }
+    assert std.perf.heap_allocs() == count && t.world.phys.space.to_bytes() == before
+    assert t.world.phys.owners.tiles.rebuilt == 2
+    t.world.maps.edit(floor) { mut g => g.hole = true; g.mark += 1 }
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.owners.tiles.rebuilt == 3
+    assert t.world.phys.space.ray(math.Vec2.new(13.0, 8.0), math.Vec2.new(13.0, 0.0)).is_none()
+    let _ = t.world.transform.remove(floor)
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.space.len() == 0 && t.world.phys.problems().is_empty()
+}
+
+test "a rolling ball crosses a cached chunk end without losing speed or catching a ghost" {
+    let t = sack.headless<TileRoom>()
+    let ball = t.world.ids.spawn()
+    t.world.transform.add(ball, sack.Transform2.at(math.Vec2.new(29.0, 1.51)))
+    t.world.phys.body.add(ball, Body { velocity: math.Vec2.new(3.0, 0.0) })
+    t.world.phys.collider.add(ball, Collider { shape: Shape.circle(0.5), friction: 0.0 })
+    t.step(180)
+    let .Some(at) = t.world.transform.get(ball) else { return assert false }
+    assert at.pos.x > 37.5 && (at.pos.y - 1.5).abs() < 0.02
+    assert t.world.phys.body.get(ball) is .Some(b) && b.velocity.x > 2.9
+    assert t.world.phys.problems().is_empty()
+}
+
+test "tile chunk seam contacts never push a round body sideways" {
+    let t = sack.headless<TileRoom>()
+    for x in [31.9f32, 32.0, 32.1] {
+        let contacts: u64 = 0
+        for chunk in t.world.phys.owners.tiles.rows[0].chunks {
+            let .Some(body) = chunk.body else { return assert false }
+            for id in t.world.phys.space.colliders_of(body) {
+                let .Some(collider) = t.world.phys.space.collider(id) else { return assert false }
+                let m = touch_any(collider.shape, Shape.circle(0.5), Pose.at(math.Vec2.new(x, 1.4)), 0.02, 0.005)
+                if m.count > 0 {
+                    contacts += 1
+                    assert m.normal.x.abs() < 0.0001 && m.normal.y > 0.9999
+                }
+            }
+        }
+        assert contacts > 0
+    }
+}
+
+test "a sleeping crate wakes when tiles open below it and rises once when two supporting chunks rise" {
+    for raised in [false, true] {
+        let t = sack.headless<TileRoom>()
+        let floor = t.world.maps.entities()[0]
+        let crate = t.world.ids.spawn()
+        t.world.transform.add(crate, sack.Transform2.at(math.Vec2.new(if raised { 32.0 } else { 11.0 }, 1.5)))
+        t.world.phys.body.add(crate, Body {})
+        t.world.phys.collider.add(crate, Collider.of(Shape.rect(1.0, 1.0)))
+        t.step(300)
+        let .Some(body) = t.world.phys.body_of(crate) else { return assert false }
+        assert t.world.phys.space.asleep(body)
+        t.world.maps.edit(floor) { mut g => g.mark += 1; if raised { g.height = 2.0 } else { g.hole = true } }
+        t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+        assert !t.world.phys.space.asleep(body)
+        t.step(60)
+        let .Some(at) = t.world.transform.get(crate) else { return assert false }
+        if raised { assert (at.pos.y - 2.5).abs() < 0.03 } else { assert at.pos.y < 0.0 }
+        assert t.world.phys.problems().is_empty()
+    }
+}
+
+test "one thousand tile changes reuse cached bodies and snapshot replay keeps the cache" {
+    let t = sack.headless<TileRoom>()
+    let floor = t.world.maps.entities()[0]
+    for n in 0..1000 {
+        t.world.maps.edit(floor) { mut g => g.hole = n % 2 == 0; g.mark += 1 }
+        t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+        assert t.world.phys.space.len() == 2 && t.world.phys.space.bodies.len() <= 2
+    }
+    assert t.world.phys.owners.tiles.rebuilt == 1002
+    let saved = sack.snapshot(t.world, t.cx)?
+    let restored = sack.headless<TileRoom>()
+    sack.restore(mut restored.world, mut restored.cx, saved)?
+    let before = restored.world.phys.space.to_bytes()
+    restored.world.phys.stand_on_tiles(mut restored.world.maps, restored.world.transform)
+    assert restored.world.phys.space.to_bytes() == before && sack.dump_world(restored.world) == sack.dump_world(t.world)
+    let recording = sack.Recording.of(1, [sack.FrameIn { elapsed_ns: sack.TICK_NS, edits: [sack.Edit { entity: floor, what: "TileFloor.height", value: "2" }] }])
+    let a = sack.replay<TileRoom>(recording)?
+    let b = sack.replay<TileRoom>(sack.Recording.parse(recording.text())?)?
+    assert a.dump() == b.dump() && a.world.phys.space.to_bytes() == b.world.phys.space.to_bytes()
+}
+
+@derive(sack.Component)
+struct TileArrival { pub state: u64 = 1, pub committed: bool = false, pub pinned: bool = false, pub admits: bool = true }
+impl sack.TileGround for TileArrival {
+    fn commit_tiles(mut g: TileArrival) { g.committed = true }
+    fn tile_info(_g: TileArrival, _layer: u64) -> Option<sack.TilePagingInfo> { .Some(sack.TilePagingInfo { bounds: (0, 0, 31, 31), chunk_bytes: 4096, room: 4096 }) }
+    fn pin_tiles(mut g: TileArrival, layer: u64, keys: [sack.TileChunkKey], bytes: u64) -> bool {
+        assert g.committed && layer == 0 && keys == [sack.TileChunkKey {}] && bytes == 4096
+        g.pinned = true
+        g.admits
+    }
+    fn tile_chunks(g: TileArrival, _layer: u64, each: (sack.TileChunkKey, u64) -> ()) { assert g.committed; each(sack.TileChunkKey {}, g.state) }
+    fn tile_edges(g: TileArrival, _layer: u64, _chunk: sack.TileChunkKey) -> sack.TileChunkRead {
+        assert g.pinned
+        match g.state { 0 => sack.TileGround.tile_edges(TileFloor {}, 0, sack.TileChunkKey {}), 1 => .Waiting, 2 => .Outside, _ => .Failed("the source checksum differs") }
+    }
+}
+
+test "unread and failed tile chunks hold physics by name and commit and pin precede all reads" {
+    let p = Part {}
+    let ids = sack.Entities.new(); let floor = ids.spawn()
+    let maps: sack.Store<TileArrival> = sack.Store.new(); maps.add(floor, TileArrival {})
+    let transform: sack.Store<sack.Transform2> = sack.Store.new(); transform.add(floor, sack.Transform2 {})
+    let item = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(5.0, 4.0)))
+    let before = p.space.pose(item)
+    let cx = sack.Ctx {}
+    p.stand_on_tiles(mut maps, transform)
+    assert p.owners.tiles.blocked && p.problems().any { line => line.contains("waiting") && line.contains("held") }
+    step_for(mut p, mut transform, mut cx, 1.0)
+    assert p.space.pose(item) == before
+    maps.edit(floor) { mut g => g.state = 0 }
+    p.stand_on_tiles(mut maps, transform)
+    assert !p.owners.tiles.blocked && p.space.len() == 2
+    maps.edit(floor) { mut g => g.state = 3 }
+    p.stand_on_tiles(mut maps, transform)
+    assert p.owners.tiles.blocked && p.problems().any { line => line.contains("checksum") }
+    maps.edit(floor) { mut g => g.state = 0; g.admits = false }
+    p.stand_on_tiles(mut maps, transform)
+    assert p.owners.tiles.blocked && p.space.len() == 2
+    maps.edit(floor) { mut g => g.state = 2; g.admits = true }
+    p.stand_on_tiles(mut maps, transform)
+    assert !p.owners.tiles.blocked && p.space.len() == 1
+}
+
+test "tile platforms let a mover drop and an authored chain keeps ownership of its own map" {
+    let t = sack.headless<TileRoom>()
+    let floor = t.world.maps.entities()[0]
+    t.world.maps.edit(floor) { mut g => g.one_way = true; g.mark += 1 }
+    let hero = t.world.ids.spawn()
+    t.world.transform.add(hero, sack.Transform2.at(math.Vec2.new(5.0, 1.5)))
+    t.world.phys.mover.add(hero, Mover.of(Shape.circle(0.5)))
+    for _ in 0..30 {
+        t.world.phys.mover.edit(hero) { mut m => m.velocity.y -= 10.0 * sack.TICK }
+        t.step(1)
+    }
+    assert t.world.phys.mover.get(hero) is .Some(m) && m.grounded
+    for _ in 0..30 {
+        t.world.phys.mover.edit(hero) { mut m => m.drop = true; m.velocity.y -= 10.0 * sack.TICK }
+        t.step(1)
+    }
+    assert t.world.transform.get(hero) is .Some(at) && at.pos.y < 0.5
+    t.world.phys.body.add(floor, Body.fixed())
+    t.world.phys.chain.add(floor, Chain { points: [math.Vec2.new(0.0, 3.0), math.Vec2.new(64.0, 3.0)] })
+    t.step(1)
+    assert t.world.phys.owners.tiles.rows.all { row => !row.alive }
+    let .Some(hit) = t.world.phys.space.ray(math.Vec2.new(5.0, 5.0), math.Vec2.new(5.0, 0.0)) else { return assert false }
+    assert (hit.distance - 2.0).abs() < 0.001 && t.world.phys.body_of(floor) == .Some(hit.body)
+}

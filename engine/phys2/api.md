@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 43 types and 149
+2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 44 types and 150
 functions of the package, in the namespace `phys2`.
 
 | File | What it holds |
@@ -21,6 +21,7 @@ functions of the package, in the namespace `phys2`.
 | `solve` | One step: find pairs, touch, solve, move, and put what rests to sleep |
 | `space` | The space that bodies live in: adding, removing, reading and writing them |
 | `thickness` | Length inside solid colliders, including a line whose endpoints are inside them |
+| `tiles` | Tile-map collision kept in the physics part, independent of the map's storage package |
 
 ## `part.blood`: Physics as a module of a game: components, storage and the systems that run it
 
@@ -1148,4 +1149,19 @@ pub fn Space.digest(s: Space) -> u64
 /// Includes endpoints inside circles, capsules and convex polygons. Chain edges have no solid thickness.
 /// The usual layer, sensor and excluded-body filter applies. A zero-length or non-finite segment returns zero.
 pub fn Space.thickness(s: Space, from: math.Vec2, to: math.Vec2, filter: Filter = Filter {}) -> f32
+```
+
+## `tiles.blood`: Tile-map collision kept in the physics part, independent of the map's storage package
+
+```blood
+/// Which map layer supplies collision. Tile one-way flags remain on their individual edges.
+@derive(Copy)
+pub struct TileOptions { pub layer: u64 = 0 }
+
+/// Keeps loaded tiles solid before step, with their own Transform2 and real neighbours across chunk ends.
+/// Only changed chunks rebuild. An unchanged call allocates nothing and changes no physics state.
+/// Removing a map, its transform or a chunk removes its collision and wakes what it held.
+/// A map with an author's own Chain keeps that chain instead. No Body or Chain component is needed otherwise.
+/// The same call may refresh a stopped picture without advancing a physics step.
+pub fn Part.stand_on_tiles<G: sack.TileGround + std.Storable>(mut p: Part, mut maps: sack.Store<G>, transform: sack.Store<sack.Transform2>, how: TileOptions = TileOptions {})
 ```

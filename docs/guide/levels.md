@@ -21,7 +21,6 @@ pub struct Hero {
 pub struct Rock {
     pub plan: worlds.TilePlan
     pub transform: sack.Transform2 = sack.Transform2 {}
-    pub body: phys2.Body = phys2.Body.fixed()
 }
 
 @derive(sack.World, worlds.Levels)
@@ -48,12 +47,6 @@ fn walk(mut mover: sack.Store<phys2.Mover>, input: sack.Input, time: sack.Time) 
     }
 }
 
-/// Makes each new map solid, along the edge of its rock.
-@derive(System)
-fn harden(tile_map: sack.Store<worlds.TileMap>, mut chain: sack.Store<phys2.Chain>) {
-    sack.read(tile_map) { e, map => if !chain.has(e) { chain.add(e, phys2.Chain.around(map.outlines(0))) } }
-}
-
 impl sack.Game for Hop {
     fn start(mut cx: sack.Ctx) -> Hop {
         let w = Hop {}
@@ -61,6 +54,7 @@ impl sack.Game for Hop {
         w
     }
     fn fixed_update(mut w: Hop, mut cx: sack.Ctx) {
+        w.phys.stand_on_tiles(mut w.worlds.tile_map, w.transform, layer: 0)
         System_for_walk(mut w, mut cx)
         phys2.step(mut w.phys, mut w.transform, mut cx)
     }
@@ -69,7 +63,6 @@ impl sack.Game for Hop {
         // It says yes once, when everything is in the world.
         if worlds.open_file(mut w, mut cx, LEVEL) { cx.camera.fit(math.Vec2.new(12.0, 6.0)) }
         worlds.System_for_build(mut w.worlds, mut cx)
-        System_for_harden(mut w, mut cx)
     }
 }
 
@@ -98,6 +91,8 @@ test "the level has no mistake" { assert worlds.report<Hop>(FIRST, sets: [cave()
 
 test "Hop holds together" { assert sack.try_game<Hop>() == "" }
 ```
+
+The map needs no Body or Chain. Before `phys2.step`, `stand_on_tiles` follows changed chunks, removes collision for missing maps, and wakes or carries their riders. A game that opens a door or digs tiles makes the same call. Supplying your own Chain keeps that authored collision instead.
 
 A mistake in the file is a line in `cx.problems` with its place, and the level opens as soon as you save the file without it. The loading page of a game from `sack new` waits for the level by itself. The comment of [`engine/worlds`](../../engine/worlds/package.blood) shows a whole level and how it is written, and `worlds.guide<Hop>()` lists what a level of your game can say. [`examples/hopper`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/hopper) is a platformer made this way.
 
