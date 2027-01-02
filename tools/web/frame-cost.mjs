@@ -6,6 +6,7 @@ import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
 import {resolve,join,extname,sep,dirname} from 'node:path';
 import {withEdge} from './edge.mjs';
 import {installFrameCost} from './frame-cost-page.mjs';
+import {profileFrameCost} from './frame-profile-page.mjs';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {cpus} from 'node:os';
@@ -13,6 +14,7 @@ const [delivery,destination,widthArg,heightArg]=process.argv.slice(2);
 assert(delivery&&destination&&widthArg&&heightArg,'need delivery, output, width and height');
 const root=resolve(delivery),output=resolve(destination),width=Number(widthArg),height=Number(heightArg),baseline=process.argv.includes('--baseline'),rays=process.argv.includes('--rays'),play=process.argv.includes('--play');
 const both=process.argv.includes('--both');assert(!both||!play,'playing starters use one short interval before the authored end page');
+const profile=process.argv.includes('--profile');
 const requireAt=process.argv.indexOf('--require'),required=requireAt<0?[]:process.argv[requireAt+1].split(',');
 mkdirSync(dirname(output),{recursive:true});
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.gltf':'model/gltf+json','.png':'image/png'};
@@ -45,11 +47,22 @@ try{await withEdge(async c=>{
   if(wide!==width||tall!==height){await c.call('Emulation.setDeviceMetricsOverride',{width:wide,height:tall,deviceScaleFactor:1,mobile:false});await c.evaluate('sack.resize()');}
   if(play)await c.evaluate("sack.send({kind:'down',button:'Enter'});sack.send({kind:'up',button:'Enter'});");
   await c.evaluate('frameCost.run(60,false)');
+  if(profile){
+    await c.evaluate(`window.frameAttribution=(${profileFrameCost.toString()})(sack)`);
+    await c.call('Profiler.enable');await c.call('Profiler.setSamplingInterval',{interval:1000});await c.call('Profiler.start');
+  }
   const metrics=async()=>Object.fromEntries((await c.call('Performance.getMetrics')).metrics.map(x=>[x.name,x.value]));
   const load=()=>cpus().reduce((s,c)=>{s.idle+=c.times.idle;s.total+=Object.values(c.times).reduce((a,b)=>a+b,0);return s;},{idle:0,total:0});
   const cpuBefore=load(),before=await metrics();
   await c.evaluate('frameCost.run(60,false)');
   const after=await metrics(),cpuAfter=load(),cpu=await c.evaluate('frameCost.finish()');
+  let attribution,cpuProfile;
+  if(profile){
+    cpuProfile=(await c.call('Profiler.stop')).profile;
+    attribution=await c.evaluate('(()=>{const result={calls:frameAttribution.result(),commands:frameAttribution.commands()};frameAttribution.close();return result;})()');
+    const path=(both?output.replace(/\.json$/,`-${wide}x${tall}`):output.replace(/\.json$/,''))+'.cpuprofile';
+    writeFileSync(path,JSON.stringify(cpuProfile));
+  }
   await c.evaluate('frameCost.run(60,true)');
   const gpu=await c.evaluate('frameCost.finish()');
   const picture=await c.evaluate(`(()=>{sack.inspect();return{world:sack.snapshot.world,tick:sack.snapshot.tick,quality:sack.sceneQuality,canvas:[sack.canvas.width,sack.canvas.height],pipelines:[...new Set([...sack.renderer.lastSubmittedFrame.pipelines].flatMap(p=>[p.vs?.entry,p.fs?.entry].filter(Boolean)))]}})()`);
@@ -61,7 +74,7 @@ try{await withEdge(async c=>{
   if(ready.features.includes('timestamp-query')){assert.equal(gpu.gpu.length,60);assert.equal(gpu.gpuSkipped,0,'timestamp ring lost a submission');assert(gpu.submissions.every(n=>n>0),'timestamp ring lost a frame');}
   const hashes=Object.fromEntries(['game.wasm','host.mjs','wgpu.mjs'].map(f=>[f,createHash('sha256').update(readFileSync(join(root,f))).digest('hex')]));
   assert.deepEqual(picture.canvas,[wide,tall]);
-  const result={status:'PASS',source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),hashes,width:wide,height:tall,baseline,ready,cpu,gpu,picture,cpuLoadPercent:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total)),taskMsPerFrame:(after.TaskDuration-before.TaskDuration)*1000/cpu.samples.length,scriptMsPerFrame:(after.ScriptDuration-before.ScriptDuration)*1000/cpu.samples.length,layoutMsPerFrame:((after.LayoutDuration-before.LayoutDuration)+(after.RecalcStyleDuration-before.RecalcStyleDuration))*1000/cpu.samples.length};
+  const result={status:'PASS',source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),hashes,width:wide,height:tall,baseline,ready,cpu,gpu,picture,...(profile?{instrumented:true,attribution}:{}),cpuLoadPercent:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total)),taskMsPerFrame:(after.TaskDuration-before.TaskDuration)*1000/cpu.samples.length,scriptMsPerFrame:(after.ScriptDuration-before.ScriptDuration)*1000/cpu.samples.length,layoutMsPerFrame:((after.LayoutDuration-before.LayoutDuration)+(after.RecalcStyleDuration-before.RecalcStyleDuration))*1000/cpu.samples.length};
   writeFileSync(both?output.replace(/\.json$/,`-${wide}x${tall}.json`):output,JSON.stringify(result,null,2));
   const median=xs=>xs.toSorted((a,b)=>a-b)[Math.floor(xs.length/2)];
   console.log(JSON.stringify({status:'PASS',size:`${wide}x${tall}`,baseline,pageTask:result.taskMsPerFrame,stepMedian:median(cpu.samples.map(s=>s.cpu)),gpuMedian:gpu.gpu.length?median(gpu.gpu):null,guarded:cpu.samples.filter(s=>s.guarded).length}));
