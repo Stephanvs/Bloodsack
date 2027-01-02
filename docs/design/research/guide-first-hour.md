@@ -4,7 +4,7 @@ After the [move-only delivery](guide-first-hour-move.md), the entry page begins 
 
 A complete moving-dot program then shows `start`, `fixed_update` and `draw`, without introducing a custom system trait first. Its two tests check movement, the visible colour and the normal game consistency contract. The seven language rules and topic links follow the first edits.
 
-The longer project, cache, loading-page and command explanations remain on the testing page; the manifest explanation remains on the components page. All 50 original fenced examples remain byte-identical. Four original prose or heading blocks were intentionally replaced:
+The longer project, cache, loading-page and command explanations remain on the testing page; the manifest explanation remains on the components page. This edit leaves the original fenced examples alone. The move-only proof preserves all 50 byte-identically; the integrated guide later receives the joined tile-collision recipe described below. Four original prose or heading blocks were intentionally replaced:
 
 | Removed or rewritten block | Because |
 |---|---|
@@ -18,3 +18,5 @@ The first-hour picture and edit checks used a real project made by `sack new` fr
 The generated project already uses typed `keep_max` in both starter variants. Neither starter has an effect stage, so `for_picture` would add an unused dependency. Their independent models have no common local drawing frame to simplify with `scene.at`. Explicit handovers remain only in compatibility or standalone renderer tests where their behaviour is what is being tested.
 
 Validation for this slice: the new guide program passed its two tests; the edited real game passed all five tests; seven Python guide checks, marker/link checks, API and diff checks pass. The picture used the software renderer, with no window, audio device or GPU. The prior move's separate conservation check remains reproducible with its commit reference. Full repository and platform verification remain pending CI.
+
+At final integration, joined work deliberately replaces the file-level example's static `harden` system with `stand_on_tiles` so collision follows map edits. Consequently 49 of the historical 50 fenced blocks remain byte-identical in the final tree. This is an upstream API migration, separate from the move's exact conservation proof. The first-hour work neither restores the obsolete recipe nor silently counts it as unchanged.

@@ -6,6 +6,8 @@ Begin with a game you can play. Change its colour, change its speed, then draw s
 
 Start in the engine's folder, with Blood installed. These commands create your own project beside it and open its game:
 
+First try: allow about a minute to get set up, then a minute or two for the first native build; slower computers can take longer. The first `blood run` may also compile the tool before it can print progress. Once `sack` is running, a long build names its task and elapsed time every ten seconds. Later edits reuse the engine's build data and usually rebuild in seconds.
+
 ```sh
 blood run sack_tool.main -- new ../my_game
 cd ../my_game
@@ -15,11 +17,13 @@ blood run sack_tool.main -- check
 
 You should see a title with **Play**. Press Enter or click Play: yellow stars fall towards a blue basket. Move with A/D, the arrow keys or the left stick. Three missed stars end the game. Close the window to return to the terminal. The last command checks the game and its tests.
 
-The project has its own engine, guide and API pages. You can read its topic pages offline. For 3D, use `new ../my_game --3d`; the colour and movement ideas are the same, and [the 3D page](guide/3d.md) explains models, lamps and effects. On Linux, follow [the SDL setup](linux.md) first.
+The project has its own engine, guide and API pages. You can read its topic pages offline. For 3D, add `--3d` to the first command; the colour and movement ideas are the same, and [the 3D page](guide/3d.md) explains models, lamps and effects. On Linux, follow [the SDL setup](linux.md) first.
 
 Without a window or graphics card, use `blood run sack_tool.main -- shot --replay play.txt`. Open `game.png`: it shows gameplay after the recording presses Play. Without `--replay play.txt`, the picture shows the title.
 
 ## 1. Change a colour
+
+Allow about a minute to find and edit the line, then wait for the shorter rebuild.
 
 Open `game/game.blood` and find `fn draw_basket`. Its rectangle has this colour:
 
@@ -37,9 +41,13 @@ Save, then run `blood run sack_tool.main -- run` again and press Play. **The bas
 
 ## 2. Choose the speed
 
+This edit takes a few seconds. Let the rebuild finish before comparing the movement.
+
 Find `fn steer`. Change the `15.5` in its velocity line to `8.0`. Save and run again. **The basket should take about twice as long to cross the screen.** It is a speed in metres per second; the engine's fixed step applies the elapsed time.
 
 ## 3. Draw something of your own
+
+Allow another minute to add and adjust this line. The first software `shot` build can take a minute of its own; following pictures reuse it.
 
 Still in `fn draw_basket`, add this line after `scene.background = ...`, before the join that draws the basket:
 
@@ -110,6 +118,35 @@ test "the orange dot moves right when D is held" {
 
 test "the small game holds together" { assert sack.try_game<Dot>() == "" }
 ```
+
+## Find the thing you want
+
+| First-game task | Begin with | Complete recipe |
+|---|---|---|
+| Something moves | `Transform2.pos`, `Velocity2.linear`, then `sack.move2` in the fixed step | [Components](guide/components.md) |
+| A picture or model from a file | `sack.Image { path: "hero.png" }` or `sack.Model { path: "hero.glb" }` | [Models and file characters](guide/characters.md) |
+| A sound | `cx.audio.play(sack.COIN)` or a named `sack.Sound { path: "catch.wav" }` | [Sound](guide/menus.md#music-and-sounds-from-files) |
+| A click | `cx.input.pressed(.MouseLeft)`; position is `cx.input.pointer` | [Input](guide/menus.md#5-keys-a-pause-and-what-is-on-the-screen) |
+| Text on the screen | `cx.scene.ui.text("Score 3")` | [Menus and text](guide/menus.md) |
+| A score that is kept | `cx.save.keep_max("best", points)` | [Records](guide/saving.md#keep-a-high-score) |
+| An enemy that chases | `nav.seek(at, target, 3.0)` gives its wanted velocity | [Chasing](guide/components.md#an-enemy-that-chases) |
+| A level from a file | `worlds.open_file(mut w, mut cx, LEVEL)` with a `sack.Asset` | [Levels](guide/levels.md) |
+| A lamp | `cx.scene.light(sack.Light.lamp(1000.0), sack.Transform3 {})` | [A box and lamp](guide/3d.md#first-a-box-and-a-lamp) |
+| A menu button | `v.button("Play", .Play)` inside the view lent by `show` | [Buttons](guide/menus.md#buttons-a-dialog-and-a-slider) |
+
+## What is ready made
+
+Use `blood run sack_tool.main -- find smoke` to search by purpose, then `blood show fx.smoke_column` to read its exact signature. `chase`, `save` and `button` work too. These lookups read the local API and need no network.
+
+<!-- ready-made: begin -->
+| Ready made | Names from the source | Begin with |
+|---|---|---|
+| Effects | `fx.campfire()`, `fx.sparks()`, `fx.smoke_column()`, `fx.rain()`, `fx.snow()`, `fx.firework()`, `fx.explosion()`, `fx.portal()`, `fx.healing()`, `fx.landing_dust()`, `fx.fountain()`, `fx.fireflies()`, `fx.comet()`, `fx.slash_hit()`, `fx.pickup()`, `fx.blast()` | `fx.library()` lists them; learn one on an effects stage |
+| Sounds without files | `sack.CLICK`, `sack.COIN`, `sack.JUMP`, `sack.HIT`, `sack.BOOM`, `sack.CHIME` | `cx.audio.play(sack.COIN)` |
+| Shapes | `sack.BOX`, `sack.BALL`, `sack.GROUND`, `sack.Shape2.circle(...)`, `sack.Shape2.rect(...)` | `scene.model` in 3D; `scene.shape` in 2D |
+| Pages | `Loading`, `Title`, `Join`, `Play`, `Pause`, `Settings`, `End` | `pages.Front` owns them; a new game has it already |
+| Widgets | `v.text`, `v.plain`, `v.title`, `v.heading`, `v.number`, `v.badge`, `v.space`, `v.button`, `v.button_of`, `v.option`, `v.toggle`, `v.slider`, `v.choice`, `v.tabs`, `v.meter`, `v.field`, `v.input`, `v.key_field`, `v.slots`, `v.image`, `v.framed`, `v.tip`, `v.dialog` | Inside `ui.show` or `front.show`; button messages are handled in `update` |
+<!-- ready-made: end -->
 
 ## Seven Blood rules
 

@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from guide_pages import guide_paths, guide_link_problems
+from ready import catalogue_problems
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLOCK = re.compile(r"(?:<!-- (program|refused|window|file): (.*?) -->\n)?```blood\n(.*?)```", re.S)
@@ -169,6 +170,7 @@ def read_blocks(root=ROOT, only=()):
     if only - set(files):
         wrong.append(f"the guide has no program {', '.join(sorted(only - set(files)))}")
     wrong += guide_link_problems(root)
+    wrong += catalogue_problems(root)
     return files, mains, cases, wrong
 
 

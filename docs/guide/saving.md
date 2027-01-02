@@ -1,5 +1,25 @@
 # Records, saved runs and updates
 
+## Keep a high score
+
+For a record, use `cx.save.keep_max("best", points)` after the score changes. It returns true for the first score or a new record. Equal or lower scores leave it alone. For a race time use `keep_min` instead. Read the record with `cx.save.read<u64>("best") ?? 0` where the menu shows it. The host writes save changes after the frame, so no file operation belongs in the game rule.
+
+This complete small example checks the save value in memory, without a window or a file:
+
+<!-- program: high_score -->
+```blood
+namespace guide.high_score
+
+test "a kept score survives a worse result" {
+    let cx = sack.Ctx {}
+    let points: u64 = 3
+    assert cx.save.keep_max("best", points)
+    assert !cx.save.keep_max("best", points - 1)
+    assert cx.save.keep_max("best", points + 1)
+    assert cx.save.read<u64>("best") == .Some(4)
+}
+```
+
 ## 9. Save the whole run and go on later
 
 `sack.snapshot` turns the world and the context into bytes. `sack.restore` reads them back, and the run goes on as if it had never stopped. A snapshot from another build of the game is refused, and the message names the field that changed.

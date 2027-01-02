@@ -695,6 +695,57 @@ Package {
 
 `caps: []` says that the package cannot reach files, the network or the clock. A game does not need them.
 
+## An enemy that chases
+
+For a direct chase in 2D, add `nav`. `nav.seek(at, target, speed)` returns a velocity; it does not move anything by itself. Set that velocity in the fixed step, then call `sack.move2`. This small game stops within five centimetres of its target. It does not avoid walls; `nav.Walker.go` and the navigation mesh are for paths around obstacles.
+
+<!-- program: chasing -->
+```blood
+namespace guide.chasing
+
+@derive(sack.World)
+pub struct Hunt {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub target: math.Vec2 = math.Vec2 { x: 2.0, y: 0.0 }
+}
+
+impl sack.Game for Hunt {
+    fn start(mut cx: sack.Ctx) -> Hunt {
+        cx.camera.fit(math.Vec2.new(12.0, 7.0))
+        let w = Hunt {}
+        let enemy = w.ids.spawn()
+        w.transform.add(enemy, sack.Transform2.at(math.Vec2.new(-2.0, 0.0)))
+        w.velocity.add(enemy, sack.Velocity2 {})
+        w
+    }
+    fn fixed_update(mut w: Hunt, mut cx: sack.Ctx) {
+        let target = w.target
+        sack.each2(mut w.velocity, w.transform) { _, mut v, at =>
+            v.linear = if at.pos.distance(target) > 0.05 { nav.seek(at.pos, target, 2.0) } else { math.Vec2.ZERO }
+        }
+        sack.move2(mut cx, mut w.transform, w.velocity)
+    }
+    fn draw(w: Hunt, mut cx: sack.Ctx) {
+        cx.scene.shape(sack.Shape2.circle(w.target, 0.2), color: sack.Color.YELLOW)
+        sack.read(w.transform) { _, at => cx.scene.shape(sack.Shape2.circle(at.pos, 0.3), color: sack.Color.ORANGE) }
+    }
+}
+
+test "the enemy approaches its target and stops beside it" {
+    let t = sack.headless<Hunt>()
+    t.step(60)
+    assert t.world.transform.one() is .Some(at) && at.pos.distance(t.world.target) < 2.1
+    t.step(180)
+    assert t.world.transform.one() is .Some(at) && at.pos.distance(t.world.target) <= 0.05
+    assert t.world.velocity.one() is .Some(v) && v.linear == math.Vec2.ZERO
+    assert t.scene.draws2.len() == 2
+}
+
+test "Hunt holds together" { assert sack.try_game<Hunt>() == "" }
+```
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Levels and tile rooms](levels.md).
