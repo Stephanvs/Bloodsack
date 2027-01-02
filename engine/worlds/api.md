@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 79 types and 187
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 81 types and 197
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -19,6 +19,7 @@ functions of the package, in the namespace `worlds`.
 | `ground_budget` | Pure lifetime allowances shared by source admission, drawing and paged collision |
 | `ground_edit` | Atomic brush requests |
 | `ground_edit_apply` | Builds every replacement against the same old stroke input, then publishes them together |
+| `ground_save` | Durable overlays follow in-memory strokes through recorded input |
 | `ground_stream` | Read-only ground residency |
 | `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
 | `levels` | The derive that lets a world take levels |
@@ -536,6 +537,54 @@ pub fn GroundStream.finish_edits(mut s: GroundStream, mut cx: sack.Ctx)
 pub trait GroundFinish {
     fn finish_edits(mut land: Self, mut cx: sack.Ctx);
 }
+```
+
+## `ground_save.blood`: Durable overlays follow in-memory strokes through recorded input
+
+```blood
+/// Zero lets the host choose its default history allowance: 64 MiB on desktop, 16 MiB in a browser.
+/// Current and previous heads must fit; older roots are removed first, with at most 64 retained roots.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundSaveOptions { pub history_bytes: u64 = 0 }
+
+/// Saved means durable, rather than merely applied in memory as edit_status.Done means.
+@derive(Eq, Show)
+pub enum GroundSaveStatus { Off, Waiting, Saved, Failed(str) }
+
+/// Opens an explicitly saved source in this game's save root. Existing open/with sources do no storage work.
+/// Slot names use 1 through 64 lowercase letters, digits, - or _. Use with_saved for limits.
+pub fn GroundStream.open_saved(path: str, slot: str) -> GroundStream
+
+/// Opens a saved source with source-memory and durable-history limits. Reading begins with follow, as for open.
+pub fn GroundStream.with_saved(path: str, slot: str, how: GroundStreamOptions, saving: GroundSaveOptions) -> GroundStream
+
+/// Whether every accepted stroke has reached durable storage and no stroke is waiting to apply.
+/// False for an ordinary source, which intentionally has no durable store.
+pub fn GroundStream.saved(s: GroundStream) -> bool
+
+/// Requests the next group immediately and retries a failed write. Keep calling follow while waiting for saved().
+/// A Save and quit button waits for Saved before asking the window to leave; this call never blocks a game hook.
+pub fn GroundStream.flush(mut s: GroundStream) -> GroundSaveStatus
+
+/// Durable status of one ticket. An old acknowledgement cannot make a newer ticket Saved.
+pub fn GroundStream.save_status(s: GroundStream, ticket: GroundEdit) -> GroundSaveStatus
+
+/// The immutable durable root named by a checkpoint. Zero is the original unedited source.
+pub fn GroundStream.saved_root(s: GroundStream) -> u64
+
+/// The latest named storage failure. Accepted dirty pages stay pinned after a failure.
+pub fn GroundStream.save_problem(s: GroundStream) -> str
+
+/// Holds this source's current durable root for the single run a host keeps. Replacing the hold releases its old root.
+/// Wait for saved() first; a failed hold is named through save_problem.
+pub fn GroundStream.hold_saved(mut s: GroundStream) -> bool
+
+/// Copies the current durable world to a new empty slot. The source keeps running; wait for saved() for completion.
+pub fn GroundStream.copy_saved(mut s: GroundStream, slot: str) -> bool
+
+/// Deletes only this slot's inventory-owned revisions and resets this source to its original asset after acknowledgement.
+/// Refuses while edits or writes remain; flush first so a Save and quit flow never discards accepted strokes by accident.
+pub fn GroundStream.delete_saved(mut s: GroundStream) -> bool
 ```
 
 ## `ground_stream.blood`: Read-only ground residency

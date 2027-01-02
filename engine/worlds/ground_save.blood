@@ -1,0 +1,332 @@
+/// Durable overlays follow in-memory strokes through recorded input. The fixed step never waits for storage.
+namespace worlds
+
+/// Zero lets the host choose its default history allowance: 64 MiB on desktop, 16 MiB in a browser.
+/// Current and previous heads must fit; older roots are removed first, with at most 64 retained roots.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct GroundSaveOptions { pub history_bytes: u64 = 0 }
+
+/// Saved means durable, rather than merely applied in memory as edit_status.Done means.
+@derive(Eq, Show)
+pub enum GroundSaveStatus { Off, Waiting, Saved, Failed(str) }
+
+priv struct GroundSavePacket { bytes: Vec<u8> = [] }
+impl sack.Saved for GroundSavePacket {
+    fn save(p: GroundSavePacket, mut out: sack.Saver) fails { sack.BadSnapshot } { out.bytes(p.bytes) }
+    fn load(mut from: sack.Loader) -> GroundSavePacket fails { sack.BadSnapshot } {
+        let bytes = from.bytes()?
+        if bytes.len() > sack.OVERLAY_PACKET_BYTES { fail sack.BadSnapshot { at: "ground store", why: "a saved exchange exceeds its byte reservation" } }
+        GroundSavePacket { bytes }
+    }
+    fn shape(_probe: Option<GroundSavePacket>, mut out: sack.Shapes) { out.put("ground store packet, version 1") }
+}
+
+@derive(Copy, Eq, sack.Saved)
+priv struct GroundUnsaved { key: assets.GroundKey, sum: u64 }
+
+@derive(sack.Saved)
+priv struct GroundSaveWrite {
+    op: u8
+    path: str
+    packet: GroundSavePacket
+    through: u64 = 0
+    root: u64 = 0
+    directory: sack.OverlayRoot
+    captured: Vec<GroundUnsaved> = []
+}
+
+@derive(sack.Saved)
+priv struct GroundSaveRead {
+    id: u64 = 0
+    base: Option<assets.GroundPage> = .None
+    path: str = ""
+    packet: GroundSavePacket = GroundSavePacket {}
+}
+
+@derive(sack.Saved)
+priv struct GroundSaving {
+    slot: str
+    how: GroundSaveOptions
+    root: u64 = 0
+    head: u64 = 0
+    directory: sack.OverlayRoot = sack.OverlayRoot { binding: 0 }
+    opened: bool = false
+    /// A snapshot reopens its exact immutable root, including the empty root.
+    exact: bool = false
+    dirty: Vec<GroundUnsaved> = []
+    pending: Vec<GroundSaveWrite> = []
+    loads: Vec<GroundSaveRead> = []
+    applied: u64 = 0
+    written: u64 = 0
+    sequence: u64 = 0
+    collision_identity: u64 = 0
+    sent_at: u64 = 0
+    force: bool = false
+    trouble: str = ""
+    display: bool = false
+    @sack.Saved(skip: "restored exchanges are cancelled before reopening their exact durable root")
+    reopen: bool = true
+}
+
+/// Opens an explicitly saved source in this game's save root. Existing open/with sources do no storage work.
+/// Slot names use 1 through 64 lowercase letters, digits, - or _. Use with_saved for limits.
+pub fn GroundStream.open_saved(path: str, slot: str) -> GroundStream { GroundStream.with_saved(path, slot, GroundStreamOptions {}, GroundSaveOptions {}) }
+
+/// Opens a saved source with source-memory and durable-history limits. Reading begins with follow, as for open.
+pub fn GroundStream.with_saved(path: str, slot: str, how: GroundStreamOptions, saving: GroundSaveOptions) -> GroundStream {
+    let s = GroundStream.with(path, how)
+    if !sack.overlay_slot_ok(slot) { s.note("a ground save slot needs 1 through 64 lowercase letters, digits, - or _"); return s }
+    if saving.history_bytes != 0 && (saving.history_bytes < 1024 * 1024 || saving.history_bytes > 16 * 1024 * 1024 * 1024) { s.note("GroundSaveOptions.history_bytes must be zero for the host default, or 1 MiB through 16 GiB"); return s }
+    let required = ground_table_room() + 3 * GROUND_INDEX_BYTES + 8 * 1024 * 1024 + sack.OVERLAY_ROOT_BYTES * 4 + 64 * 1024
+    if how.limit < required { s.note("saved ground needs at least $required bytes for its index and bounded host scratch; raise ground limit"); return s }
+    s.saving.push(GroundSaving { slot: slot.clone(), how: saving, dirty: Vec.with_capacity(sack.OVERLAY_OBJECTS), pending: Vec.with_capacity(1), loads: Vec.filled(GROUND_READS, GroundSaveRead {}) })
+    s
+}
+
+/// Whether every accepted stroke has reached durable storage and no stroke is waiting to apply.
+/// False for an ordinary source, which intentionally has no durable store.
+pub fn GroundStream.saved(s: GroundStream) -> bool {
+    !s.saving.is_empty() && s.saving[0].opened && s.saving[0].dirty.is_empty() && s.saving[0].pending.is_empty() && (s.edits.is_empty() || s.edits[0].count == 0) && s.saving[0].trouble.is_empty()
+}
+
+/// Requests the next group immediately and retries a failed write. Keep calling follow while waiting for saved().
+/// A Save and quit button waits for Saved before asking the window to leave; this call never blocks a game hook.
+pub fn GroundStream.flush(mut s: GroundStream) -> GroundSaveStatus {
+    if s.saving.is_empty() { return .Off }
+    s.saving[0].force = true; s.saving[0].trouble = ""
+    if s.saved() { .Saved } else { .Waiting }
+}
+
+/// Durable status of one ticket. An old acknowledgement cannot make a newer ticket Saved.
+pub fn GroundStream.save_status(s: GroundStream, ticket: GroundEdit) -> GroundSaveStatus {
+    if s.saving.is_empty() { return .Off }
+    if ticket.owner != s.owner || !ticket.why.is_empty() { return .Failed(if ticket.why.is_empty() { "the stroke belongs to another source" } else { ticket.why.clone() }) }
+    let status = s.edit_status(ticket)
+    if status is .Refused(why) { return .Failed(why.clone()) }
+    if status == .Expired { return .Failed("the stroke result has expired; ask saved() for the complete source") }
+    let p = s.saving[0]
+    if ticket.number > 0 && ticket.number <= p.written { return .Saved }
+    if !p.trouble.is_empty() { .Failed(p.trouble.clone()) } else { .Waiting }
+}
+
+/// The immutable durable root named by a checkpoint. Zero is the original unedited source.
+pub fn GroundStream.saved_root(s: GroundStream) -> u64 { if s.saving.is_empty() { 0 } else { s.saving[0].root } }
+
+/// The latest named storage failure. Accepted dirty pages stay pinned after a failure.
+pub fn GroundStream.save_problem(s: GroundStream) -> str { if s.saving.is_empty() { "" } else { s.saving[0].trouble.clone() } }
+
+fn GroundSaving.room(p: GroundSaving) -> u64 {
+    let root = 40 + p.directory.entries.len() * 40
+    if p.display { return root + 2048 }
+    // At most eight simultaneous packet/body copies cover source, Files, frame, worker, decoder and synced write.
+    // Future dispatch room is reserved while dirty, before any accepted payload can need it.
+    let room = root * 5 + 8 * 1024 * 1024 + 64 * 1024 + if !p.opened { sack.OVERLAY_ROOT_BYTES * 4 } else { 0 }
+    room += p.dirty.len() * assets.GROUND_CANONICAL_BYTES * 8
+    for w in p.pending { room += w.packet.bytes.len() * 8 + w.directory.entries.len() * 80 + w.captured.len() * 32 }
+    room
+}
+
+fn GroundStream.save_room(s: GroundStream) -> u64 {
+    if s.saving.is_empty() { return 0 }
+    let room = s.saving[0].room()
+    for r in s.reads { if r.id != 0 && r.key.is_some() { room += 3 * (9 * assets.GROUND_CANONICAL_BYTES + assets.GROUND_PAGE_BYTES) + 32 * 1024 } }
+    room
+}
+
+fn GroundStream.keeps_dirty(s: GroundStream, slot: u64) -> bool {
+    if s.edits.is_empty() || slot >= s.edits[0].dirty.len() || !s.edits[0].dirty[slot] { return false }
+    s.unsaved_slot(slot)
+}
+
+fn GroundStream.unsaved_slot(s: GroundStream, slot: u64) -> bool {
+    if s.saving.is_empty() { return true }
+    s.slots[slot].key is .Some(key) && s.saving[0].dirty.any({ d => d.key == key })
+}
+
+fn GroundStream.save_plan(s: GroundStream, targets: [assets.GroundKey], other: u64) -> str {
+    if s.saving.is_empty() { return "" }
+    let p = s.saving[0]
+    if !p.opened { return "the saved ground root has not opened yet; keep calling follow before editing it" }
+    let count = p.dirty.len()
+    for key in targets { if !p.dirty.any({ d => d.key == key }) { count += 1 } }
+    if count > sack.OVERLAY_OBJECTS { return "the 64 dirty page versions are waiting for storage; accepted edits remain kept. Flush and wait, or use a smaller brush" }
+    let extra = (count - p.dirty.len()) * assets.GROUND_CANONICAL_BYTES * 8 + targets.len() * 40 * 5
+    let drawing = if s.directory is .Some(i) { GroundDrawingMemory.of(i.build) ?? { return "invalid saved ground drawing reservation" } } else { return "the saved ground index has not arrived" }
+    if s.source_bound() + drawing.total + s.collision_bytes + extra + other > s.limit { return "dirty page versions and their bounded storage packets do not fit ground limit; accepted edits remain kept. Wait for storage or raise limit" }
+    ""
+}
+
+fn GroundStream.mark_unsaved(mut s: GroundStream, key: assets.GroundKey, sum: u64) {
+    if s.saving.is_empty() { return }
+    for n in 0..s.saving[0].dirty.len() { if s.saving[0].dirty[n].key == key { s.saving[0].dirty[n].sum = sum; return } }
+    assert s.saving[0].dirty.len() < sack.OVERLAY_OBJECTS
+    s.saving[0].dirty.push(GroundUnsaved { key, sum })
+}
+
+fn GroundSaving.job(p: GroundSaving, op: u8, binding: u64) -> sack.OverlayJob {
+    sack.OverlayJob { op, path: "", slot: p.slot.clone(), binding, root: p.root, expected: p.head, limit: p.how.history_bytes }
+}
+
+fn ground_save_packet(mut j: sack.OverlayJob) -> (str, GroundSavePacket) fails { sack.BadOverlay } {
+    let identity = sack.sum_of(j.bytes()?)
+    j.path = ".ground-overlay/${j.slot}/$identity"
+    (j.path.clone(), GroundSavePacket { bytes: j.bytes()? })
+}
+
+fn GroundStream.queue_save(mut s: GroundStream, op: u8, target: str = "") -> bool {
+    if s.saving.is_empty() || s.directory.is_none() || !s.saving[0].pending.is_empty() { return false }
+    let .Some(index) = s.directory else { return false }
+    let p = std.mem.replace(mut s.saving[0], GroundSaving { slot: "", how: GroundSaveOptions {} })
+    let root = p.directory.clone(); let captured = p.dirty.clone()
+    let j = p.job(op, s.revision); j.target = target.clone()
+    if op == 0 && p.exact { j.op = 6 }
+    if op == 2 {
+        root.binding = s.revision; root.through = p.sequence
+        for d in captured {
+            let .Some(page) = s.get(d.key) else { s.saving[0] = move p; s.note("a dirty ground page lost its last resident copy"); return false }
+            let bytes = page.canonical(index.build) catch { e => { s.saving[0] = move p; s.note(e.text()); return false } }
+            let id = sack.sum_of(bytes)
+            let _ = root.put(sack.OverlayEntry { key: ground_address(index.build, d.key), blob: id, sum: d.sum, low: page.low, high: page.high, error: page.error })
+            if !j.blobs.any({ b => b.id == id }) { j.blobs.push(sack.OverlayBlob { id, bytes }) }
+        }
+        j.manifest = root.bytes() catch { e => { s.saving[0] = move p; s.note(e.why); return false } }
+    }
+    let id = if op == 2 { sack.sum_of(j.manifest) } else { p.root }
+    let (path, packet) = ground_save_packet(mut j) catch { e => { s.saving[0] = move p; s.note(e.why); return false } }
+    p.pending.push(GroundSaveWrite { op, path, packet, through: p.applied, root: id, directory: move root, captured })
+    p.sent_at = s.followed ?? s.clock_tick; p.force = false
+    s.saving[0] = move p; s.record_room(); true
+}
+
+/// Holds this source's current durable root for the single run a host keeps. Replacing the hold releases its old root.
+/// Wait for saved() first; a failed hold is named through save_problem.
+pub fn GroundStream.hold_saved(mut s: GroundStream) -> bool { if !s.saved() { return false }; s.queue_save(5) }
+
+/// Copies the current durable world to a new empty slot. The source keeps running; wait for saved() for completion.
+pub fn GroundStream.copy_saved(mut s: GroundStream, slot: str) -> bool {
+    if !s.saved() || !sack.overlay_slot_ok(slot) { return false }
+    s.queue_save(4, slot)
+}
+
+/// Deletes only this slot's inventory-owned revisions and resets this source to its original asset after acknowledgement.
+/// Refuses while edits or writes remain; flush first so a Save and quit flow never discards accepted strokes by accident.
+pub fn GroundStream.delete_saved(mut s: GroundStream) -> bool { if !s.saved() || s.waiting() != 0 { return false }; s.queue_save(3) }
+
+fn GroundStream.save_reply(mut s: GroundStream, move file: sack.File) {
+    let p = std.mem.replace(mut s.saving[0], GroundSaving { slot: "", how: GroundSaveOptions {} })
+    let w = p.pending.pop() ?? { s.saving[0] = move p; return }
+    if !file.ok() || file.bytes.len() < 16 || (w.op != 0 && file.bytes.len() != 16) {
+        p.trouble = if !file.ok() { file.why.clone() } else { "saved ground returned a short head acknowledgement" }
+        // Retry the identical immutable transaction first. It may already be durable with a lost acknowledgement.
+        if w.op == 2 { p.pending.push(move w) }
+        s.saving[0] = move p; s.note(s.save_problem()); return
+    }
+    let head = std.bytes.load_u64_le(file.bytes, 0); let id = std.bytes.load_u64_le(file.bytes, 8)
+    if w.op == 0 {
+        let root = sack.OverlayRoot.read(file.bytes.view_of()[16..], s.revision) catch { e => { p.trouble = e.why; s.saving[0] = move p; s.note(s.save_problem()); return } }
+        if s.directory is .Some(index) && root.entries.any({ e => e.key >= index.entries().len() }) { p.trouble = "the saved ground root names a page outside its immutable index"; s.saving[0] = move p; s.note(s.save_problem()); return }
+        if (p.exact && id != p.root) || (id == 0 && (!root.entries.is_empty() || root.through != 0)) || (id != 0 && sack.sum_of(file.bytes.view_of()[16..]) != id) { p.trouble = "the saved ground reply names a stale or damaged root"; s.saving[0] = move p; s.note(s.save_problem()); return }
+        p.root = id; p.head = head; p.directory = move root; p.opened = true; p.exact = true; p.sequence = p.directory.through; p.collision_identity = id
+        s.replan = true; s.reconsider = true
+    } else if w.op == 2 {
+        if id != w.root { p.trouble = "the saved ground acknowledgement belongs to another transaction"; s.saving[0] = move p; s.note(s.save_problem()); return }
+        p.root = id; p.head = head; p.directory = w.directory.clone(); p.written = std.num.max(p.written, w.through)
+        // A later stroke may already have replaced this page while the host owned its older canonical bytes.
+        p.dirty.retain { d => !w.captured.contains(d) }
+        s.replan = true; s.reconsider = true
+    } else if w.op == 3 {
+        p.root = 0; p.head = head; p.directory = sack.OverlayRoot { binding: s.revision }; p.applied = 0; p.written = 0; p.sequence = 0; p.collision_identity = 0
+        s.edits.clear()
+        for r in mut s.slots { r.page = .None; r.key = .None; r.failed = false }
+        for r in mut s.reads { r = GroundRead {} }
+        s.replan = true; s.reconsider = true; s.changed(); s.reindex()
+    } else if w.op == 5 { p.head = head }
+    p.trouble = ""; s.saving[0] = move p; s.record_room()
+}
+
+fn GroundStream.save_exchange(mut s: GroundStream, mut cx: sack.Ctx) {
+    if s.saving.is_empty() || s.directory.is_none() || s.saving[0].display { return }
+    if s.saving[0].reopen {
+        for w in s.saving[0].pending { cx.files.cancel_overlay(w.path) }
+        for r in s.saving[0].loads { if !r.path.is_empty() { cx.files.cancel_overlay(r.path) } }
+        s.saving[0].pending.clear(); s.saving[0].loads = Vec.filled(GROUND_READS, GroundSaveRead {})
+        s.saving[0].reopen = false
+    }
+    if !s.saving[0].trouble.is_empty() { return }
+    if !s.saving[0].pending.is_empty() {
+        let p = s.saving[0].pending[0]
+        let most = if p.op == 0 { 16 + sack.OVERLAY_ROOT_BYTES } else { 16 }
+        if cx.files.overlay(p.path, p.packet.bytes, most) is .Some(file) { s.save_reply(move file) }
+    }
+    if s.saving[0].pending.is_empty() && s.saving[0].trouble.is_empty() {
+        if !s.saving[0].opened { let _ = s.queue_save(0) }
+        else if !s.saving[0].dirty.is_empty() && (s.saving[0].force || cx.time.frame >= s.saving[0].sent_at + 30) { let _ = s.queue_save(2) }
+        else if s.saving[0].dirty.is_empty() { s.saving[0].written = s.saving[0].applied; s.saving[0].force = false }
+        if !s.saving[0].pending.is_empty() {
+            let p = s.saving[0].pending[0]
+            let most = if p.op == 0 { 16 + sack.OVERLAY_ROOT_BYTES } else { 16 }
+            if cx.files.overlay(p.path, p.packet.bytes, most) is .Some(file) { s.save_reply(move file) }
+        }
+    }
+}
+
+fn GroundStream.saved_page(mut s: GroundStream, n: u64, mut cx: sack.Ctx) -> bool {
+    let r = s.reads[n]; let want = s.request(r)
+    if r.id == 0 { return false }
+    if r.key.is_none() {
+        if cx.files.take(want.path, max_bytes: want.max_bytes) is .Some(file) { let _ = s.supply(want, file.bytes, file.why); return true }
+        return false
+    }
+    if !s.saving[0].opened { return false }
+    if r.cancelled {
+        let load = s.saving[0].loads[n]
+        if !load.path.is_empty() { cx.files.cancel_overlay(load.path) }
+        s.saving[0].loads[n] = GroundSaveRead {}
+        let _ = s.supply(want, [], "")
+        return true
+    }
+    let .Some(index) = s.directory else { return false }; let .Some(key) = r.key else { return false }
+    let .Some(entry) = s.saving[0].directory.entry(ground_address(index.build, key)) else {
+        if cx.files.take(want.path, max_bytes: want.max_bytes) is .Some(file) { let _ = s.supply(want, file.bytes, file.why); return true }
+        return false
+    }
+    if s.saving[0].loads[n].id != r.id {
+        let .Some(file) = cx.files.take(want.path, max_bytes: want.max_bytes) else { return false }
+        if !file.ok() { let _ = s.supply(want, [], file.why); return true }
+        let base = assets.GroundPage.read(file.bytes, index.build, key) catch { e => { let _ = s.supply(want, [], e.text()); return true } }
+        if !index.accepts(base) { let _ = s.supply(want, [], "the immutable base page does not match its asset index"); return true }
+        let j = s.saving[0].job(1, s.revision)
+        let side = (index.build.pages >> key.level).to_i32()
+        for z in std.num.max(0, key.z - 1)..std.num.min(side, key.z + 2) { for x in std.num.max(0, key.x - 1)..std.num.min(side, key.x + 2) {
+            let neighbour = assets.GroundKey { level: key.level, x, z }
+            if s.saving[0].directory.entry(ground_address(index.build, neighbour)) is .Some(e) && !j.blobs.any({ b => b.id == e.blob }) { j.blobs.push(sack.OverlayBlob { id: e.blob }) }
+        } }
+        let (path, packet) = ground_save_packet(mut j) catch { e => { let _ = s.supply(want, [], e.why); return true } }
+        s.saving[0].loads[n] = GroundSaveRead { id: r.id, base: .Some(move base), path, packet }
+        s.record_room()
+    }
+    let load = s.saving[0].loads[n]
+    let .Some(file) = cx.files.overlay(load.path, load.packet.bytes, 9 * (assets.GROUND_CANONICAL_BYTES + 32) + 16) else { return false }
+    let made = try {
+        if !file.ok() { fail assets.BadGround { at: key.path(), why: file.why.clone() } }
+        let objects = sack.read_overlay_objects(file.bytes) catch { e => fail assets.BadGround { at: key.path(), why: e.why } }
+        let cores: Vec<assets.GroundCanonical> = Vec.with_capacity(objects.len())
+        for b in move objects {
+            let core = assets.GroundCanonical.read(move b.bytes, index.build)?
+            if core.key.level != key.level || (core.key.x - key.x).abs() > 1 || (core.key.z - key.z).abs() > 1 || !(s.saving[0].directory.entry(ground_address(index.build, core.key)) is .Some(e) && e.blob == b.id) { fail assets.BadGround { at: key.path(), why: "a canonical reply belongs to another page or revision" } }
+            cores.push(move core)
+        }
+        let .Some(base) = load.base else { fail assets.BadGround { at: key.path(), why: "the base page lost its reserved reconstruction slot" } }
+        assets.GroundPage.from_overlay(base, index.build, cores, entry)?
+    }
+    s.saving[0].loads[n] = GroundSaveRead {}
+    match move made {
+        .Ok(page) => {
+            s.slots[r.slot].page = .Some(move page); s.slots[r.slot].arrived = s.clock_tick; s.reads[n] = GroundRead {}
+            if key.level + 1 == (index.build.levels() ?? 1) { s.replan = true }
+            s.reconsider = true; s.changed(); s.record_room()
+        }
+        .Err(e) => { let _ = s.supply(want, [], e.text()) }
+    }
+    true
+}

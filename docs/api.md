@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 206 types and 535 functions, in the namespace `sack`.
+Every game has it. These are its 211 types and 547 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -133,6 +133,7 @@ Every game has it. These are its 206 types and 535 functions, in the namespace `
 | `local_frame` | Draws appended in a local coordinate frame |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `on_screen` | What a player reads and presses, for a test |
+| `overlay` | Bounded immutable page storage |
 | `paint` | Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up |
 | `presents` | Resources that hand their fixed steps to a picture without advancing the simulation |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
@@ -3331,6 +3332,9 @@ pub struct FileWant {
     pub look: bool = false
     /// A positive bound refuses the file before allocating its body. Zero keeps ordinary unbounded reads.
     pub max_bytes: u64 = 0
+    /// A bounded immutable-store packet, for the save root rather than the asset folder. Empty for an ordinary read.
+    @sack.Saved(skip: "the owning source saves its bounded transaction and reissues it after checking its immutable root")
+    pub overlay: Vec<u8> = []
 }
 
 /// The answer to a request from the file that the host has read for it. It takes the checksum, so call it on the thread that
@@ -3387,6 +3391,14 @@ pub fn Files.coming(f: Files) -> Vec<str>
 /// Like `read`, and hands the file over when it is there. A call after that reads it again. It is for packages that load
 /// files, which say themselves what they lack.
 pub fn Files.take(mut f: Files, path: str, how: FileHow = FileHow {}) -> Option<File>
+
+/// Exchanges an immutable-store packet through the same recorded input as a file. The caller reserves the request,
+/// reply and checkpoint copies, and uses a distinct checksum-bearing path for each request.
+pub fn Files.overlay(mut f: Files, path: str, packet: [u8], max_reply: u64) -> Option<File>
+
+/// Cancels a restored source's obsolete store request, including an unsent frame packet. A dispatched host job may
+/// finish, but its checksum-bearing reply has no slot left to enter.
+pub fn Files.cancel_overlay(mut f: Files, path: str)
 
 /// What the file at `path` holds now, as `sum_of` its bytes, or `.None` while the host reads it. 0 when it cannot be read.
 /// The next call after an answer looks again. It takes nothing away from `read` and `take`. A recording has a short line for
@@ -4514,6 +4526,91 @@ pub fn Sim.shows<G>(t: Sim<G>, text: str) -> bool
 /// then what is written in the world.
 /// `assert t.outline() == ""` prints it.
 pub fn Sim.outline<G>(t: Sim<G>) -> str
+```
+
+## `overlay.blood`: Bounded immutable page storage
+
+```blood
+/// Maximum changed objects in one group commit, independent of how many strokes it contains.
+pub const OVERLAY_OBJECTS: u64 = 64
+
+/// A checked terrain page is the largest object in the first overlay format.
+pub const OVERLAY_OBJECT_BYTES: u64 = 187008
+
+/// The largest supported terrain directory, including its parents.
+pub const OVERLAY_ENTRIES: u64 = 21845
+pub const OVERLAY_ROOT_BYTES: u64 = 40 + OVERLAY_ENTRIES * 40
+pub const OVERLAY_PACKET_BYTES: u64 = OVERLAY_ROOT_BYTES + OVERLAY_OBJECTS * (OVERLAY_OBJECT_BYTES + 32) + 2048
+
+/// Two full source branches, retained group differences and one transaction awaiting cleanup.
+pub const OVERLAY_OWNED: u64 = 2 * OVERLAY_ENTRIES + OVERLAY_OBJECTS * 66
+
+/// An immutable object's name is the checksum of its complete bytes.
+pub struct OverlayBlob { pub id: u64, pub bytes: Vec<u8> = [] }
+
+/// One page's canonical object and the identity and bounds of its reconstructed complete page.
+@derive(Copy, Eq, Saved)
+pub struct OverlayEntry {
+    pub key: u64
+    pub blob: u64
+    pub sum: u64
+    pub low: f32
+    pub high: f32
+    pub error: f32
+}
+
+/// A complete bounded directory. Its source checksum binds it to the immutable asset index.
+@derive(Saved)
+pub struct OverlayRoot { pub binding: u64, pub through: u64 = 0, pub entries: Vec<OverlayEntry> = [] }
+
+/// A malformed request, damaged object, expired root or exhausted storage allowance.
+@derive(Show)
+pub struct BadOverlay { pub why: str }
+
+/// The complete storage failure, including what the author or player can change.
+pub fn BadOverlay.text(e: BadOverlay) -> str
+
+/// Encodes a sorted directory without its name. No resident page bytes belong in a root.
+pub fn OverlayRoot.bytes(r: OverlayRoot) -> Vec<u8> fails { BadOverlay }
+
+/// Validates lengths and counts before allocating directory entries.
+pub fn OverlayRoot.read(bytes: [u8], binding: u64) -> OverlayRoot fails { BadOverlay }
+
+/// Finds page metadata without building another directory.
+pub fn OverlayRoot.entry(r: OverlayRoot, key: u64) -> Option<OverlayEntry>
+
+/// Replaces one entry while preserving its sorted order and bounded size.
+pub fn OverlayRoot.put(mut r: OverlayRoot, e: OverlayEntry) -> bool
+
+/// Operations: 0 opens a head or old root, 1 reads canonical objects, 2 commits, 3 deletes a slot,
+/// 4 copies a root to a new slot, and 5 holds one run's root against history pruning.
+pub struct OverlayJob {
+    pub op: u8
+    pub path: str
+    pub slot: str
+    pub target: str = ""
+    pub binding: u64
+    pub root: u64 = 0
+    pub expected: u64 = 0
+    pub limit: u64 = 0
+    pub manifest: Vec<u8> = []
+    pub blobs: Vec<OverlayBlob> = []
+}
+
+/// Slot names are single portable folder names. They can never address an asset or another slot.
+pub fn overlay_slot_ok(slot: str) -> bool
+
+/// Encodes one bounded exchange. Checksums in the request name separate stale replies after restore.
+pub fn OverlayJob.bytes(j: OverlayJob) -> Vec<u8> fails { BadOverlay }
+
+/// Reads a packet with bounded strings, counts and bodies before the host does any I/O.
+pub fn OverlayJob.read(move bytes: Vec<u8>) -> OverlayJob fails { BadOverlay }
+
+/// Encodes an object batch reply without text or base64 expansion.
+pub fn overlay_objects(blobs: [OverlayBlob]) -> Vec<u8>
+
+/// Decodes a batch, refusing oversized bodies before it can enter source residency.
+pub fn read_overlay_objects(move bytes: Vec<u8>) -> Vec<OverlayBlob> fails { BadOverlay }
 ```
 
 ## `paint.blood`: Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up

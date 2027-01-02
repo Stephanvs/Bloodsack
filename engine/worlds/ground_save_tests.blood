@@ -1,0 +1,206 @@
+namespace worlds
+
+@derive(sack.World)
+pub struct GroundSavedWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub land: GroundStream = GroundStream.open_saved("land.ground-index", "one")
+}
+impl sack.Game for GroundSavedWorld {
+    fn start(mut cx: sack.Ctx) -> GroundSavedWorld { GroundSavedWorld {} }
+    fn fixed_update(mut w: GroundSavedWorld, mut cx: sack.Ctx) { w.land.finish_edits(mut cx) }
+    fn update(mut w: GroundSavedWorld, mut cx: sack.Ctx) { w.land.follow(mut cx, [math.Vec3.new(128.0, 0.0, 128.0)]) }
+}
+
+priv struct GroundFakeStore {
+    objects: Map<str, Vec<u8>> = Map.new()
+    heads: Map<str, (u64, u64)> = Map.new()
+    held: Vec<sack.FileWant> = []
+    stall: bool = false
+    fail_write: bool = false
+    commits: u64 = 0
+    largest: u64 = 0
+}
+
+priv fn ground_fake_reply(head: u64, root: u64, body: [u8] = []) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16 + body.len()); b.push_u64_le(head); b.push_u64_le(root); b.push_bytes(body); b.into_vec()
+}
+
+priv fn GroundFakeStore.answer(mut f: GroundFakeStore, index: assets.GroundIndex, want: sack.FileWant) -> sack.File fails { assets.BadGround, sack.BadOverlay } {
+    if want.overlay.is_empty() {
+        let key: Option<assets.GroundKey> = .None
+        for e in index.entries() { if want.path.ends_with(e.path()) { key = .Some(e.key); break } }
+        let bytes = stream_test_answer(index, GroundWant { id: 0, generation: 0, owner: 0, path: want.path.clone(), key, max_bytes: want.max_bytes })?
+        return sack.answer_to(want, sack.File { path: want.path.clone(), bytes })
+    }
+    let j = sack.OverlayJob.read(want.overlay.clone())?
+    let (token, current) = f.heads.lookup(j.slot) ?? (0, 0)
+    let out: Vec<u8> = []
+    let why = ""
+    if j.op == 0 || j.op == 6 {
+        let root = if j.op == 0 && j.root == 0 { current } else { j.root }
+        let body = if root == 0 { sack.OverlayRoot { binding: j.binding }.bytes()? } else { f.objects.lookup("${j.slot}/r$root") ?? { return sack.File { path: want.path.clone(), why: "saved ground root expired; raise GroundSaveOptions.history_bytes" } } }
+        out = ground_fake_reply(token, root, body)
+    } else if j.op == 1 {
+        let objects: Vec<sack.OverlayBlob> = []
+        for b in j.blobs { objects.push(sack.OverlayBlob { id: b.id, bytes: f.objects.lookup("${j.slot}/o${b.id}") ?? { return sack.File { path: want.path.clone(), why: "missing saved object" } } }) }
+        out = sack.overlay_objects(objects)
+    } else if j.op == 2 {
+        let id = sack.sum_of(j.manifest)
+        if current == id { out = ground_fake_reply(token, id) }
+        else if token != j.expected { why = "stale saved ground writer" }
+        else if f.fail_write { why = "disk full: accepted dirty ground remains in memory" }
+        else {
+            for b in j.blobs { f.objects.insert("${j.slot}/o${b.id}", b.bytes.clone()) }
+            f.objects.insert("${j.slot}/r$id", j.manifest.clone()); f.heads.insert(j.slot.clone(), (token + 1, id))
+            f.commits += 1; f.largest = std.num.max(f.largest, j.blobs.len())
+            out = ground_fake_reply(token + 1, id)
+        }
+    } else { out = ground_fake_reply(token, current) }
+    sack.answer_to(want, sack.File { path: want.path.clone(), bytes: out, why })
+}
+
+priv fn ground_saved_step(mut t: sack.Sim<GroundSavedWorld>, mut f: GroundFakeStore, index: assets.GroundIndex, mut pending: Vec<sack.FileWant>) fails { assets.BadGround, sack.BadOverlay } {
+    let files: Vec<sack.File> = []
+    for w in move std.mem.take(mut pending) {
+        if f.stall && !w.overlay.is_empty() && sack.OverlayJob.read(w.overlay.clone())?.op == 2 { f.held.push(move w) }
+        else { files.push(f.answer(index, w)?) }
+    }
+    let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { files })
+    pending.append_move(move out.wants)
+}
+
+test "saved ground applies twenty strokes during a stalled write groups newest pages and rejects an older clean acknowledgement" {
+    let index = stream_test_index(2)?; let f = GroundFakeStore {}; let t = sack.headless<GroundSavedWorld>(); let pending: Vec<sack.FileWant> = []
+    for _ in 0..24 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert t.world.land.loaded() == 5 && t.world.land.saved()
+    f.stall = true
+    let first = t.world.land.edit(128.0, 128.0, 6.0, .Raise(1.0)); let _ = t.world.land.flush()
+    for _ in 0..3 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert f.held.len() == 1 && t.world.land.edit_status(first) == .Done && t.world.land.save_status(first) == .Waiting
+    let last = first.clone()
+    for _ in 0..20 {
+        last = t.world.land.edit(128.0, 128.0, 6.0, .Raise(1.0))
+        ground_saved_step(mut t, mut f, index, mut pending)?
+        assert t.world.land.edit_status(last) == .Done
+        assert t.world.land.memory().total <= t.world.land.limit()
+    }
+    assert t.world.land.sample(128.0, 128.0) is .Ready(v) && v.height == 69.0
+    assert f.commits == 0 && f.held.len() == 1
+    f.stall = false
+    let held = f.held.pop()?
+    let reply = f.answer(index, held)?
+    let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { files: [reply] }); pending.append_move(move out.wants)
+    assert t.world.land.save_status(first) == .Saved
+    assert t.world.land.save_status(last) == .Waiting && !t.world.land.saving[0].dirty.is_empty()
+    let _ = t.world.land.flush()
+    for _ in 0..10 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert t.world.land.saved() && t.world.land.save_status(last) == .Saved && f.commits == 2 && f.largest == 5
+    let back = sack.headless<GroundSavedWorld>(); let incoming: Vec<sack.FileWant> = []
+    for _ in 0..24 { ground_saved_step(mut back, mut f, index, mut incoming)? }
+    assert back.world.land.saved() && back.world.land.loaded() == 5
+    for slot in t.world.land.slots { if slot.page is .Some(page) { assert back.world.land.get(page.key) is .Some(actual) && actual.bytes() == page.bytes() } }
+}
+
+test "saved ground failure preserves accepted pages retries as one group and old snapshots reopen their own root" {
+    let index = stream_test_index(2)?; let f = GroundFakeStore {}; let t = sack.headless<GroundSavedWorld>(); let pending: Vec<sack.FileWant> = []
+    for _ in 0..24 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    let first = t.world.land.edit(128.0, 128.0, 6.0, .Raise(2.0)); let _ = t.world.land.flush()
+    for _ in 0..6 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert t.world.land.save_status(first) == .Saved
+    let old_root = t.world.land.saved_root(); let saved = sack.snapshot(t.world, t.cx)?
+    f.fail_write = true
+    let second = t.world.land.dig_hole(128.0, 128.0, 4.0); let _ = t.world.land.flush()
+    for _ in 0..6 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert t.world.land.edit_status(second) == .Done && t.world.land.save_status(second) is .Failed(why) && why.contains("disk full")
+    assert t.world.land.sample(128.0, 128.0) is .Ready(v) && v.open == 1 && t.world.land.saved_root() == old_root
+    f.fail_write = false; let _ = t.world.land.flush()
+    for _ in 0..6 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert t.world.land.saved() && t.world.land.saved_root() != old_root
+    let back = sack.headless<GroundSavedWorld>(); sack.restore(mut back.world, mut back.cx, saved)?
+    let incoming: Vec<sack.FileWant> = []
+    for _ in 0..6 { ground_saved_step(mut back, mut f, index, mut incoming)? }
+    assert back.world.land.saved_root() == old_root && back.world.land.sample(128.0, 128.0) is .Ready(v) && v.open == 0 && v.height == 50.0
+    let _ = f.objects.remove("one/r$old_root")
+    let expired = sack.headless<GroundSavedWorld>(); sack.restore(mut expired.world, mut expired.cx, saved)?
+    let expired_in: Vec<sack.FileWant> = []
+    for _ in 0..6 { ground_saved_step(mut expired, mut f, index, mut expired_in)? }
+    assert expired.world.land.sample(128.0, 128.0) == .Failed && expired.world.land.save_problem().contains("history_bytes")
+}
+
+test "a stopped ground store bounds dirty pages and refuses growth without discarding earlier strokes" {
+    let index = stream_test_index(8)?; let f = GroundFakeStore {}; let t = sack.headless<GroundSavedWorld>(); let pending: Vec<sack.FileWant> = []
+    t.world.land = GroundStream.with_saved("land.ground-index", "one", GroundStreamOptions { prefetch: 0 }, GroundSaveOptions {})
+    for _ in 0..12 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    f.stall = true
+    let refused = false
+    for n in 0..64u32 {
+        let ticket = t.world.land.edit(32.0 + (n % 8).to_f32() * 128.0, 32.0 + (n / 8).to_f32() * 128.0, 4.0, .Raise(3.0))
+        let _ = t.world.land.flush()
+        for _ in 0..96 {
+            ground_saved_step(mut t, mut f, index, mut pending)?
+            if t.world.land.edit_status(ticket) != .Waiting { break }
+        }
+        let status = t.world.land.edit_status(ticket)
+        if status is .Refused(why) { assert why.contains("dirty page"); refused = true; break }
+        assert status == .Done && t.world.land.saving[0].dirty.len() <= sack.OVERLAY_OBJECTS && t.world.land.memory().total <= t.world.land.limit()
+    }
+    assert refused && f.held.len() == 1 && f.commits == 0
+    assert t.world.land.sample(32.0, 32.0) is .Ready(v) && v.height == 15.0
+    assert t.world.land.saving[0].dirty.len() <= sack.OVERLAY_OBJECTS && t.world.land.loaded() <= GROUND_SLOTS
+}
+
+test "a durable commit whose acknowledgement was lost retries its identical root before later strokes" {
+    let index = stream_test_index(2)?; let f = GroundFakeStore {}; let t = sack.headless<GroundSavedWorld>(); let pending: Vec<sack.FileWant> = []
+    for _ in 0..24 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    f.stall = true
+    let first = t.world.land.edit(128.0, 128.0, 5.0, .Raise(1.0)); let _ = t.world.land.flush()
+    for _ in 0..3 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    let held = f.held.pop()?; let committed = f.answer(index, held)?
+    assert f.commits == 1 && committed.ok()
+    let failed = sack.File { path: committed.path.clone(), why: "the acknowledgement was lost after the durable head" }
+    let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { files: [failed] }); pending.append_move(move out.wants)
+    assert t.world.land.save_status(first) is .Failed(_)
+    let next = t.world.land.edit(128.0, 128.0, 5.0, .Raise(2.0))
+    ground_saved_step(mut t, mut f, index, mut pending)?
+    assert t.world.land.edit_status(next) == .Done && t.world.land.saving[0].pending.len() == 1
+    f.stall = false; let _ = t.world.land.flush()
+    for _ in 0..8 { ground_saved_step(mut t, mut f, index, mut pending)? }
+    assert t.world.land.saved() && t.world.land.save_status(next) == .Saved && f.commits == 2
+    assert t.world.land.sample(128.0, 128.0) is .Ready(v) && v.height == 51.0
+}
+
+@derive(sack.World)
+pub struct GroundSaveReplayWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub land: GroundStream = GroundStream.open_saved("land.ground-index", "one")
+}
+impl sack.Game for GroundSaveReplayWorld {
+    fn start(mut cx: sack.Ctx) -> GroundSaveReplayWorld { GroundSaveReplayWorld {} }
+    fn fixed_update(mut w: GroundSaveReplayWorld, mut cx: sack.Ctx) {
+        if cx.time.tick >= 40 && cx.time.tick <= 44 { let _ = w.land.edit(128.0, 128.0, 6.0, .Raise(1.0)) }
+        w.land.finish_edits(mut cx)
+    }
+    fn update(mut w: GroundSaveReplayWorld, mut cx: sack.Ctx) {
+        if cx.time.tick == 45 { let _ = w.land.flush() }
+        w.land.follow(mut cx, [math.Vec3.new(128.0, 0.0, 128.0)])
+    }
+}
+
+test "saved ground replays recorded root replies and commit acknowledgements without a storage host" {
+    let index = stream_test_index(2)?; let f = GroundFakeStore {}; let t = sack.headless<GroundSaveReplayWorld>()
+    let pending: Vec<sack.FileWant> = []; let frames: Vec<sack.FrameIn> = []
+    for _ in 0..80 {
+        let files: Vec<sack.File> = []
+        for w in move std.mem.take(mut pending) { files.push(f.answer(index, w)?) }
+        let input = sack.FrameIn { files }; frames.push(input.clone())
+        let out = sack.advance(mut t.world, mut t.cx, input); pending.append_move(move out.wants)
+    }
+    assert t.world.land.saved() && t.world.land.sample(128.0, 128.0) is .Ready(v) && v.height == 53.0
+    let folder: Map<str, Vec<u8>> = Map.new(); folder.insert("land.ground-index", index.bytes()?)
+    for e in index.entries() { folder.insert(e.path(), assets.GroundPage.generate(index.build, e.key, stream_plane)?.bytes().to_vec()) }
+    let recording = sack.Recording.parse(sack.Recording.of(1, frames).text())?
+    f.objects.clear(); f.heads.clear()
+    let played = sack.replay<GroundSaveReplayWorld>(recording, folder)?
+    assert played.world.land.saved() && played.world.land.saved_root() == t.world.land.saved_root()
+    assert sack.snapshot(played.world, played.cx)? == sack.snapshot(t.world, t.cx)?
+}

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 82 types and 152
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 83 types and 155
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -27,6 +27,7 @@ functions of the package, in the namespace `assets`.
 | `check` | What a model promises |
 | `error` | Errors |
 | `writer` | Writing small glTF files, for tests |
+| `ground_canonical` | Durable page cores |
 | `ground_page` | Read-only ground pages |
 | `ground_revision` | Incremental wire-page edits |
 | `link` | How assets hang together: what a loaded one needs, and what changes with it |
@@ -1369,6 +1370,29 @@ pub fn GltfWriter.glb(w: GltfWriter) -> Vec<u8>
 /// Generated geometry for benchmarks and demos: a wavy sheet of `across` by `down` squares as a GLB file, with two triangles per square.
 /// `tangents` stores them in the file. Without them the reader has to work them out.
 pub fn wavy_glb(across: u64, down: u64, tangents: bool) -> Vec<u8>
+```
+
+## `ground_canonical.blood`: Durable page cores
+
+```blood
+/// A durable core has the 129 by 129 shared heights and 128 by 128 owned cells, never a halo.
+pub const GROUND_CANONICAL_BYTES: u64 = 64 + 129 * 129 * 4 + 128 * 128 * 7
+
+/// A validated canonical core. Coarse cores cache the already checked reduction; their halos are derived too.
+pub struct GroundCanonical {
+    pub key: GroundKey
+    // private state
+}
+
+/// Copies only a page's owned heights and cells into its durable representation.
+pub fn GroundPage.canonical(page: GroundPage, build: GroundBuild) -> Vec<u8> fails { BadGround }
+
+/// Validates the exact core size, source and values before taking ownership.
+pub fn GroundCanonical.read(move bytes: Vec<u8>, build: GroundBuild) -> GroundCanonical fails { BadGround }
+
+/// Reconstructs every halo sample from canonical neighbours, then checks the exact published page identity.
+/// Missing cores mean the immutable asset still owns those samples. Supply all overridden neighbours in the 3 by 3 ring.
+pub fn GroundPage.from_overlay(base: GroundPage, build: GroundBuild, cores: [GroundCanonical], entry: sack.OverlayEntry) -> GroundPage fails { BadGround }
 ```
 
 ## `ground_page.blood`: Read-only ground pages

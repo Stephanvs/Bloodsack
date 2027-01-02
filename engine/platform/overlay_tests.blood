@@ -1,0 +1,107 @@
+namespace platform
+
+priv fn overlay_fixture(value: u8, expected: u64) -> sack.OverlayJob fails { sack.BadOverlay } {
+    let a: Vec<u8> = [value, 1, 2]; let b: Vec<u8> = [value, 3, 4]
+    let r = sack.OverlayRoot { binding: 71, through: value.to_u64(), entries: [
+        sack.OverlayEntry { key: 0, blob: sack.sum_of(a), sum: value.to_u64(), low: 0.0, high: 2.0, error: 0.0 }
+        sack.OverlayEntry { key: 1, blob: sack.sum_of(b), sum: value.to_u64(), low: 0.0, high: 2.0, error: 0.0 }
+    ] }
+    sack.OverlayJob { op: 2, path: ".ground-overlay/slot/write", slot: "slot", binding: 71, expected, limit: 64 * 1024 * 1024, manifest: r.bytes()?, blobs: [sack.OverlayBlob { id: sack.sum_of(a), bytes: a }, sack.OverlayBlob { id: sack.sum_of(b), bytes: b }] }
+}
+
+layer OverlayCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/save/slot")?
+        let job = overlay_fixture(1, 0) catch { _ => fail std.sys.io(.Denied, "/save/slot") }
+        let _ = overlay_run("/save/slot", job) catch { _ => fail std.sys.io(.Denied, "/save/slot") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let (_, token) = overlay_head("/save/slot", 71) catch { _ => fail std.sys.io(.Denied, "/save/slot") }
+        let job = overlay_fixture(2, token) catch { _ => fail std.sys.io(.Denied, "/save/slot") }
+        let _ = overlay_run("/save/slot", job) catch { _ => fail std.sys.io(.Denied, "/save/slot") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (h, _) = overlay_head("/save/slot", 71) catch { _ => return false }
+        let root = overlay_root("/save/slot", 71, h.current) catch { _ => return false }
+        if root.through != 1 && root.through != 2 || root.entries.len() != 2 { return false }
+        for e in root.entries {
+            let bytes = overlay_read("/save/slot/o${e.blob}", sack.OVERLAY_OBJECT_BYTES) catch { _ => return false }
+            if sack.sum_of(bytes) != e.blob || bytes[0].to_u64() != root.through || e.sum != root.through { return false }
+        }
+        true
+    }
+}
+
+test "ground group commit survives a power cut at every write and cleanup stage with whole old or new pages" {
+    let cut = provide { std.sim.SimDisk, std.sys.SimFs, OverlayCut } { std.sim.sim_fs_cut_sweep()? }
+    assert cut.baseline() && cut.passed() && cut.edges() >= 5 && cut.checks() > 10
+}
+
+test "ground heads reject stale writers retain old roots and delete only inventory owned files" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/save/slot")?
+        let first = overlay_run("/save/slot", overlay_fixture(1, 0)?)?
+        let old = std.bytes.load_u64_le(first, 8)
+        let second = overlay_run("/save/slot", overlay_fixture(2, std.bytes.load_u64_le(first, 0))?)?
+        assert overlay_root("/save/slot", 71, old)?.through == 1
+        assert (try overlay_run("/save/slot", overlay_fixture(3, std.bytes.load_u64_le(first, 0))?)).is_err()
+        let again = overlay_run("/save/slot", overlay_fixture(2, std.bytes.load_u64_le(first, 0))?)?
+        assert again == second
+        std.sys.Fs.write("/save/slot/owners-notes", [9, 8, 7])?
+        let _ = overlay_run("/save/slot", sack.OverlayJob { op: 3, path: "delete", slot: "slot", binding: 71, expected: std.bytes.load_u64_le(second, 0) })?
+        assert std.sys.Fs.read("/save/slot/owners-notes")? == [9, 8, 7]
+        assert (try overlay_root("/save/slot", 71, old)).is_err()
+        assert (try overlay_run("/save/slot", overlay_fixture(3, std.bytes.load_u64_le(second, 0))?)).is_err()
+    }
+}
+
+test "real desktop overlay packets copy to an empty slot and preserve the source on deletion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ground-store")?; defer dir.close()?
+        let root = dir.join("saves")?; std.sys.Fs.make_dir_all(root)?
+        let j = overlay_fixture(1, 0)?
+        let first = read_overlay(root, sack.FileWant { path: j.path.clone(), overlay: j.bytes()?, max_bytes: 16 })
+        assert first.ok()
+        let id = std.bytes.load_u64_le(first.bytes, 8); let token = std.bytes.load_u64_le(first.bytes, 0)
+        let copy = sack.OverlayJob { op: 4, path: ".ground-overlay/slot/copy", slot: "slot", target: "other", binding: 71, root: id, expected: token }
+        let copied = read_overlay(root, sack.FileWant { path: copy.path.clone(), overlay: copy.bytes()?, max_bytes: 16 })
+        assert copied.ok() && std.bytes.load_u64_le(copied.bytes, 8) == id
+        let open = sack.OverlayJob { op: 0, path: ".ground-overlay/other/open", slot: "other", binding: 71 }
+        let opened = read_overlay(root, sack.FileWant { path: open.path.clone(), overlay: open.bytes()?, max_bytes: 16 + sack.OVERLAY_ROOT_BYTES })
+        assert opened.ok() && std.bytes.load_u64_le(opened.bytes, 8) == id
+        let delete = sack.OverlayJob { op: 3, path: ".ground-overlay/other/delete", slot: "other", binding: 71, expected: std.bytes.load_u64_le(opened.bytes, 0) }
+        assert read_overlay(root, sack.FileWant { path: delete.path.clone(), overlay: delete.bytes()?, max_bytes: 16 }).ok()
+        assert overlay_root("$root/ground-overlays/slot", 71, id)?.through == 1
+        assert (try overlay_root("$root/ground-overlays/other", 71, id)).is_err()
+    }
+}
+
+test "bounded ground history removes oldest unheld roots while keeping current previous and one saved run" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/save/slot")?
+        let ids: Vec<u64> = []
+        for n in 1..=8u8 {
+            let (_, token) = overlay_head("/save/slot", 71)?
+            let j = overlay_fixture(n, token)?; j.limit = 2 * 1024 * 1024
+            let root = sack.OverlayRoot.read(j.manifest, 71)?
+            for k in 0..2u64 {
+                let bytes = Vec.filled<u8>(100_000, n + k.to_u8() * 20)
+                let id = sack.sum_of(bytes); root.entries[k].blob = id
+                j.blobs[k] = sack.OverlayBlob { id, bytes }
+            }
+            j.manifest = root.bytes()?
+            let reply = overlay_run("/save/slot", j)?; ids.push(std.bytes.load_u64_le(reply, 8))
+            if n == 1 {
+                let _ = overlay_run("/save/slot", sack.OverlayJob { op: 5, path: "hold", slot: "slot", binding: 71, root: ids[0], expected: std.bytes.load_u64_le(reply, 0) })?
+            }
+        }
+        let (h, _) = overlay_head("/save/slot", 71)?
+        assert h.current == ids[7] && h.previous == ids[6] && h.held == ids[0]
+        assert overlay_root("/save/slot", 71, ids[0])?.through == 1
+        assert (try overlay_root("/save/slot", 71, ids[1])) is .Err(e) && e.why.contains("history_bytes")
+        let (_, bytes) = overlay_reachable("/save/slot", 71, h.roots)?
+        assert bytes + 1024 * 1024 + 4096 <= 2 * 1024 * 1024
+        let owned = overlay_inventory("/save/slot", 71)?
+        assert owned.roots.len() == h.roots.len() && owned.blobs.len() <= 10
+    }
+}

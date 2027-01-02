@@ -1,0 +1,225 @@
+/// Desktop immutable page overlays. Only the small head record publishes a group of whole strokes.
+namespace platform
+
+@derive(std.Json)
+priv struct OverlayHead {
+    version: u32 = 1
+    binding: u64
+    current: u64 = 0
+    previous: u64 = 0
+    held: u64 = 0
+    serial: u64 = 0
+    roots: Vec<u64> = []
+}
+
+/// The inventory is written before its files. Collection never lists or deletes unregistered files.
+@derive(std.Json)
+priv struct OverlayInventory { binding: u64, roots: Vec<u64> = [], blobs: Vec<u64> = [] }
+
+priv fn overlay_fail(why: str) -> sack.BadOverlay { sack.BadOverlay { why: why.clone() } }
+
+priv fn overlay_read(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { sack.BadOverlay } {
+    (std.sys.Fs.read_regular_bounded_nofollow(path, most) catch { e => fail overlay_fail("cannot read saved ground (${e.kind}); check the save folder and its permissions") }).into_vec()
+}
+
+priv fn overlay_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { sack.BadOverlay } {
+    std.sys.Fs.write(path, bytes.to_vec()) catch { e => fail overlay_fail("cannot store saved ground (${e.kind}); check free space and save-folder permissions. Accepted edits remain in memory") }
+}
+
+priv fn overlay_missing(path: str) -> bool needs { std.sys.Fs } fails { sack.BadOverlay } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => false
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => true
+        .Err(e) => { fail overlay_fail("cannot inspect saved ground (${e.kind})") }
+    }
+}
+
+priv fn overlay_head(folder: str, binding: u64) -> (OverlayHead, u64) needs { std.sys.Fs } fails { sack.BadOverlay } {
+    if overlay_missing("$folder/head")? { return (OverlayHead { binding }, 0) }
+    let bytes = overlay_read("$folder/head", 4096)?
+    let h = std.json.decode<OverlayHead>(std.text.from_utf8(bytes) ?? "") catch { _ => fail overlay_fail("the saved ground head is damaged; keep the slot and choose another") }
+    if h.version != 1 || h.binding != binding || h.roots.len() > 64 || (h.current != 0 && !h.roots.contains(h.current)) || (h.previous != 0 && !h.roots.contains(h.previous)) || (h.held != 0 && !h.roots.contains(h.held)) {
+        fail overlay_fail("the saved ground head is damaged or belongs to another immutable source; choose another slot")
+    }
+    (h, sack.sum_of(bytes))
+}
+
+priv fn overlay_inventory(folder: str, binding: u64) -> OverlayInventory needs { std.sys.Fs } fails { sack.BadOverlay } {
+    if overlay_missing("$folder/inventory")? { return OverlayInventory { binding } }
+    let bytes = overlay_read("$folder/inventory", 1024 * 1024)?
+    let i = std.json.decode<OverlayInventory>(std.text.from_utf8(bytes) ?? "") catch { _ => fail overlay_fail("the saved ground inventory is damaged; nothing in this slot was removed") }
+    if i.binding != binding || i.roots.len() > 128 || i.blobs.len() > sack.OVERLAY_OWNED { fail overlay_fail("the saved ground inventory exceeds its bounded directory") }
+    i
+}
+
+priv fn overlay_root(folder: str, binding: u64, id: u64) -> sack.OverlayRoot needs { std.sys.Fs } fails { sack.BadOverlay } {
+    if id == 0 { return sack.OverlayRoot { binding } }
+    if overlay_missing("$folder/r$id")? { fail overlay_fail("saved ground root $id has expired; raise GroundSaveOptions.history_bytes before keeping older checkpoints") }
+    let bytes = overlay_read("$folder/r$id", sack.OVERLAY_ROOT_BYTES)?
+    if sack.sum_of(bytes) != id { fail overlay_fail("a saved ground root has a damaged checksum") }
+    sack.OverlayRoot.read(bytes, binding)?
+}
+
+priv fn overlay_reply(head: u64, root: u64, bytes: [u8] = []) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + bytes.len()); out.push_u64_le(head); out.push_u64_le(root); out.push_bytes(bytes); out.into_vec()
+}
+
+/// Finds all objects of these roots, one bounded manifest at a time.
+priv fn overlay_reachable(folder: str, binding: u64, roots: [u64]) -> (Vec<u64>, u64) needs { std.sys.Fs } fails { sack.BadOverlay } {
+    let ids: std.Set<u64> = std.Set.new(); let bytes: u64 = 0
+    for id in roots {
+        let r = overlay_root(folder, binding, id)?
+        bytes += 40 + r.entries.len() * 40
+        for e in r.entries { let _ = ids.insert(e.blob) }
+    }
+    if ids.len() > sack.OVERLAY_OWNED { fail overlay_fail("retained ground roots exceed the bounded object directory") }
+    for id in ids.items_view() {
+        let file = std.sys.Fs.lstat("$folder/o$id") catch { e => fail overlay_fail("a saved ground page is missing (${e.kind})") }
+        if file.len > sack.OVERLAY_OBJECT_BYTES { fail overlay_fail("a saved ground object exceeds its byte limit") }
+        bytes += file.len
+    }
+    (ids.items_view().to_vec(), bytes)
+}
+
+/// Deletes only inventory-owned files unreachable from the already durable head.
+priv fn overlay_collect(folder: str, h: OverlayHead, i: OverlayInventory) needs { std.sys.Fs } fails { sack.BadOverlay } {
+    let (blobs, _) = overlay_reachable(folder, h.binding, h.roots)?
+    for id in i.roots { if !h.roots.contains(id) && !overlay_missing("$folder/r$id")? { std.sys.Fs.remove("$folder/r$id") catch { e => fail overlay_fail("saved ground is committed, but old roots cannot be removed (${e.kind})") } } }
+    for id in i.blobs { if !blobs.contains(id) && !overlay_missing("$folder/o$id")? { std.sys.Fs.remove("$folder/o$id") catch { e => fail overlay_fail("saved ground is committed, but old objects cannot be removed (${e.kind})") } } }
+    let next = OverlayInventory { binding: i.binding, roots: h.roots.clone(), blobs: move blobs }
+    overlay_write("$folder/inventory", std.bytes.of_str(std.json.encode(next)))?
+}
+
+priv fn overlay_publish(folder: str, mut h: OverlayHead, i: OverlayInventory, limit: u64) -> u64 needs { std.sys.Fs } fails { sack.BadOverlay } {
+    if limit < 1024 * 1024 || limit > 16 * 1024 * 1024 * 1024 { fail overlay_fail("GroundSaveOptions.history_bytes must be 1 MiB through 16 GiB") }
+    while true {
+        let (_, bytes) = overlay_reachable(folder, h.binding, h.roots)?
+        if bytes + 1024 * 1024 + 4096 <= limit && h.roots.len() <= 64 { break }
+        let old = h.roots.find_index { id => id != h.current && id != h.previous && id != h.held }
+        let .Some(n) = old else { fail overlay_fail("the current and previous saved ground roots exceed GroundSaveOptions.history_bytes; raise it. Accepted edits remain in memory") }
+        let _ = try h.roots.remove(n)
+    }
+    let bytes = std.bytes.of_str(std.json.encode(h))
+    overlay_write("$folder/head", bytes)?
+    // A cut here leaves the new head whole. A failed cleanup is retryable without publishing twice.
+    overlay_collect(folder, h, i)?
+    sack.sum_of(bytes)
+}
+
+priv fn overlay_commit(folder: str, j: sack.OverlayJob, mut h: OverlayHead, token: u64) -> Vec<u8> needs { std.sys.Fs } fails { sack.BadOverlay } {
+    let root = sack.OverlayRoot.read(j.manifest, j.binding)?
+    let id = sack.sum_of(j.manifest)
+    if h.current == id { overlay_collect(folder, h, overlay_inventory(folder, j.binding)?)?; return overlay_reply(token, id) }
+    if token != j.expected { fail overlay_fail("saved ground changed in another run, or this write is stale; reopen the slot before writing") }
+    if h.serial == std.u64.MAX { fail overlay_fail("this ground slot has exhausted its commit numbers") }
+    let i = overlay_inventory(folder, j.binding)?
+    // Clean up any cut-off transaction before reserving another one.
+    overlay_collect(folder, h, i)?
+    i = overlay_inventory(folder, j.binding)?
+    if !i.roots.contains(id) { i.roots.push(id) }
+    for b in j.blobs { if !i.blobs.contains(b.id) { i.blobs.push(b.id) } }
+    if i.blobs.len() > sack.OVERLAY_OWNED { fail overlay_fail("saved ground exceeds its bounded object directory") }
+    overlay_write("$folder/inventory", std.bytes.of_str(std.json.encode(i)))?
+    for b in j.blobs {
+        if !root.entries.any({ e => e.blob == b.id }) { fail overlay_fail("a ground transaction carries an object outside its root") }
+        let path = "$folder/o${b.id}"
+        if overlay_missing(path)? { overlay_write(path, b.bytes)? }
+        else if overlay_read(path, sack.OVERLAY_OBJECT_BYTES)? != b.bytes { fail overlay_fail("an immutable ground object already has different bytes") }
+    }
+    for e in root.entries { if !i.blobs.contains(e.blob) { fail overlay_fail("a ground root names an object that this slot does not own") } }
+    overlay_write("$folder/r$id", j.manifest)?
+    h.previous = h.current; h.current = id; h.serial += 1
+    if !h.roots.contains(id) { h.roots.push(id) }
+    overlay_reply(overlay_publish(folder, mut h, i, if j.limit == 0 { 64 * 1024 * 1024 } else { j.limit })?, id)
+}
+
+priv fn overlay_run(folder: str, j: sack.OverlayJob) -> Vec<u8> needs { std.sys.Fs } fails { sack.BadOverlay } {
+    let (h, token) = overlay_head(folder, j.binding)?
+    if j.op == 0 || j.op == 6 {
+        let id = if j.op == 0 && j.root == 0 { h.current } else { j.root }
+        if id != 0 && !h.roots.contains(id) { fail overlay_fail("this saved ground checkpoint has expired; raise GroundSaveOptions.history_bytes for older checkpoints") }
+        let r = overlay_root(folder, j.binding, id)?
+        return overlay_reply(token, id, r.bytes()?)
+    }
+    if j.op == 1 {
+        if !h.roots.contains(j.root) { fail overlay_fail("this saved ground root has expired; raise GroundSaveOptions.history_bytes") }
+        let root = overlay_root(folder, j.binding, j.root)?; let objects: Vec<sack.OverlayBlob> = []
+        for b in j.blobs {
+            if !root.entries.any({ e => e.blob == b.id }) { fail overlay_fail("the requested ground object does not belong to this root") }
+            let bytes = overlay_read("$folder/o${b.id}", sack.OVERLAY_OBJECT_BYTES)?
+            if sack.sum_of(bytes) != b.id { fail overlay_fail("a saved ground page has a damaged checksum") }
+            objects.push(sack.OverlayBlob { id: b.id, bytes })
+        }
+        return sack.overlay_objects(objects)
+    }
+    if j.op == 2 { return overlay_commit(folder, j, mut h, token)? }
+    if token != j.expected { fail overlay_fail("this ground-slot operation is stale; reopen it before trying again") }
+    if j.op == 3 {
+        h.current = 0; h.previous = 0; h.held = 0; h.roots.clear(); h.serial += 1
+        let i = overlay_inventory(folder, j.binding)?
+        let bytes = std.bytes.of_str(std.json.encode(h)); overlay_write("$folder/head", bytes)?
+        overlay_collect(folder, h, i)?
+        return overlay_reply(sack.sum_of(bytes), 0)
+    }
+    if j.op == 4 { return overlay_copy(folder, j, h, token)? }
+    if j.op == 5 {
+        if j.root != 0 && !h.roots.contains(j.root) { fail overlay_fail("the run's ground root has expired; save a newer run or raise GroundSaveOptions.history_bytes") }
+        h.held = j.root
+        let bytes = std.bytes.of_str(std.json.encode(h)); overlay_write("$folder/head", bytes)?
+        return overlay_reply(sack.sum_of(bytes), h.current)
+    }
+    fail overlay_fail("this desktop ground-store operation is not implemented")
+}
+
+priv fn overlay_copy(folder: str, j: sack.OverlayJob, source: OverlayHead, source_token: u64) -> Vec<u8> needs { std.sys.Fs } fails { sack.BadOverlay } {
+    if j.target == j.slot { fail overlay_fail("copy saved ground to a different empty slot") }
+    if j.root != 0 && !source.roots.contains(j.root) { fail overlay_fail("the ground root to copy has expired; raise GroundSaveOptions.history_bytes") }
+    let parent = std.path.parent(folder) ?? { fail overlay_fail("the ground slot has no parent folder") }
+    let target = "$parent/${j.target}"
+    std.sys.Fs.make_dir_all(target) catch { e => fail overlay_fail("cannot make the copied ground slot (${e.kind})") }
+    let real = (std.sys.Fs.resolve(target) catch { _ => fail overlay_fail("the copied ground slot cannot be resolved") }).replace("\\", "/")
+    if !is_inside(parent, real) || real != target { fail overlay_fail("the copied ground slot redirects to another folder; remove the link before copying") }
+    let locked = std.sys.Fs.try_lock_path("$real/lock") catch { e => fail overlay_fail("cannot lock the copied ground slot (${e.kind})") }
+    let .Some(lock) = move locked else { fail overlay_fail("another run is writing the copied ground slot; retry when it finishes") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let (h, _) = overlay_head(real, j.binding)?
+    if h.current == j.root && j.root != 0 { return overlay_reply(source_token, j.root) }
+    if h.current != 0 || h.previous != 0 || h.held != 0 { fail overlay_fail("the destination ground slot is not empty; choose another slot or delete it explicitly") }
+    let i = overlay_inventory(real, j.binding)?
+    overlay_collect(real, h, i)?
+    let root = overlay_root(folder, j.binding, j.root)?
+    let next = OverlayInventory { binding: j.binding, roots: if j.root == 0 { [] } else { [j.root] } }
+    for e in root.entries { if !next.blobs.contains(e.blob) { next.blobs.push(e.blob) } }
+    // Register ownership before each possible file appears, just as a group commit does.
+    overlay_write("$real/inventory", std.bytes.of_str(std.json.encode(next)))?
+    for id in next.blobs { let body = overlay_read("$folder/o$id", sack.OVERLAY_OBJECT_BYTES)?; overlay_write("$real/o$id", body)? }
+    if j.root != 0 { overlay_write("$real/r${j.root}", root.bytes()?)? }
+    let head = OverlayHead { binding: j.binding, current: j.root, serial: h.serial + 1, roots: next.roots.clone() }
+    let limit = if j.limit == 0 { 64 * 1024 * 1024 } else { j.limit }
+    let _ = overlay_publish(real, mut head, next, limit)?
+    overlay_reply(source_token, j.root)
+}
+
+/// Runs a bounded request under this game's save root. A nonblocking per-slot lock refuses a concurrent writer.
+priv fn read_overlay(save_root: str, want: sack.FileWant) -> sack.File needs { std.sys.Fs } {
+    let got = try {
+        if save_root.is_empty() { fail overlay_fail("saved ground needs a game save folder; set the host's saves path") }
+        let j = sack.OverlayJob.read(want.overlay.clone())?
+        if j.path != want.path { fail overlay_fail("an overlay packet belongs to another request") }
+        let root = (std.sys.Fs.resolve(save_root) catch { _ => fail overlay_fail("the game's save folder cannot be resolved") }).replace("\\", "/")
+        let folder = "$root/ground-overlays/${j.slot}"
+        std.sys.Fs.make_dir_all(folder) catch { e => fail overlay_fail("cannot make a ground slot (${e.kind})") }
+        let real = (std.sys.Fs.resolve(folder) catch { _ => fail overlay_fail("the ground slot cannot be resolved") }).replace("\\", "/")
+        if !is_inside(root, real) || real != folder { fail overlay_fail("the ground slot redirects to another folder; remove the link before using this slot") }
+        let locked = std.sys.Fs.try_lock_path("$real/lock") catch { e => fail overlay_fail("cannot lock saved ground (${e.kind})") }
+        let .Some(lock) = move locked else { fail overlay_fail("another run is writing this ground slot; retry after it finishes") }
+        defer std.sys.Fs.Lock.release(move lock)
+        let bytes = overlay_run(real, j)?
+        if bytes.len() > want.max_bytes { fail overlay_fail("the ground-store reply exceeds its source reservation") }
+        bytes
+    }
+    match move got {
+        .Ok(bytes) => sack.answer_to(want, sack.File { path: want.path.clone(), bytes })
+        .Err(e) => sack.File { path: want.path.clone(), why: e.why }
+    }
+}

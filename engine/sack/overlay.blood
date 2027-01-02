@@ -1,0 +1,184 @@
+/// Bounded immutable page storage. Hosts exchange these packets through recorded file replies.
+namespace sack
+
+/// Maximum changed objects in one group commit, independent of how many strokes it contains.
+pub const OVERLAY_OBJECTS: u64 = 64
+/// A checked terrain page is the largest object in the first overlay format.
+pub const OVERLAY_OBJECT_BYTES: u64 = 187008
+/// The largest supported terrain directory, including its parents.
+pub const OVERLAY_ENTRIES: u64 = 21845
+pub const OVERLAY_ROOT_BYTES: u64 = 40 + OVERLAY_ENTRIES * 40
+pub const OVERLAY_PACKET_BYTES: u64 = OVERLAY_ROOT_BYTES + OVERLAY_OBJECTS * (OVERLAY_OBJECT_BYTES + 32) + 2048
+/// Two full source branches, retained group differences and one transaction awaiting cleanup.
+pub const OVERLAY_OWNED: u64 = 2 * OVERLAY_ENTRIES + OVERLAY_OBJECTS * 66
+
+/// An immutable object's name is the checksum of its complete bytes.
+pub struct OverlayBlob { pub id: u64, pub bytes: Vec<u8> = [] }
+
+/// One page's canonical object and the identity and bounds of its reconstructed complete page.
+@derive(Copy, Eq, Saved)
+pub struct OverlayEntry {
+    pub key: u64
+    pub blob: u64
+    pub sum: u64
+    pub low: f32
+    pub high: f32
+    pub error: f32
+}
+
+/// A complete bounded directory. Its source checksum binds it to the immutable asset index.
+@derive(Saved)
+pub struct OverlayRoot { pub binding: u64, pub through: u64 = 0, pub entries: Vec<OverlayEntry> = [] }
+
+/// A malformed request, damaged object, expired root or exhausted storage allowance.
+@derive(Show)
+pub struct BadOverlay { pub why: str }
+
+/// The complete storage failure, including what the author or player can change.
+pub fn BadOverlay.text(e: BadOverlay) -> str { e.why.clone() }
+
+/// Encodes a sorted directory without its name. No resident page bytes belong in a root.
+pub fn OverlayRoot.bytes(r: OverlayRoot) -> Vec<u8> fails { BadOverlay } {
+    if r.entries.len() > OVERLAY_ENTRIES { fail BadOverlay { why: "the overlay directory exceeds 21845 pages" } }
+    let b = std.bytes.Bytes.with_capacity(40 + r.entries.len() * 40)
+    b.push_u64_le(0x31544f4f524b5353); b.push_u64_le(r.binding); b.push_u64_le(r.through); b.push_u64_le(r.entries.len())
+    let previous: u64 = 0
+    for n in 0..r.entries.len() {
+        let e = r.entries[n]
+        if (n > 0 && e.key <= previous) || e.blob == 0 || !e.low.is_finite() || !e.high.is_finite() || e.low > e.high || !(e.error >= 0.0 && e.error.is_finite()) {
+            fail BadOverlay { why: "overlay pages must have sorted unique keys, a canonical object and finite bounds" }
+        }
+        previous = e.key
+        b.push_u64_le(e.key); b.push_u64_le(e.blob); b.push_u64_le(e.sum)
+        b.push_u32_le(e.low.to_bits()); b.push_u32_le(e.high.to_bits()); b.push_u32_le(e.error.to_bits()); b.push_u32_le(0)
+    }
+    b.push_u64_le(sum_of(b.view_of()))
+    b.into_vec()
+}
+
+/// Validates lengths and counts before allocating directory entries.
+pub fn OverlayRoot.read(bytes: [u8], binding: u64) -> OverlayRoot fails { BadOverlay } {
+    if bytes.len() < 40 || bytes.len() > OVERLAY_ROOT_BYTES || std.bytes.load_u64_le(bytes, 0) != 0x31544f4f524b5353 || std.bytes.load_u64_le(bytes, 8) != binding {
+        fail BadOverlay { why: "the saved ground belongs to another source or overlay format; choose another slot" }
+    }
+    let count = std.bytes.load_u64_le(bytes, 24)
+    if count > OVERLAY_ENTRIES || bytes.len() != 40 + count * 40 || sum_of(bytes[0..bytes.len() - 8]) != std.bytes.load_u64_le(bytes, bytes.len() - 8) {
+        fail BadOverlay { why: "the saved ground directory is damaged or exceeds its bounded size" }
+    }
+    let r = OverlayRoot { binding, through: std.bytes.load_u64_le(bytes, 16), entries: Vec.with_capacity(count) }
+    let previous: u64 = 0
+    for n in 0..count {
+        let at = 32 + n * 40
+        let e = OverlayEntry { key: std.bytes.load_u64_le(bytes, at), blob: std.bytes.load_u64_le(bytes, at + 8), sum: std.bytes.load_u64_le(bytes, at + 16), low: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 24)), high: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 28)), error: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 32)) }
+        if (n > 0 && e.key <= previous) || e.blob == 0 || !e.low.is_finite() || !e.high.is_finite() || e.low > e.high || !(e.error >= 0.0 && e.error.is_finite()) || std.bytes.load_u32_le(bytes, at + 36) != 0 {
+            fail BadOverlay { why: "the saved ground directory has an invalid page entry" }
+        }
+        previous = e.key; r.entries.push(e)
+    }
+    r
+}
+
+/// Finds page metadata without building another directory.
+pub fn OverlayRoot.entry(r: OverlayRoot, key: u64) -> Option<OverlayEntry> {
+    let lo: u64 = 0; let hi = r.entries.len()
+    while lo < hi { let mid = lo + (hi - lo) / 2; if r.entries[mid].key < key { lo = mid + 1 } else { hi = mid } }
+    if lo < r.entries.len() && r.entries[lo].key == key { .Some(r.entries[lo]) } else { .None }
+}
+
+/// Replaces one entry while preserving its sorted order and bounded size.
+pub fn OverlayRoot.put(mut r: OverlayRoot, e: OverlayEntry) -> bool {
+    for n in 0..r.entries.len() { if r.entries[n].key == e.key { r.entries[n] = e; return true } }
+    if r.entries.len() == OVERLAY_ENTRIES { return false }
+    r.entries.push(e); r.entries.sort_by { a, b => a.key.cmp(b.key) }; true
+}
+
+/// Operations: 0 opens a head or old root, 1 reads canonical objects, 2 commits, 3 deletes a slot,
+/// 4 copies a root to a new slot, and 5 holds one run's root against history pruning.
+pub struct OverlayJob {
+    pub op: u8
+    pub path: str
+    pub slot: str
+    pub target: str = ""
+    pub binding: u64
+    pub root: u64 = 0
+    pub expected: u64 = 0
+    pub limit: u64 = 0
+    pub manifest: Vec<u8> = []
+    pub blobs: Vec<OverlayBlob> = []
+}
+
+/// Slot names are single portable folder names. They can never address an asset or another slot.
+pub fn overlay_slot_ok(slot: str) -> bool {
+    if slot.is_empty() || slot.len() > 64 { return false }
+    for n in 0..slot.len() { let c = slot.byte(n); if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false } }
+    if slot == "con" || slot == "prn" || slot == "aux" || slot == "nul" { return false }
+    if slot.len() == 4 && (slot.starts_with("com") || slot.starts_with("lpt")) && slot.byte(3) >= '1' && slot.byte(3) <= '9' { return false }
+    true
+}
+
+/// Encodes one bounded exchange. Checksums in the request name separate stale replies after restore.
+pub fn OverlayJob.bytes(j: OverlayJob) -> Vec<u8> fails { BadOverlay } {
+    j.check()?
+    let out = Saver {}
+    out.fixed(0x31424f4a524b5353, 8); out.fixed(j.op.to_u64(), 1)
+    out.text(j.path); out.text(j.slot); out.text(j.target)
+    for n in [j.binding, j.root, j.expected, j.limit] { out.fixed(n, 8) }
+    out.bytes(j.manifest); out.u64(j.blobs.len())
+    for b in j.blobs { out.fixed(b.id, 8); out.bytes(b.bytes) }
+    std.mem.take(mut out.bytes)
+}
+
+priv fn OverlayJob.check(j: OverlayJob) fails { BadOverlay } {
+    if !overlay_slot_ok(j.slot) || (j.op == 4 && !overlay_slot_ok(j.target)) || j.op > 6 || j.path.len() > 384 || j.manifest.len() > OVERLAY_ROOT_BYTES || j.blobs.len() > OVERLAY_OBJECTS {
+        fail BadOverlay { why: "invalid or oversized overlay request; use a slot of 1 through 64 lowercase letters, digits, - or _" }
+    }
+    for b in j.blobs {
+        if b.bytes.len() > OVERLAY_OBJECT_BYTES || (j.op == 2 && (b.bytes.is_empty() || sum_of(b.bytes) != b.id)) { fail BadOverlay { why: "an overlay object exceeds its reservation or has the wrong checksum" } }
+    }
+}
+
+/// Reads a packet with bounded strings, counts and bodies before the host does any I/O.
+pub fn OverlayJob.read(move bytes: Vec<u8>) -> OverlayJob fails { BadOverlay } {
+    if bytes.len() > OVERLAY_PACKET_BYTES { fail BadOverlay { why: "the overlay exchange exceeds its byte reservation" } }
+    let from = Loader { bytes: move bytes }
+    let j = try {
+        if from.fixed(8)? != 0x31424f4a524b5353 { fail BadSnapshot { at: "overlay", why: "unsupported request format" } }
+        let op = from.fixed(1)?.to_u8()
+        let path = from.text()?; let slot = from.text()?; let target = from.text()?
+        let binding = from.fixed(8)?; let root = from.fixed(8)?; let expected = from.fixed(8)?; let limit = from.fixed(8)?
+        let manifest = from.bytes()?
+        let count = from.small(OVERLAY_OBJECTS)?
+        let blobs: Vec<OverlayBlob> = Vec.with_capacity(count)
+        for _ in 0..count { let id = from.fixed(8)?; blobs.push(OverlayBlob { id, bytes: from.bytes()? }) }
+        if from.at != from.bytes.len() { fail BadSnapshot { at: "overlay", why: "extra request bytes" } }
+        OverlayJob { op, path, slot, target, binding, root, expected, limit, manifest, blobs }
+    }
+    let made = match move j { .Ok(value) => value, .Err(e) => { fail BadOverlay { why: "invalid overlay request: ${e.text()}" } } }
+    // Reuse all admission checks, including each object's length and checksum.
+    made.check()?
+    made
+}
+
+/// Encodes an object batch reply without text or base64 expansion.
+pub fn overlay_objects(blobs: [OverlayBlob]) -> Vec<u8> {
+    let out = Saver {}; out.u64(blobs.len())
+    for b in blobs { out.fixed(b.id, 8); out.bytes(b.bytes) }
+    std.mem.take(mut out.bytes)
+}
+
+/// Decodes a batch, refusing oversized bodies before it can enter source residency.
+pub fn read_overlay_objects(move bytes: Vec<u8>) -> Vec<OverlayBlob> fails { BadOverlay } {
+    if bytes.len() > OVERLAY_OBJECTS * (OVERLAY_OBJECT_BYTES + 32) { fail BadOverlay { why: "the overlay object reply exceeds its reservation" } }
+    let from = Loader { bytes: move bytes }
+    let got = try {
+        let count = from.small(OVERLAY_OBJECTS)?; let out: Vec<OverlayBlob> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let id = from.fixed(8)?; let body = from.bytes()?
+            if body.len() > OVERLAY_OBJECT_BYTES || sum_of(body) != id { fail BadSnapshot { at: "overlay object", why: "wrong size or checksum" } }
+            out.push(OverlayBlob { id, bytes: body })
+        }
+        if from.at != from.bytes.len() { fail BadSnapshot { at: "overlay objects", why: "extra reply bytes" } }
+        out
+    }
+    match move got { .Ok(value) => value, .Err(e) => { fail BadOverlay { why: e.text() } } }
+}
