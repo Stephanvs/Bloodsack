@@ -28,7 +28,7 @@ def main():
     if not args.mutations:
         return
     cases = [
-        ("Shift selection", "engine/inspect/run.blood", "i.choose(found[next], i.selecting.add)", "i.choose(found[next])", tests[0], "Shift click adds"),
+        ("Shift selection", "engine/inspect/run.blood", "if i.selecting.add { selection_toggle(mut i, found[next]) } else { i.choose(found[next]) }", "i.choose(found[next])", tests[0], "Shift click adds"),
         ("selection pivot", "engine/inspect/selection.blood", "pivot.add(rotation.mul_vec3(before.pos.sub(pivot)))", "before.pos", tests[0], "Shift click adds"),
         ("whole batch", "engine/inspect/building.blood", "if selected.len() > 1 &&", "if false && selected.len() > 1 &&", tests[1], "Duplicate and Delete keep"),
         ("Delete identities", "engine/inspect/building.blood", "let selected = if action is .Delete &&", "let selected = if false && action is .Delete &&", tests[1], "a refused batch"),
