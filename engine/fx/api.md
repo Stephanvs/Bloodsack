@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 160
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 162
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -52,6 +52,10 @@ pub struct Part {
     pub playing: sack.Store<Playing> = sack.Store.new()
     pub stage: Stage = Stage {}
 }
+
+/// Effects whose particles belong to the picture. Call `step2` or `step3` explicitly and lend the stage to Scenery.
+/// The world prepares the loan after its updates; no `move_to_card` or `hand_over` call is needed.
+pub fn Part.for_picture() -> Part
 
 /// What the stage refused so far: see `Stage.problems`.
 pub fn Part.problems(p: Part) -> Vec<str>
@@ -936,8 +940,8 @@ pub struct Orders {
 /// Takes the orders out of the stage.
 pub fn Stage.take_orders(mut s: Stage) -> Orders
 
-/// Sets this frame's orders aside for whoever draws it. A game whose particles are on the card calls it once
-/// in `update`, so drawing only has to read the stage.
+/// Sets this frame's orders aside for whoever draws it. Derived worlds do this automatically before draw.
+/// Existing games may still call it in `update`; a standalone tool may manage its own loans.
 pub fn Stage.hand_over(mut s: Stage)
 
 /// The orders that `hand_over` set aside.
@@ -1325,6 +1329,10 @@ pub struct Stage {
 
 /// A stage that knows no effects yet.
 pub fn Stage.new() -> Stage
+
+/// A stage whose particles belong to the picture. The world prepares its orders automatically; call `step` as usual.
+/// Use `Stage.new` when gameplay reads particles on the processor. Existing `move_to_card` calls remain valid.
+pub fn Stage.for_picture() -> Stage
 
 /// Learns an effect. Do it once, when the game starts.
 pub fn Stage.learn(mut s: Stage, e: Effect) -> Kind

@@ -1874,7 +1874,7 @@ A camera from `cine` needs a `cine.Subject` on the keeper and a `cine.Cam3` on a
 
 `fx.library()` lists the built-in effects. `fx.smoke_column()` is rising volume smoke, and `fx.campfire()` includes flames, embers, smoke and light. Learn each description once with `stage.learn`. For something that moves, give its entity `fx.Playing { effect: smoke, offset: ... }` beside its `Transform3`; `fx.step3` follows that transform and keeps older smoke behind it.
 
-For GPU smoke, call `fx.step3` in `fixed_update` after movement, `stage.move_to_card()` when the stage is made, and `stage.hand_over()` once per `update`. Provide `scenery.Scenery` in `main` and lend `scenery.show(scenery.Shown { effects: .Some(w.fx.stage) })` in the same `platform.play_with` closure as the other drawing layers. The small test below exercises the names, attachment and handover without a graphics card.
+For GPU smoke, declare `pub fx: fx.Part = fx.Part.for_picture()` in the world and call `fx.step3` in `fixed_update` after movement. The world prepares its orders after updates; no `move_to_card` or `hand_over` call is needed. Provide `scenery.Scenery` in `main` and lend `scenery.show(scenery.Shown { effects: .Some(w.fx.stage) })` in the same `platform.play_with` closure as the other drawing layers. `fx.Part {}` keeps particles on the processor for gameplay to read. The small test below prepares a loan by hand, as a derived world does automatically.
 
 <!-- program: moving_smoke -->
 ```blood
@@ -1883,10 +1883,9 @@ namespace guide.moving_smoke
 test "the smoke library attaches exhaust to a moving thing and hands its steps to drawing" {
     assert (fx.library().any { e => e.name == "smoke_column" })
     assert (fx.library().any { e => e.name == "campfire" })
-    let effects = fx.Part {}
+    let effects = fx.Part.for_picture()
     let smoke = effects.stage.learn(fx.smoke_column())
     let _ = effects.stage.learn(fx.campfire())
-    effects.stage.move_to_card()
     let ids = sack.Entities.new()
     let transforms: sack.Store<sack.Transform3> = sack.Store.new()
     let boat = ids.spawn()
@@ -1899,7 +1898,7 @@ test "the smoke library attaches exhaust to a moving thing and hands its steps t
     fx.step3(mut effects, transforms, mut cx)
     assert effects.stage.playing() == 1
     assert effects.stage.run(0).place.pos == math.Vec3.new(2.0, 1.5, -1.0)
-    effects.stage.hand_over()
+    sack.prepare_picture(mut effects.stage, mut cx.scene)
     assert !effects.stage.handed_over().list.is_empty()
     assert effects.stage.is_on_card()
     assert effects.problems().is_empty()

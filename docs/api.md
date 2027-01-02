@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 205 types and 533 functions, in the namespace `sack`.
+Every game has it. These are its 206 types and 534 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -133,6 +133,7 @@ Every game has it. These are its 205 types and 533 functions, in the namespace `
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `on_screen` | What a player reads and presses, for a test |
 | `paint` | Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up |
+| `presents` | Resources that hand their fixed steps to a picture without advancing the simulation |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sheets` | The same image rectangles for native drawing and a CPU picture |
 | `sky` | The sky of the 3D picture, and the time of day |
@@ -228,6 +229,8 @@ pub trait World {
     /// The engine calls it before each hook. It sets out the events the hook has not seen, and begins
     /// the states that systems asked for.
     fn begin(mut w: Self, stage: Stage) {}
+    /// Prepares resource loans after the last update, before the read-only draw. Derived for resources marked `presents`.
+    fn picture(mut w: Self, mut scene: Scene) {}
     /// The engine calls it around a step and around the hooks after it, to show what moves between two steps. A world that is
     /// written by hand passes it on to the world that it holds.
     fn between(mut w: Self, mut x: Between) {}
@@ -302,6 +305,8 @@ pub trait World {
 
 /// A mark on the type of a resource or part, read by the world's derive without reading its private fields.
 pub struct WorldAttrs {
+    /// This resource implements `sack.Presents`. Its picture bookkeeping is prepared before draw, without stepping it.
+    pub presents: bool = false
     /// Hold the first fixed step until this resource or part has shown its opening page. It need not derive World.
     pub opens_paused: bool = false
     /// Opt into recorded arrangements without a level stage. File-level worlds need no setting.
@@ -2670,6 +2675,8 @@ pub struct Scene {
     /// Optional per-entity sprite functions. Ordinary draws keep their original layout.
     pub glazes: Vec<SpriteGlaze> = []
     pub draws3: Vec<Draw3> = []
+    /// An active resource has particles for the graphics card. A renderer names a missing effect layer or loan.
+    pub card_effects: bool = false
     pub lights: Vec<Lamp> = []
     /// Lamps of a flat picture. See `light2`.
     pub lamps2: Vec<Lamp2> = []
@@ -4536,6 +4543,19 @@ pub fn Scene.painted(mut s: Scene, p: Paint) -> Painted
 /// The widest line of an outline and the farthest swing of a wave, in pixels of the image.
 pub const WIDEST_LINE: f32 = 4.0
 pub const FARTHEST_SWING: f32 = 64.0
+```
+
+## `presents.blood`: Resources that hand their fixed steps to a picture without advancing the simulation
+
+```blood
+/// A resource marks its type `@sack.World(presents: true)` and implements this trait. A derived world calls it once
+/// after late_update and before draw. Ordinary resources need no implementation and generate no call.
+pub trait Presents {
+    fn picture(mut value: Self, mut scene: Scene)
+}
+
+/// Called by the world's derive for resources that opt into picture preparation.
+pub fn prepare_picture<T: Presents>(mut value: T, mut scene: Scene)
 ```
 
 ## `seats.blood`: Several players at one computer: who sits where, and the input of each one
