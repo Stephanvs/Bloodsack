@@ -11,6 +11,7 @@ import {installFrameCost} from './frame-cost-page.mjs';
 import {installFrameCounts} from './frame-counts.mjs';
 const [delivery,beforeFile,destination,wide,tall]=process.argv.slice(2),root=resolve(delivery),output=resolve(destination),width=Number(wide),height=Number(tall);
 assert(beforeFile&&destination&&width&&height);
+const both=process.argv.includes('--both');assert(!both||!process.argv.includes('--play'));
 const baseline=process.argv.includes('--baseline'),play=process.argv.includes('--play'),reverse=process.argv.includes('--reverse');
 const candidate=readFileSync(new URL('../../engine/web/wgpu.mjs',import.meta.url)),before=readFileSync(beforeFile);
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.gltf':'model/gltf+json','.png':'image/png'};
@@ -41,19 +42,24 @@ try{await withEdge(async c=>{
     return{features:[...sack.renderer.device.features],limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,colourBytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage}};
   })()`);
   if(play)await c.evaluate("sack.send({kind:'down',button:'Enter'});sack.send({kind:'up',button:'Enter'});");
+  const rows=[];
+  const sizes=both?(reverse?[[1920,1080],[1280,720]]:[[1280,720],[1920,1080]]):[[width,height]];
+  for(const [measureWidth,measureHeight]of sizes){
+    if(both||measureWidth!==width||measureHeight!==height){await c.call('Emulation.setDeviceMetricsOverride',{width:measureWidth,height:measureHeight,deviceScaleFactor:1,mobile:false});await c.evaluate('sack.resize()');}
   // Warm both implementations within the same one-second budget as the first comparison.
   for(const variant of ['old','new'])await c.evaluate(`Object.setPrototypeOf(sack.renderer,frameVariants.${variant});frameCost.run(30,false)`);
-  const rows=[];
   const metrics=async()=>Object.fromEntries((await c.call('Performance.getMetrics')).metrics.map(x=>[x.name,x.value]));
   for(const variant of reverse?['new','old']:['old','new']){
     await c.evaluate(`Object.setPrototypeOf(sack.renderer,frameVariants.${variant});frameCounts.reset(sack)`);
     const cpuBefore=load(),a=await metrics();
     await c.evaluate('frameCost.run(60,false)');
     const b=await metrics(),cpuAfter=load();
-    const data=await c.evaluate(`(async()=>{const frames=await frameCost.finish();sack.inspect();return{...frames,counts:frameCounts.result(),origin:performance.timeOrigin,world:sack.snapshot.world,tick:sack.snapshot.tick,cache:sack.renderer.cacheReport?.(),pipelines:[...new Set([...sack.renderer.lastSubmittedFrame.pipelines].flatMap(p=>[p.vs?.entry,p.fs?.entry].filter(Boolean)))]};})()`);
+    const data=await c.evaluate(`(async()=>{const frames=await frameCost.finish();sack.inspect();return{...frames,counts:frameCounts.result(),frameCounts:frameCounts.frames(),canvas:[sack.canvas.width,sack.canvas.height],origin:performance.timeOrigin,world:sack.snapshot.world,tick:sack.snapshot.tick,cache:sack.renderer.cacheReport?.(),pipelines:[...new Set([...sack.renderer.lastSubmittedFrame.pipelines].flatMap(p=>[p.vs?.entry,p.fs?.entry].filter(Boolean)))]};})()`);
+    assert.deepEqual(data.canvas,[measureWidth,measureHeight]);assert.equal(data.frameCounts.length,60);
     assert(!data.failed&&!data.stopped);assert.deepEqual(data.errors,[]);assert.deepEqual(data.problems,[]);assert.equal(data.samples.length,60);assert(data.samples.every(s=>s.basic&&!s.guarded));
     if(play)assert.equal(data.world.resources.front.page,'Play');
-    rows.push({variant,...data,pageMs:(b.TaskDuration-a.TaskDuration)*1000/60,scriptMs:(b.ScriptDuration-a.ScriptDuration)*1000/60,cpuLoad:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total))});
+    rows.push({variant,width:measureWidth,height:measureHeight,...data,pageMs:(b.TaskDuration-a.TaskDuration)*1000/60,scriptMs:(b.ScriptDuration-a.ScriptDuration)*1000/60,cpuLoad:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total))});
+  }
   }
   assert.deepEqual(c.errors,[]);
   const result={status:'PASS',width,height,baseline,ready,order:rows.map(r=>r.variant),hashes:{before:hash(before),candidate:hash(candidate),wasm:hash(readFileSync(resolve(root,'game.wasm')))},rows};
