@@ -181,6 +181,80 @@ fog, and the same slightly downward view at every height. The table keeps all me
 | 500 m | 3.091 | 3.062 | [Edge](first-five-minutes/sky-web-500.png), [desktop](first-five-minutes/sky-native-500.png) |
 | 65,536 m | 64.209 | 57.254 | [Edge](first-five-minutes/sky-web-65536.png), [desktop](first-five-minutes/sky-native-65536.png) |
 
+## Browser preparation follow-up, 2027-01-02
+
+Three unchanged visits separated two remaining costs. Hover intervals of
+252.9, 169.7 and 217.3 ms coincided with 174–214 ms command batches on
+Edge's GPU thread. Detailed Dawn tracing identified serial
+`DeviceBase::APICreateShaderModule` parsing for the lighting, ground and sea
+inventory, with 35–38 asynchronous pipelines in flight. The preceding
+application frames used 6–8 ms CPU and at most 0.1 ms in settlement.
+
+The first beacon's particle burst, about three seconds after Play in the
+recording, made the first indirect effect dispatches and draw. Dawn compiled
+its own validation shaders on the GPU thread; drawing's validation scope
+then waited 172–179 ms. No mapped-buffer wait spanned that interval.
+An independent zero-work proof measured 33.1 ms for the first indirect
+dispatch and 136.5 ms for the first indirect draw, versus 3.7 ms each on
+repeat. The earlier roughly 190 ms attribution was therefore not solely
+sprite generation. A later trace also retains a separate roughly 80 ms
+first-use stretch/copy cost; it was left outside this repair.
+
+Two browser-only admission limits were tried and **neither is retained**.
+The experiments also primed indirect commands during initial loading.
+These final three pairs used the same game, WASM and host bytes, fresh Edge
+processes and profiles, retained system caches, eight seconds of pointer
+movement before trusted Enter, then 35 seconds of ordinary recorded play.
+Each pair owned a bounded shared-card turn, with no owned build or other
+GPU proof during timing. Only the GPU bridge differed. Times below are
+real frame start-to-start intervals; last preparation is measured from
+navigation and includes every started asynchronous pipeline.
+
+| Pair | Hover worst ms, control / limit 2 | First five play seconds worst ms, control / limit 2 | Title change ms | Last preparation s, control / limit 2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 217.4 / 49.8 | 200.1 / 66.7 | +413.7 | 13.85 / 25.91 |
+| 2 | 237.1 / 83.6 | 166.7 / 66.6 | +770.1 | 11.66 / 26.93 |
+| 3 | 204.9 / 49.9 | 216.7 / 66.8 | +637.0 | 13.07 / 28.36 |
+
+One limit-4 hover visit measured 100.2 ms worst hover, 83.8 ms worst in the
+first five play seconds, and 19.01 seconds to the last preparation.
+
+The immediate-Play comparison sent Enter 14, 22 and 32 ms after the
+GPU-complete title for the control, limit 2 and limit 4 respectively.
+The recording delivered wood and requested the same late beacon effect.
+These are the first actual uses of each drawing family, in elapsed play
+seconds, rather than the time its pipeline request was submitted.
+
+| First actual drawing | Control | Limit 2 | Limit 4 |
+| --- | ---: | ---: | ---: |
+| Particles | 5.33 s | 10.70 s | 6.05 s |
+| Field lighting | 8.47 s | 17.93 s | 10.73 s |
+| Layered ground | 10.00 s | 22.05 s | 14.32 s |
+| Sea horizon | 8.37 s | 24.05 s | 16.40 s |
+| Longest frame in the same first five seconds | 66.7 ms | 66.6 ms | 67.2 ms |
+
+Snapshots at 5.1, 10, 20 and 34 seconds retained a drawn game picture and
+continuing gameplay. At ten seconds the control showed the burning
+beacon's particles; limit 2 still showed its plain beacon marker. Mean
+ground/sea and simpler lighting remained until their richer families
+arrived. All three visits delivered one log and reached rain; limit 2 had
+no pending pipelines by the 34-second snapshot.
+
+Both limits stay out because they delay visible drawing beyond the control,
+and limit 4 still misses the approximately 50 ms hover bound. Indirect
+priming also stays out: all three measured title changes were positive and
+failed the startup bar; no post-title action gate or input hold was added.
+The prototype GPU bridge and its tests are not part of the engine change.
+
+The separate promotion repair fixes a missing current-frame job being
+discarded merely because it was already in the prewarm inventory. It now
+enters the existing late-priority list. Eighteen focused native tests passed,
+including that promotion and six shared desktop programs completing in one
+loading turn. No desktop preparation limit was introduced. These timings
+predate that repair and do not claim a measured speedup from promotion alone.
+Raw traces, snapshots and experimental deliveries remain in private scratch;
+full cross-platform verification remains pending CI.
+
 ## Reproduction and checks
 
 Browser delivery: use the normal `sack build GAME --web --out DELIVERY`,
