@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Shows what a game has besides models and sprites, in the same frame. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 1
+Shows what a game has besides models and sprites, in the same frame. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 3
 functions of the package, in the namespace `scenery`.
 
 | File | What it holds |
@@ -30,11 +30,17 @@ pub fn show(s: Shown) needs { Shelf }
 /// Takes what a game lends. Call `show`, which fills in what you leave out. The layer `scenery.Scenery` provides it,
 /// so a compiler that asks for `scenery.Shelf` wants that layer in `main`.
 pub service Shelf { fn lend(effects: Option<view fx.Stage>, known: Option<view fx.Stage>); }
+
+/// Keeps Scenery's learned bank, pending steps and card resources across separate host frame calls.
+pub fn keep_scenery() -> u64 fails { gpu.Error }
+
+/// Releases kept Scenery state after its GPU and provide scopes have closed.
+pub fn drop_scenery(kept: u64)
 ```
 
 ## `passes.blood`: The passes
 
 ```blood
 /// Name it in `main` after `platform.Native`.
-pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver }
+pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver, render.LayerState }
 ```

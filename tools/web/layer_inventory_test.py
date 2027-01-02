@@ -17,13 +17,13 @@ WEB = {
     'lens.Film': ('engine/lens/passes.blood', 'Lens'),
     'ground.Show': ('engine/ground/ground.blood', 'Show'),
     'liquid.Show': ('engine/liquid/look.blood', 'Show'),
+    'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
     'screen.Screen': ('engine/screen/screen.blood', 'Screen'),
     '_glazes.Ready': ('engine/glazes/sprites.blood', 'Prepared'),
     'sack_probe.Captioned': ('engine/web/captions.blood.in', 'CaptionPrograms'),
 }
 NATIVE = {
     'paths.Traced': ('engine/paths/tracer.blood', 'Traced'),
-    'scenery.Scenery': ('engine/scenery/passes.blood', 'Scenery'),
     'vgeo.Clustered': ('engine/vgeo/clustered.blood', 'Clustered'),
     'screen.Over': ('engine/screen/screen.blood', 'Over'),
 }
