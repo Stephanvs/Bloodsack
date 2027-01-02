@@ -22,15 +22,16 @@ def write(path, text):
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=False):
+def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=False, extra_members=()):
     """Keep sack's manifests and generate the source-aware inspector before adding witnesses."""
     env = {**os.environ, "BLOODSACK": str(ROOT)}
     if not (fixture / "workspace.blood").exists():
         subprocess.run([str(sack), "new", str(fixture), *(["--3d"] if three_d else [])], cwd=ROOT, env=env, check=True)
     pin = re.search(r'toolchain: "(.*?)"', (ROOT / "workspace.blood").read_text(encoding="utf-8")).group(1)
+    members = ", ".join(json.dumps(name) for name in ("engine/*", "tools/*", "game", *extra_members))
     write(fixture / "workspace.blood", f'''Workspace {{
     toolchain: "{pin}"
-    members: ["engine/*", "tools/*", "game"]
+    members: [{members}]
 }}
 ''')
     for package in packages:
@@ -55,6 +56,7 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
     shutil.copyfile(ROOT / "package.lock", fixture / "package.lock")
     generated = fixture / "build/.inspect" / fixture.name
     inputs = [p for p in (fixture / "engine").rglob("*") if p.is_file() and "vendor" not in p.parts and p.suffix in (".blood", ".in", ".slang", ".slangh", ".wgsl")]
+    inputs += [p for name in extra_members for p in (fixture / name).rglob("*.blood")]
     inputs += [ROOT / "tools/sack" / name for name in ("profile.blood", "placements_copy.blood", "effects_copy.blood")]
     fingerprint = {str(p.relative_to(fixture) if p.is_relative_to(fixture) else p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     stamp = fixture / "design-save-source.json"
