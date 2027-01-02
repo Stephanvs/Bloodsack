@@ -1,7 +1,7 @@
 /// Version-one square tile pages. All lengths, identities and cell IDs are checked before adoption.
 namespace worlds
 
-/// Bytes in a 128-cell layer page, including its 64-byte header and one-cell halo.
+/// Canonical decoded bytes of a 128-cell layer page, also the maximum file size, including header and halo.
 pub const TILE_PAGE_BYTES: u64 = 64 + 130 * 130 * 4
 /// Maximum encoded index, including its bounded metadata and 21,845 sparse page entries.
 pub const TILE_INDEX_BYTES: u64 = 64 + 65536 + 21845 * 32
@@ -191,22 +191,59 @@ fn tile_page_header(key: TilePageKey, binding: u64, sum: u64) -> std.bytes.Bytes
     out
 }
 
-/// Checks identity, checksum and every cell before normalizing the supplied allocation's capacity.
+/// Checks identity, decoded checksum and every cell before adopting one fixed canonical allocation.
+/// The small uniform file forms expand to the same header and cells as an ordinary raw page.
 pub fn TilePage.read(raw: [u8], i: TileIndex, key: TilePageKey) -> TilePage fails { BadTiles } {
-    if !i.contains(key) || raw.len() != TILE_PAGE_BYTES { fail tile_bad("tile page", "its key or byte length is invalid") }
+    if !i.contains(key) || raw.len() < 64 || raw.len() > TILE_PAGE_BYTES { fail tile_bad("tile page", "its key or byte length is invalid") }
     if std.bytes.load_u64_le(raw, 0) != TILE_PAGE_MAGIC || std.bytes.load_u32_le(raw, 8) != 1 || std.bytes.load_u32_le(raw, 12) != key.layer || std.bytes.load_u32_le(raw, 16).to_i32() != key.x || std.bytes.load_u32_le(raw, 20).to_i32() != key.y { fail tile_bad("tile page", "is not this version-one layer page") }
-    if std.bytes.load_u64_le(raw, 24) != i.binding || std.bytes.load_u64_le(raw, 32) != TILE_PAGE_BYTES || std.bytes.load_u64_le(raw, 48) != 0 || std.bytes.load_u64_le(raw, 56) != 0 { fail tile_bad("tile page", "its source binding, length or reserved bytes differ") }
-    let sum = std.hash.xxh64(raw[64..], 0)
-    if sum != std.bytes.load_u64_le(raw, 40) { fail tile_bad("tile page", "its cell checksum is wrong") }
+    if std.bytes.load_u64_le(raw, 24) != i.binding || std.bytes.load_u64_le(raw, 32) != TILE_PAGE_BYTES || std.bytes.load_u64_le(raw, 56) != 0 { fail tile_bad("tile page", "its source binding, decoded length or reserved bytes differ") }
+    let codec = std.bytes.load_u64_le(raw, 48)
+    let size: u64 = match codec { 0 => TILE_PAGE_BYTES, 1 => 68, 2 => 2132, _ => fail tile_bad("tile page", "its encoding is unknown; remake the source with sack tiles") }
+    if raw.len() != size { fail tile_bad("tile page", "its encoded length does not match its form") }
+    let data = Vec.filled(TILE_PAGE_BYTES, 0u8)
+    for n in 0..64u64 { data[n] = raw[n] }; data.put_u64_le(48, 0)
+    let at: u64 = 68
     for n in 0..16900u64 {
-        let cell = Cell { bits: std.bytes.load_u32_le(raw, 64 + n * 4) }
+        let x = (n % 130).to_i32() - 1; let y = (n / 130).to_i32() - 1
+        let bits = if codec == 0 { std.bytes.load_u32_le(raw, 64 + n * 4) }
+        else if codec == 1 || x >= 0 && x < 128 && y >= 0 && y < 128 { std.bytes.load_u32_le(raw, 64) }
+        else { let value = std.bytes.load_u32_le(raw, at); at += 4; value }
+        let cell = Cell { bits }
         if cell.tile() is .Some(t) && t.to_u64() >= i.plan.map.set.tiles.len() { fail tile_bad("tile page", "a cell names an absent tile") }
-        let (x, y) = (key.x * 128 + (n % 130).to_i32() - 1, key.y * 128 + (n / 130).to_i32() - 1)
         let b = i.plan.bounds
-        if (x < b.0 || x > b.2 || y < b.1 || y > b.3) && cell.bits != 0 { fail tile_bad("tile page", "cells outside the finite source bounds must be empty") }
+        let u = key.x * 128 + x; let v = key.y * 128 + y
+        if (u < b.0 || u > b.2 || v < b.1 || v > b.3) && bits != 0 { fail tile_bad("tile page", "cells outside the finite source bounds must be empty") }
+        data.put_u32_le(64 + n * 4, bits)
     }
-    let data = Vec.filled(TILE_PAGE_BYTES, 0u8); for n in 0..TILE_PAGE_BYTES { data[n] = raw[n] }
+    if std.hash.xxh64(data.view_of()[64..], 0) != std.bytes.load_u64_le(raw, 40) { fail tile_bad("tile page", "its cell checksum is wrong") }
     TilePage { key, data }
+}
+
+/// Whether every core cell is canonical empty. Its halo can still hold a neighbour's cells.
+/// Offline makers omit these cores; readers know their cells are empty from the absent index entry.
+pub fn TilePage.empty_core(p: TilePage) -> bool {
+    for y in 0..128u64 { for x in 0..128u64 { if std.bytes.load_u32_le(p.data, 64 + ((y + 1) * 130 + x + 1) * 4) != 0 { return false } } }
+    true
+}
+
+/// The smallest version-one file form: 68 bytes for one value everywhere, 2132 for a
+/// uniform core and its exact halo, or the ordinary 67664 raw bytes. Memory and checksums stay canonical.
+pub fn TilePage.file_bytes(p: TilePage) -> Vec<u8> {
+    let value = std.bytes.load_u32_le(p.data, 64 + 131 * 4)
+    let core = true; let all = true
+    for y in -1..129i32 { for x in -1..129i32 {
+        if std.bytes.load_u32_le(p.data, 64 + ((y + 1) * 130 + x + 1).to_u64() * 4) != value {
+            all = false
+            if x >= 0 && x < 128 && y >= 0 && y < 128 { core = false }
+        }
+    } }
+    if !core { return p.data.clone() }
+    let out = std.bytes.Bytes.with_capacity(if all { 68 } else { 2132 })
+    out.push_bytes(p.data.view_of()[0..64]); out.push_u32_le(value)
+    if !all { for y in -1..129i32 { for x in -1..129i32 {
+        if x < 0 || x >= 128 || y < 0 || y >= 128 { out.push_u32_le(std.bytes.load_u32_le(p.data, 64 + ((y + 1) * 130 + x + 1).to_u64() * 4)) }
+    } } }
+    let bytes = out.into_vec(); bytes.put_u64_le(48, if all { 1 } else { 2 }); bytes
 }
 
 /// The page's identity, without exposing mutable header fields.

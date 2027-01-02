@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 100 types and 243
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 100 types and 245
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -1546,7 +1546,7 @@ pub fn TileStream.draw(s: TileStream, mut cx: sack.Ctx, how: TileStyle = TileSty
 ## `tile_format.blood`: Version-one square tile pages
 
 ```blood
-/// Bytes in a 128-cell layer page, including its 64-byte header and one-cell halo.
+/// Canonical decoded bytes of a 128-cell layer page, also the maximum file size, including header and halo.
 pub const TILE_PAGE_BYTES: u64 = 64 + 130 * 130 * 4
 
 /// Maximum encoded index, including its bounded metadata and 21,845 sparse page entries.
@@ -1603,8 +1603,17 @@ pub struct TilePage {
 /// Generates a page and its halo from global cells. Outside the source bounds is canonical empty.
 pub fn TilePage.generate(i: TileIndex, key: TilePageKey, sample: (i32, i32) -> Cell) -> TilePage fails { BadTiles }
 
-/// Checks identity, checksum and every cell before normalizing the supplied allocation's capacity.
+/// Checks identity, decoded checksum and every cell before adopting one fixed canonical allocation.
+/// The small uniform file forms expand to the same header and cells as an ordinary raw page.
 pub fn TilePage.read(raw: [u8], i: TileIndex, key: TilePageKey) -> TilePage fails { BadTiles }
+
+/// Whether every core cell is canonical empty. Its halo can still hold a neighbour's cells.
+/// Offline makers omit these cores; readers know their cells are empty from the absent index entry.
+pub fn TilePage.empty_core(p: TilePage) -> bool
+
+/// The smallest version-one file form: 68 bytes for one value everywhere, 2132 for a
+/// uniform core and its exact halo, or the ordinary 67664 raw bytes. Memory and checksums stay canonical.
+pub fn TilePage.file_bytes(p: TilePage) -> Vec<u8>
 
 /// The page's identity, without exposing mutable header fields.
 pub fn TilePage.key(p: TilePage) -> TilePageKey

@@ -2,7 +2,7 @@
 
 `TileMap` keeps the cells you put in it. `TileStream` keeps nearby pages of a finite square world and reads others as the cameras move. Its default 64 MiB allowance covers source metadata, resident cells, pending reads and checkpoint copies. Atlas images and picture targets belong to the renderer's separate budget. A game without a stream takes the ordinary map path.
 
-Start with `sack new mine`, enter `mine`, and run `sack add worlds`. Replace `game/game.blood` with the program below, changing `namespace guide.mine` to `namespace mine`. Add the `main` below it. Make a tiny two-colour atlas in the asset folder:
+Start with `sack new mine`, enter `mine`, and run `sack add worlds`. Replace `game/game.blood` with the program below, changing `namespace guide.mine` to `namespace mine`. The test at the end replaces the starter test in `game/game_tests.blood`; keep `namespace mine` at the top of both files. Add the `main` below the game. Make a tiny two-colour atlas in the asset folder:
 
 ```sh
 python -c "import base64,pathlib; pathlib.Path('assets/tiles.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAEUlEQVR4nGNQswz4f2l2yH8AEGMEb42hUOsAAAAASUVORK5CYII='))"
@@ -17,7 +17,7 @@ pub fn source() -> worlds.TileMaker {
     let set = worlds.TileSet { name: "mine", image: "tiles.png", columns: 2,
         tiles: [worlds.Tile { name: "floor" }, worlds.Tile { name: "ore" }] }
     worlds.TileMaker { plan: worlds.TileBuild { map: worlds.TileMap.new(worlds.Grid.square(1.0), set),
-        bounds: (-8192, -8192, 8191, 8191) }, make: chunk }
+        bounds: (-2048, -2048, 2047, 2047) }, make: chunk }
 }
 fn chunk(_plan: worlds.TileBuild, _layer: u64, key: sack.TileChunkKey) -> worlds.Chunk {
     worlds.Chunk.make(key) { x, y => worlds.Cell.of(if (key.x * 32 + x ^ key.y * 32 + y) & 7 == 0 { 1u32 } else { 0 }) }
@@ -62,7 +62,7 @@ sack tiles --function mine.source --out assets/mine
 sack run
 ```
 
-This example has 268,435,456 cells, over one hundred times even the maximum resident cell capacity. The maker writes about 1.1 GB of pages to disk; generation takes time and does not build a complete map in memory. It retains a bounded window of chunks, checks their halos, and publishes `mine.tile-index` last. Running the maker again keeps old immutable pages, so an older recording or checkpoint can still name them. Keep those files when distributing the game.
+This example has 16,777,216 cells and writes about 70 MB of pages to disk. It keeps only nearby pages in the 64 MiB source allowance; generation does not build a complete map in memory. Change the bounds to `(-8192, -8192, 8191, 8191)` for sixteen times the cells and about 1.1 GB on disk with this pattern. Empty cores need no page file. A uniform page uses 68 bytes, or 2,132 bytes when its exact neighbour halo differs; other pages use 67,664 bytes. It retains a bounded window of chunks, checks their halos, and publishes `mine.tile-index` last. Running the maker again keeps old immutable pages, so an older recording or checkpoint can still name them. Keep those files when distributing the game.
 
 The one drawing difference from `TileMap` is the context: write `map.draw(mut cx)` for a stream. An ordinary map still uses `map.draw(mut cx.scene, cx.time.now)`. Call `follow` once per picture after setting every camera, either at the end of `update` or in `late_update` after camera or film work. It follows all split views too. Pass the same optional `TileStyle` to follow and draw. A missing or misordered call gives both a visible line and a `cx.problems` entry saying what to write. A pending page shows Loading tiles; it never becomes a known empty cell. `get` distinguishes `Ready`, `Waiting`, `Outside` and `Failed`.
 
