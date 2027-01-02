@@ -12,6 +12,11 @@ If your world also contains `worlds.Part` for levels, use its `worlds.ground` st
 
 <!-- find: Shape ground, terrain brush, terrain materials inspector, ground material colour, empty material palette. -->
 
+Drag the brush sliders or type **Radius (metres)**, **Strength** and **Soft edge**
+beside them. Radius accepts 0.1 to 64 metres, strength 0.05 to 30, and softness 0
+to 1. Invalid text leaves the last valid brush setting and names the allowed range.
+**Review edits** and **Save edits** stay above messages and the scrolling controls.
+
 Make an ordinary terrain with the name of a file for its edits: `worlds.Terrain.with_edits(64, 0.5, "yard.edits")`.
 Finish creating the base heights and materials before its first frame, as above. The derived
 world loads `assets/yard.edits` before gameplay can step. A missing file starts with the base;

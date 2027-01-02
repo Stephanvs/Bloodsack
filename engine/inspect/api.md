@@ -277,6 +277,7 @@ pub enum Ask {
     ArrangeArm, ArrangeOrigin, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
     PaintTiles, PaintChoice(str), PaintTool(PaintTool), PaintEnd
     SculptGround, SculptTarget(str), SculptTool(SculptTool), SculptRadius(f32), SculptStrength(f32), SculptSoft(f32), SculptMaterial(u32)
+    SculptNumber(u64, str)
     SculptEnd, SculptReview, SculptSave, SculptReload
     /// Sets whether an inspector section is folded. It changes no game state.
     Fold(str, bool)
@@ -639,6 +640,7 @@ pub struct SculptBoard {
     pub material: u32 = 0, pub changed: bool = false, pub reviewed: bool = false, pub pending: bool = false
     pub difference: str = "", pub why: str = "", pub bytes: u64 = 0
     pub undo: u64 = 0, pub redo: u64 = 0
+    pub numbers: Map<u64, str> = Map.new(), pub number_errors: Vec<str> = []
 }
 ```
 

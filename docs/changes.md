@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Authoring controls stay within reach.** Review and Save stay in a fixed row above inspector messages and scrolling sections. Ground radius, strength and softness can be typed beside their sliders; invalid text keeps the last valid setting. The guide now agrees with the builder: Place on grid in 2D, Place on surface in 3D, keep clicking to place more, Escape to return to selection.
+
 - **Find knows the authoring tools.** `sack find` indexes the tool README and focused guide sections for Build level, Shape ground, selection, pose numbers, Review, Save and hand-file grammar. Field lookups show their declared type and suggest `blood show` on the containing type.
 
 - **Inspector hands can name controls.** Use `press "Save level"` and `fill "Scale" 1.15` by exact widget text, with named refusals and no widget commands in game recordings. Build level's **Place at origin** followed by typed pose fields needs no canvas coordinates. The testing guide has a complete select, place, turn, size, review and save example.

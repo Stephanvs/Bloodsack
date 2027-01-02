@@ -415,8 +415,9 @@ whole file with your changes. Code-made things and inline levels still offer
 
 **Build level** lists the loaded level's declared kinds, with their comments and
 a search. Choose a file and kind, confirm any marked required values, then
-**Place on grid** and click the picture. Hold Shift to place several; Escape
-stops. In 2D the pointer gives the place; in 3D it meets a model's bounds or the
+**Place on grid** in 2D or **Place on surface** in 3D, then click the picture.
+Keep clicking to place more; Escape or **Stop placing** returns to selection.
+In 2D the pointer gives the place; in 3D it meets a model's bounds or the
 ground plane. A new placement follows the last of its kind, using its writing
 style, or goes at the end of the file.
 
