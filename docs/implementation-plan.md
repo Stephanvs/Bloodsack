@@ -45,9 +45,11 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 These are under way side by side on 2027-01-02:
 
 1. **Standing on tile maps larger than the memory,** and after that digging in them and saving what was dug. [The plan](design/world-pages.md).
-2. **3D physics as fast as it can be without losing its hold.** A heap of 2,000 takes twice the work of the quickest engine we can compare with: [`design/research/phys3-heap-ragdoll.md`](design/research/phys3-heap-ragdoll.md).
-3. **No hitch when an effect shows for the first time in a browser.** [`design/research/first-five-minutes.md`](design/research/first-five-minutes.md) says what was repaired and what is left.
+2. **The last waits of a browser game:** about 0.2 s in the menu and about 0.2 s shortly after Play. [`design/research/first-five-minutes.md`](design/research/first-five-minutes.md) says what was repaired. Ready-made pictures for the effects were built and measured too; nobody would see a gain, so they stay out.
+3. **A 2D camera that stays in the room of the player,** and the whole-way tests of the level builder on GitHub.
 4. **What stopped the sixth newcomer,** who built a 3D valley with the level builder: [`design/trials/newcomer-valley.md`](design/trials/newcomer-valley.md). A first page that fits 3D, a builder that a script can operate by the words on its buttons, and a command that brings a game to a newer engine.
+
+3D physics got its day on 2027-01-02. A heap of 1,000 takes 31 % fewer contact passes, and its last stage skips what cannot change anything. A heap of 2,000 still takes about twice the work of the quickest engine we can compare with, mostly for the finer steps that keep loaded towers standing: [where the cycles are](design/research/phys3-cycle-attribution.md), [the finer steps](design/research/phys3-finer-steps.md), [what does not pay](design/research/phys3-anchored-budget.md).
 
 Done on 2027-01-02: a level built with the tool alone, painting tiles, ground that is dug and saved in worlds larger than the memory, solid tile maps, ground shaped with a brush in the stopped game, tile maps larger than the memory to look at, slow motion, a title in about three seconds in a browser, a guide in pages with a short first one, bodies that keep their support on sharp ground, and controls on a touch screen that answer a quick tap.
 
