@@ -579,6 +579,7 @@ updates the copies. More than twenty files of one kind are counted by folder;
 `--all` prints every name. A file only you changed stays and is named. If both you
 and the new engine changed the same file, the entire update refuses. Bring your
 edit over by hand, or use `--keep-mine` to keep that file and update the rest.
+Line endings that Git changed on checkout do not count as an edit.
 
 The private `.sack` origin pointer follows the chosen checkout, so later
 `sack add` uses that engine too. Undo restores the previous pointer.
