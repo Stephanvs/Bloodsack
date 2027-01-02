@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **A flat game has two more milliseconds in every frame.** The host asked in each frame whether the picture needs 3D, and the layers listed all their programs to answer. They no longer do. A layer of your own with a long `prepare` may return early while `p.only_asks`.
+
 - **Slow motion for the whole game.** `cx.time.slow(0.0, 0.08)` is a hit stop and `cx.time.slow(0.2, 1.5)` a slow moment; both count real time and end by themselves. `cx.time.speed` stays as it is set, from 0 to 4. Steps come less or more often, so physics, effects, animation and timers follow together, and recordings play the same. `cx.time.dt` in `update` is the time that the game lives through and `cx.time.real_dt` the length of the frame.
 - **Purpose search reads whole comments and guide sections.** Its local corpus also includes public fields and example-game comments. Word forms, general game vocabulary, rarity, nearby words and document length help natural questions. The first independent method evaluation reaches 19 of 30 useful top-three answers; search tuning stops there, and [the report](design/trials/author-usability-search.md) keeps every miss. The tool builds a disposable index in `build/sack-find.json`, refreshed by input names, sizes and modification times. New games copy the small vocabulary source; older games keep the Markdown lookup fallback. No generated corpus is tracked or copied.
 

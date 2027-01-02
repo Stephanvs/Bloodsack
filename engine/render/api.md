@@ -1358,6 +1358,9 @@ pub struct Preparation {
     /// Solid kinds of all loaded models, also those not drawn yet. A caller without model hints prepares the usual eight.
     pub solid_first: Vec<u64> = [0,1,2,3,4,5,6,7]
     pub wants: Vec<PipelineWant> = []
+    /// The host asks only whether this picture needs 3D, as it does in every frame of a flat game. Nothing is listed then, and
+    /// a layer with a long list returns before it builds its specifications. What it says in `space` still counts.
+    pub only_asks: bool = false
 }
 
 /// Whether the scene or a provided frame layer needs 3D, before the host chooses its loading path.
