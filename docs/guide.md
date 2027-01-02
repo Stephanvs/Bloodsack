@@ -1099,6 +1099,8 @@ let sent = w.ui.show(mut cx) { mut v =>
 
 What outlives a run, such as a record, belongs in the save data and not in the world. The world goes back to what it was. Read a record where you show it, with `save.read<Profile>("profile") ?? Profile {}`. A copy in the world would go back with the run, and the title would forget a win. `draw_title` in [`examples/saltglass/shell.blood`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/saltglass/shell.blood) reads it that way. So do the files that `cx.files.read` brought, and one that was still on its way is asked for again. What the player chose for this computer stays as it is now: the keys in `input.bindings`, `cx.wish(..)`, `window.fullscreen`, the options and the language of a `gui.Ui`, and the output and the bus volumes of a `sound.Mixer`.
 
+For a record, `cx.save.keep_min("best-seconds", seconds)` and `cx.save.keep_max("best-points", points)` keep the first typed value or a strict improvement, returning whether it is a new record. Equal or worse values write nothing; there is no invented high or low sentinel. They use the same old-save handling as `read` and `write`. Call them from `fixed_update` or `update`, where saving is allowed.
+
 The clips of a mixer, the assets of the package `assets`, and rigs are not in a snapshot. They stay as the running game loaded them, so load them before you go on with a run.
 
 A button that was down at the save and is up when the run goes on gives `released` once, so nothing stays held. `input.interrupted()` says that the player did not let go of it.

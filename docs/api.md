@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 211 types and 548 functions, in the namespace `sack`.
+Every game has it. These are its 211 types and 550 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3146,6 +3146,14 @@ pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
 /// newest four. So the names from `profile/old` to `profile/old5` belong to the engine. What did not fit is in
 /// `cx.problems`. `old_save` finds all of it in a test, before a player does.
 pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T)
+
+/// Keeps the smaller typed value, or the first value when the key is absent. Returns true only for a new record.
+/// Equal or worse values write nothing. Uses the same old-save handling as `read` and `write`; call outside `draw`.
+pub fn Save.keep_min<T: std.Json + std.Ord>(mut s: Save, key: str, value: T) -> bool
+
+/// Keeps the larger typed value, or the first value when the key is absent. Returns true only for a new record.
+/// Equal or worse values write nothing. Uses the same old-save handling as `read` and `write`; call outside `draw`.
+pub fn Save.keep_max<T: std.Json + std.Ord>(mut s: Save, key: str, value: T) -> bool
 
 /// The key under which a host tells how long the game was away. It is with the saves, so a recording has it too.
 pub const AWAY_KEY: str = "sack/away"

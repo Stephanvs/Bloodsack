@@ -43,4 +43,12 @@ Four core cases and one inspector case pass, covering the transform, stretch ind
 
 The new 28-line `examples/worlds_check/mesh_origin_tests.blood` shows one default offset instead of compensating every tree position in level text. Existing examples have centred colliders or already rooted file models, with no repeated visual-origin correction to remove. The 3D starter's basket uses its centre for catch distance; its 413-line template is unchanged here, preserving that rule rather than moving its gameplay root.
 
+## Typed saved records
+
+`save.keep_min(key, value)` and `save.keep_max(key, value)` accept ordered JSON values and return true only for the first value or a strict improvement. They use the existing typed read, old-save copy and write, with no second storage path or saved-shape change. Ties write nothing, and a call during draw returns false with its own call named in the existing save refusal.
+
+Last light's source goes from 376 to 375 physical lines: one `keep_min` replaces reading an invented zero sentinel and a conditional write. The starter template stays at 413 lines, and the two frame-cost copies at 186 and 187: their single-line compare/read/write becomes one `keep_max` call. Both 2D and 3D starter variants use it. Swarm and Harbour already cache a best value for their HUD; their cached comparisons remain, avoiding a new save read on every step.
+
+Seven record cases pass: signed minima, unsigned extrema, floating values, ties and worse values, an incompatible old value with its preserved copy, draw refusal, a host-entry round trip and non-finite floating values that cannot retain their type in JSON. Removing strict tie handling or reversing the maximum comparison makes a relevant case fail.
+
 Full repository verification remains pending CI. Picture and repeated frame-cost comparisons are recorded after all four changes.
