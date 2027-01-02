@@ -89,6 +89,13 @@ def new_game(program, tmp):
         return [f"`sack new` ended with {code}:\n{out}"]
     folder = f"{tmp}/stars"
     wrong = [f"a new game has no {name}" for name in ("docs/guide.md", "docs/api.md") if not os.path.exists(f"{folder}/{name}")]
+    topics = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../docs/guide"))
+    for at, _, names in os.walk(topics):
+        for name in names:
+            source = os.path.join(at, name)
+            page = "docs/guide/" + os.path.relpath(source, topics).replace(os.sep, "/")
+            if not os.path.isfile(f"{folder}/{page}") or open(source, "rb").read() != open(f"{folder}/{page}", "rb").read():
+                wrong.append(f"a new game has no identical copy of {page}")
     code, out = sack(program, folder, "check")
     if code != 0 or "ok: all is well" not in out or "note:" in out:
         return wrong + [f"`sack check` must pass on a new game without a note. It ended with {code}:\n{out}"]

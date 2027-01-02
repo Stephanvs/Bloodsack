@@ -11,10 +11,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 from design_save import prepare_engine
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "docs"))
+from guide_pages import guide_text
 
 
 def write(path, text):
@@ -32,7 +35,7 @@ def prepare(sack, workspace):
     deps: [Dep { name: "sack" }, Dep { name: "worlds" }, Dep { name: "phys2" }, Dep { name: "pages" }, Dep { name: "gui" }, Dep { name: "math", source: .Blood }]
 }
 ''')
-    guide = (ROOT / "docs/guide.md").read_text(encoding="utf-8")
+    guide = guide_text(ROOT)
     found = re.search(r"<!-- program: yard -->\s*```blood\n(.*?)\n```", guide, re.S)
     if found is None:
         raise RuntimeError("the guide's yard program is missing")

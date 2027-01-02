@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Usage: python3 docs/guide.py [--marks] [NAME...]
 
-Takes the programs out of docs/guide.md and runs them. A block of code after `<!-- program: NAME -->` is
+Takes the programs out of docs/guide.md and every Markdown page under docs/guide/ and runs them. A block of code after `<!-- program: NAME -->` is
 a file that must pass `blood check` and `blood test`, and must have a test. A block after
 `<!-- refused: TEXT -->` is a file that `blood check` must refuse with TEXT. Any other block of Blood in
 the guide is an error, because nothing would run it. A block after `<!-- window: NAME -->` is the `main` of
@@ -18,6 +18,9 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from guide_pages import guide_paths, guide_link_problems
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLOCK = re.compile(r"(?:<!-- (program|refused|window|file): (.*?) -->\n)?```blood\n(.*?)```", re.S)
@@ -128,33 +131,53 @@ def mistakes(tmp, lane, cases):
     return wrong
 
 
+def read_blocks(root=ROOT, only=()):
+    """Read all pages before selecting programs, so duplicates and forgotten markers cannot hide."""
+    root, only = Path(root), set(only)
+    files, mains, cases, wrong = {}, {}, [], []
+    seen, windows = {}, {}
+    for path in guide_paths(root):
+        page = path.read_text(encoding="utf-8")
+        for found in BLOCK.finditer(page):
+            kind, what, text = found.groups()
+            place = f"{path.relative_to(root).as_posix()}:{page.count(chr(10), 0, found.start()) + 1}"
+            if kind == "program":
+                if what in seen:
+                    wrong.append(f"{place}: program {what} is already in {seen[what]}; give each program a unique name")
+                seen[what] = place
+                if "\ntest " not in text:
+                    wrong.append(f"{place}: the program {what} has no test")
+                if not only or what in only:
+                    files[what] = text
+            elif kind == "window":
+                if what in windows:
+                    wrong.append(f"{place}: window {what} is already in {windows[what][0]}; keep one window block per program")
+                windows[what] = (place, text)
+            elif kind == "refused":
+                cases.append((what, text))
+            elif kind == "file":
+                source = root / what
+                if not source.is_file() or source.read_text(encoding="utf-8") != text:
+                    wrong.append(f"{place}: the page shows {what} as it no longer is; refresh its source-copy generator")
+            else:
+                wrong.append(f"{place}: no marker says how to run this block:\n{text[:200]}")
+    for what, (place, text) in windows.items():
+        if what not in seen:
+            wrong.append(f"{place}: window {what} has no program block")
+        elif what in files:
+            mains[what] = text
+    if only - set(files):
+        wrong.append(f"the guide has no program {', '.join(sorted(only - set(files)))}")
+    wrong += guide_link_problems(root)
+    return files, mains, cases, wrong
+
+
 def main():
     if "-h" in sys.argv or "--help" in sys.argv:
         print(__doc__)
         return
-    with open(f"{ROOT}/docs/guide.md", encoding="utf-8") as f:
-        page = f.read()
     only = set(sys.argv[1:]) - {"--marks"}
-    files, mains, cases, wrong = {}, {}, [], []
-    for kind, what, text in BLOCK.findall(page):
-        if kind == "program":
-            if "\ntest " not in text:
-                wrong.append(f"the program {what} has no test")
-            if not only or what in only:
-                files[what] = text
-        elif kind == "window":
-            if what in files:
-                mains[what] = text
-        elif kind == "refused":
-            cases.append((what, text))
-        elif kind == "file":
-            with open(f"{ROOT}/{what}", encoding="utf-8") as f:
-                if f.read() != text:
-                    wrong.append(f"the page shows {what} as it no longer is. Run python3 examples/stroll/make_guide.py")
-        else:
-            wrong.append(f"no marker says how to run this block:\n{text[:200]}")
-    if only - set(files):
-        wrong.append(f"the guide has no program {', '.join(sorted(only - set(files)))}")
+    files, mains, cases, wrong = read_blocks(only=only)
     # A mistake in the page itself is said at once, and not after minutes of running programs.
     if wrong or "--marks" in sys.argv:
         for w in wrong:
@@ -178,4 +201,5 @@ def main():
     print("guide: ok")
 
 
-main()
+if __name__ == "__main__":
+    main()

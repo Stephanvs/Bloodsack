@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Copy the complete tested car recipe into the guide. Usage: python examples/phys3_check/car_guide.py"""
 from pathlib import Path
+import sys
 
 root = Path(__file__).resolve().parents[2]
-guide = root / 'docs/guide.md'
+sys.path.insert(0, str(root / 'docs'))
+from guide_pages import page_for
+
+guide = page_for('<!-- car recipe -->', root)
 source = (root / 'examples/phys3_check/guide_car.blood').read_text(encoding='utf-8')
 begin, end = '<!-- car recipe -->', '<!-- end car recipe -->'
 recipe = '''### Driving a car

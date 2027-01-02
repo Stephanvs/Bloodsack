@@ -1,8 +1,12 @@
 """Refresh the one complete motion-matching program in docs/guide.md."""
 from pathlib import Path
+import sys
 
 root = Path(__file__).resolve().parents[2]
-guide = root / "docs/guide.md"
+sys.path.insert(0, str(root / "docs"))
+from guide_pages import page_for
+
+guide = page_for("<!-- motion-matching-program -->", root)
 text = guide.read_text(encoding="utf-8")
 begin = "<!-- motion-matching-program -->\n"
 end = "<!-- /motion-matching-program -->"
@@ -31,4 +35,4 @@ The [design and measurements](design/motion-matching.md) give the limits and the
 """
     text = text.replace(marker, section + shown + "\n\n" + marker, 1)
 guide.write_text(text, encoding="utf-8", newline="\n")
-print("wrote docs/guide.md motion-matching program")
+print("wrote", guide.relative_to(root), "motion-matching program")
