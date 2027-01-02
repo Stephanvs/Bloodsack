@@ -38,6 +38,10 @@ def guide_link_problems(root=ROOT):
             guide_folder = (Path(root) / "docs/guide").resolve()
             if to != (Path(root) / "docs/guide.md").resolve() and not to.is_relative_to(guide_folder):
                 continue
+            if to.suffix.lower() != ".md":
+                if not to.is_file():
+                    wrong.append(f"{path.relative_to(root).as_posix()} links to missing guide file {target}")
+                continue
             if to not in known:
                 wrong.append(f"{path.relative_to(root).as_posix()} links to missing guide page {target}")
                 continue

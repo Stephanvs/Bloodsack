@@ -281,6 +281,37 @@ A call that makes no sense, such as a kick for a body that is gone, changes noth
 
 `sack.try_game` does that too. A system of your own adds a line with `mut problems: sack.Problems` and `problems.note("game", "the door has no key")`.
 
+## Starting a project and understanding its tools
+
+A hyphenated destination works too: `sack new my-game` makes the folder `my-game`, derives the package name `my_game` and says so. Uppercase names such as `My-Game` are refused.
+
+That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window on Windows and Linux. On Linux, build SDL once as [the Linux guide](../linux.md) describes. On a build server or without a graphics card, `shot` saves a picture: see [below](testing.md#see-a-game-without-a-window). `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
+
+The first native build also compiles the engine and its drawing programs; later builds reuse the compiler's cache. On a 16-core, 32-thread computer, the first cold build of a full 3D game with terrain, water, dynamic light and atmosphere took under a minute beside other work. Another computer can take longer. During a long build, check or test, `sack` names the task and its elapsed time every ten seconds on stderr, then reports how it ended. `build/sack-progress.log` keeps those lines and the exact commands. Steps under ten seconds add no progress output or log. A log that cannot be written is named on stderr and does not stop the build. `sack run` announces when the game starts and stays quiet while you play.
+
+The first command that needs Blood packages fetches the versions in `package.lock` when they are missing. Long fetches use the same progress output and log. If fetching fails, its message names `blood pkg fetch`: run it in the project after correcting the reported problem, then retry the command.
+
+The final folder name becomes the game's package name, with hyphens changed to `_`. Use lowercase letters, digits, `_` and hyphens, starting with a letter, such as `my-game` or `pong2`. Engine package names such as `sack` and `math` are reserved. Parent folders may have other names. `sack new --help` (or `-h`) shows the rule and creates no files.
+
+From another folder, `sack run path/to/my-game` accepts the project root made by `sack new`. Relative asset paths, recordings and build output belong to that project; `sack run examples/hopper` still accepts a package folder in the current workspace.
+
+**Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../../engine/pages/package.blood) says how to change them.
+
+If you replace the starter game, replace its `game/game_tests.blood` too: those tests name the starter's components and rules. Keep tests for the game you actually made, including `sack.try_game`.
+
+**The time of the game stands still on every page, before the first fixed step too.** A world with `pages.Front` opens with a hold that `front.show` gives back when Play begins; no guard is needed in `fixed_update`. If nobody shows that field, `problems()` names it after a second and says to call `show` in `update`. So a run that nobody plays shows the title: `sack run --offscreen --frames 120 --png shot.png`. The file `play.txt` is a recording that presses Play, and `sack run --offscreen --replay play.txt --png shot.png` shows the game. New page recordings include `opening 1`; recordings from the earlier opening order are refused by name and must be recorded again. Games without pages keep their order and recordings.
+
+| When | What to type |
+|---|---|
+| To begin | `sack new FOLDER`, `sack run`, `sack check`, `sack add phys3` |
+| Something is wrong | `sack run --inspect`, `sack profile`, `sack design` |
+| To see it without a window | `sack shot`, `sack shot --replay play.txt` |
+| To repeat a run | `sack run --record FILE`, `sack run --replay FILE` |
+| To give it away | `sack pack`, on Windows or Linux |
+| To look something up | `blood map --sig engine/phys3`, `blood show sack.Store.edit` |
+
+[`tools/sack/README.md`](../../tools/sack/README.md) says more about each. The linked topic pages show one thing at a time, in complete programs checked as tests.
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Components and systems](components.md).

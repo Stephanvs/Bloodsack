@@ -681,6 +681,20 @@ test "the hook follows the arm, cannot carry it, and goes with it" {
 
 What a queue brings can hang too: `w.new_heroes.spawn(mut w.ids, kind)` is `add`, and gives the id at once.
 
+## The package beside the source
+
+A package has a file `package.blood` beside its source.
+
+```
+Package {
+    name: "guide"
+    caps: []
+    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]
+}
+```
+
+`caps: []` says that the package cannot reach files, the network or the clock. A game does not need them.
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Levels and tile rooms](levels.md).

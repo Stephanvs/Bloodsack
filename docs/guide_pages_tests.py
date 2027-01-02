@@ -74,6 +74,13 @@ class GuidePages(unittest.TestCase):
         self.assertIn("missing guide anchor", wrong)
         self.assertIn("missing guide page", wrong)
 
+    def test_local_pictures_are_files_rather_than_program_pages(self):
+        self.write("docs/guide.md", '# Start\n\n![A dot](guide/pictures/dot.svg)\n')
+        self.write("docs/guide/pictures/dot.svg", '<svg xmlns="http://www.w3.org/2000/svg"/>')
+        self.assertEqual(read_blocks(self.root)[3], [])
+        self.write("docs/guide.md", '# Start\n\n![Lost](guide/pictures/missing.png)\n')
+        self.assertTrue(any("missing guide file" in line for line in read_blocks(self.root)[3]))
+
 
 if __name__ == "__main__":
     unittest.main()
