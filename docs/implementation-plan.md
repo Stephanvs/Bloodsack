@@ -1,6 +1,6 @@
 # Bloodsack implementation plan
 
-This plan says what each part of the engine can do today, what is missing, and what is built next. It was first written on 2026-12-30, and written anew on 2026-12-31, when most of its first milestones were done. The table was last brought up to date on 2027-01-01.
+This plan says what each part of the engine can do today, what is missing, and what is built next. It was first written on 2026-12-30, and written anew on 2026-12-31, when most of its first milestones were done. The table was last brought up to date on 2027-01-02.
 
 [`design/engine-design.md`](design/engine-design.md) records why the engine has its shape. When the two disagree, the design document wins on what to build, and this plan wins on when.
 
@@ -18,23 +18,23 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | 2D | Sprites, shapes, text, particles, tile maps, four ways to blend, lamps with soft shadows and one bounce of their light, paints for sprites, shaders of a game's own for sprites that change while it runs, a part of the window for each of up to four players | Nothing that we know of |
 | 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. Models that are far away have fewer triangles by themselves. A part of the window for each player. A game adds passes with a layer. Very detailed solid models draw as clusters in the same frame | Models that bend, and cut-outs, as clusters |
 | Light | Many lamps with soft shadows, light that bounces, the glow of a door on a rough floor, coloured light through glass, nothing baked | Exact light after the first bounce in small rooms |
-| Rays | One scene for rays in compute shaders, on any card. The path tracer uses the card's own rays with native Vulkan | The card's own rays under shadows and mirror images. Mirror images of unseen things in a browser |
-| Sky | An hour, a day of the year and a latitude give sun, moon and stars. Clouds, haze, fog with shafts and lamps, smoke with real thickness in it, shadows as far as 800 m | Smoke that casts a shadow on solid things |
-| Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, on the desktop also of what is not on the screen when the player or the game asks for it, the broad sheen of rough floors, film colours, focus, blur of motion | Sheen without sparkles while the camera moves |
+| Rays | One scene for rays in compute shaders, on any card. The path tracer uses the card's own rays with native Vulkan | The card's own rays under shadows and mirror images |
+| Sky | An hour, a day of the year and a latitude give sun, moon and stars. Clouds, haze, fog with shafts and lamps, smoke with real thickness in it, shadows as far as 800 m. The same sky in a browser, when the game asks for it | Smoke that casts a shadow on solid things |
+| Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, also of what is not on the screen when the player or the game asks for it, the broad sheen of rough floors, film colours, focus, blur of motion | Sheen without sparkles while the camera moves |
 | Path tracing | A reference that scores the engine's pictures. In a game, while nothing moves, the picture becomes a traced one: `paths.Traced` | Fog. The filter for a picture in which something moves is an experiment: lamps that move leave soft clouds |
 | Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own, and solid models in the frame of a game | Streaming in the frame of a game |
 | Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file, motion matching with a generated clip collection ([measurements](design/motion-matching/results.md)) | Faces; motion-matching quality on recorded locomotion and replay across machines |
-| Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Ropes, springs, motors that go to a place, joints that break and a hand that carries and throws. Cloth, ropes and soft bodies. Pools, streams that fill them and things that float | Water that overturns or fills caves. Soft bodies on the graphics card |
+| Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Ropes, springs, motors that go to a place, joints that break and a hand that carries and throws. Cloth, ropes and soft bodies. Pools, streams that fill them, a sea with waves, and things that float on all of them. A player, a crate and a car stand on ground that is read in parts | Water that overturns or fills caves. Soft bodies on the graphics card |
 | Effects | 15 finished effects, and a game's own, which change in the inspector while one watches, a million particles on the graphics card, rain and sparks that bounce off whatever stands there | Nothing may stop the game when it shows for the first time. Games prepare their programs behind the loading page, in the browser and on the desktop; sky, water and the other optional layers too |
 | Sound | A mixer in 2D and 3D space, effects, adaptive music, songs from a file with one line, six small sounds without a file, walls that muffle | A test with real speakers |
-| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Solid ground and digging in worlds larger than the memory, which are read in parts and drawn today |
+| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Digging in worlds larger than the memory |
 | Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end. Larger letters, stronger contrast, less motion and mono for whoever wishes them, a voice that reads the menus on Windows, and captions for sounds. Text through the input method of the computer or the phone, and Chinese, Japanese and Korean with a font that the game brings along | A voice on Linux and macOS. Trials with people who need these |
 | Cameras | Follow, orbit, first person, rails, framing, everybody in one picture, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |
-| Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, generated layouts, things that stream | Terrain and tiles that stream in pieces |
-| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
+| Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, terrain larger than the memory that one can walk and drive on, generated layouts, things that stream | Tiles that stream in pieces |
+| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly. A stopped game lets one move, turn and scale what stands in it, and writes that back to the level's file | Placing, copying and removing things in the stopped game |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
-| Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, models from files, captions, saves and gamepads in a browser with `sack build --web`; the first picture of a 3D game comes after 2.4 seconds in Edge. An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
+| Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, the sea, models from files, captions, saves and gamepads in a browser with `sack build --web`; the first picture of a 3D game comes after 2.4 seconds in Edge. An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
 
 ## What is built next
 
@@ -42,21 +42,20 @@ The order can change. What a player or an author meets first comes first.
 
 Done since the evening of 2026-12-31: the engine's own renderer in the browser with menus, lamps and 3D, a Mac application from `sack pack`, very detailed models in the frame of a game, the card's own rays under path tracing, the joints of 3D physics, effects that change while one watches, and walls that muffle sound.
 
-These are under way side by side on 2027-01-01:
+These are under way side by side on 2027-01-02:
 
-1. **The walk across a world larger than the memory.** Loading, drawing and shadows far away work, and the room for solid ground is there. Next is ground that holds a player, a crate and a car while its parts come and go. [`design/world-pages.md`](design/world-pages.md) has the record.
-2. **What stopped the newcomer who wrote a racing game with the guide.** [`design/trials/newcomer-race.md`](design/trials/newcomer-race.md) has the list. Recordings that end as they did are repaired. Terrain without painted materials in a browser, captions as a plate over the picture only while there are words, and a car with fewer lines come next.
-3. **A fire that lights its surroundings** when its lamp stands inside a small glowing model.
-4. **Mirror images of what is not on the screen, in a browser,** for a game that asks for them, without a larger download for the others.
+1. **A design view that builds a level.** Things can be moved and saved today. Placing, copying and removing them comes next. [`design/research/design-view-step-two.md`](design/research/design-view-step-two.md) says what is there.
+2. **A whole game in the browser with everything at once:** sky, sea, lamps, menus, saves and sound together. Each of them works in a browser by itself.
+3. **What a browser game costs beside the same game on the desktop,** and repairs where it costs the most.
+4. **Sharper ground nearby in a world larger than the memory,** without shimmer while the camera moves.
 
-Done on 2027-01-01: the first build of a game takes about a minute instead of many and says what it does, `sack` fetches missing packages by itself, pages of a game open paused, a browser game has thumb controls and saves that stay on a phone, [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) lists what was repaired for the newcomers, and broad sheen is calmer while the camera moves.
+Done on 2027-01-01: the first build of a game takes about a minute instead of many and says what it does, `sack` fetches missing packages by itself, pages of a game open paused, a browser game has thumb controls and saves that stay on a phone, [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) lists what was repaired for the newcomers, and broad sheen is calmer while the camera moves. Also the walk and the drive across a world larger than the memory, a sea, a car in one line, terrain without painted materials in a browser, captions on a plate, a fire that lights its surroundings from inside a glowing model, mirror images of unseen things in a browser, and the move to Blood 0.0.30.
 
 Native Vulkan is no longer under way: it starts without a Vulkan library, and SDL takes over when something fails while a game loads. SDL stays the default, and [`design/default-backend.md`](design/default-backend.md) says why.
 
 After them:
 
-- **Digging and tiles in worlds larger than the memory,** after the walk across one.
-- **Open water,** such as a lake or a sea, which is larger than a pool.
+- **Digging and tiles in worlds larger than the memory.**
 - **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 - **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
