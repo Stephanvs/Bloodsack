@@ -941,6 +941,7 @@ pub struct Space {
     /// Units a second, each second.
     pub gravity: math.Vec2 = math.Vec2 { x: 0.0, y: -10.0 }
     pub config: Config = Config {}
+    // Optional waiting state follows the old fields, keeping ordinary solver offsets unchanged.
     // private state
 }
 
@@ -1154,13 +1155,16 @@ pub fn Space.thickness(s: Space, from: math.Vec2, to: math.Vec2, filter: Filter 
 ## `tiles.blood`: Tile-map collision kept in the physics part, independent of the map's storage package
 
 ```blood
-/// Which map layer supplies collision. Tile one-way flags remain on their individual edges.
+/// Which map layer supplies collision, and the duration to reserve for a stream. Use the same seconds as step.
+/// Tile one-way flags remain on their individual edges.
 @derive(Copy)
-pub struct TileOptions { pub layer: u64 = 0 }
+pub struct TileOptions { pub layer: u64 = 0, pub seconds: f32 = sack.TICK }
 
 /// Keeps loaded tiles solid before step, with their own Transform2 and real neighbours across chunk ends.
-/// Only changed chunks rebuild. An unchanged call allocates nothing and changes no physics state.
-/// Removing a map, its transform or a chunk removes its collision and wakes what it held.
+/// Only changed chunks rebuild. An unchanged ordinary-map call allocates nothing and changes no physics state.
+/// A stream pins swept bodies and movers; waiting pages hold whole contact/joint groups before solving.
+/// Removing an ordinary map, its transform or a chunk removes its collision and wakes what it held.
+/// A stream with a missing transform retains its collision and holds bodies with a named problem.
 /// A map with an author's own Chain keeps that chain instead. No Body or Chain component is needed otherwise.
 /// The same call may refresh a stopped picture without advancing a physics step.
 pub fn Part.stand_on_tiles<G: sack.TileGround + std.Storable>(mut p: Part, mut maps: sack.Store<G>, transform: sack.Store<sack.Transform2>, how: TileOptions = TileOptions {})

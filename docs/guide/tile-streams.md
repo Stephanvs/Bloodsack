@@ -1,6 +1,6 @@
 # Walking through a large tile world
 
-`TileMap` keeps the cells you put in it. `TileStream` keeps nearby pages of a finite square world and reads others as the cameras move. Its default 64 MiB allowance covers source metadata, resident cells, pending reads and checkpoint copies. Atlas images and picture targets belong to the renderer's separate budget. A game without a stream takes the ordinary map path.
+`TileMap` keeps the cells you put in it. `TileStream` keeps nearby pages of a finite square world and reads others as the cameras move. Its default 64 MiB allowance covers source metadata, resident cells, pending reads, collision reservations and checkpoint copies. Atlas images and picture targets belong to the renderer's separate budget. A game without a stream takes the ordinary map path.
 
 Start with `sack new mine`, enter `mine`, and run `sack add worlds`. Replace `game/game.blood` with the program below, changing `namespace guide.mine` to `namespace mine`. The test at the end replaces the starter test in `game/game_tests.blood`; keep `namespace mine` at the top of both files. Add the `main` below the game. Make a tiny two-colour atlas in the asset folder:
 
@@ -74,7 +74,25 @@ sack tiles --level assets/mine.level --entity room.floor --set mine.tiles --out 
 
 The default field is `plan`; use `--field another_name` when needed. Prefabs and overrides are expanded without starting the game. Unicode signs and automatic tiles keep the ordinary map's coordinates and paint order. Shared automatic-ground memberships need a pure chunk function instead. `sack check` and `sack bake` validate tile sources a page at a time. Version one accepts square grids, up to 16 layers and 21,845 layer pages; an unsupported source says how to change it.
 
-This delivery reads and draws. Keep an ordinary `TileMap` for collision or live editing until the streaming collision and saving deliveries arrive. A stream is an opt-in resource, as above, or a component in an author-owned `Store<TileStream>`; `worlds.Part.tile_map` continues to hold ordinary maps.
+For collision, put streams in an author-owned store beside their transforms and use the same call as an ordinary map:
+
+```blood
+pub maps: sack.Store<worlds.TileStream> = sack.Store.new()
+pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+pub phys: phys2.Part = phys2.Part {}
+// Give the map entity a Transform2 and a TileStream; no Body or Chain is needed.
+// In update or late_update, after every camera:
+sack.each(mut w.maps) { _, mut map => map.follow(mut cx) }
+// In fixed_update, after adding bodies or changing their places:
+w.phys.stand_on_tiles(mut w.maps, w.transform)
+phys2.step(mut w.phys, mut w.transform, mut cx)
+```
+
+A streamed layer uses its source cell size, layer offset and map entity's `Transform2`. Collision needs parallax `[1, 1]` and scale `[1, 1]`. Use the map entity's `Transform2` as `TileStyle.place` for follow and draw; the defaults match at the origin. A mismatched placement or invalid layer is named. With a custom physics duration, pass the same `seconds` to `stand_on_tiles(..., seconds: seconds)` and `phys2.step_for`. Refresh every collision layer before every step. An ordinary `TileMap` keeps its existing path and call.
+
+Every enabled body, including a sleeper or a body added directly to `Space`, pins its swept neighbourhood. Movers pin the ground they can cross too. A missing page holds the whole contact or joint group, keeping its old collision, pose, velocity, sleep and joints. Other groups keep moving. Waiting steps discard force and impulse commands rather than collecting a burst for later. The current held-body count appears in the scene's problems; a missed follow or collision refresh says which line to write. A returned unchanged page reuses its collision and leaves sleepers asleep. A teleport requested while held is applied once its destination is ready. Raising or moving support can hold a rider for one extra selection before applying its lift.
+
+The 64 MiB source allowance also reserves conservative collision geometry, builder work and two checkpoint copies. The union of camera and collision pins has at most 64 pages and 1,024 collision chunks across the source's layers. A union or geometry reservation that cannot fit is refused before building it; existing collision stays and affected groups wait. Unselected ready cache pages may be evicted to make room; selected pages and unacknowledged reads keep their ownership. Raise `TileStreamOptions.limit` or reduce separated enabled bodies if needed. The source retains its collision high-water reservation, including reusable solver buffers, while it lives; an absent page never drops its old geometry allowance. Live editing and persistent tile overlays remain a later delivery; `worlds.Part.tile_map` continues to hold ordinary maps.
 
 The [real-file delivery readings](../design/research/tile-guide-delivery.md) record the maker, disk allocation, native and browser walks at 12 and 100 m/s, and the limits of those measurements.
 

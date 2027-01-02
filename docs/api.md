@@ -5030,26 +5030,35 @@ pub struct TileEdge {
 pub enum TileChunkRead { Ready(Vec<TileEdge>), Waiting, Outside, Failed(str) }
 
 /// Optional paging facts. Bounds are inclusive fine cell coordinates; an inverted bound is empty.
-@derive(Copy)
 pub struct TilePagingInfo {
     pub cell: math.Vec2 = math.Vec2.ONE
     pub offset: math.Vec2 = math.Vec2.ZERO
     pub bounds: (i32, i32, i32, i32)
     pub followed: Option<u64> = .None
+    /// Optional drawing placement, checked against the map entity's Transform2 by the physics adapter.
+    pub place: Option<Transform2> = .None
+    /// Complete source allowance, including collision and body/group workspace reservations.
     pub room: u64 = 0
     /// Source-declared upper bound for one chunk's retained collision and builder input.
+    /// Zero means pin_tiles computes its own per-chunk bound before permitting geometry.
     pub chunk_bytes: u64 = 0
+    /// An invalid layer or source placement prevents collision admission and names the repair.
+    pub fault: str = ""
 }
 
 /// Resident fine tile collision. A streaming source can supply the same chunks without exposing its storage.
 pub trait TileGround {
+    /// Stable component type name for cache ownership. Distinct TileGround stores in one part use distinct names.
+    fn tile_source(probe: Option<Self>) -> str { "" }
     /// Commits queued source edits at the fixed tick, before any marks or edges are read.
     fn commit_tiles(mut g: Self) {}
-    /// Ordinary maps need no paging metadata or reservation work.
+    /// Paging sources provide this before returning Waiting or Failed. Ordinary maps need no metadata.
+    /// A missing paging contract holds all moving bodies and names the missing implementation.
     fn tile_info(g: Self, layer: u64) -> Option<TilePagingInfo> { .None }
-    /// Reserves source pins and collision bytes before any geometry is built. False retains the old collision.
+    /// Reserves source pins, collision and body/group workspace before geometry is built. False retains old collision.
     fn pin_tiles(mut g: Self, layer: u64, keys: [TileChunkKey], collision_bytes: u64) -> bool { true }
-    /// Every available chunk of a layer, with a geometry mark that includes its one-cell halo.
+    /// Every available ordinary chunk, or requested stream chunk, with its one-cell-halo geometry mark.
+    /// A stream changes the mark while requested data is waiting or failed, even with cached old geometry.
     /// Replacing a component with different geometry must change the mark too. This call allocates nothing.
     fn tile_chunks(g: Self, layer: u64, each: (TileChunkKey, u64) -> ());
     /// Only this chunk's boundary edges, in source-local units. Its one-cell halo supplies ghost neighbours.

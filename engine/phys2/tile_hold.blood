@@ -1,0 +1,216 @@
+/// Waiting tile data holds connected moving bodies outside the solver, without putting them to sleep.
+namespace phys2
+
+@derive(sack.Saved)
+struct TileArea { cell: math.Vec2 = math.Vec2.ONE, offset: math.Vec2 = math.Vec2.ZERO, bounds: [i32; 4] = [0, 0, -1, -1], at: sack.Transform2 = sack.Transform2 {} }
+@derive(sack.Saved)
+struct TileActor {
+    entity: Option<sack.Id> = .None
+    body: Option<BodyId> = .None
+    at: Pose = Pose {}
+    next: Pose = Pose {}
+    target: Option<Pose> = .None
+    reach: f32 = 1.0
+    held: bool = false
+    velocity: math.Vec2 = math.Vec2.ZERO
+}
+
+fn tile_actors(p: Part, transform: sack.Store<sack.Transform2>, seconds: f32, mut actors: Vec<TileActor>) {
+    let previous = std.mem.replace(mut actors, [])
+    let guard = if seconds >= 0.0 && seconds <= 1.0 && seconds.is_finite() { 400.0 * p.space.config.unit * seconds } else { 400.0 * p.space.config.unit }
+    for n in 0..p.space.bodies.len() {
+        let b = p.space.bodies[n]
+        if !b.live || b.off || b.kind == .Fixed { continue }
+        let id = id_of(p.space, n.to_u32()); let e = p.entity_of(id)
+        if e is .Some(entity) && p.body.get(entity) is .Some(given) && (!given.enabled || given.kind == .Fixed) { continue }
+        let safe = b.pose
+        let prior = previous.find_index { a => a.body == .Some(id) }
+        if prior is .Some(k) { safe = previous[k].at }
+        let wanted = b.pose
+        if e is .Some(entity) && transform.get(entity) is .Some(t) { wanted = Pose.at(t.pos, t.rotation) }
+        let target: Option<Pose> = if wanted != safe { .Some(wanted) } else { .None }
+        if target.is_none() && previous.find_index({ a => a.body == .Some(id) }) is .Some(k) { target = previous[k].target }
+        let next = target ?? wanted
+        actors.push(TileActor { entity: e, body: .Some(id), at: safe, target, next: Pose { pos: next.pos.add(b.v.scale(b.time * seconds)), ..next }, reach: b.reach + norm(p.space.more[n].local) + guard + 0.5 * p.space.config.unit })
+    }
+    sack.read2(p.body, transform) { e, b, t =>
+        if !b.enabled || b.kind == .Fixed || p.body_of(e).is_some() { return }
+        let reach = p.collider.get(e).map({ move c => reach_from(c.shape, math.Vec2.ZERO) + norm(c.at.pos) }) ?? 1.0
+        if p.colliders.get(e) is .Some(cs) { for c in cs.list { reach = fmax(reach, reach_from(c.shape, math.Vec2.ZERO) + norm(c.at.pos)) } }
+        let at = Pose.at(t.pos, t.rotation)
+        actors.push(TileActor { entity: .Some(e), at, next: Pose { pos: at.pos.add(b.velocity.scale(b.time * seconds)), ..at }, reach: reach + guard + 0.5 * p.space.config.unit })
+    }
+    sack.read2(p.mover, transform) { e, m, t =>
+        let found = actors.find_index { a => a.entity == .Some(e) }
+        let at = Pose.at(t.pos, t.rotation)
+        let reach = reach_from(m.shape, math.Vec2.ZERO) + guard + m.step_up + m.follow_down + 0.5 * p.space.config.unit
+        let velocity = m.velocity
+        if previous.find_index({ a => a.entity == .Some(e) && a.held }) is .Some(k) { velocity = previous[k].velocity }
+        let next = Pose { pos: at.pos.add(velocity.scale(seconds)), ..at }
+        if found is .Some(k) { actors[k].reach = fmax(actors[k].reach, reach); actors[k].next = next; actors[k].velocity = velocity }
+        else { actors.push(TileActor { entity: .Some(e), body: m.stand_in, at, next, reach, velocity }) }
+    }
+}
+
+fn tile_span(actor: TileActor, area: TileArea) -> Option<(i32, i32, i32, i32)> {
+    if !(area.cell.x > 0.0 && area.cell.y > 0.0) || area.bounds[0] > area.bounds[2] || area.bounds[1] > area.bounds[3] { return .None }
+    let frame = Pose.at(area.at.pos, area.at.rotation)
+    let a = frame.to_local(actor.at.pos).sub(area.offset); let b = frame.to_local(actor.next.pos).sub(area.offset)
+    if !a.is_finite() || !b.is_finite() || !actor.reach.is_finite() { return .Some((area.bounds[0] >> 5, area.bounds[1] >> 5, area.bounds[2] >> 5, area.bounds[3] >> 5)) }
+    let lo = math.Vec2.new((fmin(a.x, b.x) - actor.reach) / area.cell.x, (fmin(a.y, b.y) - actor.reach) / area.cell.y)
+    let hi = math.Vec2.new((fmax(a.x, b.x) + actor.reach) / area.cell.x, (fmax(a.y, b.y) + actor.reach) / area.cell.y)
+    if hi.x < area.bounds[0].to_f32() || hi.y < area.bounds[1].to_f32() || lo.x > area.bounds[2].to_f32() + 1.0 || lo.y > area.bounds[3].to_f32() + 1.0 { return .None }
+    .Some((std.f32.floor(fmin(fmax(lo.x, area.bounds[0].to_f32()), area.bounds[2].to_f32())).to_i32() >> 5, std.f32.floor(fmin(fmax(lo.y, area.bounds[1].to_f32()), area.bounds[3].to_f32())).to_i32() >> 5, std.f32.floor(fmin(hi.x, area.bounds[2].to_f32())).to_i32() >> 5, std.f32.floor(fmin(hi.y, area.bounds[3].to_f32())).to_i32() >> 5))
+}
+
+fn tile_keys(actors: Vec<TileActor>, area: TileArea, mut out: Vec<sack.TileChunkKey>) -> bool {
+    for a in actors { if tile_span(a, area) is .Some(r) {
+        let count = (r.2.to_i64() - r.0.to_i64() + 1) * (r.3.to_i64() - r.1.to_i64() + 1)
+        if count > 1024 { return false }
+        for y in r.1..=r.3 { for x in r.0..=r.2 { let key = sack.TileChunkKey { x, y }; if !out.contains(key) { if out.len() == 1024 { return false }; out.push(key) } } }
+    } }
+    true
+}
+fn tile_hold_chunk(mut actors: Vec<TileActor>, area: TileArea, key: sack.TileChunkKey) {
+    for actor in mut actors { if tile_span(actor, area) is .Some(r) && key.x >= r.0 && key.x <= r.2 && key.y >= r.1 && key.y <= r.3 { actor.held = true } }
+}
+fn tile_hold_area(mut actors: Vec<TileActor>, area: TileArea, cold: bool) { for actor in mut actors { if cold || tile_span(actor, area).is_some() { actor.held = true } } }
+
+@inline
+fn tile_held(s: Space, row: u32) -> bool {
+    if !s.tile_any_hold || row == NONE || row.to_u64() >= s.more.len() { return false }
+    let name = s.more[row.to_u64()].name.to_u64()
+    name < s.tile_holds.len() && s.tile_holds[name]
+}
+fn tile_entity_held(o: Owners, e: sack.Id) -> bool {
+    if !o.tiles.enabled { return false }
+    if o.tiles.actors.find_index({ a => a.entity == .Some(e) }) is .Some(n) { return o.tiles.actors[n].held }
+    true
+}
+fn tile_authored_pose(o: Owners, e: sack.Id, given: sack.Transform2) -> sack.Transform2 {
+    if !o.tiles.enabled { return given }
+    let .Some(n) = o.tiles.actors.find_index({ a => a.entity == .Some(e) }) else { return given }
+    let a = o.tiles.actors[n]
+    let at = if a.held { a.at } else { a.target ?? Pose.at(given.pos, given.rotation) }
+    sack.Transform2 { pos: at.pos, rotation: at.rotation.angle() }
+}
+
+fn tile_check_frame(mut o: Owners, frame: u64) {
+    if !o.tiles.enabled { return }
+    for row in mut o.tiles.rows { if row.alive && row.paged && row.followed != .Some(frame) {
+        tile_hold_area(mut o.tiles.actors, row.info, row.cold)
+        if frame > 0 { note_in(mut o.noted, "tile source has not been followed in update. Write map.follow(mut cx) once after setting cameras in update or late_update") }
+    } }
+}
+fn tile_mark_holds(mut s: Space, mut o: Owners, seconds: f32) {
+    if !o.tiles.enabled { s.tile_any_hold = false; s.tile_holds.clear(); return }
+    for row in mut o.tiles.rows { if row.alive && row.paged {
+        if !row.called || seconds > row.seconds {
+            tile_hold_area(mut o.tiles.actors, row.info, row.cold)
+            note_in(mut o.noted, "refresh tile collision before every step: w.phys.stand_on_tiles(mut w.maps, w.transform, seconds: seconds), then phys2.step_for with the same seconds")
+        }
+        row.called = false
+    } }
+    s.tile_holds.clear(); for _ in s.names { s.tile_holds.push(false) }; s.tile_any_hold = false
+    for n in 0..o.tiles.actors.len() {
+        let a = o.tiles.actors[n]
+        if a.body.is_none() && a.entity is .Some(e) { a.body = o.body_of(e) }
+        if a.body is .Some(id) && s.has(id) {
+            let row = find_row(s, id).to_u64(); let expected = a.target ?? a.at
+            if s.pose(id) != a.at && s.pose(id) != expected || s.bodies[row].reach + norm(s.more[row].local) > a.reach {
+                if s.pose(id) != a.at && s.pose(id) != expected { a.target = .Some(s.pose(id)) }
+                a.held = true
+                note_in(mut o.noted, "a body moved or grew after tile collision selection; refresh stand_on_tiles after changing bodies and before physics")
+            }
+            if a.held && !s.bodies[row].off && s.bodies[row].kind != .Fixed { s.tile_holds[id.slot.to_u64()] = true; s.tile_any_hold = true }
+        }
+        o.tiles.actors[n] = a
+    }
+    for n in 0..s.bodies.len() {
+        let b = s.bodies[n]
+        if !b.live || b.off || b.kind == .Fixed { continue }
+        let id = id_of(s, n.to_u32())
+        if !o.tiles.actors.any({ a => a.body == .Some(id) }) {
+            let a = TileActor { body: .Some(id), at: b.pose, next: b.pose, reach: b.reach + 400.0 * s.config.unit * seconds }
+            for row in o.tiles.rows { if row.alive && row.paged && (row.cold || tile_span(a, row.info).is_some()) { s.tile_holds[id.slot.to_u64()] = true; s.tile_any_hold = true } }
+            note_in(mut o.noted, "a body was added after tile collision selection; refresh stand_on_tiles after adding or moving bodies and before physics")
+        }
+    }
+    tile_expand_holds(mut s)
+    tile_sync_holds(s, mut o)
+    for a in o.tiles.actors { if a.body is .Some(id) && s.has(id) {
+        if a.held && s.pose(id) != a.at { s.teleport(id, a.at) }
+        else if !a.held && a.entity.is_none() && a.target is .Some(target) && s.pose(id) != target { s.teleport(id, target) }
+    } }
+}
+fn tile_sync_holds(s: Space, mut o: Owners) {
+    if !o.tiles.enabled { return }
+    for a in mut o.tiles.actors { if a.body is .Some(id) && s.has(id) && tile_held(s, find_row(s, id)) { a.held = true } }
+    o.tiles.waiting = 0
+    for n in 0..s.bodies.len() { if s.bodies[n].live && tile_held(s, n.to_u32()) { o.tiles.waiting += 1 } }
+    for a in o.tiles.actors { if a.held && a.body.is_none() { o.tiles.waiting += 1 } }
+}
+
+fn tile_remember_safe(s: Space, mut o: Owners, transform: sack.Store<sack.Transform2>) {
+    if !o.tiles.enabled { return }
+    for a in mut o.tiles.actors {
+        if a.body is .Some(id) && s.has(id) { a.at = s.pose(id) }
+        else if a.entity is .Some(e) && transform.get(e) is .Some(t) { a.at = Pose.at(t.pos, t.rotation) }
+        if !a.held { a.target = .None }
+    }
+}
+
+fn tile_unite(s: Space, mut roots: Vec<u32>, a: u32, b: u32) {
+    if a == NONE || b == NONE { return }
+    let x = s.bodies[a.to_u64()]; let y = s.bodies[b.to_u64()]
+    if !x.live || !y.live || x.off || y.off || x.kind == .Fixed || y.kind == .Fixed { return }
+    let ga = head(mut roots, a); let gb = head(mut roots, b)
+    if ga < gb { roots[gb.to_u64()] = ga } else { roots[ga.to_u64()] = gb }
+}
+fn tile_expand_holds(mut s: Space) {
+    if !s.tile_any_hold { return }
+    let roots = std.mem.take(mut s.work.tile_roots); roots.clear()
+    let marked = std.mem.take(mut s.work.tile_marked); marked.clear()
+    for n in 0..s.bodies.len() { roots.push(n.to_u32()); marked.push(false) }
+    // Candidate contacts count too: a new landing may join a group in this very step.
+    for c in s.contacts { if c.live && !c.sensor && !c.passing { tile_unite(s, mut roots, c.ba, c.bb) } }
+    for j in s.joints { if j.live { tile_unite(s, mut roots, j.a, j.b) } }
+    for w in s.standers { let a = find_row(s, w.body); let b = find_row(s, w.on); tile_unite(s, mut roots, a, b) }
+    for n in 0..s.bodies.len() { if s.bodies[n].live && tile_held(s, n.to_u32()) { marked[head(mut roots, n.to_u32()).to_u64()] = true } }
+    for n in 0..s.bodies.len() { if s.bodies[n].live && !s.bodies[n].off && s.bodies[n].kind != .Fixed && marked[head(mut roots, n.to_u32()).to_u64()] { s.tile_holds[s.more[n].name.to_u64()] = true } }
+    s.work.tile_roots = move roots; s.work.tile_marked = move marked
+}
+
+/// Held awake bodies leave only the work lists, not the broad phase, contacts, joints or sleep rings.
+fn tile_pause(mut s: Space) {
+    if !s.tile_any_hold { return }
+    tile_expand_holds(mut s)
+    s.work.tile_paused.clear()
+    let k: u64 = 0
+    while k < s.awake.len() { let row = s.awake[k]; if tile_held(s, row) { s.work.tile_paused.push(id_of(s, row)); unlist_awake(mut s, row) } else { k += 1 } }
+    let k: u64 = 0
+    while k < s.awake_contacts.len() { let at = s.awake_contacts[k]; let c = s.contacts[at.to_u64()]; if tile_held(s, c.ba) || tile_held(s, c.bb) { unlist_contact(mut s, at) } else { k += 1 } }
+    let k: u64 = 0
+    while k < s.awake_joints.len() { let at = s.awake_joints[k]; let j = s.joints[at.to_u64()]; if tile_held(s, j.a) || tile_held(s, j.b) { unlist_joint(mut s, at) } else { k += 1 } }
+}
+fn tile_unpause(mut s: Space) {
+    if !s.tile_any_hold { return }
+    let paused = std.mem.take(mut s.work.tile_paused)
+    s.tile_any_hold = false
+    for id in paused { if s.has(id) { wake_one(mut s, find_row(s, id)) } }
+    s.tile_any_hold = true
+    for n in 0..s.bodies.len() { if s.bodies[n].live && tile_held(s, n.to_u32()) {
+        s.more[n].force = math.Vec2.ZERO; s.more[n].torque = 0.0
+        s.more[n].came = math.Vec2.ZERO; s.more[n].came_round = Rot.IDENTITY
+    } }
+    paused.clear(); s.work.tile_paused = move paused
+}
+
+/// The part owns waiting. An ordinary Space.step never prepares or cleans up tile state.
+@inline(never)
+fn tile_step(mut s: Space, dt: f32) {
+    let paused = dt > 0.0 && step_problem(s, dt).is_empty()
+    if paused { find_pairs(mut s); tile_pause(mut s) }
+    s.step(dt)
+    if paused { tile_unpause(mut s) }
+}

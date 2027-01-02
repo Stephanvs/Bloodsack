@@ -870,7 +870,7 @@ Reuse its drawing and lighting. `follow` reads the whole/split cameras from `Ctx
 Call follow after cameras in update or late_update, and draw with Ctx so missing or early
 follow produces a visible, actionable problem. Union every camera's requirements with each layer's offset/parallax
 and the existing standing-tile caster margin. Adopt replies in fixed order with fixed work counts.
-Until the collision delivery, streamed collision is refused.
+The collision delivery uses the same adapter; see the collision contract below.
 
 **Collision.** Implement the existing `sack.TileGround` and extend `engine/phys2/tiles.blood` at its
 stream-admission comment. Reuse its ghost-aware edges and chunk/rim marks; interior edits do not

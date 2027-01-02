@@ -1535,7 +1535,7 @@ pub fn plain_materials(height: f32) -> Vec<Material>
 /// Pass the same TileStyle to follow and draw. Drawing takes Ctx so a missed or misordered call is named.
 pub fn TileStream.follow(mut s: TileStream, mut cx: sack.Ctx, how: TileStyle = TileStyle {})
 
-/// Whether the current complete camera selection has arrived. A ready empty sparse source is ready too.
+/// Whether the complete camera and collision-pin selection has arrived. A ready empty sparse source is ready too.
 pub fn TileStream.ready(s: TileStream) -> bool
 
 /// Draws the resident map with the ordinary TileMap path. The context is the one API difference:
@@ -1755,6 +1755,8 @@ pub struct TileMemory {
     pub most: u64
     /// Packed page capacity plus resident chunk capacity, in cells, including halos and duplicate draw cores.
     pub cells: u64
+    /// Retained collision, body/group workspace, builder scratch and two collision checkpoint copies.
+    pub collision: u64
 }
 
 /// One optional tile source. Follow all cameras once in update or late_update, then draw with the context:

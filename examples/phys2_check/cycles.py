@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Usage: python examples/phys2_check/cycles.py PROGRAM [PROGRAM...] [--load NAME] [--runs N] [--max-cycles N]
 
+Use --long for longer steady intervals and --samples to retain every reading.
+
 Counts the processor cycles of one step of the fixed workloads of `phys2_check`. PROGRAM is what
-`blood build phys2_check.main --release -o PROGRAM` writes. Several programs run in turn, so a busy
+`blood build phys2_check.main -o PROGRAM` writes. Several programs run in turn, so a busy
 computer slows them alike.
 
 A workload runs for A and for B steps, and the difference is the cost of the steps between them. The
 cycles are those the program itself used, not the time that passed. The least of the runs is the best
 estimate, because other work only adds cycles. With several programs, the last number is the median of
-how much each needed of what the first one needed in the same round. It fails when two runs end in different bits, or when a
-step in the second half of a run allocates.
+how much each needed of what the first one needed in the same round. It fails when repeated runs end in different bits. With --max-cycles it also refuses a warm
+step that allocates.
 """
 import argparse, ctypes, os, re, subprocess, sys
 
@@ -43,7 +45,11 @@ def main():
     ask.add_argument("--load", default="pile,boxes,stacks,roam,asleep")
     ask.add_argument("--runs", type=int, default=5)
     ask.add_argument("--max-cycles", type=int, default=0)
+    ask.add_argument("--long", action="store_true", help="longer boxes and asleep intervals, to reduce startup noise")
+    ask.add_argument("--samples", action="store_true", help="print every paired cycle sample")
     how = ask.parse_args()
+    if how.long:
+        LOADS.update({"boxes": (200, 800, 10000), "asleep": (2000, 4200000, 1000)})
     for name in how.load.split(","):
         a, b, bodies = LOADS[name]
         found, said = {p: [] for p in how.programs}, {p: set() for p in how.programs}
@@ -52,6 +58,8 @@ def main():
                 short, _out = run([p, "load", name, str(a)])
                 long, out = run([p, "load", name, str(b)])
                 found[p].append((long - short) // (b - a))
+                if how.samples:
+                    print(f"sample {name} {os.path.basename(p)} round {_} cycles {found[p][-1]}", flush=True)
                 said[p].add(out)
         for p in how.programs:
             runs = sorted(found[p])

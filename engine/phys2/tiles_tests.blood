@@ -2,7 +2,7 @@ namespace phys2
 
 /// A small game's source exercises the contract without a dependency on worlds.
 @derive(sack.Component)
-struct TileFloor { pub height: f32 = 1.0, pub hole: bool = false, pub mark: u64 = 1, pub one_way: bool = false }
+struct TileFloor { pub height: f32 = 1.0, pub hole: bool = false, pub mark: u64 = 1, pub one_way: bool = false, pub waiting: bool = false }
 impl sack.TileGround for TileFloor {
     fn tile_chunks(g: TileFloor, layer: u64, each: (sack.TileChunkKey, u64) -> ()) {
         if layer != 0 { return }
@@ -10,6 +10,7 @@ impl sack.TileGround for TileFloor {
         each(sack.TileChunkKey { x: 1 }, g.height.to_bits().to_u64())
     }
     fn tile_edges(g: TileFloor, _layer: u64, chunk: sack.TileChunkKey) -> sack.TileChunkRead {
+        if g.waiting { return .Waiting }
         let x = (chunk.x * 32).to_f32()
         if chunk.x == 0 && g.hole { return .Ready([
             sack.TileEdge { before: math.Vec2.new(-1.0, g.height), a: math.Vec2.new(0.0, g.height), b: math.Vec2.new(10.0, g.height), after: math.Vec2.new(10.0, g.height - 1.0), one_way: g.one_way }
@@ -137,9 +138,9 @@ test "one thousand tile changes reuse cached bodies and snapshot replay keeps th
 struct TileArrival { pub state: u64 = 1, pub committed: bool = false, pub pinned: bool = false, pub admits: bool = true }
 impl sack.TileGround for TileArrival {
     fn commit_tiles(mut g: TileArrival) { g.committed = true }
-    fn tile_info(_g: TileArrival, _layer: u64) -> Option<sack.TilePagingInfo> { .Some(sack.TilePagingInfo { bounds: (0, 0, 31, 31), chunk_bytes: 4096, room: 4096 }) }
+    fn tile_info(_g: TileArrival, _layer: u64) -> Option<sack.TilePagingInfo> { .Some(sack.TilePagingInfo { bounds: (0, 0, 31, 31), chunk_bytes: 4096, room: 64 * 1024 * 1024, followed: .Some(0) }) }
     fn pin_tiles(mut g: TileArrival, layer: u64, keys: [sack.TileChunkKey], bytes: u64) -> bool {
-        assert g.committed && layer == 0 && keys == [sack.TileChunkKey {}] && bytes == 4096
+        assert g.committed && layer == 0 && keys == [sack.TileChunkKey {}] && bytes >= 4096
         g.pinned = true
         g.admits
     }
@@ -159,7 +160,7 @@ test "unread and failed tile chunks hold physics by name and commit and pin prec
     let before = p.space.pose(item)
     let cx = sack.Ctx {}
     p.stand_on_tiles(mut maps, transform)
-    assert p.owners.tiles.blocked && p.problems().any { line => line.contains("waiting") && line.contains("held") }
+    assert p.owners.tiles.blocked && p.problems().any { line => line.contains("waiting") && line.contains("holds") }
     step_for(mut p, mut transform, mut cx, 1.0)
     assert p.space.pose(item) == before
     maps.edit(floor) { mut g => g.state = 0 }
@@ -199,4 +200,98 @@ test "tile platforms let a mover drop and an authored chain keeps ownership of i
     assert t.world.phys.owners.tiles.rows.all { row => !row.alive }
     let .Some(hit) = t.world.phys.space.ray(math.Vec2.new(5.0, 5.0), math.Vec2.new(5.0, 0.0)) else { return assert false }
     assert (hit.distance - 2.0).abs() < 0.001 && t.world.phys.body_of(floor) == .Some(hit.body)
+}
+test "a waiting tile contact group holds a body outside the source and unrelated gravity continues" {
+    let p = Part {}; let ids = sack.Entities.new(); let floor = ids.spawn()
+    let maps: sack.Store<TileArrival> = sack.Store.new(); maps.add(floor, TileArrival {})
+    let transform: sack.Store<sack.Transform2> = sack.Store.new(); transform.add(floor, sack.Transform2 {})
+    let a = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(-10.4, 4.0)))
+    let b = p.space.put(Body {}, Collider.of(Shape.circle(10.0)), Pose.at(math.Vec2.new(0.0, 4.0)))
+    let free = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(60.0, 4.0)))
+    let first = p.space.pose(a); let second = p.space.pose(b); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    for _ in 0..30 { p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx) }
+    assert p.space.pose(a) == first && p.space.pose(b) == second && p.space.pose(free).pos.y < 3.0
+    assert p.owners.tiles.waiting == 2
+}
+
+test "a body added after tile selection is held by name and progresses after the next selection" {
+    let p = Part {}; let ids = sack.Entities.new(); let floor = ids.spawn()
+    let maps: sack.Store<TileArrival> = sack.Store.new(); maps.add(floor, TileArrival { state: 0 })
+    let transform: sack.Store<sack.Transform2> = sack.Store.new(); transform.add(floor, sack.Transform2 {})
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    // Seed an existing body so the source selects its one chunk before the late addition.
+    let _ = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(5.0, 4.0)))
+    p.stand_on_tiles(mut maps, transform)
+    let late = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(12.0, 4.0)))
+    let pose = p.space.pose(late); step(mut p, mut transform, mut cx)
+    assert p.space.pose(late) == pose && p.problems().any({ line => line.contains("added after tile collision") }) && p.owners.tiles.waiting == 1
+    p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx)
+    assert p.space.pose(late).pos.y < pose.pos.y
+}
+
+
+test "tile swept bounds include the outer face of the last cell and inverted bounds stay empty" {
+    let at = Pose.at(math.Vec2.new(5.0, 1.5))
+    let actor = TileActor { at, next: at, reach: 0.50001 }
+    let area = TileArea { bounds: [0, 0, 31, 0] }
+    assert tile_span(actor, area) == .Some((0, 0, 0, 0))
+    assert tile_span(actor, TileArea { bounds: [0, 0, -1, -1] }).is_none()
+}
+
+test "a tile map moved while waiting restores unchanged collision at its actual new pose" {
+    let p = Part {}; let ids = sack.Entities.new(); let floor = ids.spawn()
+    let maps: sack.Store<TileArrival> = sack.Store.new(); maps.add(floor, TileArrival { state: 0 })
+    let transform: sack.Store<sack.Transform2> = sack.Store.new(); transform.add(floor, sack.Transform2 {})
+    let _ = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(5.0, 4.0)))
+    p.stand_on_tiles(mut maps, transform)
+    maps.edit(floor) { mut g => g.state = 1 }
+    transform.edit(floor) { mut at => at.pos.y = 3.0 }
+    p.stand_on_tiles(mut maps, transform)
+    maps.edit(floor) { mut g => g.state = 0 }
+    p.stand_on_tiles(mut maps, transform)
+    let .Some(hit) = p.space.ray(math.Vec2.new(20.0, 8.0), math.Vec2.new(20.0, 0.0)) else { return assert false }
+    assert (hit.distance - 4.0).abs() < 0.001
+}
+
+test "a direct body teleport held for waiting tiles is applied once when its selection is ready" {
+    let p = Part {}; p.space.gravity = math.Vec2.ZERO
+    let ids = sack.Entities.new(); let floor = ids.spawn()
+    let maps: sack.Store<TileArrival> = sack.Store.new(); maps.add(floor, TileArrival { state: 0 })
+    let transform: sack.Store<sack.Transform2> = sack.Store.new(); transform.add(floor, sack.Transform2 {})
+    let body = p.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(5.0, 4.0)))
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx)
+    let before = p.space.pose(body); let target = Pose.at(math.Vec2.new(12.0, 4.0))
+    maps.edit(floor) { mut g => g.state = 1 }; p.space.teleport(body, target)
+    for _ in 0..3 { p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx); assert p.space.pose(body) == before }
+    maps.edit(floor) { mut g => g.state = 0 }
+    for _ in 0..3 { p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx); assert p.space.pose(body) == target }
+}
+
+test "an engine tile rider lift selects its destination before release without blaming author order" {
+    let p = Part {}; let ids = sack.Entities.new(); let floor = ids.spawn()
+    let maps: sack.Store<TileArrival> = sack.Store.new(); maps.add(floor, TileArrival { state: 0 })
+    let transform: sack.Store<sack.Transform2> = sack.Store.new(); transform.add(floor, sack.Transform2 {})
+    let body = p.space.put(Body {}, Collider.of(Shape.rect(1.0, 1.0)), Pose.at(math.Vec2.new(5.0, 1.5)))
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    for _ in 0..300 { p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx) }
+    assert p.space.asleep(body)
+    transform.edit(floor) { mut at => at.pos.y = 3.0 }
+    for _ in 0..60 { p.stand_on_tiles(mut maps, transform); step(mut p, mut transform, mut cx) }
+    assert (p.space.pose(body).pos.y - 4.5).abs() < 0.03
+    assert !p.problems().any({ line => line.contains("after tile collision selection") })
+}
+
+
+test "a waiting tile source without paging metadata holds safely and names the missing contract" {
+    let t = sack.headless<TileRoom>(); let floor = t.world.maps.entities()[0]
+    let body = t.world.phys.space.put(Body {}, Collider.of(Shape.circle(0.5)), Pose.at(math.Vec2.new(5.0, 4.0)))
+    let before = t.world.phys.space.pose(body)
+    t.world.maps.edit(floor) { mut g => g.waiting = true; g.mark += 1 }
+    t.step(30)
+    assert t.world.phys.space.pose(body) == before
+    assert t.world.phys.problems().any({ line => line.contains("implement TileGround.tile_info") })
+    t.world.maps.edit(floor) { mut g => g.waiting = false; g.mark += 1 }
+    t.step(30)
+    assert t.world.phys.space.pose(body).pos.y < before.pos.y
 }

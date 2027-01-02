@@ -1,0 +1,351 @@
+namespace worlds
+
+fn collision_tile_cell(_x: i32, y: i32) -> Cell { if y == 0 { Cell.of(1) } else { Cell.EMPTY } }
+fn collision_tile_index() -> TileIndex fails { BadTiles } {
+    let build = tile_test_build(); build.bounds = (-256, -128, 1023, 127)
+    let i = TileIndex.new(build)?
+    for x in -2..8i32 { let key = TilePageKey { x }; let page = TilePage.generate(i, key, collision_tile_cell)?; i.add(TileEntry { key, sum: page.checksum() })? }
+    i
+}
+struct CollisionReply { want: TileWant, due: u64 }
+fn collision_drive(mut maps: sack.Store<TileStream>, e: sack.Id, i: TileIndex, frame: u64, x: f32, mut replies: Vec<CollisionReply>, late: u64 = 0) fails { BadTiles } {
+    let wants: Vec<TileWant> = []
+    maps.edit(e) { mut s =>
+        s.look([sack.Camera2 { pos: math.Vec2.new(x, 4.0), target: math.Vec2.new(x, 4.0), view: math.Vec2.new(8.0, 8.0) }])
+        s.followed = .Some(frame)
+        for w in s.take_wants() { wants.push(w.clone()) }
+    }
+    for w in wants { replies.push(CollisionReply { due: if w.key == .Some(TilePageKey { x: 1 }) { std.num.max(frame, late) } else { frame }, want: w.clone() }) }
+    let k: u64 = 0
+    while k < replies.len() {
+        if replies[k].due > frame { k += 1; continue }
+        let want = replies[k].want.clone()
+        let raw = if want.key is .Some(key) { TilePage.generate(i, key, collision_tile_cell)?.bytes().to_vec() } else { i.bytes() }
+        maps.edit(e) { mut s => assert s.supply(want, raw) }
+        let _ = try replies.remove(k)
+    }
+}
+fn collision_maps(mut ids: sack.Entities, mut transforms: sack.Store<sack.Transform2>, mut maps: sack.Store<TileStream>) -> sack.Id {
+    let e = ids.spawn(); transforms.add(e, sack.Transform2 {}); maps.add(e, TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })); e
+}
+
+test "a tile stream supplies identical ghost edges from its owning halo while the next page is absent" {
+    let i = collision_tile_index()?; let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })
+    s.look([tile_test_camera(64.0)]); let first = s.take_wants(); assert s.supply(first[0], i.bytes())
+    s.look([tile_test_camera(64.0)])
+    for w in s.take_wants() { if w.key == .Some(TilePageKey {}) { assert s.supply(w, TilePage.generate(i, TilePageKey {}, collision_tile_cell)?.bytes()) } }
+    assert s.get(0, 128, 0) == .Waiting
+    let ordinary = i.plan.map.clone(); ordinary.fill(0, -256, 0, 1023, 0, Cell.of(1))
+    for x in [0i32, 1, 3] {
+        let key = sack.TileChunkKey { x }
+        let a = match move sack.TileGround.tile_edges(s, 0, key) { .Ready(edges) => move edges, _ => { assert false; return } }
+        let b = match move sack.TileGround.tile_edges(ordinary, 0, key) { .Ready(edges) => move edges, _ => { assert false; return } }
+        assert a.len() == b.len()
+        for n in 0..a.len() { assert a[n].a == b[n].a && a[n].b == b[n].b && a[n].before == b[n].before && a[n].after == b[n].after && a[n].one_way == b[n].one_way }
+    }
+}
+
+test "a 30 metre per second mover waits safely for late tile pages then crosses every page and chunk end" {
+    let ids = sack.Entities.new(); let transform: sack.Store<sack.Transform2> = sack.Store.new(); let maps: sack.Store<TileStream> = sack.Store.new()
+    let floor = collision_maps(mut ids, mut transform, mut maps); let i = collision_tile_index()?; let replies: Vec<CollisionReply> = []
+    let p = phys2.Part {}; let hero = ids.spawn(); transform.add(hero, sack.Transform2.at(math.Vec2.new(118.0, 1.5)))
+    p.mover.add(hero, phys2.Mover { shape: phys2.Shape.circle(0.5), velocity: math.Vec2.new(30.0, 0.0), step_up: 0.0 })
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK; let held: u64 = 0
+    for frame in 0..900u64 {
+        cx.time.frame = frame
+        let at = transform.get(hero) ?? sack.Transform2 {}
+        collision_drive(mut maps, floor, i, frame, at.pos.x, mut replies, 150)?
+        p.mover.edit(hero) { mut m => m.velocity.y -= 10.0 * sack.TICK }
+        p.stand_on_tiles(mut maps, transform)
+        phys2.step(mut p, mut transform, mut cx)
+        let now = transform.get(hero) ?? sack.Transform2 {}
+        assert now.pos.y >= 1.48 && now.pos.x >= 118.0
+        if p.problems().any({ line => line.contains("holds") }) { held += 1 }
+        if maps.get(floor) is .Some(s) { assert s.memory().total <= s.limit() && s.loaded() <= 64 }
+    }
+    assert held > 80 && held < 180
+    assert transform.get(hero) is .Some(at) && at.pos.x > 470.0
+    assert p.problems().is_empty()
+}
+
+test "a joint spanning a late tile page holds both bodies while an unrelated body falls and held forces never accumulate" {
+    let ids = sack.Entities.new(); let transform: sack.Store<sack.Transform2> = sack.Store.new(); let maps: sack.Store<TileStream> = sack.Store.new()
+    let floor = collision_maps(mut ids, mut transform, mut maps); let i = collision_tile_index()?; let replies: Vec<CollisionReply> = []
+    let p = phys2.Part {}; let a = p.space.put(phys2.Body { velocity: math.Vec2.X }, phys2.Collider.of(phys2.Shape.circle(0.5)), phys2.Pose.at(math.Vec2.new(64.0, 4.0)))
+    let b = p.space.put(phys2.Body { velocity: math.Vec2.X }, phys2.Collider.of(phys2.Shape.circle(0.5)), phys2.Pose.at(math.Vec2.new(160.0, 4.0)))
+    let joint = p.space.join(a, b, phys2.Joint.distance(math.Vec2.ZERO, math.Vec2.ZERO, 96.0))
+    let free = p.space.put(phys2.Body {}, phys2.Collider.of(phys2.Shape.circle(0.5)), phys2.Pose.at(math.Vec2.new(700.0, 6.0)))
+    let first = p.space.pose(a); let second = p.space.pose(b); let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    for frame in 0..80u64 {
+        cx.time.frame = frame; collision_drive(mut maps, floor, i, frame, 64.0, mut replies, 100)?
+        p.stand_on_tiles(mut maps, transform)
+        phys2.step(mut p, mut transform, mut cx)
+        if frame > 4 {
+            p.space.add_force(a, math.Vec2.new(1000.0, 0.0)); p.space.kick(b, math.Vec2.new(100.0, 0.0))
+            assert p.space.pose(a) == first && p.space.pose(b) == second
+            assert p.space.velocity(a) == math.Vec2.X && p.space.velocity(b) == math.Vec2.X
+            assert p.space.has_joint(joint)
+        }
+    }
+    assert p.space.pose(free).pos.y < 3.0 && p.problems().any({ line => line.contains("holds 2") })
+    for frame in 80..160u64 { cx.time.frame = frame; collision_drive(mut maps, floor, i, frame, 64.0, mut replies, 100)?; p.stand_on_tiles(mut maps, transform); phys2.step(mut p, mut transform, mut cx) }
+    assert p.space.pose(a).pos.x > first.pos.x + 0.5 && p.space.pose(b).pos.x > second.pos.x + 0.5
+    assert p.space.velocity(a).x < 2.0 && p.space.velocity(b).x < 2.0 && p.space.has_joint(joint)
+}
+
+test "a sleeping tile rider keeps its exact pose and sleep through eviction return and a checkpoint" {
+    let ids = sack.Entities.new(); let transform: sack.Store<sack.Transform2> = sack.Store.new(); let maps: sack.Store<TileStream> = sack.Store.new()
+    let floor = collision_maps(mut ids, mut transform, mut maps); let i = collision_tile_index()?; let replies: Vec<CollisionReply> = []
+    let p = phys2.Part {}; let sleeper = p.space.put(phys2.Body {}, phys2.Collider.of(phys2.Shape.rect(1.0, 1.0)), phys2.Pose.at(math.Vec2.new(64.0, 1.5)))
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    for frame in 0..400u64 { cx.time.frame = frame; collision_drive(mut maps, floor, i, frame, 64.0, mut replies)?; p.stand_on_tiles(mut maps, transform); phys2.step(mut p, mut transform, mut cx) }
+    assert p.space.asleep(sleeper)
+    let pose = p.space.pose(sleeper); let before = p.space.to_bytes()
+    maps.edit(floor) { mut s => let n = s.slot(TilePageKey {}) ?? 999; assert n < 64; s.evict(n) }
+    for frame in 400..440u64 {
+        cx.time.frame = frame
+        maps.edit(floor) { mut s => s.followed = .Some(frame) }
+        p.stand_on_tiles(mut maps, transform); phys2.step(mut p, mut transform, mut cx)
+        assert p.space.pose(sleeper) == pose && p.space.asleep(sleeper)
+    }
+    let source = maps.get(floor) ?? TileStream.open("missing.tile-index")
+    let copy = sack.saved_value<TileStream>(sack.saved_text(source)?)?
+    assert copy.memory().total == source.memory().total && copy.get(0, 64, 0) == .Waiting
+    let source = copy
+    for w in source.take_wants() { if w.key is .Some(k) { assert source.supply(w, TilePage.generate(i, k, collision_tile_cell)?.bytes()) } }
+    maps.edit(floor) { mut s => s = source.clone() }
+    for frame in 440..480u64 { cx.time.frame = frame; collision_drive(mut maps, floor, i, frame, 800.0, mut replies)?; p.stand_on_tiles(mut maps, transform); phys2.step(mut p, mut transform, mut cx); assert p.space.pose(sleeper) == pose && p.space.asleep(sleeper) }
+    assert maps.get(floor) is .Some(s) && s.get(0, 64, 0) == .Ready(Cell.of(1))
+    assert phys2.Space.from_bytes(before)?.asleep(sleeper)
+}
+
+@derive(sack.World)
+struct StreamCollisionGame {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub maps: sack.Store<TileStream> = sack.Store.new()
+    pub phys: phys2.Part = phys2.Part {}
+    pub followed: bool = true
+}
+impl sack.Game for StreamCollisionGame {
+    fn start(mut cx: sack.Ctx) -> StreamCollisionGame {
+        let w = StreamCollisionGame {}; let _ = collision_maps(mut w.ids, mut w.transform, mut w.maps)
+        let e = w.ids.spawn(); w.transform.add(e, sack.Transform2.at(math.Vec2.new(120.0, 4.0)))
+        w.phys.body.add(e, phys2.Body { velocity: math.Vec2.new(30.0, 0.0), bullet: true }); w.phys.collider.add(e, phys2.Collider { shape: phys2.Shape.circle(0.5), friction: 0.0 })
+        cx.camera = sack.Camera2 { pos: math.Vec2.new(120.0, 4.0), target: math.Vec2.new(120.0, 4.0), view: math.Vec2.new(12.0, 8.0) }
+        w
+    }
+    fn update(mut w: StreamCollisionGame, mut cx: sack.Ctx) {
+        if w.followed { sack.each(mut w.maps) { _, mut s => s.follow(mut cx) } }
+    }
+    fn fixed_update(mut w: StreamCollisionGame, mut cx: sack.Ctx) { w.phys.stand_on_tiles(mut w.maps, w.transform); phys2.step(mut w.phys, mut w.transform, mut cx) }
+}
+fn collision_files() -> Map<str, Vec<u8>> fails { BadTiles } {
+    let i = collision_tile_index()?; let files: Map<str, Vec<u8>> = Map.new(); files.insert("mine.tile-index", i.bytes())
+    for e in i.entries() { files.insert(e.key.path(e.sum), TilePage.generate(i, e.key, collision_tile_cell)?.bytes().to_vec()) }
+    files
+}
+
+test "new ECS bodies stop in the cold tile step and snapshots and recorded input resume identically" {
+    let files = collision_files()?; let t = sack.headless<StreamCollisionGame>(files: files.clone()); t.record()
+    t.step(2)
+    let entity = t.world.phys.body.entities()[0]
+    assert t.world.transform.get(entity) is .Some(at) && at.pos.x >= 120.0 && at.pos.y > 3.9
+    t.step(20)
+    let saved = sack.snapshot(t.world, t.cx)?; let copy = sack.headless<StreamCollisionGame>(files: files.clone())
+    sack.restore(mut copy.world, mut copy.cx, saved)?
+    t.step(180); copy.step(180)
+    assert t.world.phys.space.to_bytes() == copy.world.phys.space.to_bytes() && t.dump() == copy.dump()
+    let again = sack.replay<StreamCollisionGame>(sack.Recording.parse(t.recording())?, files.clone())?
+    assert again.dump() == t.dump() && again.world.phys.space.to_bytes() == t.world.phys.space.to_bytes()
+    assert t.world.transform.get(entity) is .Some(at) && at.pos.x > 210.0 && (at.pos.y - 1.5).abs() < 0.03
+    assert !t.world.phys.problems().any({ line => line.contains("not been followed") })
+}
+
+test "a missing tile follow is named once after update could have run and late first pages never blame a correct game" {
+    let t = sack.headless<StreamCollisionGame>(); t.step(20)
+    assert !t.world.phys.problems().any({ line => line.contains("not been followed") })
+    t.world.followed = false; t.step(20)
+    assert t.world.phys.problems().filter({ line => line.contains("not been followed") && line.contains("map.follow(mut cx)") }).len() == 1
+    let e = t.world.phys.body.entities()[0]
+    assert t.world.transform.get(e) is .Some(at) && at.pos.x == 120.0 && at.pos.y == 4.0
+}
+
+test "tile collision rejects wrong layers parallax scale missing transforms and insufficient reservations by name" {
+    let t = sack.headless<StreamCollisionGame>(files: collision_files()?); t.step(30)
+    let e = t.world.maps.entities()[0]
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform, layer: 99)
+    assert t.world.phys.problems().any({ line => line.contains("layer 99") })
+    t.world.maps.edit(e) { mut s => s.style_scale = math.Vec2.splat(2.0) }
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.problems().any({ line => line.contains("TileStyle.scale") })
+    t.world.maps.edit(e) { mut s => s.style_scale = math.Vec2.ONE; if s.directory is .Some(_) { let i = std.mem.take(mut s.directory); if i is .Some(copy) { let i = copy.clone(); i.plan.map.layers[0].parallax = math.Vec2.ZERO; s.directory = .Some(move i) } } }
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.problems().any({ line => line.contains("parallax") })
+    let _ = t.world.transform.remove(e)
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.problems().any({ line => line.contains("finite Transform2") })
+    let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 }); let i = collision_tile_index()?
+    s.look([tile_test_camera(64.0)]); let first = s.take_wants(); assert s.supply(first[0], i.bytes()); s.look([tile_test_camera(64.0)])
+    for want in s.take_wants() { if want.key is .Some(key) { assert s.supply(want, TilePage.generate(i, key, collision_tile_cell)?.bytes()) } }
+    s.limit = s.memory().total
+    let before = s.loaded(); assert !sack.TileGround.pin_tiles(mut s, 0, [sack.TileChunkKey { x: 2 }], 0)
+    assert s.loaded() == before && s.problems().any({ line => line.contains("pins and geometry") })
+}
+
+struct TilePinAttack {}
+impl sack.Saved for TilePinAttack {
+    fn save(_x: TilePinAttack, mut out: sack.Saver) fails { sack.BadSnapshot } { out.u64(0); out.u64(1048576) }
+    fn load(mut _from: sack.Loader) -> TilePinAttack fails { sack.BadSnapshot } { fail tile_snapshot_bad("test only") }
+    fn shape(_x: Option<TilePinAttack>, mut out: sack.Shapes) { out.put("test attack") }
+}
+
+test "collision pin snapshots reject hostile counts before allocating and geometry charges cover actual builders" {
+    let attack = sack.saved_text(TilePinAttack {})?; let before = std.perf.heap_bytes()
+    assert (try sack.saved_value<TilePin>(attack)).is_err() && std.perf.heap_bytes() - before < 4096
+    let t = sack.headless<StreamCollisionGame>(files: collision_files()?); t.step(30)
+    let source = t.world.maps.get(t.world.maps.entities()[0]) ?? TileStream.open("missing.tile-index")
+    let charged = source.memory().collision
+    assert charged > t.world.phys.space.counts().bytes && source.memory().total <= source.limit()
+    let copies = std.perf.heap_bytes(); let a = sack.snapshot(t.world, t.cx)?; let b = sack.snapshot(t.world, t.cx)?
+    assert std.perf.heap_bytes() - copies < source.memory().total
+    assert a == b
+    let pin = source.pins[0]
+    let raw = sack.saved_text(pin)?; let copy = sack.saved_value<TilePin>(raw)?
+    assert copy.keys == pin.keys && copy.bytes == pin.bytes
+}
+
+test "collision refuses a 65 page union before replacing any existing pins" {
+    let plan = tile_test_build(); plan.bounds = (0, 0, 128 * 65 - 1, 127)
+    let i = TileIndex.new(plan)?; for x in 0..65i32 { i.add(TileEntry { key: TilePageKey { x }, sum: 1 })? }
+    let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })
+    s.look([tile_test_camera(64.0)]); let first = s.take_wants(); assert s.supply(first[0], i.bytes()); s.look([tile_test_camera(64.0)])
+    assert sack.TileGround.pin_tiles(mut s, 0, [sack.TileChunkKey {}], 0)
+    s.look([tile_test_camera(800.0)])
+    assert s.goals.contains(TilePageKey {}) && s.goals.contains(TilePageKey { x: 6 })
+    assert !sack.TileGround.pin_tiles(mut s, 0, [sack.TileChunkKey { x: std.i32.MAX }], 0)
+    let old = s.pins[0].keys.clone(); let keys: Vec<sack.TileChunkKey> = []
+    for x in 0..65i32 { keys.push(sack.TileChunkKey { x: x * 4 }) }
+    assert !sack.TileGround.pin_tiles(mut s, 0, keys, 0) && s.pins[0].keys == old && s.goals.len() <= 64
+}
+
+fn collision_shape_cell(x: i32, y: i32) -> Cell {
+    if y != 63 { return Cell.EMPTY }
+    if x & 3 == 0 { Cell.of(2).flip_x().turned() } else { Cell.of(1) }
+}
+
+test "negative streamed chunks share ordinary slope flip and one way ghost geometry at a missing page" {
+    let p = tile_test_build(); p.bounds = (-256, -128, 127, 127)
+    p.map.set.tiles.push(Tile { name: "slope", solid: .Shape([math.Vec2.ZERO, math.Vec2.X, math.Vec2.ONE]) })
+    p.map.set.tiles[1].one_way = true
+    let i = TileIndex.new(p)?
+    for x in [-1i32, 0] { let key = TilePageKey { x }; let page = TilePage.generate(i, key, collision_shape_cell)?; i.add(TileEntry { key, sum: page.checksum() })? }
+    let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })
+    s.look([tile_test_camera(-64.0)]); let first = s.take_wants(); assert s.supply(first[0], i.bytes()); s.look([tile_test_camera(-64.0)])
+    for w in s.take_wants() { if w.key == .Some(TilePageKey { x: -1 }) { assert s.supply(w, TilePage.generate(i, TilePageKey { x: -1 }, collision_shape_cell)?.bytes()) } }
+    assert s.get(0, 0, 63) == .Waiting
+    let m = i.plan.map.clone()
+    for y in 30..66i32 { for x in -130..3i32 { m.set(0, x, y, collision_shape_cell(x, y)) } }
+    let key = sack.TileChunkKey { x: -1, y: 1 }
+    let a = match move sack.TileGround.tile_edges(s, 0, key) { .Ready(edges) => move edges, _ => { assert false; return } }
+    let b = match move sack.TileGround.tile_edges(m, 0, key) { .Ready(edges) => move edges, _ => { assert false; return } }
+    assert !a.is_empty() && a.len() == b.len() && a.any({ edge => edge.one_way }) && a.any({ edge => !edge.one_way })
+    for n in 0..a.len() { assert a[n].a == b[n].a && a[n].b == b[n].b && a[n].before == b[n].before && a[n].after == b[n].after && a[n].one_way == b[n].one_way }
+}
+
+test "a tile stream accepts matching translated and rotated drawing and collision placements" {
+    let t = sack.headless<StreamCollisionGame>(files: collision_files()?); t.step(30)
+    let floor = t.world.maps.entities()[0]; let e = t.world.phys.body.entities()[0]
+    for rotation in [0.0f32, 0.25] {
+        let at = sack.Transform2 { pos: math.Vec2.new(10.0, 2.0), rotation }
+        let turn = phys2.Rot.of(rotation)
+        t.world.transform.edit(floor) { mut x => x = at }
+        t.world.transform.edit(e) { mut x => x.pos = turn.turn(math.Vec2.new(112.0, 4.0)).add(at.pos) }
+        let camera = t.cx.camera
+        t.world.maps.edit(floor) { mut s => s.look([camera], TileStyle { place: at }) }
+        t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+        let from = turn.turn(math.Vec2.new(112.0, 6.0)).add(at.pos)
+        let to = turn.turn(math.Vec2.new(112.0, -2.0)).add(at.pos)
+        let .Some(hit) = t.world.phys.space.ray(from, to) else { assert false; return }
+        assert (hit.distance - 5.0).abs() < 0.001
+        assert !t.world.phys.problems().any({ line => line.contains("placement") })
+    }
+    t.world.transform.edit(floor) { mut x => x.pos.x += 2.0 }
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.problems().any({ line => line.contains("drawing placement differs") })
+}
+
+test "ordinary maps and streamed maps share one physics part without retiring each other's cached ground" {
+    let t = sack.headless<StreamCollisionGame>(files: collision_files()?); t.step(30)
+    let fixed: sack.Store<TileMap> = sack.Store.new(); let floor = t.world.ids.spawn()
+    let m = TileMap.new(Grid.square(1.0), TileSet { tiles: [Tile { solid: .Full }] }); m.fill(0, 0, 0, 31, 0, Cell.of(0))
+    fixed.add(floor, move m); t.world.transform.add(floor, sack.Transform2 {})
+    let e = t.world.phys.body.entities()[0]
+    let at = t.world.transform.get(e) ?? sack.Transform2 {}
+    for stream_first in [true, false] {
+        if stream_first { t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform) }
+        t.world.phys.stand_on_tiles(mut fixed, t.world.transform)
+        if !stream_first { t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform) }
+        assert t.world.phys.space.ray(math.Vec2.new(5.0, 5.0), math.Vec2.new(5.0, 0.0)).is_some()
+        assert t.world.phys.space.ray(math.Vec2.new(at.pos.x + 2.0, 5.0), math.Vec2.new(at.pos.x + 2.0, 0.0)).is_some()
+    }
+    let _ = t.world.maps.remove(t.world.maps.entities()[0])
+    t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform)
+    assert t.world.phys.space.ray(math.Vec2.new(5.0, 5.0), math.Vec2.new(5.0, 0.0)).is_some()
+    assert t.world.phys.space.ray(math.Vec2.new(at.pos.x + 2.0, 5.0), math.Vec2.new(at.pos.x + 2.0, 0.0)).is_none()
+    let _ = fixed.remove(floor); t.world.phys.stand_on_tiles(mut fixed, t.world.transform)
+    assert t.world.phys.space.ray(math.Vec2.new(5.0, 5.0), math.Vec2.new(5.0, 0.0)).is_none()
+}
+
+test "an unchanged named ordinary tile map keeps its exact physics bytes and allocates nothing" {
+    let t = sack.headless<TileCollisionRoom>()
+    let before = t.world.phys.space.to_bytes(); let allocations = std.perf.heap_allocs()
+    for _ in 0..100 { t.world.phys.stand_on_tiles(mut t.world.maps, t.world.transform) }
+    assert std.perf.heap_allocs() == allocations && t.world.phys.space.to_bytes() == before
+}
+
+
+test "removing the last waiting tile source clears the scene held count on the next step" {
+    let t = sack.headless<StreamCollisionGame>(); t.step(2)
+    assert t.problem_text().contains("tile collision holds 1")
+    let e = t.world.maps.entities()[0]; let _ = t.world.maps.remove(e); t.step(1)
+    assert t.problem_text().contains("tile collision holds 0")
+}
+
+fn collision_dense_cell(_x: i32, y: i32) -> Cell { if y >= 0 && y < 64 { Cell.of(1) } else { Cell.EMPTY } }
+
+test "a dense solid world crosses chunk and page seams at 30 metres per second within the default allowance" {
+    let i = TileIndex.new(collision_tile_index()?.plan)?
+    let files: Map<str, Vec<u8>> = Map.new()
+    for x in -2..8i32 { let key = TilePageKey { x }; let page = TilePage.generate(i, key, collision_dense_cell)?; i.add(TileEntry { key, sum: page.checksum() })? }
+    files.insert("mine.tile-index", i.bytes())
+    for e in i.entries() { files.insert(e.key.path(e.sum), TilePage.generate(i, e.key, collision_dense_cell)?.bytes().to_vec()) }
+    let t = sack.headless<StreamCollisionGame>(files: files)
+    let body = t.world.phys.body.entities()[0]
+    t.world.transform.edit(body) { mut at => at.pos.y = 64.5 }
+    for _ in 0..360 { t.step(1); assert t.world.transform.get(body) is .Some(at) && at.pos.y >= 64.48 }
+    assert t.world.transform.get(body) is .Some(at) && at.pos.x > 280.0
+    assert t.world.phys.problems().is_empty()
+    assert t.world.maps.one() is .Some(s) && s.memory().total <= TILE_MEMORY
+}
+
+test "collision admission trims unselected resident pages before its new reservation can exceed the allowance" {
+    let i = tile_stream_fixture()?; let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })
+    for y in 0..2u64 { for x in 0..8u64 {
+        let c = tile_test_camera(64.0 + x.to_f32() * 128.0); c.pos.y += y.to_f32() * 128.0; c.target = c.pos
+        tile_test_supply(mut s, i, [c])?
+    } }
+    assert s.loaded() == 16
+    s.look([tile_test_camera(64.0)])
+    let key = sack.TileChunkKey { x: 2, y: 2 }; let n = s.slot(TilePageKey {}) ?? 999; assert n < 64
+    let page = s.slots[n].page ?? TilePage.generate(i, TilePageKey {}, tile_test_cell)?
+    let (_, geometry) = tile_page_collision(page, i, key)
+    let workspace: u64 = 3 * 1024 * 1024; let before = s.memory()
+    let base = 3 * (before.metadata + before.tables) + TILE_READS * tile_read_room(.Some(TilePageKey {}))
+    let future = base + 3 * (TILE_PAGE_BYTES + 16 * (4096 + 512)) + 4 * (workspace + geometry)
+    s.limit = future + TILE_PAGE_BYTES
+    assert before.total <= s.limit && before.total + 4 * (workspace + geometry) > s.limit
+    assert sack.TileGround.pin_tiles(mut s, 0, [key], workspace)
+    assert s.memory().total <= s.limit && s.loaded() < 16
+    assert s.get(0, 64, 64) == .Ready(tile_test_cell(64, 64)) && s.ready()
+}

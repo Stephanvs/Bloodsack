@@ -13,7 +13,16 @@ priv struct TileChunk {
 }
 @derive(sack.Saved)
 priv struct KnownTiles {
+    priv source: str = ""
     priv blocked: bool = false
+    priv paged: bool = false
+    priv cold: bool = false
+    priv denied: bool = false
+    priv waiting: Vec<sack.TileChunkKey> = []
+    priv called: bool = false
+    priv followed: Option<u64> = .None
+    priv seconds: f32 = sack.TICK
+    priv info: TileArea = TileArea {}
     priv entity: sack.Id
     priv layer: u64 = 0
     priv alive: bool = true
@@ -26,46 +35,83 @@ priv struct TileCache {
     priv rows: Vec<KnownTiles> = []
     priv rebuilt: u64 = 0
     priv blocked: bool = false
+    priv actors: Vec<TileActor> = []
+    priv enabled: bool = false
+    priv waiting: u64 = 0
+    priv reported: u64 = 0
 }
 
-/// Which map layer supplies collision. Tile one-way flags remain on their individual edges.
+/// Which map layer supplies collision, and the duration to reserve for a stream. Use the same seconds as step.
+/// Tile one-way flags remain on their individual edges.
 @derive(Copy)
-pub struct TileOptions { pub layer: u64 = 0 }
+pub struct TileOptions { pub layer: u64 = 0, pub seconds: f32 = sack.TICK }
 
 /// Keeps loaded tiles solid before step, with their own Transform2 and real neighbours across chunk ends.
-/// Only changed chunks rebuild. An unchanged call allocates nothing and changes no physics state.
-/// Removing a map, its transform or a chunk removes its collision and wakes what it held.
+/// Only changed chunks rebuild. An unchanged ordinary-map call allocates nothing and changes no physics state.
+/// A stream pins swept bodies and movers; waiting pages hold whole contact/joint groups before solving.
+/// Removing an ordinary map, its transform or a chunk removes its collision and wakes what it held.
+/// A stream with a missing transform retains its collision and holds bodies with a named problem.
 /// A map with an author's own Chain keeps that chain instead. No Body or Chain component is needed otherwise.
 /// The same call may refresh a stopped picture without advancing a physics step.
 pub fn Part.stand_on_tiles<G: sack.TileGround + std.Storable>(mut p: Part, mut maps: sack.Store<G>, transform: sack.Store<sack.Transform2>, how: TileOptions = TileOptions {}) {
     if maps.is_empty() && p.owners.tiles.rows.is_empty() { return }
     let cache = std.mem.replace(mut p.owners.tiles, TileCache {})
     let lifts: Vec<(BodyId, math.Vec2)> = []
-    for row in mut cache.rows { if row.layer == how.layer { row.seen = false } }
+    let gathered = false
+    let source = sack.TileGround.tile_source<G>(.None)
+    for row in mut cache.rows { if row.layer == how.layer && row.source == source { row.seen = false } }
     sack.each(mut maps) { e, mut map =>
         sack.TileGround.commit_tiles(mut map)
-        if p.chain.has(e) { return }
-        let .Some(at) = transform.get(e) else { return }
-        if !at.pos.is_finite() || !at.rotation.is_finite() { note_in(mut p.owners.noted, "tile collision needs a finite Transform2"); return }
-        let found = cache.rows.find_index { row => row.alive && row.entity == e && row.layer == how.layer }
+        if p.chain.has(e) { let _ = sack.TileGround.pin_tiles(mut map, how.layer, [], 0); return }
+        let given = transform.get(e); let at = given ?? sack.Transform2 {}
+        let invalid = given.is_none() || !at.pos.is_finite() || !at.rotation.is_finite()
+        if invalid && sack.TileGround.tile_info(map, how.layer).is_none() {
+            if given.is_some() { note_in(mut p.owners.noted, "tile collision needs a finite Transform2") }
+            return
+        }
+        let found = cache.rows.find_index { row => row.alive && row.entity == e && row.layer == how.layer && row.source == source }
         let n = if found is .Some(n) { n } else {
             let free = cache.rows.find_index { row => !row.alive }
-            if free is .Some(n) { cache.rows[n] = KnownTiles { entity: e, layer: how.layer }; n }
-            else { cache.rows.push(KnownTiles { entity: e, layer: how.layer }); cache.rows.len() - 1 }
+            if free is .Some(n) { cache.rows[n] = KnownTiles { entity: e, layer: how.layer, source: source.clone() }; n }
+            else { cache.rows.push(KnownTiles { entity: e, layer: how.layer, source: source.clone() }); cache.rows.len() - 1 }
         }
         let row = std.mem.replace(mut cache.rows[n], KnownTiles { entity: e })
-        row.blocked = false
-        // Stream admission and waiting groups belong here. Ordinary maps erase this branch entirely.
+        row.blocked = false; row.denied = false; row.waiting.clear()
         if sack.TileGround.tile_info(map, how.layer) is .Some(info) {
+            let actor_bound = p.space.bodies.len() + p.body.len() + p.mover.len()
+            if !gathered && actor_bound > info.room / 2048 {
+                cache.actors.clear(); cache.enabled = true
+                row.paged = true; row.cold = true; row.denied = true; row.called = true; row.seen = true; row.blocked = true; row.followed = info.followed
+                note_in(mut p.owners.noted, "tile collision body workspace exceeds the source allowance; raise TileStreamOptions.limit or reduce enabled bodies")
+                cache.rows[n] = move row; return
+            }
+            if !gathered { tile_actors(p, transform, how.seconds, mut cache.actors); gathered = true }
+            cache.enabled = true
+            if invalid || !how.seconds.is_finite() || how.seconds < 0.0 || how.seconds > 1.0 {
+                for a in mut cache.actors { a.held = true }
+                row.paged = true; row.cold = true; row.denied = true; row.called = true; row.blocked = true; row.seen = true
+                row.followed = info.followed
+                note_in(mut p.owners.noted, if invalid { "tile stream collision needs a finite Transform2 on the map entity; its old collision and bodies are held" } else { "tile collision selection needs seconds from 0 through 1; pass the same seconds as the physics step" })
+                cache.rows[n] = move row; return
+            }
+            row.paged = true; row.called = true; row.followed = info.followed; row.seconds = how.seconds
+            row.cold = info.cell.x <= 0.0 || info.cell.y <= 0.0
+            row.info = TileArea { cell: info.cell, offset: info.offset, bounds: [info.bounds.0, info.bounds.1, info.bounds.2, info.bounds.3], at: at.to_owned() }
+            let placed = info.place is .Some(place) && (place.pos != at.pos || place.rotation != at.rotation)
+            if row.cold { for actor in mut cache.actors { actor.held = true } }
             let keys: Vec<sack.TileChunkKey> = []
-            sack.TileGround.tile_chunks(map, how.layer) { key, _ => keys.push(key) }
-            let bytes = if info.chunk_bytes > 0 && keys.len() <= std.u64.MAX / info.chunk_bytes { keys.len() * info.chunk_bytes } else { std.u64.MAX }
-            if !sack.TileGround.pin_tiles(mut map, how.layer, keys, bytes) {
-                row.seen = true; row.blocked = true; cache.rows[n] = move row
-                note_in(mut p.owners.noted, "tile collision could not reserve its source pins and collision bytes; the physics step is held")
+            let admitted = !row.cold && tile_keys(cache.actors, row.info, mut keys)
+            let workspace = cache.actors.len() * 512 + (p.space.bodies.len() + p.space.names.len()) * 64 + keys.len() * 192
+            let geometry = if info.chunk_bytes == 0 { 0 } else if keys.len() <= std.u64.MAX / info.chunk_bytes { keys.len() * info.chunk_bytes } else { std.u64.MAX }
+            let bytes = if geometry <= std.u64.MAX - workspace { geometry + workspace } else { std.u64.MAX }
+            if placed || !info.fault.is_empty() || !row.cold && (!admitted || !sack.TileGround.pin_tiles(mut map, how.layer, keys, bytes)) {
+                tile_hold_area(mut cache.actors, row.info, row.cold)
+                row.seen = true; row.blocked = true; row.denied = true; cache.rows[n] = move row
+                note_in(mut p.owners.noted, if placed { "tile drawing placement differs from collision; use the map entity's Transform2 for TileStyle.place in follow and draw" } else if !info.fault.is_empty() { info.fault } else { "tile collision could not reserve its source pins and collision bytes; affected bodies are held. Raise TileStreamOptions.limit or reduce remote enabled bodies" })
                 return
             }
-        } else { let _ = sack.TileGround.pin_tiles(mut map, how.layer, [], 0) }
+            if row.cold { row.seen = true; row.blocked = true; cache.rows[n] = move row; return }
+        } else { row.paged = false; row.cold = false; let _ = sack.TileGround.pin_tiles(mut map, how.layer, [], 0) }
         for chunk in mut row.chunks { chunk.seen = false }
         sack.TileGround.tile_chunks(map, how.layer) { key, mark =>
             let known = row.chunks.find_index { c => c.key == key }
@@ -76,43 +122,72 @@ pub fn Part.stand_on_tiles<G: sack.TileGround + std.Storable>(mut p: Part, mut m
                 let edges = match move sack.TileGround.tile_edges(map, how.layer, key) {
                     .Ready(edges) => move edges
                     .Outside => { tile_free(mut p.space, mut chunk, mut p.owners.gone, e); chunk.mark = mark; chunk.ready = true; chunk.seen = true; row.chunks[k] = move chunk; return }
-                    .Waiting => { row.blocked = true; chunk.seen = true; row.chunks[k] = move chunk; note_in(mut p.owners.noted, "tile chunk ${key.x},${key.y} is waiting: tile-stream collision holding is not available yet; the physics step is held"); return }
-                    .Failed(why) => { row.blocked = true; chunk.seen = true; row.chunks[k] = move chunk; note_in(mut p.owners.noted, "tile chunk ${key.x},${key.y} failed: $why; the physics step is held"); return }
+                    .Waiting => { row.blocked = true; row.waiting.push(key); tile_hold_chunk(mut cache.actors, row.info, key); chunk.seen = true; row.chunks[k] = move chunk; return }
+                    .Failed(why) => { row.blocked = true; row.waiting.push(key); tile_hold_chunk(mut cache.actors, row.info, key); chunk.seen = true; row.chunks[k] = move chunk; note_in(mut p.owners.noted, "tile chunk ${key.x},${key.y} failed: $why; affected bodies are held"); return }
                 }
                 let sane = edges.all { edge => edge.a.is_finite() && edge.b.is_finite() && edge.before.is_finite() && edge.after.is_finite() }
                 if sane {
-                    tile_riders(p.space, chunk.body, edges, row.at, at, true, mut lifts)
+                    tile_riders(p.space, chunk.body, edges, at, true, mut lifts)
                     tile_rebuild(mut p.space, mut chunk, edges, at, TILES + n + 1, mut p.owners.gone, e)
                     chunk.mark = mark; chunk.ready = true; cache.rebuilt += 1
                 } else { note_in(mut p.owners.noted, "tile collision has an edge whose place is not finite") }
-            } else if (row.at.pos != at.pos || row.at.rotation != at.rotation) && chunk.body is .Some(b) {
-                tile_riders(p.space, chunk.body, [], row.at, at, false, mut lifts)
+            } else if chunk.body is .Some(b) && p.space.has(b) && p.space.pose(b) != Pose.at(at.pos, at.rotation) {
+                tile_riders(p.space, chunk.body, [], at, false, mut lifts)
                 p.space.teleport(b, Pose.at(at.pos, at.rotation))
             }
             chunk.seen = true
             row.chunks[k] = move chunk
+        }
+        if row.blocked && !row.paged {
+            // A malformed paging contract still cannot let a game fall through unread ground.
+            row.paged = true; row.cold = true; row.denied = true; row.called = true; row.seconds = how.seconds
+            cache.enabled = true
+            if !gathered && p.space.bodies.len() + p.body.len() + p.mover.len() <= 32768 {
+                tile_actors(p, transform, how.seconds, mut cache.actors); gathered = true
+            }
+            tile_hold_area(mut cache.actors, row.info, true)
+            note_in(mut p.owners.noted, "tile source returned Waiting or Failed without paging bounds; implement TileGround.tile_info to reserve collision. All moving bodies are held")
         }
         for chunk in mut row.chunks { if !chunk.seen { tile_free(mut p.space, mut chunk, mut p.owners.gone, e) } }
         row.chunks.retain { c => c.seen }
         row.at = at.to_owned(); row.seen = true
         cache.rows[n] = move row
     }
-    for row in mut cache.rows { if row.alive && row.layer == how.layer && !row.seen {
+    for row in mut cache.rows { if row.alive && row.layer == how.layer && row.source == source && !row.seen {
         let entity = row.entity
         for chunk in mut row.chunks { tile_free(mut p.space, mut chunk, mut p.owners.gone, entity) }
         row.chunks.clear(); row.alive = false
     } }
     for (body, by) in lifts { if p.space.has(body) {
-        let pose = p.space.pose(body); p.space.teleport(body, Pose { pos: pose.pos.add(by), ..pose })
+        let pose = p.space.pose(body)
+        if cache.enabled && cache.actors.find_index({ a => a.body == .Some(body) }) is .Some(n) {
+            // The new support can lift beyond the selected pages. Select that destination next time.
+            let target = cache.actors[n].target ?? pose
+            cache.actors[n].target = .Some(Pose { pos: target.pos.add(by), ..target })
+            cache.actors[n].next = cache.actors[n].target ?? pose
+            cache.actors[n].held = true
+        } else { p.space.teleport(body, Pose { pos: pose.pos.add(by), ..pose }) }
     } }
     cache.blocked = cache.rows.any { row => row.alive && row.blocked }
+    if gathered { for row in cache.rows { if row.alive && row.paged {
+        if row.cold || row.denied { tile_hold_area(mut cache.actors, row.info, row.cold) }
+        else { for key in row.waiting { tile_hold_chunk(mut cache.actors, row.info, key) } }
+    } } }
+    cache.waiting = 0; for actor in cache.actors { if actor.held { cache.waiting += 1 } }
+    cache.enabled = cache.rows.any { row => row.alive && row.paged }
+    if !cache.enabled { cache.actors.clear(); cache.waiting = 0 }
     p.owners.tiles = move cache
 }
 
 fn tile_free(mut s: Space, mut chunk: TileChunk, mut gone: Vec<Walker>, entity: sack.Id) {
     if chunk.body is .Some(b) {
         gone.push(Walker { entity, body: b, seen: 0 })
-        if s.has(b) { s.remove(b) }
+        if s.has(b) {
+            // Actual removal changes support. Waiting pages keep their chunk and never come here.
+            let held = s.tile_any_hold; s.tile_any_hold = false
+            s.remove(b)
+            s.tile_any_hold = held
+        }
     }
     chunk.body = .None; chunk.ready = false
 }
@@ -131,7 +206,7 @@ fn tile_rebuild(mut s: Space, mut chunk: TileChunk, edges: [sack.TileEdge], at: 
 }
 
 /// Existing contacts identify what the old sheet held. Raised support must not cross those bodies.
-fn tile_riders(s: Space, body: Option<BodyId>, edges: [sack.TileEdge], was: sack.Transform2, at: sack.Transform2, changed: bool, mut out: Vec<(BodyId, math.Vec2)>) {
+fn tile_riders(s: Space, body: Option<BodyId>, edges: [sack.TileEdge], at: sack.Transform2, changed: bool, mut out: Vec<(BodyId, math.Vec2)>) {
     let .Some(b) = body else { return }
     if !s.has(b) { return }
     let before = s.pose(b)
@@ -143,7 +218,7 @@ fn tile_riders(s: Space, body: Option<BodyId>, edges: [sack.TileEdge], was: sack
         let local = before.to_local(push.point)
         let next = if changed { tile_support(edges, local) ?? { continue } } else { local }
         let by = after.to_world(next).sub(before.to_world(local))
-        if was.pos == at.pos && was.rotation == at.rotation && by.dot32(up) <= 0.00001 { continue }
+        if before == after && by.dot32(up) <= 0.00001 { continue }
         if by.dot32(by) < 0.0000000001 { continue }
         let known = out.find_index { lift => lift.0 == push.other }
         if known is .Some(n) { if by.dot32(up) > out[n].1.dot32(up) { out[n].1 = by } }
