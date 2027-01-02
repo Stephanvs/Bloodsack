@@ -418,7 +418,9 @@ export class WebGPUHost {
   }
   stretch(encoder, source, target, fromMip, toMip) {
     if(target.borrowed && this.activeFrame)this.activeFrame.surface=target;
-    if (source.words[3] !== 0 || target.words[3] !== 0) throw Error('browser mipmaps and blit currently require 2D textures');
+    if (source.words[3] > 1 || target.words[3] > 1) throw Error('browser mipmaps and blit require 2D textures or 2D arrays');
+    const layers = target.words[3] === 1 ? target.words[4] : 1;
+    if ((source.words[3] === 1 ? source.words[4] : 1) !== layers) throw Error('browser blit needs matching array layers');
     const size=this.copySize(source,target,fromMip,toMip);
     if(size){if(source.texture!==target.texture||fromMip!==toMip)encoder.copyTextureToTexture({texture:source.texture,mipLevel:fromMip},{texture:target.texture,mipLevel:toMip},size);return;}
     const format = formats[target.words[2]]; let pipeline = this.stretchPipelines.get(format);
@@ -426,9 +428,12 @@ export class WebGPUHost {
       const code = `@group(0) @binding(0) var t:texture_2d<f32>; @group(0) @binding(1) var s:sampler; struct O{@builtin(position) p:vec4f,@location(0) uv:vec2f} @vertex fn v(@builtin(vertex_index) i:u32)->O{let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));var o:O;o.p=vec4f(p[i],0.,1.);o.uv=vec2f((p[i].x+1.)*.5,(1.-p[i].y)*.5);return o;} @fragment fn f(i:O)->@location(0) vec4f{return textureSample(t,s,i.uv);}`;
       const module = this.checked('prepare the browser copy shader',()=>this.device.createShaderModule({ code })); pipeline = this.checked('prepare the browser copy pipeline',()=>this.device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'v' }, fragment: { module, entryPoint: 'f', targets: [{ format }] } })); this.stretchPipelines.set(format, pipeline);
     }
-    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.view(target, toMip, 0, true), loadOp: 'clear', storeOp: 'store' }] });
-    const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: this.view(source, fromMip, 0, true) }, { binding: 1, resource: this.device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }] });
-    pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
+    // Array mips are prepared once per texture. Each slice has a separate 2D attachment and sampled view.
+    for (let layer = 0; layer < layers; layer++) {
+      const pass = encoder.beginRenderPass({ colorAttachments: [{ view: this.view(target, toMip, layer, true), loadOp: 'clear', storeOp: 'store' }] });
+      const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: this.view(source, fromMip, layer, true) }, { binding: 1, resource: this.device.createSampler({ minFilter: 'linear', magFilter: 'linear' }) }] });
+      pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end();
+    }
   }
   close() { if (this.closed) return; this.closed = true; this.finishClosing();this.pending.clear();this.background.clear();this.moduleCache?.clear();this.pipelineCache?.clear();for (const o of this.objects.values()) if (!o.borrowed) { o.buffer?.destroy(); o.texture?.destroy(); } this.objects.clear(); this.context.unconfigure(); this.device.destroy(); }
 }
