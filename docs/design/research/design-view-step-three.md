@@ -134,7 +134,7 @@ from its PE headers; this is a size comparison with no timing claim.
 | `.text`, virtual | 11,213,780 | 11,215,636 | +1,856 |
 | `.text`, raw | 11,213,824 | 11,215,872 | +2,048 |
 
-The before source is `dce4c963`; the arrangement boundary is `ef52f3d5`. File-level
+The before source is `dce4c963`; the arrangement boundary is `22345124`. File-level
 worlds accept arrangements through their existing resource-inspection method.
 Other worlds omit the decoder and generated arrangement bodies unless they opt
 in with `@sack.World(arrangements: true)`. The measured unused starter grows by
