@@ -166,16 +166,16 @@ Seven rules of Blood are enough to begin.
 
 | Topic | What is there |
 |---|---|
-| [Components and systems](guide/components.md) | Complete programs and the details for this topic |
-| [Input, menus and sound](guide/menus.md) | Complete programs and the details for this topic |
-| [Records, saved runs and updates](guide/saving.md) | Complete programs and the details for this topic |
-| [Models, lamps and effects in 3D](guide/3d.md) | Complete programs and the details for this topic |
-| [Bodies, hands and cars](guide/physics.md) | Complete programs and the details for this topic |
-| [Ground, islands and large terrain](guide/terrain.md) | Complete programs and the details for this topic |
-| [Characters and animation from files](guide/characters.md) | Complete programs and the details for this topic |
-| [Levels and tile rooms](guide/levels.md) | Complete programs and the details for this topic |
-| [Running a game in a browser](guide/browser.md) | Complete programs and the details for this topic |
-| [Tests, pictures and finding mistakes](guide/testing.md) | Complete programs and the details for this topic |
+| [Components and systems](guide/components.md) | Stores, joins, spawning, events, parts, and work on other threads |
+| [Input, menus and sound](guide/menus.md) | Buttons and dialogs, keys that a player chooses, several players, text, fonts, music and captions |
+| [Records, saved runs and updates](guide/saving.md) | High scores, a run that goes on tomorrow, and what happens to old saves |
+| [Models, lamps and effects in 3D](guide/3d.md) | A box and a lamp first, then models from files, sky, fire and smoke, and drawing in a local frame |
+| [Bodies, hands and cars](guide/physics.md) | Things that fall, carry, break and float, a hand that grabs, and a car |
+| [Ground, islands and large terrain](guide/terrain.md) | Hills, painted materials, digging, and worlds larger than the memory |
+| [Characters and animation from files](guide/characters.md) | A person from a glTF file who walks, turns and stands on slopes |
+| [Levels and tile rooms](guide/levels.md) | Levels as text, rooms of tiles that are solid, and building them in the running game |
+| [Running a game in a browser](guide/browser.md) | Hosting, loading, phones, saves, and what a small graphics chip can do |
+| [Tests, pictures and finding mistakes](guide/testing.md) | Playing a game in a test, recordings, pictures without a window, the inspector and the profiler |
 
 ## Links from earlier pages
 
