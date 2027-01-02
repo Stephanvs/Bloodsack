@@ -13,8 +13,10 @@ keeps that chain and its existing behavior.
 The physics part owns fixed bodies for the 32-cell chunks of the chosen layer.
 Only changed geometry rebuilds. Content marks include the cell size, grid,
 solid shapes and one-way flags, plus the one-cell strips and corners of adjacent
-chunks. An interior edit does not invalidate another chunk. Picture, animation
-and tile-name changes do not rebuild collision. Replacing a component with
+chunks. An interior edit does not invalidate another chunk. Changing the set's
+image, animation or tile names does not rebuild collision. Choosing a different
+tile number for a cell still changes its content mark, even when both tiles have
+the same solid form. Replacing a component with
 different geometry changes its marks too.
 
 Each chunk supplies only its own exposed boundary. Real adjacent cells remove

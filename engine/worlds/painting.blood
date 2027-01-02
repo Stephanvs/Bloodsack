@@ -1,0 +1,191 @@
+/// Bounded tile changes use the same path in a stopped inspector and in ordinary recorded input.
+namespace worlds
+
+/// One source-local cell and its tile or automatic-ground name. Empty erases it.
+@derive(std.Json)
+pub struct TileCellEdit { pub x: i32, pub y: i32, pub tile: str }
+
+/// A guarded edit of at most 4096 cells of a TilePlan's first layer, sorted by y then x without repeats.
+/// `before` is TilePlan.revision. Record it with Edit.of_resource("worlds.tiles", "cells1", json).
+@derive(std.Json)
+pub struct TilePacket { pub entity: str, pub before: u64, pub cells: Vec<TileCellEdit> }
+
+@derive(std.Json)
+struct TileChoice { name: str, sign: str = "", automatic: bool = false, color: Vec<f32> = [] }
+@derive(std.Json)
+struct TilePalette {
+    entity: str, revision: u64, set: str, bottom: i32, rows: Vec<str>
+    choices: Vec<TileChoice> = [], why: str = ""
+}
+@derive(std.Json)
+struct TilePoint { entity: str, point: Vec<f32> }
+@derive(std.Json)
+struct TilePicked { x: i32, y: i32, tile: str }
+@derive(std.Json)
+struct TileFill { entity: str, x: i32, y: i32, tile: str }
+
+/// A content guard for recorded cell edits. It includes the plan, not transient gameplay changes to its built map.
+pub fn TilePlan.revision(p: TilePlan) -> u64 {
+    let text = ""
+    sack.Dump.dump(p, mut text)
+    std.hash.xxh64(std.bytes.of_str(text), 0)
+}
+
+fn plan_sign(p: TilePlan, x: i32, y: i32) -> str {
+    let row = p.bottom.to_i64() + p.rows.len().to_i64() - 1 - y.to_i64()
+    if x < 0 || row < 0 || row >= p.rows.len().to_i64() { return " " }
+    let n: i32 = 0
+    for c in p.rows[row.to_u64()].chars() { if n == x { let out = ""; out.push_char(c); return out }; n += 1 }
+    " "
+}
+
+fn plan_tile(p: TilePlan, x: i32, y: i32) -> str {
+    let sign = plan_sign(p, x, y)
+    if sign == " " { return "" }
+    for l in p.legend { if l.sign == sign { return l.tile.clone() } }
+    ""
+}
+
+fn tile_choice(p: TilePlan, name: str, automatic: bool, number: u64) -> TileChoice {
+    let sign = p.legend.find_index { s => s.tile == name }
+    let colors = [sack.Color.rgb(0.35, 0.68, 0.9), sack.Color.rgb(0.85, 0.55, 0.35), sack.Color.rgb(0.5, 0.78, 0.45), sack.Color.rgb(0.8, 0.45, 0.75)]
+    let color = colors[number % colors.len()]
+    TileChoice { name: name.clone(), automatic, sign: if sign is .Some(n) { p.legend[n].sign.clone() } else { "" }, color: [color.r, color.g, color.b, color.a] }
+}
+
+fn tile_palette(p: TilePlan, set: TileSet, entity: str) -> TilePalette {
+    let palette = TilePalette { entity: entity.clone(), revision: p.revision(), set: p.set.clone(), bottom: p.bottom, rows: p.rows.clone() }
+    for n in 0..set.tiles.len() {
+        let tile = set.tiles[n]
+        if tile.name.is_empty() || set.autos.any({ a => in_auto(a, Cell.of(n.to_u32())) && !a.also.contains(n.to_u32()) }) { continue }
+        palette.choices.push(tile_choice(p, tile.name, false, n))
+    }
+    for n in 0..set.autos.len() { palette.choices.push(tile_choice(p, set.autos[n].name, true, set.tiles.len() + n)) }
+    palette
+}
+
+fn inspect_tiles(mut p: Part, mut q: sack.Inspection) {
+    if q.resource != "worlds.tiles" { return }
+    q.handled = true; q.kind = "tiles"
+    if q.what == "fill" {
+        let fill = std.json.decode<TileFill>(q.value) catch { _ => { q.why = "The fill request could not be read."; return } }
+        let .Some(e) = p.tile_plan.entities().find { e => e.label() == fill.entity } else { q.why = "This thing has no TilePlan."; return }
+        let .Some(plan) = p.tile_plan.get(e) else { return }
+        match tile_fill(plan, fill) { .Ok(cells) => q.data = std.json.encode(cells), .Err(why) => q.why = why.clone() }
+        return
+    }
+    if q.what == "cells1" {
+        if q.value.len() > 524288 { q.why = "A tile packet is too large."; return }
+        let packet = std.json.decode<TilePacket>(q.value) catch { _ => { q.why = "The cell packet could not be read."; return } }
+        q.why = apply_tile_packet(mut p, packet)
+        return
+    }
+    if q.what == "palette" {
+        let .Some(e) = p.tile_plan.entities().find { e => e.label() == q.value } else { q.why = "Select a thing with a TilePlan."; return }
+        let .Some(plan) = p.tile_plan.get(e) else { return }
+        let .Some(k) = p.stage.sets.find_index { s => s.name == plan.set } else { q.why = "This TilePlan's set is not loaded."; return }
+        q.data = std.json.encode(tile_palette(plan, p.stage.sets[k], e.label()))
+        return
+    }
+    if q.what == "point" {
+        let point = std.json.decode<TilePoint>(q.value) catch { _ => { q.why = "The tile pointer could not be read."; return } }
+        if point.point.len() != 2 || !point.point.all({ f => f.is_finite() && f.abs() < 1000000.0 }) { q.why = "The tile pointer is outside the editable range."; return }
+        let .Some(e) = p.tile_plan.entities().find { e => e.label() == point.entity } else { q.why = "This thing has no TilePlan."; return }
+        let .Some(plan) = p.tile_plan.get(e) else { return }
+        if !good_size(plan.cell) { q.why = "The tile grid needs a positive finite cell size."; return }
+        let (x, y) = Grid { kind: plan.grid, cell: plan.cell }.cell_at(math.Vec2.new(point.point[0], point.point[1]))
+        q.data = std.json.encode(TilePicked { x, y, tile: plan_tile(plan, x, y) })
+        return
+    }
+    q.why = "This tile command is not available."
+}
+
+fn tile_fill(plan: TilePlan, fill: TileFill) -> Result<Vec<TileCellEdit>, str> {
+    let width: i32 = 0
+    for row in plan.rows { let n: i32 = 0; for _ in row.chars() { n += 1 }; width = std.num.max(width, n) }
+    let top = plan.bottom.to_i64() + plan.rows.len().to_i64()
+    if fill.x < 0 || fill.x >= width || fill.y < plan.bottom || fill.y.to_i64() >= top { return .Err("Fill starts inside the plan's existing row bounds. Use a brush or rectangle to grow it.") }
+    let old = plan_tile(plan, fill.x, fill.y)
+    if old == fill.tile { return .Ok([]) }
+    let queue: Vec<(i32, i32)> = [(fill.x, fill.y)]
+    let seen: Set<(i32, i32)> = Set.new(); let _ = seen.insert((fill.x, fill.y))
+    let out: Vec<TileCellEdit> = []; let n: u64 = 0
+    let grid = Grid { kind: plan.grid, cell: plan.cell }
+    while n < queue.len() {
+        let at = queue[n]; n += 1
+        if plan_tile(plan, at.0, at.1) != old { continue }
+        if out.len() >= 4096 { return .Err("Fill reaches more than 4096 cells. Close the region or paint it in smaller gestures.") }
+        out.push(TileCellEdit { x: at.0, y: at.1, tile: fill.tile.clone() })
+        for near in grid.neighbours(at.0, at.1) {
+            if near.0 >= 0 && near.0 < width && near.1 >= plan.bottom && near.1.to_i64() < top && seen.insert(near) { queue.push(near) }
+        }
+    }
+    .Ok(out)
+}
+
+fn apply_tile_packet(mut p: Part, packet: TilePacket) -> str {
+    let .Some(e) = p.tile_plan.entities().find { e => e.label() == packet.entity } else { return "This thing no longer has a TilePlan." }
+    let .Some(original) = p.tile_plan.get(e) else { return "This thing no longer has a TilePlan." }
+    if original.revision() != packet.before { return "The TilePlan changed since this cell packet was made." }
+    if packet.cells.is_empty() || packet.cells.len() > 4096 { return "Paint from 1 to 4096 cells in one gesture." }
+    let .Some(k) = p.stage.sets.find_index { s => s.name == original.set } else { return "The TilePlan's set is not loaded." }
+    let set = p.stage.sets[k]
+    if !faults_of(original, p.stage.sets, "Load its tile set first.").is_empty() { return "Fix the TilePlan's signs and tile names before painting." }
+    let bottom = original.bottom
+    let top = original.bottom.to_i64() + original.rows.len().to_i64() - 1
+    let width: u64 = 0
+    for row in original.rows { let n: u64 = 0; for _ in row.chars() { n += 1 }; width = std.num.max(width, n) }
+    let prior: Option<(i32, i32)> = .None
+    for cell in packet.cells {
+        if cell.x < 0 { return "Rows grow right, up and down. To paint left of x=0, add another map or move this map explicitly." }
+        if cell.x >= 2048 || cell.y < -32768 || cell.y > 32767 { return "This cell is outside the editable tile range." }
+        if prior is .Some(at) && (cell.y < at.1 || cell.y == at.1 && cell.x <= at.0) { return "Tile cells must be sorted by y then x, without repeats." }
+        prior = .Some((cell.x, cell.y))
+        if cell.tile.is_empty() { continue }
+        if set.find(cell.tile).is_none() && set.auto(cell.tile).is_none() { return "The set has no tile or ground `${cell.tile}`." }
+        bottom = std.num.min(bottom, cell.y); top = std.num.max(top, cell.y.to_i64()); width = std.num.max(width, cell.x.to_u64() + 1)
+    }
+    let height = top - bottom.to_i64() + 1
+    if height < 0 || height > 2048 || width * height.to_u64() > 1048576 { return "A painted plan may have at most 2048 rows or columns and 1048576 cells." }
+    let plan = original.to_owned()
+    if bottom != plan.bottom || height.to_u64() != plan.rows.len() {
+        let rows: Vec<str> = []
+        for n in 0..height.to_u64() {
+            let y = top - n.to_i64()
+            let old = original.bottom.to_i64() + original.rows.len().to_i64() - 1 - y
+            rows.push(if old >= 0 && old < original.rows.len().to_i64() { original.rows[old.to_u64()].clone() } else { "" })
+        }
+        plan.bottom = bottom; plan.rows = move rows
+    }
+    for cell in packet.cells {
+        if cell.tile == plan_tile(plan, cell.x, cell.y) { continue }
+        let sign = if cell.tile.is_empty() { " ".clone() } else {
+            let known = plan.legend.find_index { s => s.tile == cell.tile }
+            if known is .Some(n) { plan.legend[n].sign.clone() } else {
+                let free = ""
+                for c in "#ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@%&+=!?".chars() {
+                    let candidate = ""; candidate.push_char(c)
+                    if !plan.legend.any({ s => s.sign == candidate }) { free = candidate.clone(); break }
+                }
+                if free.is_empty() { return "The legend has no free sign. Add a single-letter sign for this tile first." }
+                plan.legend.push(Sign { sign: free.clone(), tile: cell.tile.clone() }); free
+            }
+        }
+        let row = plan.bottom.to_i64() + plan.rows.len().to_i64() - 1 - cell.y.to_i64()
+        if row < 0 || row >= plan.rows.len().to_i64() { continue }
+        let line = ""; let x: i32 = 0
+        for c in plan.rows[row.to_u64()].chars() { if x == cell.x { line.push(sign) } else { line.push_char(c) }; x += 1 }
+        while x <= cell.x { line.push(if x == cell.x { sign } else { " " }); x += 1 }
+        plan.rows[row.to_u64()] = move line
+    }
+    // Validate the entire packet and resulting plan before changing either store.
+    let map = if p.tile_map.get(e) is .Some(map) { map.to_owned() } else { let (map, _) = original.build(set); map }
+    if map.layers.is_empty() || map.set != set || map.grid.kind != original.grid || map.grid.cell != original.cell { return "The built map differs from its TilePlan's set or grid. Rebuild it before painting." }
+    for cell in packet.cells {
+        if cell.tile.is_empty() { map.erase(0, cell.x, cell.y) }
+        else if set.auto(cell.tile) is .Some(ground) { map.paint(0, cell.x, cell.y, ground) }
+        else if set.find(cell.tile) is .Some(tile) { map.set(0, cell.x, cell.y, Cell.of(tile)); map.fit(0, cell.x - 1, cell.y - 1, cell.x + 1, cell.y + 1) }
+    }
+    p.tile_plan.add(e, move plan); p.tile_map.add(e, move map)
+    ""
+}

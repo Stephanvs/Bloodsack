@@ -96,6 +96,14 @@ The map needs no Body or Chain. Before `phys2.step`, `stand_on_tiles` follows ch
 
 A mistake in the file is a line in `cx.problems` with its place, and the level opens as soon as you save the file without it. The loading page of a game from `sack new` waits for the level by itself. The comment of [`engine/worlds`](../../engine/worlds/package.blood) shows a whole level and how it is written, and `worlds.guide<Hop>()` lists what a level of your game can say. [`examples/hopper`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/hopper) is a platformer made this way.
 
+### Painting a tile room while it stands still
+
+Run with `sack run --inspect`, stop, select the thing with a `worlds.TilePlan`, and choose **Paint tiles** in Build level. The palette shows tile or automatic-ground names, colour markers and their legend signs, plus an eraser. Brush, line, rectangle and fill each make one Undo step per drag. RMB picks a tile; Shift-drag draws a straight line. Fill stays inside the existing row bounds and refuses more than 4096 cells. Automatic tiles are painted by their ground name, so their neighbours fit again.
+
+Review changes, then Save level uses the same compare-before-replace guard as placements. Only changed row literals are replaced; unchanged comments, spacing, legend order and other kinds stay. A new tile gets an unused sign and one appended legend entry. Rows can grow right, up and down. The default `TilePlan.bottom: 0` names the y coordinate of the lowest row; downward growth changes it so existing cells stay in place. Painting left of x=0 is refused: add another map or move this map explicitly. One plan is bounded to 2048 rows or columns and 1048576 cells. Inherited prefab rows need explicit rows and legend on the edited instance before they can be saved.
+
+The engine refreshes the map immediately. The cave's `w.phys.stand_on_tiles(mut w.worlds.tile_map, w.transform, layer: 0)` is the line that makes collision follow it during play; the generated inspector calls the same function without running a world step. Its adapter recognises a direct `phys2.Part`, a `worlds.Part` or direct TileMap store, and a direct Transform2 store. A custom arrangement of stores needs its own inspector bridge. Authored Chains keep their authored collision. Custom lights, navigation or other data your game builds from tiles need Go to run that code. Tile edits record source-local cell packets and replay without the inspector or writable files.
+
 ### A top-down tile room
 
 A tile map can also be made in code, without physics or a level file. `sack add worlds` brings it. This room uses an atlas of four 16 by 16 pixel pictures in one row: floor, wall, carpet and door. Each cell is one metre. Ground and standing walls have separate layers, so opening the door leaves the floor beneath it.

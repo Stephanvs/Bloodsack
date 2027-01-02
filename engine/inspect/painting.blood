@@ -1,0 +1,227 @@
+/// Tile gestures belong to the stopped inspector; only their final bounded cell packets reach the game.
+namespace inspect
+
+/// How a tile gesture fills cells.
+@derive(Copy, Eq)
+pub enum PaintTool { Brush, Line, Rectangle, Fill }
+/// A palette item supplied by the tile package. Colours distinguish its names without loading art in the panel.
+@derive(std.Json)
+pub struct PaintChoice { pub name: str, pub sign: str = "", pub automatic: bool = false, pub color: Vec<f32> = [] }
+@derive(std.Json)
+struct PaintPalette {
+    entity: str, revision: u64, set: str, bottom: i32, rows: Vec<str>
+    choices: Vec<PaintChoice> = [], why: str = ""
+}
+@derive(std.Json)
+struct PaintCell { x: i32, y: i32, tile: str }
+@derive(std.Json)
+struct PaintPacket { entity: str, before: u64, cells: Vec<PaintCell> }
+@derive(std.Json)
+struct PaintPoint { entity: str, point: Vec<f32> }
+@derive(std.Json)
+struct PaintPicked { x: i32, y: i32, tile: str }
+@derive(std.Json)
+struct PaintFill { entity: str, x: i32, y: i32, tile: str }
+
+/// Tile controls for the selected TilePlan. This is inspector state, never saved in a game.
+pub struct PaintBoard {
+    pub available: bool = false
+    pub armed: bool = false
+    pub set: str = ""
+    pub choices: Vec<PaintChoice> = []
+    pub tile: str = ""
+    pub tool: PaintTool = .Brush
+    pub why: str = ""
+}
+struct PaintDrag {
+    entity: str, before: u64, start: (i32, i32), last: (i32, i32), tile: str, tool: PaintTool
+    queue: Vec<sack.Edit>, cells: Vec<PaintCell> = [], changed: bool = false
+}
+enum PaintEvent { Begin(math.Vec2, bool), Move(math.Vec2), End, Pick(math.Vec2), Cancel }
+struct Painting {
+    palette: Option<PaintPalette> = .None
+    armed: bool = false, capture: bool = false, tile: str = "", tool: PaintTool = .Brush
+    events: Vec<PaintEvent> = [], drag: Option<PaintDrag> = .None
+}
+
+fn painting_ask(mut i: Inspector, ask: Ask) -> bool {
+    match ask {
+        .PaintTiles => {
+            if !i.board.held || !i.board.paint.available { i.board.said = "Stop and select a thing with a TilePlan."; return true }
+            i.painting.armed = true; i.building.armed = false; i.board.tab = 5
+        }
+        .PaintChoice(name) => i.painting.tile = name.clone()
+        .PaintTool(tool) => i.painting.tool = tool
+        .PaintEnd => { i.painting.events.push(.End); i.painting.armed = false; i.painting.capture = false }
+        _ => return false
+    }
+    true
+}
+
+fn painting_event(mut i: Inspector, event: sack.InputEvent, over: bool, typing: bool) -> bool {
+    if !i.open || !i.board.held || !i.painting.armed || i.steps > 0 { return false }
+    if event == .FocusLost { i.painting.events.push(.Cancel); i.painting.capture = false; i.painting.armed = false; return false }
+    if i.painting.capture {
+        if event is .Pointer(at) { i.pointer = at; i.painting.events.push(.Move(at)); return true }
+        if event == .Up(.MouseLeft) { i.painting.events.push(.End); i.painting.capture = false; i.mine.retain { b => b.0 != .MouseLeft }; return true }
+    }
+    if typing { return false }
+    if event == .Down(.Escape) { i.painting.events.push(.Cancel); i.painting.capture = false; i.painting.armed = false; i.mine.push((.Escape, false)); return true }
+    if !over && event == .Down(.MouseRight) { i.painting.events.push(.Pick(i.pointer)); i.mine.push((.MouseRight, false)); return true }
+    if !over && event == .Down(.MouseLeft) {
+        i.painting.events.push(.Begin(i.pointer, i.shift)); i.painting.capture = true; i.mine.push((.MouseLeft, false)); return true
+    }
+    false
+}
+
+fn painting_look<G: sack.World>(mut i: Inspector, mut world: G) {
+    i.board.paint = PaintBoard { armed: i.painting.armed, tile: i.painting.tile.clone(), tool: i.painting.tool }
+    let .Some(e) = i.picked else { i.painting.armed = false; i.painting.palette = .None; return }
+    let q = sack.Inspection { resource: "worlds.tiles", what: "palette", value: e.label() }
+    sack.World.inspect(mut world, mut q)
+    if !q.handled || !q.why.is_empty() { i.painting.armed = false; i.painting.palette = .None; return }
+    let .Ok(palette) = (try std.json.decode<PaintPalette>(q.data)) else { return }
+    if i.painting.palette is .Some(old) && old.entity != palette.entity { i.painting.armed = false }
+    i.board.paint = PaintBoard { available: true, armed: i.painting.armed, set: palette.set.clone(), choices: palette.choices.clone(), tile: i.painting.tile.clone(), tool: i.painting.tool, why: palette.why.clone() }
+    i.painting.palette = .Some(palette)
+}
+
+fn painting_cell<G: sack.World>(i: Inspector, mut world: G, scene: sack.Scene, at: math.Vec2) -> Option<PaintPicked> {
+    let .Some(e) = i.picked else { return .None }
+    let .Some(pose) = placement_pose(world, e, i.docs) else { return .None }
+    if !pose.flat { return .None }
+    let .Some((view, pixel)) = part_at(scene, math.Vec2.new(at.x / i.view.x, at.y / i.view.y)) else { return .None }
+    let local = pose.rotation.conjugate().mul_vec3(view.camera.to_world(pixel).extend(0.0).sub(pose.pos))
+    let q = sack.Inspection { resource: "worlds.tiles", what: "point", value: std.json.encode(PaintPoint { entity: e.label(), point: [local.x, local.y] }) }
+    sack.World.inspect(mut world, mut q)
+    if !q.handled || !q.why.is_empty() { return .None }
+    (try std.json.decode<PaintPicked>(q.data)).ok()
+}
+
+fn paint_put(mut cells: Vec<PaintCell>, x: i32, y: i32, tile: str) -> bool {
+    if x < 0 || x >= 2048 || y < -32768 || y > 32767 { return false }
+    if cells.any({ c => c.x == x && c.y == y }) { return true }
+    if cells.len() >= 4096 { return false }
+    cells.push(PaintCell { x, y, tile: tile.clone() }); true
+}
+
+fn paint_line(mut cells: Vec<PaintCell>, a: (i32, i32), b: (i32, i32), tile: str) -> bool {
+    let (x, y) = a
+    let (dx, dy) = ((b.0.to_i64() - x.to_i64()).abs(), -(b.1.to_i64() - y.to_i64()).abs())
+    if std.num.max(dx, -dy) >= 4096 { return false }
+    let (sx, sy): (i32, i32) = (if x < b.0 { 1 } else { -1 }, if y < b.1 { 1 } else { -1 })
+    let error = dx + dy
+    loop {
+        if !paint_put(mut cells, x, y, tile) { return false }
+        if x == b.0 && y == b.1 { break }
+        let twice = 2 * error
+        if twice >= dy { error += dy; x += sx }
+        if twice <= dx { error += dx; y += sy }
+    }
+    true
+}
+
+fn painting_preview<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, base: G, mut world: G, mut drag: PaintDrag) -> bool {
+    drag.cells.sort_by { a, b => if a.y < b.y || a.y == b.y && a.x < b.x { .Less } else if a.x == b.x && a.y == b.y { .Equal } else { .Greater } }
+    if drag.cells.is_empty() { return false }
+    let edit = sack.Edit.of_resource("worlds.tiles", "cells1", std.json.encode(PaintPacket { entity: drag.entity.clone(), before: drag.before, cells: drag.cells.clone() }))
+    let trial = base.clone()
+    for old in drag.queue { let why = sack.edit_fault(mut trial, old); if !why.is_empty() { i.board.said = why; return false } }
+    let why = sack.edit_fault(mut trial, edit)
+    if !why.is_empty() { i.board.said = why; return false }
+    i.late.edits = drag.queue.clone(); i.late.edits.push(edit)
+    drag.changed = true; world = move trial; i.drawn_at = .None
+    true
+}
+
+fn painting_apply<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, base: G, mut world: G, scene: sack.Scene) {
+    for event in std.mem.take(mut i.painting.events) {
+        if event is .Pick(at) {
+            if painting_cell(i, mut world, scene, at) is .Some(c) { i.painting.tile = c.tile.clone() }
+            continue
+        }
+        if event is .End {
+            if std.mem.take(mut i.painting.drag) is .Some(d) && d.changed {
+                i.placing.undo.push(PlacementChange { before: [], after: i.late.edits.clone(), before_queue: .Some(d.queue.clone()) })
+                i.placing.redo.clear()
+            }
+            continue
+        }
+        if event is .Cancel {
+            if std.mem.take(mut i.painting.drag) is .Some(d) { i.late.edits = d.queue.clone(); placing_rebuild(i, mut world, base) }
+            continue
+        }
+        let pointer = match event { .Begin(at, _) | .Move(at) => at, _ => { continue } }
+        let .Some(cell) = painting_cell(i, mut world, scene, pointer) else { continue }
+        if event is .Begin(_, shift) {
+            let .Some(selected) = i.picked else { continue }
+            let q = sack.Inspection { resource: "worlds.tiles", what: "palette", value: selected.label() }
+            sack.World.inspect(mut world, mut q)
+            let .Ok(palette) = (try std.json.decode<PaintPalette>(q.data)) else { continue }
+            let tool = if shift { PaintTool.Line } else { i.painting.tool }
+            i.painting.drag = .Some(PaintDrag { entity: palette.entity.clone(), before: palette.revision, start: (cell.x, cell.y), last: (cell.x, cell.y), tile: i.painting.tile.clone(), tool, queue: i.late.edits.clone() })
+        }
+        let .Some(drag) = i.painting.drag.clone() else { continue }
+        let good = true
+        if drag.tool == .Fill {
+            if event is .Move(_) { continue }
+            let q = sack.Inspection { resource: "worlds.tiles", what: "fill", value: std.json.encode(PaintFill { entity: drag.entity.clone(), x: cell.x, y: cell.y, tile: drag.tile.clone() }) }
+            sack.World.inspect(mut world, mut q)
+            if !q.handled || !q.why.is_empty() { i.board.said = q.why.clone(); continue }
+            drag.cells = std.json.decode<Vec<PaintCell>>(q.data) ?? []
+        } else if drag.tool == .Rectangle {
+            drag.cells.clear()
+            let (x0, x1) = (std.num.min(drag.start.0, cell.x), std.num.max(drag.start.0, cell.x))
+            let (y0, y1) = (std.num.min(drag.start.1, cell.y), std.num.max(drag.start.1, cell.y))
+            if (x1.to_i64() - x0.to_i64() + 1) * (y1.to_i64() - y0.to_i64() + 1) > 4096 { good = false }
+            else { for y in y0..=y1 { for x in x0..=x1 { good = paint_put(mut drag.cells, x, y, drag.tile) && good } } }
+        } else {
+            if drag.tool == .Line { drag.cells.clear() }
+            good = paint_line(mut drag.cells, if drag.tool == .Line { drag.start } else { drag.last }, (cell.x, cell.y), drag.tile)
+        }
+        if good {
+            drag.last = (cell.x, cell.y)
+            let _ = painting_preview(mut i, base, mut world, mut drag)
+            i.painting.drag = .Some(drag)
+        } else { i.board.said = "Keep a gesture within 4096 cells, right of x=0 and within the editable range. Nothing beyond the last valid preview was painted." }
+    }
+}
+
+fn painting_refresh<G: sack.World>(mut world: G) {
+    let q = sack.Inspection { resource: "worlds.tiles.refresh", what: "refresh" }
+    sack.World.inspect(mut world, mut q)
+}
+
+fn painting_cancel(mut i: Inspector) {
+    if std.mem.take(mut i.painting.drag) is .Some(d) { i.late.edits = d.queue.clone() }
+    i.painting.capture = false; i.painting.events.clear()
+}
+
+fn paint_panel(b: Board, mut v: gui.View<Ask>) {
+    let p = b.paint.clone()
+    if !p.available { return }
+    if !p.armed { v.button("Paint tiles", .PaintTiles, off: !b.held); return }
+    v.plain("Paint ${p.set}", face: .Title)
+    v.row(wrap: true, gap: 5.0) { mut v =>
+        for (name, tool) in [("Brush", PaintTool.Brush), ("Line", PaintTool.Line), ("Rectangle", PaintTool.Rectangle), ("Fill", PaintTool.Fill)] {
+            v.button(name, .PaintTool(tool), weight: if tool == p.tool { .Main } else { .Quiet })
+        }
+    }
+    v.button("Eraser", .PaintChoice(""), weight: if p.tile.is_empty() { .Main } else { .Quiet })
+    for n in 0..p.choices.len() {
+        let item = p.choices[n]
+        v.keyed(100000 + n) { mut v =>
+            v.button_of("${item.name} ${item.sign}", .PaintChoice(item.name.clone()), gui.Box { w: .Fill, gap: 6.0, surface: if p.tile == item.name { .Raised } else { .Sunken } }) { mut v =>
+                v.row(gap: 8.0, align: .Center) { mut v =>
+                    let c = item.color
+                    if c.len() == 4 { v.col(w: .Px(18.0), h: .Px(18.0), surface: .Color(sack.Color { r: c[0], g: c[1], b: c[2], a: c[3] })) { mut _v => {} } }
+                    v.plain("${if item.sign.is_empty() { "+" } else { item.sign.clone() }}  ${item.name}${if item.automatic { " (ground)" } else { "" }}")
+                }
+            }
+        }
+    }
+    v.plain("Drag to paint. Shift-drag draws a line; RMB picks. One drag is one Undo. Rows grow right, up and down; x<0 is refused.", size: 12.5, tone: .Dim)
+    v.plain("Tile drawing follows now. Collision follows when this game uses stand_on_tiles. Custom lights or other data made by game code need Go.", size: 12.5, tone: .Warn)
+    if !p.why.is_empty() { v.plain(p.why, tone: .Warn) }
+    v.button("Stop painting", .PaintEnd)
+}

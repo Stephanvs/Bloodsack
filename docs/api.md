@@ -195,6 +195,9 @@ pub trait Part {
     fn keep(mut next: Self, mut old: Self) {}
     /// Retires outside data when entities are added or removed by a recorded arrangement. Set handled after checking ownership.
     fn arranged(mut p: Self, mut x: ArrangementLife) {}
+    /// Answers package editor queries and bounded recorded commands using the part's own stores.
+    /// The derive forwards the function named by `@sack.Part(inspect: inspect_part)`.
+    fn inspect(mut p: Self, mut q: Inspection) {}
 }
 
 pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }

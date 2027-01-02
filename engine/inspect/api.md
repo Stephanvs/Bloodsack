@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 31 types and 49
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 34 types and 49
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
@@ -13,6 +13,7 @@ functions of the package, in the namespace `inspect`.
 | `level_files` | File requests of the level editor |
 | `levels` | Source drafts are separate from gameplay and from the undo list of a stopped session |
 | `look` | An entity as rows of text |
+| `painting` | Tile gestures belong to the stopped inspector; only their final bounded cell packets reach the game |
 | `panel` | The panel: what it shows, and how it is laid out |
 | `past` | The last half minute of a run |
 | `pick` | What is under a place in the picture, and where that is |
@@ -210,6 +211,29 @@ pub fn is_about(line: str, label: str) -> bool
 pub fn shown(json: str) -> str
 ```
 
+## `painting.blood`: Tile gestures belong to the stopped inspector; only their final bounded cell packets reach the game
+
+```blood
+/// How a tile gesture fills cells.
+@derive(Copy, Eq)
+pub enum PaintTool { Brush, Line, Rectangle, Fill }
+
+/// A palette item supplied by the tile package. Colours distinguish its names without loading art in the panel.
+@derive(std.Json)
+pub struct PaintChoice { pub name: str, pub sign: str = "", pub automatic: bool = false, pub color: Vec<f32> = [] }
+
+/// Tile controls for the selected TilePlan. This is inspector state, never saved in a game.
+pub struct PaintBoard {
+    pub available: bool = false
+    pub armed: bool = false
+    pub set: str = ""
+    pub choices: Vec<PaintChoice> = []
+    pub tile: str = ""
+    pub tool: PaintTool = .Brush
+    pub why: str = ""
+}
+```
+
 ## `panel.blood`: The panel: what it shows, and how it is laid out
 
 ```blood
@@ -228,6 +252,7 @@ pub enum Ask {
     LevelPreview, LevelSave, LevelReload, LevelCopy
     ArrangeBuild, ArrangeSearch(str), ArrangeKind(u64), ArrangeFile(u64), ArrangeValue(str, str), ArrangeChoose(str)
     ArrangeArm, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
+    PaintTiles, PaintChoice(str), PaintTool(PaintTool), PaintEnd
     /// Sets whether an inspector section is folded. It changes no game state.
     Fold(str, bool)
 }
@@ -290,6 +315,7 @@ pub struct Board {
     pub selected: u64 = 0
     pub levels: LevelsBoard = LevelsBoard {}
     pub build: BuildBoard = BuildBoard {}
+    pub paint: PaintBoard = PaintBoard {}
     pub effects: EffectsBoard = EffectsBoard {}
     pub placement: PlacementBoard = PlacementBoard {}
     pub held: bool = false

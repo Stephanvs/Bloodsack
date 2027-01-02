@@ -1,0 +1,107 @@
+/// Only inspector copies remember which row literals a tile gesture changed.
+namespace worlds
+
+@derive(sack.Saved)
+struct LevelPaint { entity: str, before: TilePlan, after: TilePlan }
+
+fn apply_tile_packet(mut p: Part, packet: TilePacket) -> str {
+    let .Some(e) = p.tile_plan.entities().find { e => e.label() == packet.entity } else { return "This thing has no TilePlan." }
+    let .Some(before) = p.tile_plan.get(e) else { return "This thing has no TilePlan." }
+    let original = before.to_owned()
+    let why = apply_tile_packet_raw(mut p, packet)
+    if !why.is_empty() { return why }
+    let .Some(after) = p.tile_plan.get(e) else { return "This thing has no TilePlan." }
+    if p.stage.editor.paints.find_index({ paint => paint.entity == packet.entity }) is .Some(n) { p.stage.editor.paints[n].after = after.to_owned() }
+    else { p.stage.editor.paints.push(LevelPaint { entity: packet.entity.clone(), before: original, after: after.to_owned() }) }
+    ""
+}
+
+fn paint_line_indent(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = start
+    while end < at && (text.byte(end) == ' ' || text.byte(end) == '\t') { end += 1 }
+    text[start..end].clone()
+}
+
+fn paint_append(level: Level, list: u32, values: Vec<str>) -> LevelBytes {
+    let n = node_at(level.tree, list)
+    let close = n.editor_to - 1
+    let line = close
+    while line > n.editor_from && level.source.byte(line - 1) != '\n' { line -= 1 }
+    let blank = true
+    for i in line..close { if level.source.byte(i) != ' ' && level.source.byte(i) != '\t' && level.source.byte(i) != '\r' { blank = false } }
+    let eol = if level.source.contains("\r\n") { "\r\n" } else { "\n" }
+    let indent = if n.first != 0 { paint_line_indent(level.source, node_at(level.tree, n.first).editor_from) } else { "${paint_line_indent(level.source, n.editor_from)}    " }
+    if blank {
+        LevelBytes { from: line, to: line, value: std.text.join(["$indent$value$eol" for value in values], "") }
+    } else {
+        let outer = paint_line_indent(level.source, n.editor_from)
+        LevelBytes { from: close, to: close, value: "$eol${std.text.join(["$indent    $value$eol" for value in values], "")}$outer" }
+    }
+}
+
+fn level_paint_changes(live: LevelLive, document: u64, level: Level) -> Result<Vec<LevelBytes>, str> {
+    let changes: Vec<LevelBytes> = []
+    for paint in live.paints {
+        let .Some(h) = live.homes.find { h => h.document == document && !h.gone && h.entity.label() == paint.entity } else { continue }
+        if h.node == 0 { continue }
+        if !h.why.is_empty() { return .Err(h.why.clone()) }
+        if h.tiles.is_empty() { return .Err("This kind's TilePlan field is not known to its copied level reader. Rebuild the inspector.") }
+        let root = level_entry(level.tree, h.root, "${h.key}${h.tiles}")
+        let rows = if root == 0 { 0u32 } else { entry(level.tree, root, "rows") }
+        let legend = if root == 0 { 0u32 } else { entry(level.tree, root, "legend") }
+        if rows == 0 || node_at(level.tree, rows).kind != .List || legend == 0 || node_at(level.tree, legend).kind != .List {
+            return .Err("Give this level instance its own explicit TilePlan rows and legend before saving painted tiles. Inherited prefab rows are kept unchanged.")
+        }
+        let old_nodes: Vec<u32> = []; let node = node_at(level.tree, rows).first
+        while node != 0 { if node_at(level.tree, node).kind != .Text { return .Err("The tile rows are not string literals.") }; old_nodes.push(node); node = node_at(level.tree, node).next }
+        if old_nodes.len() != paint.before.rows.len() { return .Err("The tile row literals differ from the loaded plan. Reload before saving.") }
+        let old_top = paint.before.bottom.to_i64() + paint.before.rows.len().to_i64() - 1
+        let new_top = paint.after.bottom.to_i64() + paint.after.rows.len().to_i64() - 1
+        for n in 0..old_nodes.len() {
+            let old = node_at(level.tree, old_nodes[n])
+            if name_of(level.tree, old_nodes[n]) != paint.before.rows[n] { return .Err("The tile row literals differ from the loaded plan. Reload before saving.") }
+            let changed = paint.after.rows[(new_top - old_top + n.to_i64()).to_u64()]
+            if changed != paint.before.rows[n] { changes.push(LevelBytes { from: old.editor_from, to: old.editor_to, value: std.json.encode(changed) }) }
+        }
+        let above: Vec<str> = []
+        for n in 0..(new_top - old_top).to_u64() { above.push(std.json.encode(paint.after.rows[n])) }
+        if !above.is_empty() && !old_nodes.is_empty() {
+            let at = node_at(level.tree, old_nodes[0]).editor_from
+            let multiline = level.source[node_at(level.tree, rows).editor_from..node_at(level.tree, rows).editor_to].contains("\n")
+            let gap = if multiline { let eol = if level.source.contains("\r\n") { "\r\n" } else { "\n" }; "$eol${paint_line_indent(level.source, at)}" } else { ", ".clone() }
+            changes.push(LevelBytes { from: at, to: at, value: "${std.text.join(above, gap)}$gap" })
+        }
+        let below: Vec<str> = []
+        let start = if old_nodes.is_empty() { 0u64 } else { (new_top - paint.before.bottom.to_i64() + 1).to_u64() }
+        for n in start..paint.after.rows.len() { below.push(std.json.encode(paint.after.rows[n])) }
+        if !below.is_empty() { changes.push(paint_append(level, rows, below)) }
+        if paint.after.legend.len() < paint.before.legend.len() { return .Err("A painted legend cannot remove its original entries.") }
+        let extra: Vec<str> = []
+        for n in paint.before.legend.len()..paint.after.legend.len() { let sign = paint.after.legend[n]; extra.push("{ sign: ${std.json.encode(sign.sign)}, tile: ${std.json.encode(sign.tile)} }") }
+        if !extra.is_empty() { changes.push(paint_append(level, legend, extra)) }
+        if paint.before.bottom != paint.after.bottom {
+            let bottom = entry(level.tree, root, "bottom")
+            if bottom != 0 { let n = node_at(level.tree, bottom); changes.push(LevelBytes { from: n.editor_from, to: n.editor_to, value: "${paint.after.bottom}" }) }
+            else {
+                let n = node_at(level.tree, root)
+                let close = n.editor_to - 1
+                let line = close
+                while line > n.editor_from && level.source.byte(line - 1) != '\n' { line -= 1 }
+                let blank = true
+                for i in line..close { if level.source.byte(i) != ' ' && level.source.byte(i) != '\t' && level.source.byte(i) != '\r' { blank = false } }
+                if blank {
+                    let eol = if level.source.contains("\r\n") { "\r\n" } else { "\n" }
+                    changes.push(LevelBytes { from: line, to: line, value: "${paint_line_indent(level.source, close)}    bottom: ${paint.after.bottom}$eol" })
+                    continue
+                }
+                let before = close
+                while before > n.editor_from && (level.source.byte(before - 1) == ' ' || level.source.byte(before - 1) == '\t' || level.source.byte(before - 1) == '\r' || level.source.byte(before - 1) == '\n') { before -= 1 }
+                let separator = if before > n.editor_from && level.source.byte(before - 1) != ',' && level.source.byte(before - 1) != '{' { ", " } else { " " }
+                changes.push(LevelBytes { from: before, to: before, value: "${separator}bottom: ${paint.after.bottom}" })
+            }
+        }
+    }
+    .Ok(changes)
+}

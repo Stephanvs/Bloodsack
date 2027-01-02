@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 81 types and 197
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 83 types and 198
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -27,6 +27,7 @@ functions of the package, in the namespace `worlds`.
 | `lod` | Levels of detail for ground, without cracks |
 | `page_field` | Presentation samples for paged ground |
 | `page_lod` | One quadtree across an immutable paged source |
+| `painting` | Bounded tile changes use the same path in a stopped inspector and in ordinary recorded input |
 | `parse` | The reader of the text format |
 | `pass` | One walk over the fields of an entity type, which reads them from text, writes them as text, or does the same with bytes |
 | `problem` | What is wrong with a level, where it is, and what to write instead |
@@ -219,7 +220,9 @@ pub struct TilePlan {
     pub grid: GridKind = GridKind.Square
     pub cell: math.Vec2 = math.Vec2.ONE
     pub legend: Vec<Sign> = []
-    /// The top row first. The lower left sign is the cell `(0, 0)`. A space is an empty cell, and every other sign needs its
+    /// The y coordinate of the lowest row. Changing this when rows grow downward keeps existing cells in place.
+    pub bottom: i32 = 0
+    /// The top row first. The lower left sign is the cell `(0, bottom)`. A space is an empty cell, and every other sign needs its
     /// entry in `legend`.
     pub rows: Vec<str> = []
 }
@@ -1004,6 +1007,22 @@ pub fn page_patches(build: assets.GroundBuild, eye: math.Vec3, height: f32, avai
 pub fn PagePatch.vertex(p: PagePatch, page: assets.GroundPage, i: u32, j: u32, eye: math.Vec3, height: f32) -> math.Vec3
 ```
 
+## `painting.blood`: Bounded tile changes use the same path in a stopped inspector and in ordinary recorded input
+
+```blood
+/// One source-local cell and its tile or automatic-ground name. Empty erases it.
+@derive(std.Json)
+pub struct TileCellEdit { pub x: i32, pub y: i32, pub tile: str }
+
+/// A guarded edit of at most 4096 cells of a TilePlan's first layer, sorted by y then x without repeats.
+/// `before` is TilePlan.revision. Record it with Edit.of_resource("worlds.tiles", "cells1", json).
+@derive(std.Json)
+pub struct TilePacket { pub entity: str, pub before: u64, pub cells: Vec<TileCellEdit> }
+
+/// A content guard for recorded cell edits. It includes the plan, not transient gameplay changes to its built map.
+pub fn TilePlan.revision(p: TilePlan) -> u64
+```
+
 ## `parse.blood`: The reader of the text format
 
 ```blood
@@ -1599,6 +1618,7 @@ pub struct Chunk {
     pub y: i32
     /// Counts the changes, so a renderer or a physics engine knows when to look again.
     pub version: u64 = 1
+    // Includes tile numbers and flips. Switching a cell's picture can invalidate collision even with the same solid form.
     // private state
 }
 
@@ -1649,10 +1669,10 @@ pub fn TileMap.set(mut m: TileMap, layer: u64, x: i32, y: i32, cell: Cell)
 /// Fills the cells from `(x0, y0)` to `(x1, y1)`, both included.
 pub fn TileMap.fill(mut m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i32, cell: Cell)
 
-/// Draws rows of signs, the top row first, with its lower left cell at `(0, 0)`. `legend` says which tile a
+/// Draws rows of signs, the top row first, with its lower left cell at `(0, bottom)`. `legend` says which tile a
 /// sign is, by the tile's name. Returns the signs that the legend does not have, or whose tile the set does
 /// not have, so a map with a typing mistake shows itself.
-pub fn TileMap.draw_rows(mut m: TileMap, layer: u64, legend: [(str, str)], rows: [str]) -> Vec<str>
+pub fn TileMap.draw_rows(mut m: TileMap, layer: u64, legend: [(str, str)], rows: [str], bottom: i32 = 0) -> Vec<str>
 
 /// The smallest and the largest cell that is not empty, or `.None` for an empty layer.
 pub fn TileMap.bounds(m: TileMap, layer: u64) -> Option<(i32, i32, i32, i32)>
