@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 82 types and 151
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 82 types and 152
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -1506,6 +1506,9 @@ pub struct GroundReduction {
 
 /// An empty reduction cache, with no allocation until a page is revised.
 pub fn GroundReduction.new() -> GroundReduction
+
+/// The complete checksum of the last revised page, or None before a page has used this cache.
+pub fn GroundReduction.checksum(r: GroundReduction) -> Option<u64>
 
 /// Retained capacities, including the reduction record. A full parent cache needs less than 16 KiB.
 pub fn GroundReduction.bytes(r: GroundReduction) -> u64
