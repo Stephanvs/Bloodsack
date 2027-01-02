@@ -1,6 +1,8 @@
 # Sculpting ground in the stopped game
 
-Plan only. No terrain code or storage change is part of this delivery.
+Original plan. [Ordinary sculpting A](design-view-ordinary-sculpt.md) is now
+implemented. [Paged sculpting B](design-view-paged-sculpt.md) remains a proposal
+for agreement; it changes no paged code or storage.
 
 ## Where authored edits live
 
