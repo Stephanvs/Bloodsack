@@ -2,6 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { shaderBindings, WebGPUHost, PIPELINE_WAIT } from '../../engine/web/wgpu.mjs';
 
+test('zero workgroups in any dimension skip browser binding and dispatch while later work survives', () => {
+  const host = new WebGPUHost(), sent = [], groups = [];
+  const pass = { dispatchWorkgroups: (...n) => sent.push(n), end() {} };
+  Object.assign(host, { validationNeeded: false, validatedSize: '0x0', objects: new Map(), next: 0,
+    device: { createCommandEncoder: () => ({ beginComputePass: () => pass, finish: () => ({}) }),
+      queue: { submit() {}, onSubmittedWorkDone: () => Promise.resolve() } } });
+  host.frameUpload = () => ({});
+  host.groups = () => groups.push('bound');
+  const stream = [18, 2, 0, 0];
+  for (const n of [[0, 1, 1], [1, 0, 1], [1, 1, 0], [0, 0, 0], [2, 3, 4]]) stream.push(20, 3, ...n);
+  stream.push(22, 0);
+  host.submit(Uint32Array.from(stream), new Uint8Array());
+  assert.deepEqual(sent, [[2, 3, 4]]);
+  assert.deepEqual(groups, ['bound']);
+});
+
 test('equal-sized blits preserve float texels with a copy and need no lazy pipeline',()=>{
   const host=new WebGPUHost(),copies=[];
   const source={words:[128,64,9,0,1,2],texture:{}},target={words:[64,32,9,0,1,1],texture:{}};

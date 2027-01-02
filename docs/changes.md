@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Empty compute dispatches stay off the card.** A zero X, Y or Z workgroup count sends no dispatch to the driver. The browser host also skips empty commands from existing command streams, including their binding work. Empty particle-budget passes no longer produce zero-workgroup warnings.
+
 - **Copied engines can be updated with a way back.** `sack update --from ENGINE --dry-run` shows a plan; omit `--dry-run` to back up and apply it. Author-only edits and deletions stay; overlapping changes refuse the whole update unless `--keep-mine` is requested. `--undo` refuses later conflicting edits, and `--resume` can finish an interrupted update. New copies record their installed bytes in `.sack-engine.json`; older copies can use `--record --from ORIGINAL_ENGINE`. The tool updates an unchanged compiler-pin line while preserving the workspace members list, game code, assets and saves.
 
 - **Authoring controls stay within reach.** Review and Save stay in a fixed row above inspector messages and scrolling sections. Ground radius, strength and softness can be typed beside their sliders; invalid text keeps the last valid setting. The guide now agrees with the builder: Place on grid in 2D, Place on surface in 3D, keep clicking to place more, Escape to return to selection.

@@ -389,7 +389,7 @@ export class WebGPUHost {
       else if (op === 16) { this.groups(state); state.pass.drawIndexed(w[0], w[1], w[2], w[3] | 0, w[4]); }
       else if (op === 17) { this.groups(state); const buffer = this.object(w[0], 1).buffer; for (let i = 0; i < w[2]; i++) w[1] ? state.pass.drawIndexedIndirect(buffer, w[3] + i * 20) : state.pass.drawIndirect(buffer, w[3] + i * 16); }
       else if (op === 18) { if (state.pass) throw Error('nested compute pass'); state.writes = []; for (let i = 0; i < w[0]; i++) state.writes.push(Array.from(w.subarray(2 + i * 3, 5 + i * 3))); state.writeBuffers = Array.from(w.subarray(2 + w[0] * 3)); state.pass = encoder.beginComputePass(); state.compute = true; state.pipeline = null; }
-      else if (op === 20) { this.groups(state); state.pass.dispatchWorkgroups(...w); }
+      else if (op === 20) { if (w[0] > 0 && w[1] > 0 && w[2] > 0) { this.groups(state); state.pass.dispatchWorkgroups(...w); } }
       else if (op === 21) { this.groups(state); state.pass.dispatchWorkgroupsIndirect(this.object(w[0], 1).buffer, w[1]); }
       else if (op === 23) { const t = this.object(w[0], 2); for (let mip = 1; mip < t.words[5]; mip++) this.stretch(encoder, t, t, mip - 1, mip); }
       else if (op === 24) this.stretch(encoder, this.object(w[0], 2), this.object(w[1], 2), 0, 0);
