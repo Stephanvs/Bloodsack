@@ -1,4 +1,4 @@
-// Arithmetic that gives the bits the CPU gives.
+// Arithmetic that gives the bits the CPU gives on native backends.
 //
 // Additions and multiplications of f32 round the same way everywhere, as long as the compiler does
 // not fuse the two. `precise` forbids that. Division and square root may be off by a unit or two in
@@ -8,6 +8,14 @@
 //
 // Every intermediate result needs `precise`, so expressions are cut into named steps, in the order
 // in which `engine/fx` computes them.
+// WGSL cannot promise that rounding. Its visual particles retain integer budgets and identities,
+// but need not have the same float bits as CPU or native particles.
+
+#ifdef SACK_WGSL
+#define VFX_PRECISE
+#else
+#define VFX_PRECISE precise
+#endif
 
 static const uint NONE = 0xffffffffu;
 static const float STEP = 0.016666667;
@@ -59,30 +67,30 @@ float root(float x)
 
 float dot_of(float3 a, float3 b)
 {
-    precise float x = a.x * b.x;
-    precise float y = a.y * b.y;
-    precise float z = a.z * b.z;
-    precise float s = x + y;
-    precise float t = s + z;
+    VFX_PRECISE float x = a.x * b.x;
+    VFX_PRECISE float y = a.y * b.y;
+    VFX_PRECISE float z = a.z * b.z;
+    VFX_PRECISE float s = x + y;
+    VFX_PRECISE float t = s + z;
     return t;
 }
 
 float3 cross_of(float3 a, float3 b)
 {
-    precise float3 l = a.yzx * b.zxy;
-    precise float3 r = a.zxy * b.yzx;
-    precise float3 d = l - r;
+    VFX_PRECISE float3 l = a.yzx * b.zxy;
+    VFX_PRECISE float3 r = a.zxy * b.yzx;
+    VFX_PRECISE float3 d = l - r;
     return d;
 }
 
-float3 scaled(float3 v, float s) { precise float3 r = v * s; return r; }
-float3 plus(float3 a, float3 b) { precise float3 r = a + b; return r; }
-float3 minus(float3 a, float3 b) { precise float3 r = a - b; return r; }
+float3 scaled(float3 v, float s) { VFX_PRECISE float3 r = v * s; return r; }
+float3 plus(float3 a, float3 b) { VFX_PRECISE float3 r = a + b; return r; }
+float3 minus(float3 a, float3 b) { VFX_PRECISE float3 r = a - b; return r; }
 float pick(float2 range, float x)
 {
-    precise float d = range.y - range.x;
-    precise float e = d * x;
-    precise float r = range.x + e;
+    VFX_PRECISE float d = range.y - range.x;
+    VFX_PRECISE float e = d * x;
+    VFX_PRECISE float r = range.x + e;
     return r;
 }
 
@@ -103,28 +111,28 @@ float3 unit_of(float3 v)
 // The shortest turn from +Y to the unit vector `n`.
 float4 up_to(float3 n)
 {
-    precise float w = 1.0 + n.y;
+    VFX_PRECISE float w = 1.0 + n.y;
     if (w < 0.000001) return float4(1, 0, 0, 0);
-    precise float a = n.z * n.z;
-    precise float b = n.x * n.x;
-    precise float c = w * w;
-    precise float s = a + b;
-    precise float t = s + c;
+    VFX_PRECISE float a = n.z * n.z;
+    VFX_PRECISE float b = n.x * n.x;
+    VFX_PRECISE float c = w * w;
+    VFX_PRECISE float s = a + b;
+    VFX_PRECISE float t = s + c;
     float k = divided(1.0, root(t));
-    precise float4 q = float4(n.z * k, 0.0, 0.0 - n.x * k, w * k);
+    VFX_PRECISE float4 q = float4(n.z * k, 0.0, 0.0 - n.x * k, w * k);
     return q;
 }
 
 float4 quat_mul(float4 a, float4 b)
 {
-    precise float x0 = a.w * b.x, x1 = a.x * b.w, x2 = a.y * b.z, x3 = a.z * b.y;
-    precise float y0 = a.w * b.y, y1 = a.x * b.z, y2 = a.y * b.w, y3 = a.z * b.x;
-    precise float z0 = a.w * b.z, z1 = a.x * b.y, z2 = a.y * b.x, z3 = a.z * b.w;
-    precise float w0 = a.w * b.w, w1 = a.x * b.x, w2 = a.y * b.y, w3 = a.z * b.z;
-    precise float x = ((x0 + x1) + x2) - x3;
-    precise float y = ((y0 - y1) + y2) + y3;
-    precise float z = ((z0 + z1) - z2) + z3;
-    precise float w = ((w0 - w1) - w2) - w3;
+    VFX_PRECISE float x0 = a.w * b.x, x1 = a.x * b.w, x2 = a.y * b.z, x3 = a.z * b.y;
+    VFX_PRECISE float y0 = a.w * b.y, y1 = a.x * b.z, y2 = a.y * b.w, y3 = a.z * b.x;
+    VFX_PRECISE float z0 = a.w * b.z, z1 = a.x * b.y, z2 = a.y * b.x, z3 = a.z * b.w;
+    VFX_PRECISE float w0 = a.w * b.w, w1 = a.x * b.x, w2 = a.y * b.y, w3 = a.z * b.z;
+    VFX_PRECISE float x = ((x0 + x1) + x2) - x3;
+    VFX_PRECISE float y = ((y0 - y1) + y2) + y3;
+    VFX_PRECISE float z = ((z0 + z1) - z2) + z3;
+    VFX_PRECISE float w = ((w0 - w1) - w2) - w3;
     return float4(x, y, z, w);
 }
 
@@ -161,31 +169,31 @@ bool stays(uint key, uint id, float keep) { return unit(scramble(key, id, FOR_TH
 // Cosine and sine of whole turns.
 float2 turn(float turns)
 {
-    precise float t = turns - floor(turns);
-    precise float t4 = t * 4.0;
-    precise float th = t4 + 0.5;
+    VFX_PRECISE float t = turns - floor(turns);
+    VFX_PRECISE float t4 = t * 4.0;
+    VFX_PRECISE float th = t4 + 0.5;
     float quarter = floor(th);
-    precise float qb = quarter * 0.25;
-    precise float off = t - qb;
-    precise float a = off * 6.2831855;
-    precise float q = a * a;
-    precise float s0 = q * 0.0000027557319;
-    precise float s1 = -0.0001984127 + s0;
-    precise float s2 = q * s1;
-    precise float s3 = 0.008333333 + s2;
-    precise float s4 = q * s3;
-    precise float s5 = -0.16666667 + s4;
-    precise float s6 = q * s5;
-    precise float s7 = 1.0 + s6;
-    precise float s = a * s7;
-    precise float c0 = q * 0.000024801587;
-    precise float c1 = -0.0013888889 + c0;
-    precise float c2 = q * c1;
-    precise float c3 = 0.041666668 + c2;
-    precise float c4 = q * c3;
-    precise float c5 = -0.5 + c4;
-    precise float c6 = q * c5;
-    precise float c = 1.0 + c6;
+    VFX_PRECISE float qb = quarter * 0.25;
+    VFX_PRECISE float off = t - qb;
+    VFX_PRECISE float a = off * 6.2831855;
+    VFX_PRECISE float q = a * a;
+    VFX_PRECISE float s0 = q * 0.0000027557319;
+    VFX_PRECISE float s1 = -0.0001984127 + s0;
+    VFX_PRECISE float s2 = q * s1;
+    VFX_PRECISE float s3 = 0.008333333 + s2;
+    VFX_PRECISE float s4 = q * s3;
+    VFX_PRECISE float s5 = -0.16666667 + s4;
+    VFX_PRECISE float s6 = q * s5;
+    VFX_PRECISE float s7 = 1.0 + s6;
+    VFX_PRECISE float s = a * s7;
+    VFX_PRECISE float c0 = q * 0.000024801587;
+    VFX_PRECISE float c1 = -0.0013888889 + c0;
+    VFX_PRECISE float c2 = q * c1;
+    VFX_PRECISE float c3 = 0.041666668 + c2;
+    VFX_PRECISE float c4 = q * c3;
+    VFX_PRECISE float c5 = -0.5 + c4;
+    VFX_PRECISE float c6 = q * c5;
+    VFX_PRECISE float c = 1.0 + c6;
     uint n = uint(quarter) & 3;
     if (n == 0) return float2(c, s);
     if (n == 1) return float2(-s, c);

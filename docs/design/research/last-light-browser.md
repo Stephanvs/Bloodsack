@@ -27,6 +27,8 @@ Work in progress on Blood 0.0.30. Full verification belongs to CI and remains pe
 
 ## Candidate and source
 
+Scenery rendering proof is still pending. The first complete inventory after the registry repair found `precise` arithmetic and packed word atomics unsupported by WGSL. A Vfx-local `VFX_PRECISE` macro follows the sea's existing contract: empty only for WGSL, native `precise` unchanged. All 108 DXIL/SPIR-V constant payloads compare byte-identically after regeneration. Translating all 54 Vfx entries together then passes 42 and names twelve remaining atomic refusals, rather than discovering them one frame at a time. Budget, identity, finite-value and picture proofs must precede acceptance.
+
 `examples/last_light` is a copy of the supplied read-only game. Its original assets folder is empty. Scene geometry, terrain, particles and game sounds are defined in code; sound uses the engine's synthesized `sack/click`, `sack/boom`, `sack/hit` and `sack/jump`. The engine's existing font assets retain their own notices.
 
 Desktop migration changes use the plain `sack.draw_meshes` call and replace the old sea box with `liquid.Sea`, lending that sea in both native and browser pictures. No browser-only game lines have been added. All twelve existing headless gameplay tests pass, including the recorded input route to a win, loss, pause, rain, pool, carrying and save/relaunch.

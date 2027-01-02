@@ -55,14 +55,14 @@ void want_cs(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= head(3)) return;
     uint run = head(2) + id.x * 8, r = u.runs + id.x * 8;
-    precise float n = 0;
+    VFX_PRECISE float n = 0;
     uint len = 0;
     for (uint i = 0; i < orders[run + 1]; i++)
     {
         uint slot = orders[orders[run + 2] + i];
         uint s = u.slots + slot * 16;
-        precise float have = divided(float(state[s + S_LEN]), asfloat(state[s + S_KEEP]));
-        precise float all = have + float(bed(slot, B_COMING));
+        VFX_PRECISE float have = divided(float(state[s + S_LEN]), asfloat(state[s + S_KEEP]));
+        VFX_PRECISE float all = have + float(bed(slot, B_COMING));
         n = n + all;
         len += state[s + S_LEN];
     }
@@ -78,7 +78,7 @@ void share_cs()
 {
     uint n = head(3);
     float room = float(head(1));
-    precise float total = 0;
+    VFX_PRECISE float total = 0;
     uint i;
     for (i = 0; i < n; i++)
     {
@@ -88,15 +88,15 @@ void share_cs()
         total = total + asfloat(state[r + R_WANT]);
     }
     if (total <= room) return;
-    precise float left = max(room, 0.0);
+    VFX_PRECISE float left = max(room, 0.0);
     for (uint round = 0; round < n; round++)
     {
-        precise float pressed = 0;
+        VFX_PRECISE float pressed = 0;
         for (i = 0; i < n; i++)
         {
             uint r = u.runs + i * 8;
             if (state[r + R_WHOLE] != 0) continue;
-            precise float w = asfloat(state[r + R_WANT]) * asfloat(state[r + R_WEIGHT]);
+            VFX_PRECISE float w = asfloat(state[r + R_WANT]) * asfloat(state[r + R_WEIGHT]);
             pressed = pressed + w;
         }
         if (pressed <= 0) break;
@@ -105,7 +105,7 @@ void share_cs()
         for (i = 0; i < n; i++)
         {
             uint r = u.runs + i * 8;
-            precise float k = level * asfloat(state[r + R_WEIGHT]);
+            VFX_PRECISE float k = level * asfloat(state[r + R_WEIGHT]);
             if (state[r + R_WHOLE] == 0 && k >= 1.0)
             {
                 state[r + R_WHOLE] = 1;
@@ -117,7 +117,7 @@ void share_cs()
         for (i = 0; i < n; i++)
         {
             uint r = u.runs + i * 8;
-            precise float k = level * asfloat(state[r + R_WEIGHT]);
+            VFX_PRECISE float k = level * asfloat(state[r + R_WEIGHT]);
             if (state[r + R_WHOLE] == 0) state[r + R_KEEP] = asuint(max(k, 0.0));
         }
         break;
@@ -135,17 +135,17 @@ void thin_cs(uint3 id : SV_DispatchThreadID)
     if (id.x >= head(3)) return;
     uint run = head(2) + id.x * 8, r = u.runs + id.x * 8;
     uint own = orders[run], n = min(orders[run + 1], MOST), list = orders[run + 2];
-    precise float room = asfloat(state[r + R_WANT]) * asfloat(state[r + R_KEEP]);
+    VFX_PRECISE float room = asfloat(state[r + R_WANT]) * asfloat(state[r + R_KEEP]);
     room = min(room, float(own));
     float want[MOST], weight[MOST], keep[MOST];
     bool whole[MOST];
-    precise float total = 0;
+    VFX_PRECISE float total = 0;
     uint i;
     for (i = 0; i < n; i++)
     {
         uint slot = orders[list + i];
         uint s = u.slots + slot * 16;
-        precise float all = divided(float(state[s + S_LEN]), asfloat(state[s + S_KEEP])) + float(bed(slot, B_COMING));
+        VFX_PRECISE float all = divided(float(state[s + S_LEN]), asfloat(state[s + S_KEEP])) + float(bed(slot, B_COMING));
         want[i] = all;
         weight[i] = asfloat(book[bed(slot, B_ROW) + E_IMPORTANCE]);
         keep[i] = 1;
@@ -154,13 +154,13 @@ void thin_cs(uint3 id : SV_DispatchThreadID)
     }
     if (total > room)
     {
-        precise float left = max(room, 0.0);
+        VFX_PRECISE float left = max(room, 0.0);
         for (uint round = 0; round < n; round++)
         {
-            precise float pressed = 0;
+            VFX_PRECISE float pressed = 0;
             for (i = 0; i < n; i++)
             {
-                precise float w = want[i] * weight[i];
+                VFX_PRECISE float w = want[i] * weight[i];
                 if (!whole[i]) pressed = pressed + w;
             }
             if (pressed <= 0) break;
@@ -168,27 +168,27 @@ void thin_cs(uint3 id : SV_DispatchThreadID)
             bool changed = false;
             for (i = 0; i < n; i++)
             {
-                precise float k = level * weight[i];
+                VFX_PRECISE float k = level * weight[i];
                 if (!whole[i] && k >= 1.0) { whole[i] = true; left = left - want[i]; changed = true; }
             }
             if (changed) continue;
             for (i = 0; i < n; i++)
             {
-                precise float k = level * weight[i];
+                VFX_PRECISE float k = level * weight[i];
                 if (!whole[i]) keep[i] = max(k, 0.0);
             }
             break;
         }
     }
-    precise float coming = 0;
+    VFX_PRECISE float coming = 0;
     for (i = 0; i < n; i++)
     {
         uint slot = orders[list + i];
         uint s = u.slots + slot * 16;
-        precise float higher = asfloat(state[s + S_KEEP]) + 0.02;
+        VFX_PRECISE float higher = asfloat(state[s + S_KEEP]) + 0.02;
         float k = max(min(keep[i], higher), 0.0001);
         state[s + S_KEEP] = asuint(k);
-        precise float c = float(bed(slot, B_COMING)) * k;
+        VFX_PRECISE float c = float(bed(slot, B_COMING)) * k;
         coming = coming + c;
     }
     uint expected = uint(ceil(coming));

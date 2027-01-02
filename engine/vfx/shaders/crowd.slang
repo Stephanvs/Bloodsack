@@ -40,9 +40,9 @@ uint row_of(uint slot) { return u.slots + slot * 16; }
 float number(uint flat, uint table, float t)
 {
     if (table == NONE) return 1;
-    precise float x = max(0.0, min(t, 1.0)) * 63.0;
+    VFX_PRECISE float x = max(0.0, min(t, 1.0)) * 63.0;
     uint i = min(uint(x), 62);
-    precise float part = x - float(i);
+    VFX_PRECISE float part = x - float(i);
     uint o = flat + book[flat + 12] + table + i;
     float from = book_f(o);
     return pick(float2(from, book_f(o + 1)), part);
@@ -59,8 +59,8 @@ uint mixed(uint h)
 
 float signed_part(uint h, uint shift)
 {
-    precise float r = float((h >> shift) & 1023) * 0.0019550342;
-    precise float s = r - 1.0;
+    VFX_PRECISE float r = float((h >> shift) & 1023) * 0.0019550342;
+    VFX_PRECISE float s = r - 1.0;
     return s;
 }
 
@@ -68,19 +68,19 @@ struct Moment { uint from; uint to; float from_weight; float to_weight; };
 
 float fading(float f)
 {
-    precise float c = f * f * f;
-    precise float d = f * 6.0;
-    precise float e = d - 15.0;
-    precise float g = f * e;
-    precise float h = g + 10.0;
-    precise float r = c * h;
+    VFX_PRECISE float c = f * f * f;
+    VFX_PRECISE float d = f * 6.0;
+    VFX_PRECISE float e = d - 15.0;
+    VFX_PRECISE float g = f * e;
+    VFX_PRECISE float h = g + 10.0;
+    VFX_PRECISE float r = c * h;
     return r;
 }
 
 float slope_of(float f)
 {
-    precise float g = f - 1.0;
-    precise float r = 30.0 * f * f * g * g;
+    VFX_PRECISE float g = f - 1.0;
+    VFX_PRECISE float r = 30.0 * f * f * g * g;
     return r;
 }
 
@@ -101,7 +101,7 @@ float3 curl3(float3 p, Moment m)
     float3 s = float3(fading(f.x), fading(f.y), fading(f.z));
     float3 g = float3(slope_of(f.x), slope_of(f.y), slope_of(f.z));
     float3 s1 = minus(1.0, s), f1 = minus(f, 1.0);
-    precise float3 v = 0;
+    VFX_PRECISE float3 v = 0;
     [unroll] for (uint corner = 0; corner < 8; corner++)
     {
         bool3 far = bool3((corner & 1) != 0, (corner & 2) != 0, (corner & 4) != 0);
@@ -110,14 +110,14 @@ float3 curl3(float3 p, Moment m)
         float3 B = float3(far.x ? g.x : -g.x, far.y ? g.y : -g.y, far.z ? g.z : -g.z);
         float3 d = float3(far.x ? f1.x : f.x, far.y ? f1.y : f.y, far.z ? f1.z : f.z);
         float3 o = corner_of(h, m);
-        precise float ex = B.x * A.y * A.z;
-        precise float ey = A.x * B.y * A.z;
-        precise float ez = A.x * A.y * B.z;
+        VFX_PRECISE float ex = B.x * A.y * A.z;
+        VFX_PRECISE float ey = A.x * B.y * A.z;
+        VFX_PRECISE float ez = A.x * A.y * B.z;
         float3 e = float3(ex, ey, ez);
-        precise float whole = A.x * A.y * A.z;
-        precise float lean = 0.5 * dot_of(e, d);
-        precise float w = whole + lean;
-        precise float q = 0.5 * dot_of(e, o);
+        VFX_PRECISE float whole = A.x * A.y * A.z;
+        VFX_PRECISE float lean = 0.5 * dot_of(e, d);
+        VFX_PRECISE float w = whole + lean;
+        VFX_PRECISE float q = 0.5 * dot_of(e, o);
         v = minus(plus(v, scaled(o, w)), scaled(d, q));
     }
     return scaled(v, 1.6517707);
@@ -131,24 +131,24 @@ float3 curl2(float3 p, Moment m)
     uint base = uint(cell.x) * 0x9e3779b1u + uint(cell.y) * 0x85ebca77u;
     float2 s = float2(fading(f.x), fading(f.y));
     float2 g = float2(slope_of(f.x), slope_of(f.y));
-    precise float vx = 0, vy = 0;
+    VFX_PRECISE float vx = 0, vy = 0;
     [unroll] for (uint corner = 0; corner < 4; corner++)
     {
         bool2 far = bool2((corner & 1) != 0, (corner & 2) != 0);
         uint h = base + (far.x ? 0x9e3779b1u : 0) + (far.y ? 0x85ebca77u : 0);
-        precise float ax = far.x ? s.x : 1.0 - s.x;
-        precise float ay = far.y ? s.y : 1.0 - s.y;
+        VFX_PRECISE float ax = far.x ? s.x : 1.0 - s.x;
+        VFX_PRECISE float ay = far.y ? s.y : 1.0 - s.y;
         float bx = far.x ? g.x : -g.x, by = far.y ? g.y : -g.y;
-        precise float dx = far.x ? f.x - 1.0 : f.x;
-        precise float dy = far.y ? f.y - 1.0 : f.y;
+        VFX_PRECISE float dx = far.x ? f.x - 1.0 : f.x;
+        VFX_PRECISE float dy = far.y ? f.y - 1.0 : f.y;
         float3 o = corner_of(h, m);
-        precise float rx = o.x * dx;
-        precise float ry = o.y * dy;
-        precise float reach = rx + ry;
-        precise float a0 = ax * ay * o.y;
-        precise float a1 = ax * by * reach;
-        precise float b0 = ax * ay * o.x;
-        precise float b1 = bx * ay * reach;
+        VFX_PRECISE float rx = o.x * dx;
+        VFX_PRECISE float ry = o.y * dy;
+        VFX_PRECISE float reach = rx + ry;
+        VFX_PRECISE float a0 = ax * ay * o.y;
+        VFX_PRECISE float a1 = ax * by * reach;
+        VFX_PRECISE float b0 = ax * ay * o.x;
+        VFX_PRECISE float b1 = bx * ay * reach;
         vx = vx + a0;
         vx = vx + a1;
         vy = vy - b0;
@@ -166,7 +166,7 @@ float3 push(uint force, uint kind, float s, float3 x, float3 center, uint curls,
     float grip = book_f(force + 3);
     if (kind == CURL)
     {
-        precise float size = n0.y, gain = asfloat(orders[curls]);
+        VFX_PRECISE float size = n0.y, gain = asfloat(orders[curls]);
         for (uint o = 0; o < uint(n0.w); o++)
         {
             uint at = curls + 1 + o * 4;
@@ -174,7 +174,7 @@ float3 push(uint force, uint kind, float s, float3 x, float3 center, uint curls,
             float3 p = scaled(x, size);
             float3 v;
             if (plane) v = curl2(p, m); else v = curl3(p, m);
-            precise float g = s * gain;
+            VFX_PRECISE float g = s * gain;
             sum = plus(sum, scaled(v, g));
             size = size * 2.0;
             gain = gain * 0.5;
@@ -187,14 +187,14 @@ float3 push(uint force, uint kind, float s, float3 x, float3 center, uint curls,
         float h = dot_of(d, n1.xyz);
         float3 r = minus(d, scaled(n1.xyz, h));
         float near = n1.w;
-        precise float below = dot_of(r, r) * near * near;
-        precise float under = 1.0 + below;
-        precise float strong = grip * 2.0;
-        precise float top = s * strong;
+        VFX_PRECISE float below = dot_of(r, r) * near * near;
+        VFX_PRECISE float under = 1.0 + below;
+        VFX_PRECISE float strong = grip * 2.0;
+        VFX_PRECISE float top = s * strong;
         float w = divided(top, under);
-        precise float round = w * n0.w * near;
-        precise float inward = w * n2.x * near;
-        precise float lift = w * (n2.y * 0.5);
+        VFX_PRECISE float round = w * n0.w * near;
+        VFX_PRECISE float inward = w * n2.x * near;
+        VFX_PRECISE float lift = w * (n2.y * 0.5);
         sum = plus(sum, scaled(cross_of(n1.xyz, r), round));
         sum = minus(sum, scaled(r, inward));
         return plus(sum, scaled(n1.xyz, lift));
@@ -203,21 +203,21 @@ float3 push(uint force, uint kind, float s, float3 x, float3 center, uint curls,
     {
         float3 d = minus(x, plus(center, n0.xyz));
         float near = n1.x;
-        precise float below = dot_of(d, d) * near * near;
-        precise float under = 1.0 + below;
-        precise float strong = n0.w * 2.0;
-        precise float top = s * strong * near;
+        VFX_PRECISE float below = dot_of(d, d) * near * near;
+        VFX_PRECISE float under = 1.0 + below;
+        VFX_PRECISE float strong = n0.w * 2.0;
+        VFX_PRECISE float top = s * strong * near;
         return minus(sum, scaled(d, divided(top, under)));
     }
-    precise float w = kind == WIND ? s * grip : s;
+    VFX_PRECISE float w = kind == WIND ? s * grip : s;
     return plus(sum, scaled(n0.xyz, w));
 }
 
 // Turns a vector around the orbit's axis by the angle of one step.
 float3 carried(float3 v, float3 axis, float cosine, float sine)
 {
-    precise float rest = 1.0 - cosine;
-    precise float along = dot_of(v, axis) * rest;
+    VFX_PRECISE float rest = 1.0 - cosine;
+    VFX_PRECISE float along = dot_of(v, axis) * rest;
     return plus(plus(scaled(v, cosine), scaled(cross_of(axis, v), sine)), scaled(axis, along));
 }
 
@@ -227,23 +227,23 @@ float3 ground_at(uint flat, uint force, float x, float z)
     float4 n = book_f4(force + 4);
     uint side = uint(n.z);
     float last = float(side - 1);
-    precise float xs = (x + n.x) * n.y;
-    precise float zs = (z + n.x) * n.y;
+    VFX_PRECISE float xs = (x + n.x) * n.y;
+    VFX_PRECISE float zs = (z + n.x) * n.y;
     float cu = max(0.0, min(xs, last)), cv = max(0.0, min(zs, last));
     uint i = min(uint(cu), side - 2), j = min(uint(cv), side - 2);
-    precise float fa = cu - float(i);
-    precise float fb = cv - float(j);
+    VFX_PRECISE float fa = cu - float(i);
+    VFX_PRECISE float fb = cv - float(j);
     uint at = flat + book[flat + 12] + uint(n.w) + j * side + i;
     float h00 = book_f(at), h10 = book_f(at + 1), h01 = book_f(at + side), h11 = book_f(at + side + 1);
-    precise float d0 = h10 - h00;
-    precise float d1 = h11 - h01;
-    precise float near = h00 + d0 * fa;
-    precise float far = h01 + d1 * fa;
-    precise float slope = d0 + (d1 - d0) * fb;
-    precise float deep = far - near;
-    precise float height = near + deep * fb;
-    precise float sx = slope * n.y;
-    precise float sz = deep * n.y;
+    VFX_PRECISE float d0 = h10 - h00;
+    VFX_PRECISE float d1 = h11 - h01;
+    VFX_PRECISE float near = h00 + d0 * fa;
+    VFX_PRECISE float far = h01 + d1 * fa;
+    VFX_PRECISE float slope = d0 + (d1 - d0) * fb;
+    VFX_PRECISE float deep = far - near;
+    VFX_PRECISE float height = near + deep * fb;
+    VFX_PRECISE float sx = slope * n.y;
+    VFX_PRECISE float sz = deep * n.y;
     return float3(height, sx, sz);
 }
 
@@ -257,14 +257,14 @@ void strike(inout Particle p, inout Strike s, float3 normal, float depth, float3
     float down = dot_of(v, normal);
     if (down >= 0) return;
     float pull = dot_of(force, normal);
-    precise float dd = down * down;
-    precise float pd = 2.0 * pull * depth;
-    precise float inside = dd + pd;
-    precise float under = root(max(inside, 0.0)) - down;
-    precise float twice = 2.0 * depth;
+    VFX_PRECISE float dd = down * down;
+    VFX_PRECISE float pd = 2.0 * pull * depth;
+    VFX_PRECISE float inside = dd + pd;
+    VFX_PRECISE float under = root(max(inside, 0.0)) - down;
+    VFX_PRECISE float twice = 2.0 * depth;
     float since = min(divided(twice, under), STEP);
-    precise float ps = pull * since;
-    precise float struck = down - ps;
+    VFX_PRECISE float ps = pull * since;
+    VFX_PRECISE float struck = down - ps;
     struck = min(struck, 0.0);
     float3 at = plus(p.pos, scaled(normal, depth));
     float3 along = minus(v, scaled(normal, down));
@@ -281,16 +281,16 @@ void strike(inout Particle p, inout Strike s, float3 normal, float depth, float3
         if (!s.hit) s = now;
         return;
     }
-    precise float back = bounce * struck;
-    precise float away = 0.0 - back;
-    precise float still = 2.0 * STEP * abs(pull);
-    precise float up = 0;
+    VFX_PRECISE float back = bounce * struck;
+    VFX_PRECISE float away = 0.0 - back;
+    VFX_PRECISE float still = 2.0 * STEP * abs(pull);
+    VFX_PRECISE float up = 0;
     bool rest = away <= still;
     if (!rest)
     {
-        precise float rise = away * since;
-        precise float fall = 0.5 * pull * since * since;
-        precise float sum = rise + fall;
+        VFX_PRECISE float rise = away * since;
+        VFX_PRECISE float fall = 0.5 * pull * since * since;
+        VFX_PRECISE float sum = rise + fall;
         up = max(sum, 0.0);
         away = away + ps;
     }
@@ -425,7 +425,7 @@ void move_cs(uint3 id : SV_DispatchThreadID)
     float3 v = p.vel;
     p.pos = plus(p.pos, plus(scaled(v, reach), scaled(force_sum, rise)));
     p.vel = plus(scaled(v, decay), scaled(force_sum, reach));
-    precise float older = p.age + STEP;
+    VFX_PRECISE float older = p.age + STEP;
     p.age = older;
 
     Strike s;
@@ -453,19 +453,19 @@ void move_cs(uint3 id : SV_DispatchThreadID)
             else if (kind == FLOOR)
             {
                 float height = dot_of(plus(center, n0.xyz), n1.xyz);
-                precise float under = height - dot_of(p.pos, n1.xyz);
+                VFX_PRECISE float under = height - dot_of(p.pos, n1.xyz);
                 if (under > 0) strike(p, s, n1.xyz, under, force_sum, n0.w, n1.w, kills);
             }
             else if (kind == GROUND)
             {
                 float3 g = ground_at(flat, force, minus(p.pos, center).x, minus(p.pos, center).z);
-                precise float above = p.pos.y - center.y - g.x;
+                VFX_PRECISE float above = p.pos.y - center.y - g.x;
                 if (above < 0)
                 {
-                    precise float slopes = 1.0 + g.y * g.y + g.z * g.z;
+                    VFX_PRECISE float slopes = 1.0 + g.y * g.y + g.z * g.z;
                     float steep = divided(1.0, root(slopes));
-                    precise float3 normal = float3(0.0 - g.y * steep, steep, 0.0 - g.z * steep);
-                    precise float depth = 0.0 - above * steep;
+                    VFX_PRECISE float3 normal = float3(0.0 - g.y * steep, steep, 0.0 - g.z * steep);
+                    VFX_PRECISE float depth = 0.0 - above * steep;
                     strike(p, s, normal, depth, force_sum, n1.x, n1.y, kills);
                 }
             }
@@ -476,8 +476,8 @@ void move_cs(uint3 id : SV_DispatchThreadID)
     // What has to go lives out the rest of its life six times as fast.
     if (keep < 1.0 && !stays(of_bed(bed, B_KEY), p.id, keep))
     {
-        precise float faster = STEP * 5.0;
-        precise float gone = p.age + faster;
+        VFX_PRECISE float faster = STEP * 5.0;
+        VFX_PRECISE float gone = p.age + faster;
         p.age = gone;
     }
 
@@ -615,9 +615,9 @@ Origin origin_of(uint slot, uint bed, uint item)
     {
         float rate = many.x;
         float phase = unit(scramble(key, from.id, FOR_CHILD).x);
-        precise float younger = from.age - STEP;
-        precise float x0 = max(younger, 0.0) * rate + phase;
-        precise float x1 = from.age * rate + phase;
+        VFX_PRECISE float younger = from.age - STEP;
+        VFX_PRECISE float x0 = max(younger, 0.0) * rate + phase;
+        VFX_PRECISE float x1 = from.age * rate + phase;
         float first = floor(x0), last = floor(x1);
         o.kind = TRACK;
         o.count = uint(max(last - first, 0.0));
@@ -632,7 +632,7 @@ Origin origin_of(uint slot, uint bed, uint item)
     o.salt = fed_on == ON_HIT ? of_bed(bed, B_STEP) : 0;
     if (fed_on == ON_DEATH)
     {
-        precise float past = from.age - from.life;
+        VFX_PRECISE float past = from.age - from.life;
         o.late = min(past, STEP);
         o.vel = from.vel;
         o.pos = minus(from.pos, scaled(from.vel, o.late));
@@ -648,7 +648,7 @@ Origin origin_of(uint slot, uint bed, uint item)
         o.turned = fed_on == ON_HIT;
     }
     uint3 w = scramble(key ^ o.salt, from.id, FOR_COUNT);
-    precise float n = pick(many, unit(w.x)) + unit(w.y);
+    VFX_PRECISE float n = pick(many, unit(w.x)) + unit(w.y);
     o.count = uint(n);
     o.whole = o.count;
     return o;
@@ -661,10 +661,10 @@ void numbered(Origin o, uint bed, uint k, out uint id, out float late)
     if (o.kind == RATE || o.kind == STRIDE)
     {
         uint n = o.skip + k;
-        precise float over = float(n + 1) - o.f0;
+        VFX_PRECISE float over = float(n + 1) - o.f0;
         float at = min(divided(over, o.f1), 1.0);
-        precise float rest = 1.0 - at;
-        precise float l = rest * STEP;
+        VFX_PRECISE float rest = 1.0 - at;
+        VFX_PRECISE float l = rest * STEP;
         id = o.kind == STRIDE ? (o.first + n) ^ 0x80000000u : o.first + n;
         late = l;
         return;
@@ -672,8 +672,8 @@ void numbered(Origin o, uint bed, uint k, out uint id, out float late)
     uint emitter = (of_bed(bed, B_ROW) - of_bed(bed, B_FLAT) - 16) / 84;
     if (o.kind == TRACK)
     {
-        precise float n = o.f0 + float(k + 1) - o.f1;
-        precise float l = o.late - divided(n, book_f(of_bed(bed, B_ROW) + E_COUNT));
+        VFX_PRECISE float n = o.f0 + float(k + 1) - o.f1;
+        VFX_PRECISE float l = o.late - divided(n, book_f(of_bed(bed, B_ROW) + E_COUNT));
         id = child_id(o.first, emitter, uint(max(o.f0, 0.0)) + k);
         late = max(l, 0.0);
         return;
@@ -710,9 +710,9 @@ void count_cs(uint3 thread : SV_DispatchThreadID)
 
 float radius_of(float hollow, float x)
 {
-    precise float h = hollow * hollow;
-    precise float r = 1.0 - h;
-    precise float s = h + r * x;
+    VFX_PRECISE float h = hollow * hollow;
+    VFX_PRECISE float r = 1.0 - h;
+    VFX_PRECISE float s = h + r * x;
     return root(s);
 }
 
@@ -722,26 +722,26 @@ float3 stray(float3 d, float spread, bool plane, uint key, uint id)
     float3 w = roll(key, id, FOR_SPREAD);
     if (plane)
     {
-        precise float c = 1.0 - spread * w.x * w.x;
-        precise float q = 1.0 - c * c;
+        VFX_PRECISE float c = 1.0 - spread * w.x * w.x;
+        VFX_PRECISE float q = 1.0 - c * c;
         float s = root(max(q, 0.0));
         if (w.y < 0.5) s = -s;
-        precise float x = d.x * c - d.y * s;
-        precise float y = d.x * s + d.y * c;
+        VFX_PRECISE float x = d.x * c - d.y * s;
+        VFX_PRECISE float y = d.x * s + d.y * c;
         return float3(x, y, 0);
     }
-    precise float c = 1.0 - spread * w.x;
-    precise float q = 1.0 - c * c;
+    VFX_PRECISE float c = 1.0 - spread * w.x;
+    VFX_PRECISE float q = 1.0 - c * c;
     float sine = root(max(q, 0.0));
     float2 round = turn(w.y);
     float sign = d.z < 0 ? -1.0 : 1.0;
-    precise float below = sign + d.z;
+    VFX_PRECISE float below = sign + d.z;
     float f = divided(-1.0, below);
-    precise float g = d.x * d.y * f;
-    precise float3 e1 = float3(1.0 + sign * d.x * d.x * f, sign * g, 0.0 - sign * d.x);
-    precise float3 e2 = float3(g, sign + d.y * d.y * f, 0.0 - d.y);
-    precise float s1 = sine * round.x;
-    precise float s2 = sine * round.y;
+    VFX_PRECISE float g = d.x * d.y * f;
+    VFX_PRECISE float3 e1 = float3(1.0 + sign * d.x * d.x * f, sign * g, 0.0 - sign * d.x);
+    VFX_PRECISE float3 e2 = float3(g, sign + d.y * d.y * f, 0.0 - d.y);
+    VFX_PRECISE float s1 = sine * round.x;
+    VFX_PRECISE float s2 = sine * round.y;
     return plus(plus(scaled(d, c), scaled(e1, s1)), scaled(e2, s2));
 }
 
@@ -752,18 +752,18 @@ void spot(uint row, uint flat, bool plane, uint flags, uint key, uint id, float 
     float4 n = book_f4(row + E_FORM);
     uint shape = book[row + E_SHAPE];
     float3 p = 0, d = float3(0, 1, 0);
-    precise float wide = 2.0 * x - 1.0;
+    VFX_PRECISE float wide = 2.0 * x - 1.0;
     if (shape == 1 && !plane)
     {
-        precise float h = 1.0 - 2.0 * x;
-        precise float q = 1.0 - h * h;
+        VFX_PRECISE float h = 1.0 - 2.0 * x;
+        VFX_PRECISE float q = 1.0 - h * h;
         float s = root(max(q, 0.0));
         float2 round = turn(y);
-        precise float3 dir = float3(s * round.x, h, s * round.y);
+        VFX_PRECISE float3 dir = float3(s * round.x, h, s * round.y);
         d = dir;
         float3 r = roll(key, id, FOR_DEPTH);
-        precise float inner = (1.0 - n.y) * max(r.x, max(r.y, r.z));
-        precise float far = n.x * (n.y + inner);
+        VFX_PRECISE float inner = (1.0 - n.y) * max(r.x, max(r.y, r.z));
+        VFX_PRECISE float far = n.x * (n.y + inner);
         p = scaled(d, far);
     }
     else if (shape == 1 || shape == 4)
@@ -771,33 +771,33 @@ void spot(uint row, uint flat, bool plane, uint flags, uint key, uint id, float 
         bool rim = n.y > 0.999;
         float2 round = turn(rim ? x : y);
         d = plane ? float3(round.x, round.y, 0) : float3(round.x, 0, round.y);
-        precise float far = n.x * (rim ? 1.0 : radius_of(n.y, x));
+        VFX_PRECISE float far = n.x * (rim ? 1.0 : radius_of(n.y, x));
         p = scaled(d, far);
     }
     else if (shape == 2)
     {
-        precise float a1 = 2.0 * w - 1.0;
-        precise float a2 = 2.0 * y - 1.0;
-        precise float3 q = float3(wide * n.x, a1 * n.y, a2 * n.z);
+        VFX_PRECISE float a1 = 2.0 * w - 1.0;
+        VFX_PRECISE float a2 = 2.0 * y - 1.0;
+        VFX_PRECISE float3 q = float3(wide * n.x, a1 * n.y, a2 * n.z);
         p = q;
     }
     else if (shape == 3 && plane)
     {
-        precise float turns = n.z * wide;
+        VFX_PRECISE float turns = n.z * wide;
         float2 round = turn(turns);
-        precise float px = n.x * wide;
+        VFX_PRECISE float px = n.x * wide;
         p = float3(px, 0, 0);
         d = float3(round.y, round.x, 0);
     }
     else if (shape == 3)
     {
-        precise float h = 1.0 - x * n.y;
-        precise float q = 1.0 - h * h;
+        VFX_PRECISE float h = 1.0 - x * n.y;
+        VFX_PRECISE float q = 1.0 - h * h;
         float s = root(max(q, 0.0));
         float2 round = turn(y);
-        precise float far = n.x * root(x);
-        precise float3 q0 = float3(round.x * far, 0.0, round.y * far);
-        precise float3 q1 = float3(s * round.x, h, s * round.y);
+        VFX_PRECISE float far = n.x * root(x);
+        VFX_PRECISE float3 q0 = float3(round.x * far, 0.0, round.y * far);
+        VFX_PRECISE float3 q1 = float3(s * round.x, h, s * round.y);
         p = q0;
         d = q1;
     }
@@ -814,8 +814,8 @@ void spot(uint row, uint flat, bool plane, uint flags, uint key, uint id, float 
         uint t = list + lo * 12;
         float3 e1 = book_f3(t + 4), e2 = book_f3(t + 7);
         float s = root(y);
-        precise float m1 = s * (1.0 - w);
-        precise float m2 = s * w;
+        VFX_PRECISE float m1 = s * (1.0 - w);
+        VFX_PRECISE float m2 = s * w;
         p = plus(plus(book_f3(t + 1), scaled(e1, m1)), scaled(e2, m2));
         d = unit_of(cross_of(e1, e2));
     }
@@ -869,7 +869,7 @@ void bear_cs(uint3 thread : SV_DispatchThreadID)
     {
         if ((flags & MOVES) != 0)
         {
-            precise float over = float(n + 1) - o.f0;
+            VFX_PRECISE float over = float(n + 1) - o.f0;
             float t = min(divided(over, o.f1), 1.0);
             float3 was = bed_f3(bed, B_BEFORE);
             from = plus(was, scaled(minus(from, was), t));
@@ -890,7 +890,7 @@ void bear_cs(uint3 thread : SV_DispatchThreadID)
     {
         if (o.kind == BURST || o.kind == FAMILY)
         {
-            precise float h = float(n) + 0.5;
+            VFX_PRECISE float h = float(n) + 0.5;
             xy = float2(divided(h, float(o.whole)), golden(n));
         }
         else
@@ -901,11 +901,11 @@ void bear_cs(uint3 thread : SV_DispatchThreadID)
     }
     float3 place, way;
     spot(row, flat, plane, flags, key, id, xy.x, xy.y, place, way);
-    precise float speed = pick(book_f2(row + E_SPEED), roll(key, id, FOR_START).y) * bed_f(bed, B_SPEED);
+    VFX_PRECISE float speed = pick(book_f2(row + E_SPEED), roll(key, id, FOR_START).y) * bed_f(bed, B_SPEED);
     float3 v = plus(scaled(spun(rotation, way), speed), scaled(speed_of, book_f(row + E_CARRY)));
     float3 start = plus(spun(rotation, place), from);
     float3 pull = book_f3(row + E_PULL);
-    precise float fallen = 0.5 * late * late;
+    VFX_PRECISE float fallen = 0.5 * late * late;
 
     Particle p;
     p.pos = plus(plus(start, scaled(v, late)), scaled(pull, fallen));
