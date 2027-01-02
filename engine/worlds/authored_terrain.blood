@@ -1,0 +1,471 @@
+/// Ordinary ground keeps authored edits separate from changes made during play.
+namespace worlds
+
+/// Optional authored input, beside the level in the asset folder: `Terrain.new(64, 0.5, edits: "yard.edits")`.
+pub struct TerrainSource { pub edits: str = "" }
+
+@derive(sack.Saved)
+priv struct GroundHeightChange { original: f32, value: f32 }
+@derive(sack.Saved)
+priv struct GroundPaintChange { original: u64, value: u64 }
+@derive(sack.Saved)
+priv struct GroundAuthored {
+    path: str = "", base: u64 = 0, frozen: bool = false, ready: bool = false, why: str = ""
+    @sack.Saved(skip: "only source text for guarded authoring Save")
+    before: str = ""
+    @sack.Saved(skip: "only the source file identity for guarded authoring Save")
+    existed: bool = false
+    @sack.Saved(skip: "only marks source text available for guarded authoring Save")
+    source_known: bool = false
+    revision: u64 = 1, materials: u64 = 0
+    heights: Map<u64, GroundHeightChange> = Map.new()
+    paints: Map<u64, GroundPaintChange> = Map.new()
+    geometry: Vec<u64> = [], colors: Vec<u64> = []
+}
+
+/// One final source-local height, not a brush motion.
+@derive(std.Json)
+pub struct GroundHeightSample { pub x: u32, pub z: u32, pub height: f32 }
+/// Four eight-bit material weights packed in order, with a total of at most 255. Zero chooses automatic material rules.
+@derive(std.Json)
+pub struct GroundPaintSample { pub x: u32, pub z: u32, pub mix: u32 }
+/// An atomic authored edit, sorted by z then x in each list. At most 65,536 samples belong to one gesture.
+@derive(std.Json)
+pub struct GroundSamplePacket { pub base: u64, pub before: u64, pub steps: u32 = 1, pub heights: Vec<GroundHeightSample> = [], pub paints: Vec<GroundPaintSample> = [] }
+
+@derive(std.Json)
+struct GroundAuthorInfo {
+    file: str, base: u64, revision: u64, size: u32, spacing: f32, ready: bool, why: str
+    existed: bool = false, source_known: bool = false, materials: Vec<str> = [], heights: u64 = 0, paints: u64 = 0
+}
+@derive(std.Json)
+struct GroundBrushRequest {
+    base: u64, before: u64, x: f32, z: f32, radius: f32, strength: f32, soft: f32 = 0.5
+    tool: str = "raise", level: f32 = 0.0, material: u32 = 0
+    from: Vec<f32> = []
+}
+@derive(std.Json)
+struct GroundProbeRequest { from: Vec<f32>, toward: Vec<f32>, radius: f32 = 1.0, soft: f32 = 0.5 }
+@derive(std.Json)
+struct GroundProbeReply { at: Vec<f32> = [], ring: Vec<Vec<f32>> = [], inner: Vec<Vec<f32>> = [] }
+
+fn ground_author_info(t: Terrain) -> GroundAuthorInfo {
+    let info = GroundAuthorInfo { file: "", base: 0, revision: 0, size: t.size, spacing: t.spacing, ready: false,
+        why: "Make this ground with `worlds.Terrain.new(${t.size}, ${t.spacing}, edits: \"ground.edits\")` to sculpt and save it." }
+    info.materials = [m.name.clone() for m in t.materials]
+    if !t.authored.is_empty() {
+        let a = t.authored[0]
+        info.file = a.path.clone(); info.base = a.base; info.revision = a.revision; info.ready = a.ready; info.why = a.why.clone()
+        info.existed = a.existed; info.heights = a.heights.len(); info.paints = a.paints.len()
+        info.source_known = a.source_known
+        if !a.ready && info.why.is_empty() { info.why = "Waiting for `${a.path}` before sculpting." }
+    }
+    info
+}
+
+fn brush_weight(distance: f32, soft: f32) -> f32 {
+    if distance >= 1.0 { return 0.0 }
+    let edge = std.num.clamp(soft, 0.0, 1.0)
+    if edge <= 0.0 || distance <= 1.0 - edge { return 1.0 }
+    let at = std.num.clamp((1.0 - distance) / edge, 0.0, 1.0)
+    at * at * (3.0 - 2.0 * at)
+}
+
+fn authored_brush(t: Terrain, request: GroundBrushRequest) -> (GroundSamplePacket, str) {
+    let packet = GroundSamplePacket { base: request.base, before: request.before }
+    if t.authored.is_empty() || !t.authored[0].ready { return (packet, ground_author_info(t).why) }
+    if request.base != t.authored[0].base || request.before != t.authored[0].revision { return (packet, "This authored ground changed. Start the gesture again.") }
+    if ![request.x, request.z, request.radius, request.strength, request.soft, request.level].all({ n => n.is_finite() }) || request.radius <= 0.0 || request.strength <= 0.0 || request.soft < 0.0 || request.soft > 1.0 { return (packet, "A ground brush needs finite positive size and strength, and a soft edge from 0 to 1.") }
+    if !(request.tool is "raise" | "lower" | "flatten" | "smooth" | "material") { return (packet, "Choose Raise, Lower, Flatten, Smooth or Material.") }
+    let painting = request.tool == "material"
+    if !request.from.is_empty() && (request.from.len() != 2 || !request.from.all({ n => n.is_finite() })) { return (packet, "A ground stroke needs a finite starting point.") }
+    let from = if request.from.is_empty() { math.Vec2.new(request.x, request.z) } else { math.Vec2.new(request.from[0], request.from[1]) }
+    let to = math.Vec2.new(request.x, request.z)
+    let along = to.sub(from); let length2 = along.dot(along)
+    if painting && (request.material >= 4 || request.material.to_u64() >= t.materials.len()) { return (packet, "Choose one of this ground's first four materials.") }
+    let last = t.size.to_i32() - if painting { 1 } else { 0 }
+    let x0 = std.num.clamp(floor_i32((std.num.min(from.x, to.x) - request.radius) / t.spacing), 0, last)
+    let z0 = std.num.clamp(floor_i32((std.num.min(from.y, to.y) - request.radius) / t.spacing), 0, last)
+    let x1 = std.num.clamp(floor_i32((std.num.max(from.x, to.x) + request.radius) / t.spacing) + 1, 0, last)
+    let z1 = std.num.clamp(floor_i32((std.num.max(from.y, to.y) + request.radius) / t.spacing) + 1, 0, last)
+    if (x1 - x0 + 1).to_u64() * (z1 - z0 + 1).to_u64() > 65536 { return (packet, "This brush reaches more than 65,536 samples. Reduce its size.") }
+    let guard: Set<(u32, u32)> = Set.new()
+    for z in [std.num.max(z0 - 1, 0), std.num.min(z1 + 1, t.size.to_i32())] {
+        for x in [std.num.max(x0 - 1, 0), std.num.min(x1 + 1, t.size.to_i32())] { authored_tiles(t, x.to_u32(), z.to_u32(), mut guard) }
+    }
+    // Include all chunks between the corners, not only the rim of a large brush.
+    for z in std.num.max((z0 - 2) / 32, 0)..=std.num.min((z1 + 2) / 32, (t.size / 32).to_i32() - 1) {
+        for x in std.num.max((x0 - 2) / 32, 0)..=std.num.min((x1 + 2) / 32, (t.size / 32).to_i32() - 1) { let _ = guard.insert((x.to_u32(), z.to_u32())) }
+    }
+    let conflict = authored_conflict(t, guard.items_view()); if !conflict.is_empty() { return (packet, conflict) }
+    for z in z0..=z1 { for x in x0..=x1 {
+        let at = if painting { 0.5 } else { 0.0 }
+        let point = math.Vec2.new((x.to_f32() + at) * t.spacing, (z.to_f32() + at) * t.spacing)
+        let part = if length2 > 0.0 { std.num.clamp(point.sub(from).dot(along) / length2, 0.0, 1.0) } else { 0.0 }
+        let weight = brush_weight(point.distance(from.add(along.scale(part))) / request.radius, request.soft)
+        if weight == 0.0 { continue }
+        if painting {
+            let old = t.painted(x, z)
+            let target = math.Vec4.new(if request.material == 0 { 1.0 } else { 0.0 }, if request.material == 1 { 1.0 } else { 0.0 }, if request.material == 2 { 1.0 } else { 0.0 }, if request.material == 3 { 1.0 } else { 0.0 })
+            let alpha = std.num.min(request.strength * weight, 1.0)
+            let mix = mix_word(old.scale(1.0 - alpha).add(target.scale(alpha)))
+            if mix != mix_word(old) { packet.paints.push(GroundPaintSample { x: x.to_u32(), z: z.to_u32(), mix }) }
+        } else {
+            let old = t.at(x, z)
+            let alpha = std.num.min(request.strength * weight, 1.0)
+            let height = match request.tool {
+                "raise" => old + request.strength * weight
+                "lower" => old - request.strength * weight
+                "flatten" => old + (request.level - old) * alpha
+                _ => old + ((t.at(x - 1, z) + t.at(x + 1, z) + t.at(x, z - 1) + t.at(x, z + 1)) * 0.25 - old) * alpha
+            }
+            if height != old && height.is_finite() { packet.heights.push(GroundHeightSample { x: x.to_u32(), z: z.to_u32(), height }) }
+        }
+    } }
+    (packet, "")
+}
+
+fn authored_probe(t: Terrain, request: GroundProbeRequest) -> GroundProbeReply {
+    let reply = GroundProbeReply {}
+    if request.from.len() != 3 || request.toward.len() != 3 || !request.from.all({ n => n.is_finite() }) || !request.toward.all({ n => n.is_finite() }) || !(request.radius > 0.0 && request.radius.is_finite()) { return reply }
+    let from = math.Vec3.new(request.from[0], request.from[1], request.from[2])
+    let direction = math.Vec3.new(request.toward[0], request.toward[1], request.toward[2]).normalize_or_zero()
+    let .Some(hit) = t.ray(from, direction, 2000000.0) else { return reply }
+    reply.at = [hit.at.x, hit.at.y, hit.at.z]
+    for radius in [request.radius, request.radius * (1.0 - std.num.clamp(request.soft, 0.0, 1.0))] {
+        let ring: Vec<Vec<f32>> = []
+        for n in 0..=64 {
+            let angle = n.to_f32() * (2.0 * std.f32.PI / 64.0)
+            let x = hit.at.x + std.f32.cos(angle) * radius; let z = hit.at.z + std.f32.sin(angle) * radius
+            if t.height(x, z) is .Some(y) { ring.push([x, y + 0.015, z]) } else { ring.push([]) }
+        }
+        if reply.ring.is_empty() { reply.ring = move ring } else { reply.inner = move ring }
+    }
+    reply
+}
+
+fn inspect_authored_terrain(mut t: Terrain, mut q: sack.Inspection) {
+    q.handled = true; q.kind = "sculpt"
+    match q.what {
+        "show" => q.data = std.json.encode(ground_author_info(t))
+        "probe" => {
+            let request = std.json.decode<GroundProbeRequest>(q.value) catch { _ => { q.why = "The ground pointer could not be read."; return } }
+            q.data = std.json.encode(authored_probe(t, request))
+        }
+        "brush" => {
+            let request = std.json.decode<GroundBrushRequest>(q.value) catch { _ => { q.why = "The ground brush could not be read."; return } }
+            let (packet, why) = authored_brush(t, request); q.why = why.clone(); q.data = std.json.encode(packet)
+        }
+        "samples1" => {
+            if q.value.len() > 8 * 1024 * 1024 { q.why = "One ground gesture exceeds its 8 MiB packet bound."; return }
+            let packet = std.json.decode<GroundSamplePacket>(q.value) catch { _ => { q.why = "The final ground samples could not be read."; return } }
+            q.why = t.apply_authored(packet)
+        }
+        "draft" => {
+            if t.authored.is_empty() || !t.authored[0].source_known { q.why = "Reload the ground's source file before saving from this restored snapshot."; return }
+            q.data = std.json.encode(GroundFileDraft { file: t.authored[0].path.clone(), before: t.authored[0].before.clone(), after: t.authored_text(), existed: t.authored[0].existed })
+        }
+        "written" => {
+            if !t.authored.is_empty() && q.value == t.authored_text() { t.authored[0].before = q.value.clone(); t.authored[0].existed = true; t.authored[0].source_known = true }
+        }
+        _ => q.why = "This ground editor command is not available."
+    }
+}
+
+@derive(std.Json)
+struct GroundFileDraft { file: str, before: str, after: str, existed: bool }
+
+fn ground_words(line: str) -> Vec<str> {
+    let start = line.find("#") ?? line.len()
+    let normalized = line[0..start].clone().replace("\t", " ")
+    let out: Vec<str> = []
+    for word in normalized.trim().split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}
+
+fn ground_bytes(word: u32) -> str { "${word & 255},${(word >> 8) & 255},${(word >> 16) & 255},${word >> 24}" }
+
+fn ground_mix_text(word: str) -> Option<u32> {
+    let values = word.split(",")
+    if values.len() != 4 { return .None }
+    let mix: u32 = 0; let total: u64 = 0
+    for k in 0..4 {
+        let value = std.num.parse_u64(values[k]) catch { _ => return .None }
+        if value > 255 { return .None }
+        total += value; mix |= value.to_u32() << (k.to_u32() * 8)
+    }
+    if total > 255 { .None } else { .Some(mix) }
+}
+
+fn load_authored_text(mut t: Terrain, text: str) -> str {
+    if text.len() > 16 * 1024 * 1024 { return "The ground edits file exceeds 16 MiB. Split this ground before authoring more samples." }
+    let heights: Vec<GroundHeightSample> = []; let paints: Vec<GroundPaintSample> = []
+    let header = false; let seen: Set<(str, u32)> = Set.new()
+    let line_number: u64 = 0
+    for line in text.split("\n") {
+        line_number += 1
+        let words = ground_words(line)
+        if words.is_empty() { continue }
+        if !header {
+            if words.len() != 5 || words[0] != "ground-edits" || words[1] != "1" { return "Ground edits need a `ground-edits 1 BASE SIZE SPACING` header before their rows." }
+            let base = std.num.parse_u64(words[2]) catch { _ => return "The base number in the ground edits header is not valid." }
+            let size = std.num.parse_u64(words[3]) catch { _ => return "The size in the ground edits header is not valid." }
+            let spacing = std.num.parse_f32(words[4]) catch { _ => return "The spacing in the ground edits header is not valid." }
+            if base != t.authored[0].base || size != t.size.to_u64() || spacing != t.spacing {
+                return "The base ground for `${t.authored[0].path}` changed. These edits belong to the previous ground. Restore that base or explicitly create a new edits file; nothing was applied."
+            }
+            header = true; continue
+        }
+        if words.len() < 3 || !(words[0] is "height" | "paint") { return "Ground edits line $line_number needs `height ROW X:HEIGHT ...` or `paint ROW X:R,G,B,A ...`." }
+        let row = std.num.parse_u64(words[1]) catch { _ => return "Ground edits line $line_number has an invalid row." }
+        let maximum = if words[0] == "height" { t.size.to_u64() } else { t.size.to_u64() - 1 }
+        if row > maximum || !seen.insert((words[0].clone(), row.to_u32())) { return "Ground edits line $line_number repeats a row or lies outside the ground." }
+        let previous: Option<u64> = .None
+        for at in 2..words.len() {
+            let pair = words[at].split(":")
+            if pair.len() != 2 { return "Ground edits line $line_number needs X:VALUE pairs." }
+            let x = std.num.parse_u64(pair[0]) catch { _ => return "Ground edits line $line_number has an invalid column." }
+            if x > maximum || previous is .Some(old) && x <= old { return "Ground edits line $line_number needs sorted, unique columns inside the ground." }
+            previous = .Some(x)
+            if words[0] == "height" {
+                let height = std.num.parse_f32(pair[1]) catch { _ => return "Ground edits line $line_number has an invalid height." }
+                if !height.is_finite() { return "Ground edits line $line_number needs finite heights." }
+                heights.push(GroundHeightSample { x: x.to_u32(), z: row.to_u32(), height })
+            } else {
+                let .Some(mix) = ground_mix_text(pair[1]) else { return "Ground edits line $line_number needs four byte weights totalling at most 255." }
+                paints.push(GroundPaintSample { x: x.to_u32(), z: row.to_u32(), mix })
+            }
+            if heights.len() + paints.len() > 1048576 { return "The ground edits file exceeds 1,048,576 changed samples. Split this ground before authoring more." }
+        }
+    }
+    if !header { return "The ground edits file has no version header. Create a new edits file explicitly or restore the existing file." }
+    heights.sort_by { a, b => if a.z == b.z { a.x.cmp(b.x) } else { a.z.cmp(b.z) } }
+    paints.sort_by { a, b => if a.z == b.z { a.x.cmp(b.x) } else { a.z.cmp(b.z) } }
+    t.authored[0].ready = true
+    let h: u64 = 0; let p: u64 = 0
+    while h < heights.len() || p < paints.len() {
+        let h_end = std.num.min(h + 65536, heights.len())
+        let p_end = std.num.min(p + 65536 - (h_end - h), paints.len())
+        let packet = GroundSamplePacket { base: t.authored[0].base, before: t.authored[0].revision, heights: heights.slice(h, h_end), paints: paints.slice(p, p_end) }
+        let why = t.apply_authored(packet)
+        if !why.is_empty() { t.authored[0].ready = false; return why }
+        h = h_end; p = p_end
+    }
+    ""
+}
+
+fn authored_rows(t: Terrain) -> Map<str, str> {
+    let rows: Map<str, str> = Map.new()
+    let keys = t.authored[0].heights.keys().clone(); keys.sort_by { a, b => a.cmp(b) }
+    for k in keys {
+        let (x, z) = (k % (t.size + 1).to_u64(), k / (t.size + 1).to_u64())
+        let key = "height $z"; let line = rows.lookup(key) ?? key.clone()
+        line.push(" $x:${std.json.encode((t.authored[0].heights.lookup(k) ?? GroundHeightChange { original: 0.0, value: 0.0 }).value)}")
+        rows.insert(key, line)
+    }
+    let keys = t.authored[0].paints.keys().clone(); keys.sort_by { a, b => a.cmp(b) }
+    for k in keys {
+        let (x, z) = (k % t.size.to_u64(), k / t.size.to_u64())
+        let key = "paint $z"; let line = rows.lookup(key) ?? key.clone()
+        let word = ((t.authored[0].paints.lookup(k) ?? GroundPaintChange { original: 0, value: 0 }).value >> 8).to_u32()
+        line.push(" $x:${ground_bytes(word)}"); rows.insert(key, line)
+    }
+    rows
+}
+
+fn canonical_ground_row(line: str) -> str {
+    let words = ground_words(line)
+    if words.len() < 3 || !(words[0] is "height" | "paint") { return "" }
+    let z = std.num.parse_u64(words[1]) catch { _ => return "" }
+    let out = "${words[0]} $z"
+    for at in 2..words.len() {
+        let pair = words[at].split(":"); if pair.len() != 2 { return "" }
+        let x = std.num.parse_u64(pair[0]) catch { _ => return "" }
+        if words[0] == "height" {
+            let height = std.num.parse_f32(pair[1]) catch { _ => return "" }
+            out.push(" $x:${std.json.encode(height)}")
+        } else { let .Some(mix) = ground_mix_text(pair[1]) else { return "" }; out.push(" $x:${ground_bytes(mix)}") }
+    }
+    out
+}
+
+/// Compact reviewable rows for the authored overlay. Play's craters, holes and paint are never scanned into this file.
+/// Comments and unchanged row bytes from a loaded edits file are retained.
+pub fn Terrain.authored_text(t: Terrain) -> str {
+    if t.authored.is_empty() || !t.authored[0].ready { return "" }
+    let author = t.authored[0]
+    let rows = authored_rows(t)
+    let out = ""; let changed = false
+    if author.before.is_empty() {
+        out.push("# Authored ground edits. Heights and material weights use local grid coordinates.\nground-edits 1 ${author.base} ${t.size} ${t.spacing}\n")
+        changed = true
+    } else {
+        let lines = author.before.split("\n")
+        for at in 0..lines.len() {
+            let line = lines[at]
+            let words = ground_words(line)
+            if words.len() >= 2 && words[0] is "height" | "paint" {
+                let key = "${words[0]} ${words[1]}"
+                if rows.lookup(key) is .Some(replacement) {
+                    if canonical_ground_row(line) == replacement { out.push(line) }
+                    else {
+                        out.push(replacement)
+                        let comment = line.find("#") ?? line.len()
+                        if comment < line.len() { out.push(" ${line[comment..line.len()]}") } else if line.ends_with("\r") { out.push("\r") }
+                        changed = true
+                    }
+                    let _ = rows.shift_remove(key)
+                } else {
+                    let comment = line.find("#") ?? line.len()
+                    if comment < line.len() { out.push(line[comment..line.len()]) }
+                    changed = true
+                }
+            } else { out.push(line) }
+            if at + 1 < lines.len() { out.push("\n") }
+        }
+    }
+    let keys = rows.keys().clone()
+    for key in keys { if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }; out.push("${rows.lookup(key) ?? ""}\n"); changed = true }
+    if !changed { author.before.clone() } else { out }
+}
+
+@overflow(wrap)
+fn ground_word(sum: u64, word: u64) -> u64 { (sum ^ word) * 1099511628211 }
+
+fn ground_material_mark(t: Terrain) -> u64 {
+    let mark: u64 = 14695981039346656037
+    for m in t.materials {
+        mark = ground_word(mark, std.hash.xxh64(std.bytes.of_str(m.name), 0))
+        for value in [m.from, m.to, m.soft, m.flat, m.steep, m.soft_slope, m.weight] { mark = ground_word(mark, value.to_bits().to_u64()) }
+    }
+    mark
+}
+
+fn authored_base(t: Terrain) -> u64 {
+    let mark = ground_word(ground_word(ground_material_mark(t), t.size.to_u64()), t.spacing.to_bits().to_u64())
+    for k in 0..t.marks.len() { mark = ground_word(ground_word(mark, t.marks[k]), t.colors[k]) }
+    mark
+}
+
+fn freeze_authored(mut t: Terrain) {
+    if t.authored.is_empty() || t.authored[0].frozen { return }
+    let base = authored_base(t); let material = ground_material_mark(t)
+    t.authored[0].base = base; t.authored[0].materials = material
+    t.authored[0].geometry = t.marks.clone(); t.authored[0].colors = t.colors.clone(); t.authored[0].frozen = true
+}
+
+fn authored_tiles(t: Terrain, x: u32, z: u32, mut out: Set<(u32, u32)>) {
+    let last = (t.size / 32).to_i32() - 1
+    for b in std.num.max((z.to_i32() - 2) / 32, 0)..=std.num.min((z.to_i32() + 1) / 32, last) {
+        for a in std.num.max((x.to_i32() - 2) / 32, 0)..=std.num.min((x.to_i32() + 1) / 32, last) { let _ = out.insert((a.to_u32(), b.to_u32())) }
+    }
+}
+
+fn authored_conflict(t: Terrain, tiles: [(u32, u32)]) -> str {
+    let author = t.authored[0]
+    if ground_material_mark(t) != author.materials { return "This ground's material rules changed during play. Restart before sculpting. Go keeps play's changes." }
+    let across = t.size / 32
+    for (x, z) in tiles {
+        let k = (z * across + x).to_u64()
+        if t.marks[k] != author.geometry[k] || t.colors[k] != author.colors[k] {
+            return "Ground chunk ($x, $z) changed during play. Restart from the authored ground before sculpting here. Go keeps play's changes; they are never saved as authored edits."
+        }
+    }
+    ""
+}
+
+fn authored_refresh(mut t: Terrain, tiles: [(u32, u32)]) {
+    for (x, z) in tiles {
+        let (a, b) = (x.to_i32() * 32, z.to_i32() * 32)
+        // This interior range chooses exactly this tile; its cached bounds and halo marks cover the entire tile.
+        touch(mut t, a + 2, b + 2, a + 30, b + 30)
+        touch_paint(mut t, (a + 2, b + 2, a + 30, b + 30))
+        let k = (z * (t.size / 32) + x).to_u64()
+        t.authored[0].geometry[k] = t.marks[k]; t.authored[0].colors[k] = t.colors[k]
+    }
+}
+
+fn packed_paint(t: Terrain, k: u64) -> u64 { t.paint[k].to_u64() | (if t.mixes.is_empty() { 0u64 } else { t.mixes[k].to_u64() }) << 8 }
+
+/// Applies final authored samples. Runtime-changed chunks are refused before any sample changes.
+pub fn Terrain.apply_authored(mut t: Terrain, packet: GroundSamplePacket) -> str {
+    if t.authored.is_empty() { return "Bind this ground with edits: \"ground.edits\" in Terrain.new before sculpting." }
+    if !t.authored[0].ready { return if t.authored[0].why.is_empty() { "Wait for the ground's edits file." } else { t.authored[0].why.clone() } }
+    if packet.base != t.authored[0].base { return "The base ground changed. These edits belong to the previous ground. Restore that base or explicitly create a new edits file." }
+    if packet.before != t.authored[0].revision { return "This authored ground changed since the gesture began. Start the gesture again." }
+    if packet.steps == 0 || packet.steps > 65536 || packet.before > std.u64.MAX - packet.steps.to_u64() { return "One ground gesture contains 1 to 65,536 brush moves. End this drag and begin another." }
+    if packet.heights.len() + packet.paints.len() == 0 || packet.heights.len() + packet.paints.len() > 65536 { return "One ground gesture changes 1 to 65,536 samples. Use a smaller brush or shorter drag." }
+    let tiles: Set<(u32, u32)> = Set.new()
+    let previous: Option<(u32, u32)> = .None
+    for h in packet.heights {
+        if h.x > t.size || h.z > t.size || !h.height.is_finite() { return "A ground height needs a finite value at a sample inside this ground." }
+        if previous is .Some(p) && (h.z < p.1 || h.z == p.1 && h.x <= p.0) { return "Ground heights must be sorted by row and column, without repeats." }
+        previous = .Some((h.x, h.z)); authored_tiles(t, h.x, h.z, mut tiles)
+    }
+    previous = .None
+    for p in packet.paints {
+        if p.x >= t.size || p.z >= t.size || (p.mix & 255) + ((p.mix >> 8) & 255) + ((p.mix >> 16) & 255) + (p.mix >> 24) > 255 { return "A ground material needs four byte weights totalling at most 255, at a cell inside this ground." }
+        if previous is .Some(old) && (p.z < old.1 || p.z == old.1 && p.x <= old.0) { return "Ground materials must be sorted by row and column, without repeats." }
+        previous = .Some((p.x, p.z)); authored_tiles(t, p.x, p.z, mut tiles)
+    }
+    let chosen = tiles.items_view()
+    let conflict = authored_conflict(t, chosen); if !conflict.is_empty() { return conflict }
+    let total = t.authored[0].heights.len() + t.authored[0].paints.len()
+    for h in packet.heights {
+        let k = h.z.to_u64() * (t.size + 1).to_u64() + h.x.to_u64()
+        if t.authored[0].heights.lookup(k) is .Some(old) { if h.height == old.original { total -= 1 } }
+        else if h.height != t.heights[k] { total += 1 }
+    }
+    for p in packet.paints {
+        let k = p.z.to_u64() * t.size.to_u64() + p.x.to_u64()
+        let value = p.mix.to_u64() << 8
+        if t.authored[0].paints.lookup(k) is .Some(old) { if value == old.original { total -= 1 } }
+        else if value != packed_paint(t, k) { total += 1 }
+    }
+    if total > 1048576 { return "This ground already reaches its 1,048,576 authored sample limit. Undo or discard some edits before adding more." }
+    if !packet.paints.is_empty() && t.mixes.is_empty() { t.mixes = [if p > 0 { 255u32 } else { 0u32 } for p in t.paint] }
+    for h in packet.heights {
+        let k = h.z.to_u64() * (t.size + 1).to_u64() + h.x.to_u64()
+        let original = if t.authored[0].heights.lookup(k) is .Some(old) { old.original } else { t.heights[k] }
+        t.heights[k] = h.height
+        if h.height == original { let _ = t.authored[0].heights.remove(k) } else { t.authored[0].heights.insert(k, GroundHeightChange { original, value: h.height }) }
+    }
+    for p in packet.paints {
+        let k = p.z.to_u64() * t.size.to_u64() + p.x.to_u64()
+        let original = if t.authored[0].paints.lookup(k) is .Some(old) { old.original } else { packed_paint(t, k) }
+        let value = p.mix.to_u64() << 8
+        t.paint[k] = 0; t.mixes[k] = p.mix
+        if value == original { let _ = t.authored[0].paints.remove(k) } else { t.authored[0].paints.insert(k, GroundPaintChange { original, value }) }
+    }
+    authored_refresh(mut t, chosen)
+    t.authored[0].revision += packet.steps.to_u64()
+    ""
+}
+
+impl sack.Loads for Terrain {
+    fn load_assets(mut t: Terrain, mut cx: sack.Ctx) -> bool {
+        if t.authored.is_empty() || t.authored[0].ready { return true }
+        if !t.authored[0].path.ends_with(".edits") { t.authored[0].why = "Bind authored ground to a .edits asset, for example `worlds.Terrain.new(${t.size}, ${t.spacing}, edits: \"yard.edits\")`." }
+        if !t.authored[0].why.is_empty() { cx.problems.note("worlds", t.authored[0].why); return false }
+        freeze_authored(mut t)
+        let path = t.authored[0].path.clone()
+        let .Some(file) = cx.files.take(path, max_bytes: 16 * 1024 * 1024) else { return false }
+        // A missing optional edits asset starts from the base. Other read failures never become empty edits.
+        if !file.ok() {
+            let reason = file.why.lower()
+            if reason.contains("no such file") || reason.contains("not found") || reason.contains("http 404") || reason.contains("status 404") || reason.starts_with("there is no `") && reason.contains("in the asset folder") {
+                t.authored[0].ready = true
+                t.authored[0].source_known = true
+                cx.problems.note("worlds", "No authored ground edits at `$path` yet. The base is loaded; sculpt and Save to create this file.")
+                return true
+            }
+            t.authored[0].why = "Could not read authored ground edits `$path`: ${file.why}. No authored edits were applied."
+            cx.problems.note("worlds", t.authored[0].why); return false
+        }
+        let text = std.text.from_utf8(file.bytes) catch { _ => { t.authored[0].why = "Ground edits `$path` are not UTF-8 text."; return false } }
+        let why = load_authored_text(mut t, text)
+        if !why.is_empty() { t.authored[0].why = why.clone(); cx.problems.note("worlds", why); return false }
+        t.authored[0].before = text.clone(); t.authored[0].existed = true; t.authored[0].ready = true; t.authored[0].source_known = true
+        true
+    }
+}

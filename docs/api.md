@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 217 types and 558 functions, in the namespace `sack`.
+Every game has it. These are its 218 types and 561 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -119,6 +119,7 @@ Every game has it. These are its 217 types and 558 functions, in the namespace `
 | `aloud` | Menus that are read aloud, for somebody who cannot see them or cannot read them well |
 | `arrangement` | Atomic recorded entity arrangements, with an exact before-state guard and part ownership checks |
 | `arriving` | How a loading page waits for the first picture of a game |
+| `asset_inputs` | Authored data takes ordinary file replies before gameplay sees it |
 | `bodies` | The small part of a physics package that another module needs to read and push a body |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `captions` | Words for sounds on a temporary plate, or in an optional reserved band |
@@ -237,6 +238,8 @@ pub trait World {
     fn begin(mut w: Self, stage: Stage) {}
     /// Prepares resource loans after the last update, before the read-only draw. Derived for resources marked `presents`.
     fn picture(mut w: Self, mut scene: Scene) {}
+    /// Accepts authored file replies before fixed steps. Unmarked worlds compile to a constant true.
+    fn load_assets(mut w: Self, mut cx: Ctx) -> bool { true }
     /// The engine calls it around a step and around the hooks after it, to show what moves between two steps. A world that is
     /// written by hand passes it on to the world that it holds.
     fn between(mut w: Self, mut x: Between) {}
@@ -311,6 +314,8 @@ pub trait World {
 
 /// A mark on the type of a resource or part, read by the world's derive without reading its private fields.
 pub struct WorldAttrs {
+    /// This resource or component implements `sack.Loads` for authored assets.
+    pub loads: bool = false
     /// This resource implements `sack.Presents`. Its picture bookkeeping is prepared before draw, without stepping it.
     pub presents: bool = false
     /// Hold the first fixed step until this resource or part has shown its opening page. It need not derive World.
@@ -4046,6 +4051,25 @@ pub fn Awaited.note(mut a: Awaited, names: Vec<str>)
 
 /// The answer for `FrameIn.picture`. `is_coming` says whether something is on its way and cannot be shown yet.
 pub fn Awaited.answer(a: Awaited, is_coming: (str) -> bool) -> Arriving
+```
+
+## `asset_inputs.blood`: Authored data takes ordinary file replies before gameplay sees it
+
+```blood
+/// A marked resource or component accepts authored assets before a fixed step.
+/// Its type says `@sack.World(loads: true)`. Waiting returns false; no clock or host service is available here.
+pub trait Loads {
+    fn load_assets(mut value: Self, mut cx: Ctx) -> bool
+}
+
+/// Called by derived worlds for marked resources.
+pub fn load_assets<T: Loads>(mut value: T, mut cx: Ctx) -> bool
+
+/// Called by derived worlds for marked component stores. Every independent request gets its turn.
+pub fn load_asset_store<T: Loads + std.Storable>(mut store: Store<T>, mut cx: Ctx) -> bool
+
+/// Called by derived worlds: marked components can also answer bounded ordinary recorded edits.
+pub fn inspect_asset_store<T: Loads + Dump + std.Storable>(mut store: Store<T>, path: str, mut q: Inspection)
 ```
 
 ## `bodies.blood`: The small part of a physics package that another module needs to read and push a body

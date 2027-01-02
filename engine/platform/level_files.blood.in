@@ -7,8 +7,15 @@ pub service LevelFiles { fn level_file(request: inspect.LevelRequest) -> inspect
 pub fn level_file_in(root: str, request: inspect.LevelRequest) -> inspect.LevelReply needs { std.sys.Fs } {
     let reply = inspect.LevelReply { number: request.number, file: request.file.clone() }
     if sack.path_fault(request.file) is .Some(why) { reply.why = why.clone(); return reply }
-    if !request.file.ends_with(".level") { reply.why = "Choose the original .level file."; return reply }
-    let got = read_inside(root, sack.FileWant { path: request.file.clone(), max_bytes: 268435455 })
+    let edits = request.file.ends_with(".edits")
+    if !request.file.ends_with(".level") && !edits { reply.why = "Choose the original .level or ground .edits file."; return reply }
+    let maximum: u64 = if edits { 16 * 1024 * 1024 } else { 268435455 }
+    if request.after.len() > maximum { reply.why = "This source draft exceeds its $maximum byte limit."; return reply }
+    if request.operation == .Create {
+        if !edits || !request.before.is_empty() { reply.why = "Only a new ground .edits file can use Create."; return reply }
+        return create_ground_edits(root, request)
+    }
+    let got = read_inside(root, sack.FileWant { path: request.file.clone(), max_bytes: maximum })
     if !got.ok() { reply.why = got.why.clone(); return reply }
     if request.operation == .Read { reply.bytes = got.bytes.clone(); return reply }
     if !std.bytes.eq(got.bytes, request.before) { reply.why = "The file changed on disk. Your changes are still here. Reload and restart before saving against that file."; return reply }
@@ -23,7 +30,7 @@ pub fn level_file_in(root: str, request: inspect.LevelRequest) -> inspect.LevelR
         defer { let _ = try std.sys.Fs.lock(fd, .Unlock) }
         let held = std.sys.Fs.stat_fd(fd)?
         let named = std.sys.Fs.stat(path)?
-        let current = std.sys.Fs.read_regular_bounded_fd(fd, 268435455)?
+        let current = std.sys.Fs.read_regular_bounded_fd(fd, maximum)?
         if held.dev != named.dev || held.inode != named.inode || held.inode_hi != named.inode_hi || !std.bytes.eq(current.view_of(), request.before) {
             false
         } else { std.sys.Fs.write_atomic(path, request.after)?; true }
@@ -32,6 +39,43 @@ pub fn level_file_in(root: str, request: inspect.LevelRequest) -> inspect.LevelR
         .Ok(true) => { reply.bytes = request.after.clone() }
         .Ok(false) => { reply.why = "The file changed on disk. Your changes are still here. Reload and restart before saving against that file." }
         .Err(error) => { reply.why = "The level could not be saved (${error.kind}). Check that the file is writable. Your changes are still here." }
+    }
+    reply
+}
+
+fn create_ground_edits(root: str, request: inspect.LevelRequest) -> inspect.LevelReply needs { std.sys.Fs } {
+    let reply = inspect.LevelReply { number: request.number, file: request.file.clone() }
+    let folder = std.sys.Fs.resolve(root) catch { _ => { reply.why = "The asset folder cannot be found. Your ground draft is still here."; return reply } }
+    let parts = request.file.split("/")
+    let relative = std.text.join(parts.slice(0, parts.len() - 1), "/")
+    let parent = std.sys.Fs.resolve(if relative.is_empty() { folder.clone() } else { "$folder/$relative" }) catch { _ => { reply.why = "The folder beside the level does not exist. Your ground draft is still here."; return reply } }
+    if parent != folder && !is_inside(folder, parent) { reply.why = "The edits file leads outside the asset folder. Your ground draft is still here."; return reply }
+    let path = "$parent/${parts[parts.len() - 1]}"
+    let result = try {
+        // Exclusive creation reserves a missing name. It cannot replace an existing file or link.
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let held = std.sys.Fs.stat_fd(fd)?
+        let written = false
+        defer if !written {
+            // Only our still-empty reservation may be removed after a failed atomic write.
+            let named = try std.sys.Fs.stat(path)
+            if named is .Ok(now) && now.dev == held.dev && now.inode == held.inode && now.inode_hi == held.inode_hi {
+                let bytes = try std.sys.Fs.read_regular_bounded_fd(fd, 16 * 1024 * 1024)
+                if bytes is .Ok(current) && current.len() == 0 { let _ = try std.sys.Fs.remove(path) }
+            }
+        }
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        defer { let _ = try std.sys.Fs.lock(fd, .Unlock) }
+        let named = std.sys.Fs.stat(path)?
+        let empty = std.sys.Fs.read_regular_bounded_fd(fd, 16 * 1024 * 1024)?
+        if held.dev != named.dev || held.inode != named.inode || held.inode_hi != named.inode_hi || empty.len() != 0 { false }
+        else { std.sys.Fs.write_atomic(path, request.after)?; written = true; true }
+    }
+    match result {
+        .Ok(true) => reply.bytes = request.after.clone()
+        .Ok(false) => reply.why = "The edits file appeared or changed while saving. Reload and review it; your ground draft is still here."
+        .Err(error) => reply.why = "The edits file already exists or could not be created (${error.kind}). Reload and review before saving; your ground draft is still here."
     }
     reply
 }

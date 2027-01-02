@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 34 types and 49
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 37 types and 50
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
@@ -17,8 +17,10 @@ functions of the package, in the namespace `inspect`.
 | `panel` | The panel: what it shows, and how it is laid out |
 | `past` | The last half minute of a run |
 | `pick` | What is under a place in the picture, and where that is |
+| `picture` | External render passes see the stopped preview as well as ordinary scene drawing does |
 | `placing` | A stopped edit session |
 | `run` | The loop of a game that somebody looks into |
+| `sculpting` | Stopped terrain brushes record final authored samples |
 | `whose` | Which entity something in the picture belongs to |
 
 ## `building.blood`: Kinds, placement and structural gestures of a stopped authoring session
@@ -131,7 +133,7 @@ pub fn HandleFrame.draw(f: HandleFrame, mut scene: sack.Scene, hover: Option<Han
 
 ```blood
 @derive(Copy, Eq)
-pub enum LevelOperation { Read, Save }
+pub enum LevelOperation { Read, Save, Create }
 
 /// A guarded source operation. Save compares every original byte before replacing the file.
 pub struct LevelRequest {
@@ -256,6 +258,8 @@ pub enum Ask {
     ArrangeBuild, ArrangeSearch(str), ArrangeKind(u64), ArrangeFile(u64), ArrangeValue(str, str), ArrangeChoose(str)
     ArrangeArm, ArrangeCancel, ArrangeDuplicate, ArrangeDelete, ArrangeRemove, ArrangeAdopt
     PaintTiles, PaintChoice(str), PaintTool(PaintTool), PaintEnd
+    SculptGround, SculptTarget(str), SculptTool(SculptTool), SculptRadius(f32), SculptStrength(f32), SculptSoft(f32), SculptMaterial(u32)
+    SculptEnd, SculptReview, SculptSave, SculptReload
     /// Sets whether an inspector section is folded. It changes no game state.
     Fold(str, bool)
 }
@@ -319,6 +323,7 @@ pub struct Board {
     pub levels: LevelsBoard = LevelsBoard {}
     pub build: BuildBoard = BuildBoard {}
     pub paint: PaintBoard = PaintBoard {}
+    pub sculpt: SculptBoard = SculptBoard {}
     pub effects: EffectsBoard = EffectsBoard {}
     pub placement: PlacementBoard = PlacementBoard {}
     pub held: bool = false
@@ -466,6 +471,13 @@ pub fn frame_of(scene: sack.Scene, part: sack.SceneView, sizes: screen.Sizes, dr
 pub fn on_screen(scene: sack.Scene, part: sack.SceneView, p: Place) -> Option<math.Vec2>
 ```
 
+## `picture.blood`: External render passes see the stopped preview as well as ordinary scene drawing does
+
+```blood
+/// Lends the stopped preview, or the live run, to a pass such as `ground.show`. It advances no game hook.
+pub fn Session.lend_picture<G: sack.World + std.Storable>(mut s: Session<G>, each: (G) -> ())
+```
+
 ## `placing.blood`: A stopped edit session
 
 ```blood
@@ -582,6 +594,32 @@ pub fn run_with<G: sack.Game + sack.World + std.Clone + std.Portable + std.Share
 
 /// The inspector with a host that can compare and replace original level files.
 pub fn run_with_files<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(how: How, write: (str, str) -> str, each: (G) -> (), source: (LevelRequest) -> LevelReply) needs { sack.Host, screen.Glass, std.tasks.Tasks } fails { sack.HostError }
+```
+
+## `sculpting.blood`: Stopped terrain brushes record final authored samples
+
+```blood
+/// How a stopped ground brush changes authored samples.
+@derive(Copy, Eq)
+pub enum SculptTool { Raise, Lower, Flatten, Smooth, Material }
+
+/// An ordinary ground's authoring binding, supplied by its package.
+@derive(std.Json)
+pub struct SculptGround {
+    pub path: str = "", pub file: str = "", pub base: u64 = 0, pub revision: u64 = 0
+    pub size: u32 = 0, pub spacing: f32 = 1.0, pub ready: bool = false, pub why: str = ""
+    pub existed: bool = false, pub source_known: bool = false, pub materials: Vec<str> = []
+    pub heights: u64 = 0, pub paints: u64 = 0
+}
+
+/// Ground controls and the guarded source draft shown by the inspector.
+pub struct SculptBoard {
+    pub grounds: Vec<SculptGround> = [], pub current: SculptGround = SculptGround {}, pub armed: bool = false
+    pub tool: SculptTool = .Raise, pub radius: f32 = 2.0, pub strength: f32 = 3.0, pub soft: f32 = 0.5
+    pub material: u32 = 0, pub changed: bool = false, pub reviewed: bool = false, pub pending: bool = false
+    pub difference: str = "", pub why: str = "", pub bytes: u64 = 0
+    pub undo: u64 = 0, pub redo: u64 = 0
+}
 ```
 
 ## `whose.blood`: Which entity something in the picture belongs to

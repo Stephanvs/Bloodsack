@@ -29,7 +29,7 @@ def write(path, text):
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=False, extra_members=()):
+def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=False, extra_members=(), customize=None):
     """Keep sack's manifests and generate the source-aware inspector before adding witnesses."""
     env = {**os.environ, "BLOODSACK": str(ROOT)}
     if not (fixture / "workspace.blood").exists():
@@ -63,9 +63,13 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
     shutil.copyfile(ROOT / "package.lock", fixture / "package.lock")
+    if customize:
+        customize(fixture)
     generated = fixture / "build/.inspect" / fixture.name
     inputs = [p for p in (fixture / "engine").rglob("*") if p.is_file() and "vendor" not in p.parts and p.suffix in (".blood", ".in", ".slang", ".slangh", ".wgsl")]
     inputs += [p for name in extra_members for p in (fixture / name).rglob("*.blood")]
+    if customize:
+        inputs += list((fixture / "game").rglob("*.blood"))
     inputs += [ROOT / "tools/sack" / name for name in ("profile.blood", "placements_copy.blood", "effects_copy.blood", "surfaces_copy.blood")]
     fingerprint = {str(p.relative_to(fixture) if p.is_relative_to(fixture) else p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     stamp = fixture / "design-save-source.json"

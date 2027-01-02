@@ -25,6 +25,7 @@ const PATIENCE: u64 = 60
 /// The state of the inspector. Nothing of it is in the game, and the game cannot see it.
 pub struct Inspector {
     priv painting: Painting = Painting {}
+    priv sculpting: Sculpting = Sculpting {}
     priv placing: Placing = Placing {}
     priv navigation: Navigation = Navigation {}
     priv selecting: Selecting = Selecting {}
@@ -123,6 +124,7 @@ pub fn Inspector.runs(i: Inspector) -> bool { !i.board.held || i.steps > 0 }
 pub fn Inspector.sort(mut i: Inspector, input: sack.FrameIn) -> sack.FrameIn {
     if input.view != i.view && i.placing.capture { i.placing.events.push(.Cancel); i.placing.capture = false }
     if input.view != i.view && i.painting.capture { i.painting.events.push(.Cancel); i.painting.capture = false }
+    if input.view != i.view && i.sculpting.capture { i.sculpting.events.push(.Cancel); i.sculpting.capture = false }
     i.view = input.view
     i.placing.density = input.scale
     if input.resized is .Some(_) { i.size = input.resized }
@@ -159,6 +161,7 @@ pub fn Inspector.sort(mut i: Inspector, input: sack.FrameIn) -> sack.FrameIn {
         if e == .Up(.Alt) || e == .FocusLost { i.alt = false }
         if e == .Down(.MouseLeft) { i.selecting.add = i.shift }
         if navigation_event(mut i, e, over, typing) { continue }
+        if sculpt_event(mut i, e, over, typing) { continue }
         if painting_event(mut i, e, over, typing) { continue }
         if building_event(mut i, e, over, typing) { continue }
         if placing_event(mut i, e, over, typing) { continue }
@@ -263,6 +266,7 @@ priv fn Inspector.command(mut i: Inspector, b: sack.Button) -> bool {
         .F1 => {
             if i.open && i.placing.capture { i.placing.events.push(.Cancel); i.placing.capture = false }
             if i.open && i.painting.capture { i.painting.events.push(.Cancel); i.painting.capture = false }
+            if i.open && i.sculpting.capture { i.sculpting.events.push(.Cancel); i.sculpting.capture = false }
             i.open = !i.open
         }
         .F2 => i.ask(.Hold)
@@ -283,6 +287,8 @@ pub fn Inspector.ask(mut i: Inspector, move a: Ask) {
         i.board.said = "Apply the numbers first, or Discard them."
         return
     }
+    if leaves && i.sculpting.capture { i.sculpting.events.push(.End); i.sculpting.capture = false; i.sculpting.armed = false }
+    if sculpt_ask(mut i, a.clone()) { return }
     if placing_ask(mut i, a.clone()) { return }
     if painting_ask(mut i, a.clone()) { return }
     if building_ask(mut i, a.clone()) { return }
@@ -300,7 +306,7 @@ pub fn Inspector.ask(mut i: Inspector, move a: Ask) {
         }
         .Back => {
             if !i.levels.files.is_empty() { i.board.said = "Save or discard the level changes before Back."; return }
-            if !i.placing.undo.is_empty() || i.placing.drag.is_some() || i.painting.drag.is_some() {
+            if !i.placing.undo.is_empty() || i.placing.drag.is_some() || i.painting.drag.is_some() || i.sculpting.drag.is_some() {
                 i.board.said = "Undo or Discard placement changes before Back, or Go to keep them."
                 return
             }
@@ -630,6 +636,7 @@ pub fn Inspector.mark(i: Inspector, mut scene: sack.Scene) {
 pub struct Session<G> {
     /// The stopped arrangement's render loan. Effects can be retired and restored here without changing the game.
     priv held_picture: Option<G> = .None
+    priv held_edits: Vec<sack.Edit> = []
     priv boot: sack.Boot
     priv reload_files: Vec<sack.File> = []
     pub run: sack.Sim<G>
@@ -696,20 +703,20 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
         if s.script.own_files { s.run.cx.ask_for_files_again() }
     }
     let given = s.inspector.sort(input)
-    let placement_changed = !s.inspector.placing.events.is_empty() || !s.inspector.building.actions.is_empty() || !s.inspector.painting.events.is_empty()
+    if s.inspector.sculpting.capture && s.inspector.sculpting.events.is_empty() { s.inspector.sculpting.events.push(.Move(s.inspector.pointer)) }
+    let placement_changed = !s.inspector.placing.events.is_empty() || !s.inspector.building.actions.is_empty() || !s.inspector.painting.events.is_empty() || !s.inspector.sculpting.events.is_empty()
     if placement_changed {
-        let preview = s.run.world.clone()
-        for edit in given.edits { if preview_edit(edit) { let _ = sack.edit_fault(mut preview, edit) } }
-        for edit in s.inspector.late.edits { if preview_edit(edit) { let _ = sack.edit_fault(mut preview, edit) } }
+        let preview = s.take_picture(given.edits)
         placement_carry(mut preview, s.inspector.docs)
         placing_apply(mut s.inspector, s.run.world, mut preview)
         building_apply(mut s.inspector, s.run.world, mut preview, s.scene)
         painting_apply(mut s.inspector, s.run.world, mut preview, s.scene)
+        sculpt_apply(mut s.inspector, s.run.world, mut preview, s.scene, input.elapsed_ns.to_f32() / 1000000000.0)
         s.inspector.drawn_at = .None
         if s.inspector.runs() {
             placement_queue(mut given.edits, s.inspector.late.edits)
             s.inspector.late.edits.clear()
-        }
+        } else { painting_refresh(mut preview); sculpt_refresh(mut preview); s.hold_picture(move preview) }
     }
     if std.mem.take(mut s.inspector.placing.finish) {
         levels_accept(mut s.inspector, given.edits)
@@ -751,10 +758,7 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
     s.inspector.look_effects(mut s.run.world)
     s.inspector.effect_at = if s.scene.draws3.is_empty() { s.run.cx.camera.pos.extend(0.0) } else { s.scene.eye.target }
     if !s.inspector.runs() && (pending || placement_changed) {
-        let preview = s.run.world.clone()
-        for edit in s.inspector.late.edits { if preview_edit(edit) { let _ = sack.edit_fault(mut preview, edit) } }
-        placement_carry(mut preview, s.inspector.docs)
-        painting_refresh(mut preview)
+        let preview = s.take_picture()
         s.scene = navigation_draw(s.inspector, preview, s.run.cx)
         s.inspector.drawn_at = .None
         navigation_frame(mut s.inspector, preview, s.run.cx, mut s.scene, input.elapsed_ns.to_f32() / 1000000000.0)
@@ -763,8 +767,12 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
         levels_look(mut s.inspector, mut preview)
         building_look(mut s.inspector, mut preview)
         painting_look(mut s.inspector, mut preview, s.scene)
+        sculpt_look(mut s.inspector, mut preview, s.scene)
         s.inspector.show(input.view, input.scale, input.elapsed_ns.to_f32() / 1000000000.0)
+        let applied = s.inspector.late.edits.clone()
         s.inspector.take_change(preview)
+        s.hold_picture(move preview)
+        s.held_edits = applied
     } else {
         navigation_frame(mut s.inspector, s.run.world, s.run.cx, mut s.scene, input.elapsed_ns.to_f32() / 1000000000.0)
         s.inspector.look(s.run.world, s.run.cx, s.past, s.scene)
@@ -772,6 +780,7 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
         levels_look(mut s.inspector, mut s.run.world)
         building_look(mut s.inspector, mut s.run.world)
         painting_look(mut s.inspector, mut s.run.world, s.scene)
+        sculpt_look(mut s.inspector, mut s.run.world, s.scene)
         s.inspector.show(input.view, input.scale, input.elapsed_ns.to_f32() / 1000000000.0)
         s.inspector.take_change(s.run.world)
     }
@@ -790,13 +799,10 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
     if out.last && !s.how.record.is_empty() { s.files.push((s.how.record.clone(), s.past.recording())) }
     out.scene = s.scene.clone()
     if s.inspector.runs() { s.held_picture = .None }
-    else if placement_changed || effect_redrawn || pending && s.held_picture.is_none() {
-        let preview = s.run.world.clone()
-        for edit in s.inspector.late.edits { if preview_edit(edit) { let _ = sack.edit_fault(mut preview, edit) } }
-        placement_carry(mut preview, s.inspector.docs)
-        painting_refresh(mut preview)
-        recover_effects(mut preview)
-        s.held_picture = .Some(preview)
+    else if effect_redrawn || pending && (s.held_picture.is_none() || s.held_edits != s.inspector.late.edits) {
+        if effect_redrawn { s.held_picture = .None }
+        let preview = s.take_picture()
+        s.hold_picture(move preview)
     }
     if std.mem.take(mut s.held_picture) is .Some(preview) {
         sack.lend_shown(mut preview, mut s.run.cx, s.scene.share, !s.inspector.board.shown.is_empty()) { w, c => out.marks = sack.debug_views(w, c, s.scene, s.inspector.board.shown) }
@@ -808,6 +814,7 @@ pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.
     s.inspector.mark(mut out.scene)
     placing_draw(s.inspector, mut out.scene)
     selection_draw(s.inspector, mut out.scene)
+    sculpt_draw(s.inspector, mut out.scene)
     for file in s.reload_files {
         if out.wants.any({ want => want.path == file.path }) { s.inspector.late.files.push(file.clone()); out.wants.retain { want => want.path != file.path } }
     }
@@ -842,7 +849,7 @@ pub fn run_with_files<G: sack.Game + sack.World + std.Clone + std.Portable + std
         // How large things are is known from the pictures before.
         s.inspector.sizes = screen.Glass.sizes(s.scene)
         screen.show_over(s.inspector.ui)
-        sack.lend_shown(mut s.run.world, mut s.run.cx, s.scene.share, false) { w, _ => each(w) }
+        s.lend_picture { w => each(w) }
         sack.Host.present(out)?
         s.run.cx.recycle(mut out.scene)
         if out.last { break }
@@ -864,6 +871,7 @@ priv fn from_script(script: sack.Recording, frame: u64, given: sack.FrameIn, mut
 
 /// Goes back by some steps, or as far as it can.
 priv fn Session.go_back<G: sack.Game + sack.World + std.Clone + std.Storable>(mut s: Session<G>, by: u64) {
+    s.held_picture = .None; s.held_edits.clear()
     let target = s.past.frame_before(s.run.cx.time.tick, by)
     if target >= s.past.frames() {
         s.inspector.board.said = "This is as far back as the inspector remembers"

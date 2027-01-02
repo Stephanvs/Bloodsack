@@ -1,0 +1,109 @@
+namespace worlds
+
+test "final authored packets refuse stale malformed and partial changes atomically and sweep fast pointer moves" {
+    let t = authored_test_ground()
+    let base = t.authored[0].base; let before = t.authored[0].revision
+    let heights: Vec<GroundHeightSample> = [GroundHeightSample { x: 8, z: 8, height: 2.0 }]
+    for packet in [
+        GroundSamplePacket { base, before: before + 1, heights: heights.clone() },
+        GroundSamplePacket { base, before, steps: 0, heights: heights.clone() },
+        GroundSamplePacket { base, before, heights: heights.clone(), paints: [GroundPaintSample { x: 128, z: 2, mix: 255 }] }
+    ] { assert !t.apply_authored(packet).is_empty() && t.at(8, 8) == 0.0 && t.authored[0].revision == before }
+    let (packet, why) = authored_brush(t, GroundBrushRequest { base, before, from: [4.0, 4.0], x: 10.0, z: 4.0, radius: 0.6, strength: 1.0, soft: 0.0 })
+    assert why.is_empty() && packet.heights.any({ h => h.x == 14 && h.z == 8 })
+    assert t.apply_authored(packet).is_empty() && t.at(14, 8) == 1.0
+}
+
+fn authored_test_ground() -> Terrain {
+    let t = Terrain.new(128, 0.5, edits: "yard.edits")
+    t.materials = [Material { name: "grass" }, Material { name: "path" }]
+    freeze_authored(mut t); t.authored[0].ready = true
+    t
+}
+
+@derive(sack.World)
+struct BoundGroundGame {
+    ids: sack.Entities = sack.Entities.new()
+    terrain: sack.Store<Terrain> = sack.Store.new()
+    steps: u64 = 0
+}
+impl sack.Game for BoundGroundGame {
+    fn start(mut cx: sack.Ctx) -> BoundGroundGame {
+        let w = BoundGroundGame {}; let e = w.ids.spawn()
+        let t = Terrain.new(128, 0.5, edits: "yard.edits")
+        t.materials = [Material { name: "grass" }, Material { name: "path" }]
+        w.terrain.add(e, move t); w
+    }
+    fn fixed_update(mut w: BoundGroundGame, mut cx: sack.Ctx) {
+        let t = w.terrain.get(w.terrain.entities()[0]) ?? { return assert false }
+        assert t.authored[0].ready && t.at(8, 8) == 2.5
+        w.steps += 1
+    }
+}
+
+test "one constructor binding loads ordinary terrain through file replies and exposes bounded recorded editing" {
+    let made = authored_test_ground()
+    let text = "ground-edits 1 ${made.authored[0].base} 128 0.5\nheight 8 8:2.5\n"
+    let files: Map<str, Vec<u8>> = Map.new(); files.insert("yard.edits", std.bytes.of_str(text))
+    let t = sack.headless<BoundGroundGame>(files: files.clone())
+    t.step(1); assert t.cx.time.tick == 0 && t.world.steps == 0
+    t.step(1); assert t.cx.time.tick == 1 && t.world.steps == 1
+    let all = sack.inspect_resources(mut t.world)
+    assert all.len() == 1 && all[0].kind == "sculpt"
+    let info = std.json.decode<GroundAuthorInfo>(all[0].data)?
+    assert info.file == "yard.edits" && info.ready && info.source_known
+    let edit = sack.Edit.of_resource(all[0].path, "samples1", std.json.encode(GroundSamplePacket { base: info.base, before: info.revision, heights: [GroundHeightSample { x: 100, z: 100, height: 3.0 }] }))
+    assert sack.edit_fault(mut t.world, edit) == ""
+    let saved = sack.snapshot(t.world, t.cx)?
+    let copy = sack.headless<BoundGroundGame>(files: files)
+    sack.restore(mut copy.world, mut copy.cx, saved)?
+    let ground = copy.world.terrain.get(copy.world.terrain.entities()[0]) ?? { return assert false }
+    assert ground.at(100, 100) == 3.0 && ground.authored[0].before.is_empty() && !ground.authored[0].source_known
+}
+
+test "compact authored ground rows roundtrip and refuse a changed base before changing samples" {
+    let t = authored_test_ground()
+    let packet = GroundSamplePacket { base: t.authored[0].base, before: t.authored[0].revision, heights: [GroundHeightSample { x: 8, z: 8, height: 2.5 }, GroundHeightSample { x: 9, z: 8, height: 3.0 }], paints: [GroundPaintSample { x: 9, z: 9, mix: 255 << 8 }] }
+    assert t.apply_authored(packet) == ""
+    let text = t.authored_text()
+    assert text.contains("height 8 8:2.5 9:3") && text.contains("paint 9 9:0,255,0,0") && text.len() < 220
+    let other = authored_test_ground()
+    assert load_authored_text(mut other, text) == "" && other.at(8, 8) == 2.5 && other.painted(9, 9).y == 1.0
+    let changed = Terrain.new(128, 0.5, edits: "yard.edits"); changed.shape(Hills { height: 8.0 })
+    freeze_authored(mut changed)
+    let before = changed.heights().to_vec()
+    assert load_authored_text(mut changed, text).contains("base ground") && changed.heights() == before
+}
+
+test "a play crater and hole never enter authored Save and overlapping sculpting is refused by name" {
+    let t = authored_test_ground()
+    t.edit(5.0, 5.0, 2.0, .Raise(-4.0)); t.dig_hole(5.0, 5.0, 0.5)
+    let crater = t.at(10, 10)
+    let conflict = GroundSamplePacket { base: t.authored[0].base, before: t.authored[0].revision, heights: [GroundHeightSample { x: 10, z: 10, height: 3.0 }] }
+    assert t.apply_authored(conflict).contains("changed during play") && t.at(10, 10) == crater
+    let away = GroundSamplePacket { base: t.authored[0].base, before: t.authored[0].revision, heights: [GroundHeightSample { x: 100, z: 100, height: 3.0 }] }
+    assert t.apply_authored(away) == ""
+    let text = t.authored_text()
+    assert text.contains("height 100 100:3") && !text.contains("height 10 ")
+    let copy = authored_test_ground()
+    assert load_authored_text(mut copy, text) == "" && copy.at(100, 100) == 3.0
+    assert copy.at(10, 10) == 0.0 && !copy.is_open(10, 10)
+    assert t.at(10, 10) == crater && t.is_open(10, 10)
+}
+
+test "authored brushes share final sample packets and keep compact comments through Save" {
+    let t = authored_test_ground()
+    let header = "# hand-written note\r\nground-edits 1 ${t.authored[0].base} 128 0.5\r\nheight 100 100:1.000 101:2 # keep this comment\r\n"
+    assert load_authored_text(mut t, header) == ""
+    t.authored[0].before = header.clone()
+    assert t.authored_text() == header
+    for tool in ["raise", "lower", "flatten", "smooth", "material"] {
+        let (packet, why) = authored_brush(t, GroundBrushRequest { base: t.authored[0].base, before: t.authored[0].revision, x: 50.0, z: 50.0, radius: 2.0, strength: 0.5, soft: 0.5, level: 4.0, tool: tool.clone(), material: 1 })
+        assert why.is_empty() && !packet.heights.is_empty() || why.is_empty() && !packet.paints.is_empty()
+        assert t.apply_authored(packet) == ""
+    }
+    let text = t.authored_text()
+    assert text.contains("# hand-written note\r\n") && text.contains("# keep this comment\r\n")
+    assert !text.ends_with("\n\n")
+    assert text.lines().len() < 30
+}

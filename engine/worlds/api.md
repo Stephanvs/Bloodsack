@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 96 types and 241
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 100 types and 243
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
 |---|---|
 | `part` | What this package stores in a game's world, and what a game asks of it |
+| `authored_terrain` | Ordinary ground keeps authored edits separate from changes made during play |
 | `auto` | Automatic tiles: the author paints "wall", and rules about the neighbours choose the piece of wall |
 | `bake` | The baked form of a level: one block of bytes that loads without reading text or comparing names |
 | `build` | Tile maps and ground as components, described in a level as plain values and built when they arrive |
@@ -108,6 +109,32 @@ pub fn Part.clear_problems(mut p: Part)
 /// Shows the problems of the last `worlds.open` on the screen, one line of text each, and passes them on to
 /// `cx.problems`. Call it from `draw`: `worlds.System_for_show_problem(w.worlds, mut cx)`.
 pub fn show_problem(stage: Stage, mut ui: sack.Ui, mut problems: sack.Problems)
+```
+
+## `authored_terrain.blood`: Ordinary ground keeps authored edits separate from changes made during play
+
+```blood
+/// Optional authored input, beside the level in the asset folder: `Terrain.new(64, 0.5, edits: "yard.edits")`.
+pub struct TerrainSource { pub edits: str = "" }
+
+/// One final source-local height, not a brush motion.
+@derive(std.Json)
+pub struct GroundHeightSample { pub x: u32, pub z: u32, pub height: f32 }
+
+/// Four eight-bit material weights packed in order, with a total of at most 255. Zero chooses automatic material rules.
+@derive(std.Json)
+pub struct GroundPaintSample { pub x: u32, pub z: u32, pub mix: u32 }
+
+/// An atomic authored edit, sorted by z then x in each list. At most 65,536 samples belong to one gesture.
+@derive(std.Json)
+pub struct GroundSamplePacket { pub base: u64, pub before: u64, pub steps: u32 = 1, pub heights: Vec<GroundHeightSample> = [], pub paints: Vec<GroundPaintSample> = [] }
+
+/// Compact reviewable rows for the authored overlay. Play's craters, holes and paint are never scanned into this file.
+/// Comments and unchanged row bytes from a loaded edits file are retained.
+pub fn Terrain.authored_text(t: Terrain) -> str
+
+/// Applies final authored samples. Runtime-changed chunks are refused before any sample changes.
+pub fn Terrain.apply_authored(mut t: Terrain, packet: GroundSamplePacket) -> str
 ```
 
 ## `auto.blood`: Automatic tiles: the author paints "wall", and rules about the neighbours choose the piece of wall
@@ -1371,7 +1398,7 @@ pub struct Material {
 
 /// Flat ground at height 0. `size` is the number of cells on a side. It is raised to the next power of two
 /// from 32 to 8192, which the levels of detail need.
-pub fn Terrain.new(size: u32, spacing: f32) -> Terrain
+pub fn Terrain.new(size: u32, spacing: f32, source: TerrainSource = TerrainSource {}) -> Terrain
 
 /// Cells on a side.
 pub fn Terrain.size(t: Terrain) -> u32

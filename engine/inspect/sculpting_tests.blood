@@ -1,0 +1,95 @@
+namespace inspect
+
+@derive(sack.World)
+@sack.World(inspect: sculpt_test_refresh)
+struct SculptRoom {
+    ids: sack.Entities = sack.Entities.new()
+    terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+    transform: sack.Store<sack.Transform3> = sack.Store.new()
+    phys: phys3.Part = phys3.Part {}
+    steps: u64 = 0
+}
+fn sculpt_test_refresh(mut w: SculptRoom, mut q: sack.Inspection) {
+    if q.resource == "worlds.ground.refresh" { w.phys.stand_on(w.terrain, w.transform); q.handled = true }
+}
+impl sack.Game for SculptRoom {
+    fn start(mut cx: sack.Ctx) -> SculptRoom {
+        let w = SculptRoom {}; let e = w.ids.spawn()
+        let t = worlds.Terrain.new(32, 0.5, edits: "yard.edits")
+        t.materials = [worlds.Material { name: "grass" }, worlds.Material { name: "path" }]
+        w.terrain.add(e, move t); w.transform.add(e, sack.Transform3.at(math.Vec3.new(-8.0, 0.0, -8.0)))
+        w
+    }
+    fn fixed_update(mut w: SculptRoom, mut cx: sack.Ctx) { w.phys.stand_on(w.terrain, w.transform); phys3.step(mut w.phys, mut w.transform, mut cx); w.steps += 1 }
+    fn draw(w: SculptRoom, mut cx: sack.Ctx) { cx.scene.look(math.Vec3.new(10.0, 12.0, 16.0), math.Vec3.ZERO) }
+}
+fn sculpt_frame(mut s: Session<SculptRoom>, events: Vec<sack.InputEvent> = [], files: Vec<sack.File> = []) -> sack.FrameOut needs { std.tasks.Tasks } fails { sack.BadRecording } {
+    s.frame(sack.FrameIn { elapsed_ns: sack.TICK_NS, view: math.Vec2.new(1280.0, 720.0), events: events.clone(), files: files.clone() })?
+}
+
+test "sculpt strength and collision use world metres on a scaled ground" {
+    provide { std.tasks.PoolTasks } {
+        let s = Session.new<SculptRoom>(How {}, sack.Boot {})?
+        let _ = sculpt_frame(mut s)?
+        let _ = sculpt_frame(mut s, [], [sack.File { path: "yard.edits", why: "not found" }])?
+        let e = s.run.world.terrain.entities()[0]
+        s.run.world.transform.edit(e) { mut t => t.pos = math.Vec3.new(-16.0, 0.0, -16.0); t.scale = 2.0 }
+        s.inspector.ask(.Hold); let _ = sculpt_frame(mut s)?
+        s.inspector.ask(.SculptGround); let _ = sculpt_frame(mut s)?
+        let .Some(at) = s.scene.parts()[0].pixel_of(math.Vec3.ZERO) else { return assert false }
+        let _ = sculpt_frame(mut s, [.Pointer(at), .Down(.MouseLeft)])?
+        let _ = sculpt_frame(mut s, [.Up(.MouseLeft)])?
+        s.lend_picture { w =>
+            let t = w.terrain.get(e) ?? { return assert false }
+            assert (t.at(16, 16) * 2.0 - 0.05).abs() < 0.001
+            let .Some(hit) = w.phys.space.ray(math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.new(0.0, -10.0, 0.0)) else { return assert false }
+            assert (hit.point.y - 0.05).abs() < 0.001
+        }
+    }
+}
+
+test "sculpting a stopped ground previews collision one drag is one Undo and Save loads in an ordinary game" {
+    provide { std.tasks.PoolTasks } {
+        let s = Session.new<SculptRoom>(How {}, sack.Boot {})?
+        let out = sculpt_frame(mut s)?; assert out.wants.len() == 1
+        let _ = sculpt_frame(mut s, [], [sack.File { path: "yard.edits", why: "there is no `yard.edits` in the asset folder" }])?
+        s.inspector.ask(.Hold); let _ = sculpt_frame(mut s)?
+        let tick = s.run.cx.time.tick; let e = s.run.world.terrain.entities()[0]
+        assert s.inspector.board.sculpt.grounds.len() == 1 && s.inspector.board.sculpt.current.ready
+        s.inspector.ask(.SculptGround); let _ = sculpt_frame(mut s)?
+        let .Some(at) = s.scene.parts()[0].pixel_of(math.Vec3.ZERO) else { return assert false }
+        let _ = sculpt_frame(mut s, [.Pointer(at), .Down(.MouseLeft)])?
+        for _ in 0..3 { let _ = sculpt_frame(mut s)? }
+        let drawn = sculpt_frame(mut s, [.Up(.MouseLeft)])?
+        assert drawn.scene.draws2.len() >= 64
+        assert s.inspector.placing.undo.len() == 1 && s.inspector.late.edits.len() == 1
+        assert s.inspector.board.sculpt.undo == 1 && s.inspector.board.sculpt.redo == 0
+        assert s.run.cx.time.tick == tick && (s.run.world.terrain.get(e) ?? { return assert false }).at(16, 16) == 0.0
+        let .Some(preview) = s.held_picture else { return assert false }
+        assert (preview.terrain.get(e) ?? { return assert false }).at(16, 16) > 0.1
+        let .Some(hit) = preview.phys.space.ray(math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.new(0.0, -10.0, 0.0)) else { return assert false }
+        assert hit.point.y > 0.1 && s.inspector.sculpting.lines.len() >= 64
+        s.lend_picture { w => assert (w.terrain.get(e) ?? { return assert false }).at(16, 16) > 0.1 }
+        s.inspector.ask(.PlaceUndo); let _ = sculpt_frame(mut s)?
+        assert s.inspector.late.edits.is_empty()
+        s.inspector.ask(.PlaceRedo); let _ = sculpt_frame(mut s)?
+        assert s.inspector.late.edits.len() == 1
+        s.inspector.ask(.SculptReview); let _ = sculpt_frame(mut s)?
+        assert s.inspector.board.sculpt.reviewed && s.inspector.board.sculpt.difference.contains("height")
+        s.inspector.ask(.SculptSave)
+        let jobs = s.level_requests(); assert jobs.len() == 1 && jobs[0].operation == .Create && jobs[0].before.is_empty()
+        let after = jobs[0].after.clone()
+        s.level_answer(LevelReply { number: jobs[0].number, file: jobs[0].file.clone(), bytes: after.clone() })?
+        let _ = sculpt_frame(mut s)?
+        assert !s.inspector.board.sculpt.changed
+        s.inspector.ask(.Hold); let _ = sculpt_frame(mut s)?
+        assert s.run.cx.time.tick > tick && (s.run.world.terrain.get(e) ?? { return assert false }).at(16, 16) > 0.1
+        let again: sack.Sim<SculptRoom> = sack.replay(sack.Recording.parse(s.past.recording())?)?
+        assert again.dump() == s.run.dump()
+        let files: Map<str, Vec<u8>> = Map.new(); files.insert("yard.edits", after)
+        let ordinary = sack.headless<SculptRoom>(files: files)
+        ordinary.step(2)
+        let ground = ordinary.world.terrain.get(ordinary.world.terrain.entities()[0]) ?? { return assert false }
+        assert ground.at(16, 16) > 0.1
+    }
+}
