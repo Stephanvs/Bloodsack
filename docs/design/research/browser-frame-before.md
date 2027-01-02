@@ -1,6 +1,8 @@
 # Browser running-picture costs before performance repairs
 
-PASS; three turns; milliseconds per frame, median [minimum..maximum]. [Samples and provenance](browser-frame-before.json) · [Method and limits](frame-cost-method.md) · [Interactive CPU chart](browser-frame-before.html)
+First look; three turns; milliseconds per frame, median [minimum..maximum]; no rankings from the Edge GPU column. [Samples and provenance](browser-frame-before.json) · [Method and limits](frame-cost-method.md) · [Interactive CPU chart](browser-frame-before.html)
+
+Screen High reports 3.68 ms of GPU elapsed time at 720p but 1.83 ms at 1080p, and terrain reports 2.25 versus 1.52 ms; these inversions need an explanation outside pixel count. Ordinary sea at 720p uses 3.53 ms of page work at 56..82% system load, versus baseline sea at 2.24 ms and 13..36%, so that difference cannot isolate the rendering limits.
 
 | Scene | Pixels | Edge page ms | D3D12 CPU ms | Edge GPU ms | D3D12 render proxy ms | CPU load Edge / native |
 |---|---|---:|---:|---:|---:|---|
@@ -26,5 +28,5 @@ PASS; three turns; milliseconds per frame, median [minimum..maximum]. [Samples a
 | Sea, baseline limits | 1920 x 1080 | 2.40 [2.32..3.90] | 1.91 [1.29..3.05] | 4.08 [3.72..4.24] | 1.84 [1.81..2.90] | 16..92% / 36..72% |
 
 At 720p/1080p, the starter (2.37/2.52 ms of page work) and Low mirror room (2.01/2.12 ms) are cheap compared with the heavier scenes.
-Four High Dynamic lamps are dear (6.46/6.24 ms), while ScreenAndRays High costs 2.51/3.53 ms in the room whose large mirror fills much of its picture, approaching an expensive mirror case.
+Four High Dynamic lamps are dear (6.46/6.24 ms), while ScreenAndRays High costs 2.51/3.53 ms in the room whose large mirror fills much of its picture.
 The starter, Low mirror room and pool cost 2.7 to 3.5 times their matching native CPU work; the table keeps browser GPU timestamps separate from the native rendering completion proxy, and the wide load ranges limit smaller comparisons.

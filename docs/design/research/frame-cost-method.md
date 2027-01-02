@@ -6,7 +6,13 @@ The first table is [browser-frame-before.md](browser-frame-before.md). Its JSON 
 
 Each of three rounds alternates Edge and native order by scene. Every command obtains and releases its own card scheduler turn. Other workers continue CPU work: the tables report measured system CPU-load ranges, with no claim that load was matched or quiet. The reported CPU number is the median of three turn means; GPU and native proxy numbers are medians of three turn medians. Brackets retain the full turn range. There is no statistical confidence interval.
 
-The generated source fixtures live under `examples/frame_cost_*`. Browser and native use each fixture's normal update hooks and loan callback. Starter and four lamps run in Play. The three mirror modes use the same large mirror room; its mirror occupies much of the picture, making its rays a near-expensive-case workload. The pool is the existing pond, pour and crate, without the separately registered demonstration glass pane. Sea contains two floating physics bodies under the existing sky. These are scene-work comparisons, not synchronized image captures at the same tick: browser shader preparation takes a different amount of live simulation time on each turn.
+The generated source fixtures live under `examples/frame_cost_*`. Browser and native use each fixture's normal update hooks and loan callback. Starter and four lamps run in Play. The three mirror modes use the same large mirror room; its mirror occupies much of the picture. The pool is the existing pond, pour and crate, without the separately registered demonstration glass pane. Sea contains two floating physics bodies under the existing sky. These are scene-work comparisons, not synchronized image captures at the same tick: browser shader preparation takes a different amount of live simulation time on each turn.
+
+## Limits of the first look
+
+The Edge GPU column cannot rank scenes or quality choices. Screen High reports 3.68 ms at 720p and 1.83 ms at 1080p, while terrain reports 2.25 and 1.52 ms. Something besides pixel count decides those elapsed times. A clock or power-state explanation remains a hypothesis until telemetry and paired controls support it. No GPU ranking or Save power decision is drawn from those columns.
+
+Ordinary sea at 720p costs 3.53 ms of page work, versus 2.24 ms at baseline limits, with non-overlapping turn ranges. Their system CPU loads are 56..82% and 13..36% respectively, so this does not isolate a rendering-limit effect. Four Dynamic lamps remain the highest page-work median; starter, Low room and pond each have browser CPU ranges entirely above their corresponding native ranges. Repairs require paired old/new windows inside one card turn, alternating their order, and exact operation counts; milliseconds confirm the counts rather than replace them.
 
 ## Edge
 
