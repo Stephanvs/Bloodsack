@@ -69,3 +69,128 @@ blood build ground_check.projection_time.main -o projection-time
 
 The asset folder is made by the rough landscape fixture's texture generator. All rendering is
 silent and offscreen. Full repository verification remains pending in CI.
+
+## Near grain and distance sampling
+
+The next piece is source `a17f2c2d84bfd42f455e027ce65cd5150ca9457158ce076d60388e9539328c36`,
+rebased on `dce4c963`. The pictures and timings below measured its pre-rebase source
+`3bf9b3d956f252dec830001b5e56c85f5969f9d746918acf967f86df0082e22a`; the material shader sources,
+generated binaries, sampling packets and evidence fixtures are unchanged by that rebase.
+It replaces the fixed 200-texel assumption with each material image's actual dimensions. The short
+pixel footprint, limited by the long footprint divided by the sampler's 16x anisotropy, selects
+two physical scales eightfold apart. Their blend has a smooth slope at both ends and shares the
+same sample at the next boundary. Normal and height relief weaken with the selected physical size.
+The picture's mip chains still filter every sample. Colour, normal and height keep the same
+offset choices; sixteen choices reduce coherent repeats without adding a sample.
+
+Only layered fragment packets gain 32 bytes, appended to their existing material uniform. Vertex
+and plain packets remain 336 bytes. No extra uniform bind, texture or sampler is needed. Reading
+image dimensions allocates nothing; the empty-layer path does not call it. Generated ground
+source now spans two files below Blood's 16 MiB per-file limit. Other shader banks retain their
+existing stamps.
+
+These are matched recorded states from the rough walk, rendered at 1280 by 720. The before case
+uses the exact accepted side-projection fragments from `a6105e4a`; after uses the sampling piece.
+The source bytes, actor place, camera and file arrivals agree. The grass remains as soft as its
+author image; no engine sharpening is added to it.
+
+| View | Accepted side projection | Actual image footprint |
+|---|---|---|
+| Valley | [before](world-pages-materials/valley-before.png) | [after](world-pages-materials/valley-after.png) |
+| Beside the car | [before](world-pages-materials/car-before.png) | [after](world-pages-materials/car-after.png) |
+| High snow | [before](world-pages-materials/snow-before.png) | [after](world-pages-materials/snow-after.png) |
+
+[Recorded state and image identities](world-pages-materials/sampling-views.json) accompany the
+pictures. There were no on-demand pipeline misses.
+
+### A slow turn with ordinary antialiasing
+
+The valley turns 0.0007 radians per frame for 24 consecutive 60 Hz simulation frames. These are
+the default native-resolution temporal filter, its normal jitter and sharpening, with truth mode
+off. Daylight keeps its physical exposure; only the lens meter's additional adjustment is fixed.
+The replay's source clock stands still, so page-arrival fades are completed before comparison.
+This changes no antialiasing setting. There are 480 full-size settling frames before capture.
+
+The [lossless wall animation](world-pages-materials/turn-wall.png) contains every frame's native
+320 by 144 crop at (944, 12), played at 12 fps to make the movement easier to inspect.
+[All 24 crops](world-pages-materials/turn-24.png) run left to right, then top to bottom. They show
+the fine right wall at one stored pixel per displayed pixel. The crop retains visible texture:
+spatial luminance deviation ranges from 6.78 to 8.61 sRGB bytes. No extra distance fade was needed.
+
+Rotation alone gives an exact camera homography, so the metric registers the same surface rays
+without an approximate terrain-depth model. Bilinear sRGB luminance differences give a successive
+mean of **0.629/255**, RMS **0.897/255**, and 95th percentile **1.911/255**. Across the 24 registered
+frames, the 95th-percentile temporal standard deviation is **1.633/255**. The largest isolated
+successive change is 11.857/255; this is a bounded view-specific check, not a claim that every pixel
+is constant. [Matrices, jitter and all measurements](world-pages-materials/turn.json) are retained.
+
+The evidence tool first refuses blank or saturated walls. Its limits are a mean successive change
+below 2/255 and 95th-percentile temporal deviation below 3/255. An alternating 12-byte brightness
+fault fails with a mean change of about 24/255 and temporal deviation above 12/255. A white capture
+is refused before those assertions. Reproduce the analysis with:
+
+```sh
+blood build ground_check.rough_replay.main -o rough-replay
+./rough-replay RECORDING 0 ASSET_FOLDER turn 449 turn
+node examples/ground_check/turn-evidence.mjs turn OUTPUT_FOLDER
+```
+
+### Repeated timings after the longer warm-up
+
+The final comparison uses the same Vulkan ground-surface GPU timestamp at 2560 by 1440. Each case
+warms for **at least 300 pictures and at least two seconds**, then records 50 timestamps. Each
+program alternates cliff1, flat1, flat2, cliff2, cliff3, flat3. The second outer round reverses the
+program order, giving six run medians and 300 timestamps per program and surface. The shared card
+turn surrounds each outer round; every case has zero on-demand pipeline misses.
+
+| Median of six run medians, ms | Original | Accepted sides | Final sampling |
+|---|---:|---:|---:|
+| Cliff | 0.701856 | 0.881680 | 0.990704 |
+| Flat | 0.723392 | 0.724736 | 0.747472 |
+
+The combined cliff increase over the original is **0.288848 ms**; over accepted sides it is
+0.109024 ms. Layered flat ground has a small measurable increase, not a free improvement:
+
+| Outer program order | Original flat, ms | Final flat, ms | Difference, ms |
+|---|---:|---:|---:|
+| Original, sampling, sides | 0.723232 | 0.751584 | +0.028352 |
+| Sides, sampling, original | 0.723552 | 0.736160 | +0.012608 |
+
+Each value is the median of that outer round's three flat run medians. Across six flat runs,
+the increase is 0.024080 ms. These controls use material layers and benefit from the new sampling;
+they do not measure the empty-layer plain path, whose packets and shader are unchanged.
+
+[All 1,800 timestamps, warm-up counts and fragment identities](world-pages-materials/sampling-time.json)
+are retained. These are GPU group costs for these two views, not whole-frame or CPU costs.
+
+### Regressions and the distant-shadow warning
+
+The image-size test reads 128- and 512-texel GPU fixtures. A separate packet test covers rectangular
+colour images, fallback to numeric maps, absent maps and allocation-free dimension reads. Restoring
+200 for every dimension fails its runtime assertion. The layout check reads the real bound packets
+and finds all 41 uniform declarations of 20 generated ground entries fit.
+
+The low-sun row test follows the actual image dimensions, anisotropic footprint and eightfold
+repeat lengths. It checks every repeat that fits in the visible row and keeps its original 0.600
+correlation limit. A 32-texel normal witness remains physically resolved farther away than the
+512-texel materials, so relief limits follow the footprint rather than distance alone. The first
+sampling variant failed with 0.610 correlation at 50 m; stronger offset variation gives 0.221 at
+that same lag. No correlation allowance was enlarged.
+
+The distant terrain can still cast an imperfect shadow when the page allowance cannot hold
+enough fine shapes of the hills. The engine names that limit; sharper material pictures do not
+repair the shapes used for those shadows. More room for ground pages, less distance loaded ahead,
+or a bake with smaller height errors can help. The car and high-snow views have not been compared
+against fine shadow casters, and very low sunlight is outside this proof.
+
+The valley still names a conservative far-shadow bound of 95.34 texels. A diagnostic replaces
+only distant casters with a bounded 4096-cell fine reference, keeping the visible streamed surface.
+Against that reference, the earlier accepted valley changes 346 of 921,600 pixels, only nine by
+more than 6/255 (mean 0.000403/255, worst 11/255). Raising only those reference casters by 128 m
+changes 193,406 pixels, 175,280 by more than 6/255, proving the substitution reaches the picture.
+This delimits that warning in that one view; it does not repair or disprove the general bound, and
+the car and snow warnings remain. Physical phone execution and full repository CI are unproven.
+
+Final package validation on rebased `a17f2c2d`: **ground 54/54**, **wgpu 12/12**, and
+**ground_check 23/23**. The first two were one combined 66-test invocation, with 50 executed and
+16 unchanged cached verdicts; all 23 fixture tests executed. No whole-repository verification ran.
