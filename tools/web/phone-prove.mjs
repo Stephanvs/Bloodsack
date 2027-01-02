@@ -42,7 +42,7 @@ const server=createServer((request,response)=>{
       bytes=Buffer.from(source);servedFaults.add(fault);
     }
     if(name==='/wgpu.mjs'){
-      let source=bytes.toString();const seam='if (op === 1) { const b =';
+      let source=bytes.toString();const seam='if (op === 1) {';
       if(software){const adapter="requestAdapter({ powerPreference: 'high-performance' })";assert(source.includes(adapter),'software adapter seam disappeared');source=source.replace(adapter,'requestAdapter({ forceFallbackAdapter: true })');}
       assert(source.includes(seam),'the uniform comparison lost its command seam');
       bytes=Buffer.from(source.replace(seam,"if(op===4&&w[0]===0&&w[1]===0&&w[3]>=512)this.proofUniforms=Array.from(new Float32Array(data.buffer,data.byteOffset+w[2],128)); "+seam));
@@ -59,7 +59,7 @@ const server=createServer((request,response)=>{
       bytes=Buffer.from(source.replace(seam,"const entry = decoder.decode(data.subarray(0, w[7])); let code = decoder.decode(data.subarray(w[7] + 1)); if(entry.startsWith('surface_')){const before=code;code=code.replace(/(\\w+\\.motion_\\d+)\\s*=\\s*[^;]+;/g,'$1 = vec2<f32>(0.25f, 0.25f);');if(code!==before)this.motionMutations=(this.motionMutations||0)+1;}"));
     }
     response.writeHead(200,{'Content-Type':mime[extname(file)]||'application/octet-stream','Cache-Control':'no-store'}).end(bytes);
-  }catch{response.writeHead(404).end();}
+  }catch(e){if(e.code!=='ENOENT')console.error(`phone proof could not serve ${request.url}: ${e.message}`);response.writeHead(404).end();}
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const inspect=`(()=>{const h=window.sack,r=h?.renderer,d=r?.device;if(h?.id&&!h.stopped)h.inspect();return {ready:h?.ready,stopped:h?.stopped,basic:r?.lastSubmittedFrame?.basic,gamePicture:r?.firstGamePictureMs,problems:h?.problems?.slice(0,8),gpu:r?.errors,front:h?.snapshot?.world?.resources?.front?.page,resources:h?.snapshot?.world?.resources,models:[...(h?.modelReports?.values()||[])],frames:h?.frames,wasmBytes:h?.wasmBytes,wasmMemory:h?.exports?.memory?.buffer.byteLength,request:r?.deviceRequest,deviceReport:r?.deviceReport,features:d?[...d.features]:[],limits:d?{storageTextures:d.limits.maxStorageTexturesPerShaderStage,colourBytes:d.limits.maxColorAttachmentBytesPerSample,storageBuffers:d.limits.maxStorageBuffersPerShaderStage}:null,message:document.querySelector('#message-text')?.textContent};})()`;
