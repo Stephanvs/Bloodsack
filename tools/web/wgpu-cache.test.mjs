@@ -48,7 +48,7 @@ test('queued arena writes snapshot bytes, reuse capacity and retire only after q
   try{
     const host=new WebGPUHost(),made=[],writes=[],done=[];
     Object.assign(host,{objects:new Map(),context:{unconfigure(){}},device:{limits:{maxBufferSize:1<<20},destroy(){},
-      createBuffer(spec){const buffer={spec,destroyed:0,destroy(){this.destroyed++;}};made.push(buffer);return buffer;},
+      createBuffer(spec){const buffer={spec,size:spec.size,destroyed:0,destroy(){this.destroyed++;}};made.push(buffer);return buffer;},
       queue:{writeBuffer(buffer,offset,data){writes.push({buffer,offset,bytes:Uint8Array.from(data)});},onSubmittedWorkDone(){return new Promise(resolve=>done.push(resolve));}}
     }});
     const a=Uint8Array.from([1,2,3]);const first=host.frameUpload(a);a.fill(9);
@@ -58,6 +58,36 @@ test('queued arena writes snapshot bytes, reuse capacity and retire only after q
     host.frameUpload(Uint8Array.from([9,8,7,6]));assert.deepEqual([...writes.at(-1).bytes],[9,8,7,6]);
     assert.equal(host.cacheReport().arenaBuffers,2);done.shift()();await Promise.resolve();
     assert.equal(first.destroyed,1);assert.equal(host.cacheReport().arenaBuffers,1);
+    assert.equal(host.cacheReport().arenaBytes,host.arena.size);assert.equal(host.memoryReport().arenaBytes,host.arena.size);
+    assert.equal(host.memoryReport().total,host.arena.size);
+    assert.throws(()=>host.frameUpload(new Uint8Array(host.cacheReport().arenaLimit+4)),/arena limit/);
     host.close();assert.equal(made[1].destroyed,1);assert.equal(host.cacheReport().arenaBuffers,0);
+  }finally{if(saved===undefined)delete globalThis.GPUBufferUsage;else globalThis.GPUBufferUsage=saved;}
+});
+test('array mip views may evict map entries without changing the persistent sampled view',()=>{
+  const {host,pipeline}=cachedHost(),p=pipeline(),texture={createView:spec=>({spec}),destroy(){}},t={texture,words:[32,32,2,1,16,5,1,3]};
+  t.view=host.view(t);const sampled=t.view,group=host.boundGroup(p,0,[{binding:0,resource:sampled}]);
+  for(let layer=0;layer<16;layer++)for(let mip=0;mip<5;mip++)host.view(t,mip,layer,true);
+  assert.equal(t.views.size,64);assert(![...t.views.values()].includes(sampled));assert.equal(t.view,sampled);
+  assert.equal(host.boundGroup(p,0,[{binding:0,resource:t.view}]),group);
+  const id=host.keep(2,t);host.drop(2,id);assert.equal(host.cacheReport().groups,0);
+});
+test('a large texture upload retires its own buffers and leaves ordinary arena bytes bounded',async()=>{
+  const saved=globalThis.GPUBufferUsage;globalThis.GPUBufferUsage={COPY_SRC:1,COPY_DST:2,UNIFORM:4};
+  try{
+    const host=new WebGPUHost(),made=[],done=[];
+    Object.assign(host,{objects:new Map(),next:0,device:{limits:{maxBufferSize:1<<25},
+      createBuffer(spec){const b={size:spec.size,destroyed:false,getMappedRange:()=>new ArrayBuffer(spec.size),unmap(){},destroy(){this.destroyed=true;}};made.push(b);return b;},
+      createCommandEncoder(){return {copyBufferToTexture(){},finish:()=>({})};},
+      queue:{submit(){},writeBuffer(){},onSubmittedWorkDone:()=>new Promise(r=>done.push(r))}
+    }});
+    const texture=host.keep(2,{texture:{},words:[1024,512,2,0,1,1,1,3]}),bytes=new Uint8Array(2*1024*1024),frame={guarded:false};
+    host.encode(Uint32Array.from([2,7,texture,0,0,0,512,0,bytes.length]),bytes,frame);
+    assert.equal(made.length,2);assert(made.every(b=>!b.destroyed));assert.equal(host.cacheReport().arenaBytes,0);
+    for(let i=0;i<100;i++)host.encode(new Uint32Array(),new Uint8Array(32768),frame);
+    assert.equal(host.cacheReport().arenaBytes,32768);assert(host.cacheReport().arenaBytes<=host.cacheReport().arenaLimit);
+    for(const resolve of done)resolve();await new Promise(setImmediate);
+    assert(made[0].destroyed&&made[1].destroyed);assert(!made[2].destroyed);
+    assert.equal(host.memoryReport().arenaBytes,32768);assert.equal(host.memoryReport().buffers,32768);
   }finally{if(saved===undefined)delete globalThis.GPUBufferUsage;else globalThis.GPUBufferUsage=saved;}
 });

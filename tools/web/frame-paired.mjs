@@ -12,6 +12,7 @@ import {installFrameCounts} from './frame-counts.mjs';
 const [delivery,beforeFile,destination,wide,tall]=process.argv.slice(2),root=resolve(delivery),output=resolve(destination),width=Number(wide),height=Number(tall);
 assert(beforeFile&&destination&&width&&height);
 const both=process.argv.includes('--both');assert(!both||!process.argv.includes('--play'));
+const repeatedAt=process.argv.indexOf('--pairs'),pairs=repeatedAt<0?1:Number(process.argv[repeatedAt+1]);assert(Number.isInteger(pairs)&&pairs>=1&&pairs<=3);
 const baseline=process.argv.includes('--baseline'),play=process.argv.includes('--play'),reverse=process.argv.includes('--reverse');
 const candidate=readFileSync(new URL('../../engine/web/wgpu.mjs',import.meta.url)),before=readFileSync(beforeFile);
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.gltf':'model/gltf+json','.png':'image/png'};
@@ -49,7 +50,7 @@ try{await withEdge(async c=>{
   // Warm both implementations within the same one-second budget as the first comparison.
   for(const variant of ['old','new'])await c.evaluate(`Object.setPrototypeOf(sack.renderer,frameVariants.${variant});frameCost.run(30,false)`);
   const metrics=async()=>Object.fromEntries((await c.call('Performance.getMetrics')).metrics.map(x=>[x.name,x.value]));
-  for(const variant of reverse?['new','old']:['old','new']){
+  for(let pair=0;pair<pairs;pair++)for(const variant of (reverse!==!!(pair%2))?['new','old']:['old','new']){
     await c.evaluate(`Object.setPrototypeOf(sack.renderer,frameVariants.${variant});frameCounts.reset(sack)`);
     const cpuBefore=load(),a=await metrics();
     await c.evaluate('frameCost.run(60,false)');
@@ -58,7 +59,7 @@ try{await withEdge(async c=>{
     assert.deepEqual(data.canvas,[measureWidth,measureHeight]);assert.equal(data.frameCounts.length,60);
     assert(!data.failed&&!data.stopped);assert.deepEqual(data.errors,[]);assert.deepEqual(data.problems,[]);assert.equal(data.samples.length,60);assert(data.samples.every(s=>s.basic&&!s.guarded));
     if(play)assert.equal(data.world.resources.front.page,'Play');
-    rows.push({variant,width:measureWidth,height:measureHeight,...data,pageMs:(b.TaskDuration-a.TaskDuration)*1000/60,scriptMs:(b.ScriptDuration-a.ScriptDuration)*1000/60,cpuLoad:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total))});
+    rows.push({variant,pair,width:measureWidth,height:measureHeight,...data,pageMs:(b.TaskDuration-a.TaskDuration)*1000/60,scriptMs:(b.ScriptDuration-a.ScriptDuration)*1000/60,cpuLoad:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total))});
   }
   }
   assert.deepEqual(c.errors,[]);

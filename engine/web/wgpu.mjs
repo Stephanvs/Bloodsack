@@ -12,6 +12,7 @@ const block = format => format >= 16 && format <= 22 ? 4 : 1;
 const sameBinding = (a,b) => a.binding === b.binding && (a.resource === b.resource || a.resource.buffer && a.resource.buffer === b.resource.buffer && a.resource.offset === b.resource.offset && a.resource.size === b.resource.size);
 const KEPT_GROUPS = 32;
 const KEPT_VIEWS = 64;
+const FRAME_ARENA_LIMIT = 1024 * 1024;
 // Matches gpu.PIPELINE_WAIT. This goes through the error return, never the developer problem list.
 export const PIPELINE_WAIT = 'its pipeline is still being prepared';
 class PipelinePending extends Error { constructor() { super(PIPELINE_WAIT); } }
@@ -128,7 +129,7 @@ export class WebGPUHost {
   bytes(p, n) { return new Uint8Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   words(p, n) { return new Uint32Array(this.memory().buffer, Number(p) >>> 0, n >>> 0); }
   keep(kind, value) { const id = ++this.next; this.objects.set(id, { kind, ...value }); return id; }
-  // Requested retained resource bytes, excluding borrowed canvas images, uploads and driver overhead.
+  // Requested retained resource bytes, including source arenas, excluding borrowed canvas images and driver overhead.
   memoryReport(){
     let buffers=0,textures=0;const largest=[];
     for(const [id,o] of this.objects){
@@ -141,7 +142,8 @@ export class WebGPUHost {
       }
       if(bytes)largest.push({id,kind:o.kind===1?'buffer':'texture',bytes,...(o.words?{size:o.words.slice(0,2),format:formats[o.words[2]],layers:o.words[4]}:{})});
     }
-    largest.sort((a,b)=>b.bytes-a.bytes);return {buffers,textures,total:buffers+textures,largest:largest.slice(0,6)};
+    const arenaBytes=[...(this.arenaBuffers||[])].reduce((n,b)=>n+b.size,0);buffers+=arenaBytes;
+    largest.sort((a,b)=>b.bytes-a.bytes);return {buffers,textures,arenaBytes,total:buffers+textures,largest:largest.slice(0,6)};
   }
   object(id, kind) { const o = this.objects.get(id); if (!o || o.kind !== kind) throw Error(`invalid WebGPU object ${id}, kind ${kind}`); return o; }
   guard(fn, fallback = 0, deferFailure = false) {
@@ -321,6 +323,7 @@ export class WebGPUHost {
   }
   frameUpload(bytes) {
     const size=Math.max(4,aligned(bytes.length)),d=this.device;
+    if(size>FRAME_ARENA_LIMIT)throw Error('upload exceeds the retained frame arena limit');
     const owned=this.arenaBuffers ||= new Set();
     if(!this.arena || this.arena.size<size){
       const old=this.arena;
@@ -352,7 +355,9 @@ export class WebGPUHost {
     const resources=[];this.activeFrame=frame;
     try {
     const encoder = this.device.createCommandEncoder();
-    const upload = this.frameUpload(data);
+    // Loading spikes must not become the game's permanent source arena.
+    const upload = data.length>FRAME_ARENA_LIMIT?this.upload(data,GPUBufferUsage.COPY_SRC|GPUBufferUsage.UNIFORM):this.frameUpload(data);
+    if(data.length>FRAME_ARENA_LIMIT)resources.push(upload);
     const state = { encoder, upload, stages: Array.from({ length: 3 }, () => ({ uniforms: new Map(), sampled: [], textures: [], buffers: [] })), writes: [], writeBuffers: [], pass: null, compute: false, pipeline: null, width: 0, height: 0 };
     for (let offset = 0; offset < stream.length;) {
       if (offset + 2 > stream.length) throw Error('truncated command header');
@@ -452,7 +457,7 @@ export class WebGPUHost {
     let groups=0,layouts=0,views=0;
     for(const cache of this.bindingCache?.values()||[]){layouts+=cache.layouts.filter(Boolean).length;for(const list of cache.groups.values())groups+=list.length;}
     for(const object of this.objects.values())views+=object.views?.size||0;
-    return {pipelines:this.bindingCache?.size||0,groups,layouts,views,arenaBuffers:this.arenaBuffers?.size||0,groupsPerPipelineSlot:KEPT_GROUPS,viewsPerTexture:KEPT_VIEWS};
+    return {pipelines:this.bindingCache?.size||0,groups,layouts,views,arenaBuffers:this.arenaBuffers?.size||0,arenaBytes:[...(this.arenaBuffers||[])].reduce((n,b)=>n+b.size,0),arenaLimit:FRAME_ARENA_LIMIT,groupsPerPipelineSlot:KEPT_GROUPS,viewsPerTexture:KEPT_VIEWS};
   }
   read(kind, id, w) {
     const encoder = this.device.createCommandEncoder(); let size, row = 0, pitch = 0, height = 0, source;

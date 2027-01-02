@@ -5,7 +5,7 @@ const f = value => { bits.setFloat32(0, value, true); return bits.getUint32(0, t
 const check = (condition, text) => { if (!condition) throw Error(text); };
 export async function prove() {
   const canvas = document.createElement('canvas'); canvas.width = canvas.height = 4;
-  const memory = new WebAssembly.Memory({ initial: 1 }), h = await WebGPUHost.open(canvas, () => memory);
+  const memory = new WebAssembly.Memory({ initial: 1 }), h = await WebGPUHost.open(canvas, () => memory,{baseline:true});
   try {
     const a = h.create(1, [4,0], []), b = h.create(1, [4,0], []), c = h.create(1, [4,0], []);
     const bytes = new Uint8Array([1,0,0,0,2,0,0,0]);
@@ -39,8 +39,31 @@ export async function prove() {
     h.submit(first,redBytes);first.fill(99);redBytes.fill(0);
     h.submit(second,greenBytes);second.fill(99);greenBytes.fill(0);
     await read(2,red,[0,0],[255,0,0,255]);await read(2,green,[0,0],[0,255,0,255]);
+    const minimum={request:h.deviceRequest,features:[...h.device.features],buffers:h.device.limits.maxStorageBuffersPerShaderStage,textures:h.device.limits.maxStorageTexturesPerShaderStage};
+    check(!minimum.request.requiredFeatures.length&&minimum.buffers===8&&minimum.textures===4,'not the minimum rendering device');
+    const wide=1024,tall=512,pixels=new Uint8Array(wide*tall*4),expected=new Uint8Array(pixels.length);
+    for(let i=0;i<pixels.length;i+=4)pixels.set([(i/4)%251,Math.floor(i/(wide*4))%253,85,255],i);
+    expected.set(pixels);
+    const texture=h.create(2,[wide,tall,2,0,1,1,1,3],[]),large=[],destroyed=new WeakSet(),create=h.device.createBuffer.bind(h.device),destroy=GPUBuffer.prototype.destroy;
+    h.device.createBuffer=desc=>{const b=create(desc);if(desc.size>h.cacheReport().arenaLimit)large.push(b);return b;};
+    GPUBuffer.prototype.destroy=function(){destroyed.add(this);return Reflect.apply(destroy,this,[]);};
+    let largeUpload;
+    try{
+      h.submit([2,7,texture,0,0,0,tall,0,pixels.length],pixels);pixels.fill(99);
+      check(large.length===2&&large.every(b=>!destroyed.has(b)),'loading buffers retired before submit completion');
+      h.device.createBuffer=create;
+      const ordinary=new Uint8Array(32768);new Float32Array(ordinary.buffer,0,4).set([0,0,1,1]);
+      const draw=[];pass(red,0,draw);for(let i=0;i<100;i++)h.submit(draw,ordinary);
+      await read(2,texture,[0,0],expected);await read(2,red,[0,0],[0,0,255,255]);
+      await h.device.queue.onSubmittedWorkDone();await new Promise(r=>setTimeout(r,0));
+      const cache=h.cacheReport(),memory=h.memoryReport();
+      check(large.every(b=>destroyed.has(b)),'large loading buffers were retained');
+      check(cache.arenaBytes===32768&&cache.arenaBytes<=cache.arenaLimit,'loading spike grew retained arena');
+      check(memory.arenaBytes===cache.arenaBytes&&memory.buffers>=cache.arenaBytes,'retained arena missing from memory report');
+      largeUpload={textureBytes:expected.length,ordinaryFrames:100,loadingBufferBytes:large.map(b=>b.size),destroyed:true,arenaBytes:cache.arenaBytes,arenaLimit:cache.arenaLimit,pictureMatches:true};
+    }finally{h.device.createBuffer=create;GPUBuffer.prototype.destroy=destroy;}
     await h.device.queue.onSubmittedWorkDone(); await new Promise(r=>setTimeout(r,0));
     check(h.errors.length === 0, h.errors.join('\n'));
-    return { orderedUploads:true, distinctUniformSnapshots:true, orderedSubmissions:true, asynchronousPackedReadback:true, errors:h.errors };
+    return { orderedUploads:true, distinctUniformSnapshots:true, orderedSubmissions:true, asynchronousPackedReadback:true,minimum,largeUpload,errors:h.errors };
   } finally { h.close(); }
 }

@@ -19,7 +19,7 @@ const server=createServer((req,res)=>{try{
   const path=resolve(root,name);assert(path.startsWith(root+sep));res.writeHead(200,{'Content-Type':mime[extname(path)]||'application/octet-stream','Cache-Control':'no-store'}).end(readFileSync(path));
 }catch(error){res.writeHead(404).end(String(error));}});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));mkdirSync(dirname(output),{recursive:true});
-const hash=bytes=>createHash('sha256').update(bytes).digest('hex'),rows=[];let firstPixels,firstWorld;
+const hash=bytes=>createHash('sha256').update(bytes).digest('hex'),rows=[];let deviceReport;
 try{
   await withEdge(async c=>{
     const variant='new';c.timeoutMs=240000;
@@ -38,6 +38,8 @@ try{
     })()`);
     if(play)await c.evaluate("sack.send({kind:'down',button:'Enter'});sack.send({kind:'up',button:'Enter'});");
     await c.evaluate(`(async()=>{for(let i=0;i<60;i++){await new Promise(requestAnimationFrame);sack.step(16666667n);await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();}sack.inspect();if(${play}&&sack.snapshot.world.resources.front.page!=='Play')throw Error('fixture is not in Play');sack.exports.sack_web_live_picture(sack.id,0);if(!sack.exports.sack_web_redraw(sack.id))throw Error('exact warm redraw failed');await sack.settled();await sack.renderer.device.queue.onSubmittedWorkDone();})()`);
+    deviceReport=await c.evaluate('({request:sack.renderer.deviceRequest,features:[...sack.renderer.device.features],buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage,textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage})');
+    if(baseline){assert.equal(deviceReport.buffers,8);assert.equal(deviceReport.textures,4);assert.deepEqual(deviceReport.request.requiredFeatures,[]);}
     const row={variant,hash:hash(sources.new)};
     if(!stress&&!recover){
       const meta=await c.evaluate(`(async()=>{window.pictureVariants={old:(await import('/old-code.mjs')).WebGPUHost.prototype,new:(await import('/new/wgpu.mjs')).WebGPUHost.prototype};window.pictureState=await (${snapshotFrameState.toString()})(sack);return pictureState.meta;})()`);
@@ -90,6 +92,6 @@ try{
     }
     assert.deepEqual(c.errors,[]);if(stress||recover){rows.push(row);await c.evaluate('sack.close()');}
   });
-  const result={status:'PASS',baseline,hashes:{before:hash(sources.old),candidate:hash(sources.new)},wasm:hash(readFileSync(resolve(root,'game.wasm'))),rows};writeFileSync(output,JSON.stringify(result)+'\n');
+  const result={status:'PASS',baseline,device:deviceReport,hashes:{before:hash(sources.old),candidate:hash(sources.new)},wasm:hash(readFileSync(resolve(root,'game.wasm'))),rows};writeFileSync(output,JSON.stringify(result)+'\n');
   console.log(JSON.stringify(result));
 }finally{await new Promise(r=>server.close(r));}
