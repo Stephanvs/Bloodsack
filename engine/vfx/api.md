@@ -260,7 +260,8 @@ pub fn Vfx.smoke_problems(mut v: Vfx, g: gpu.Gpu) -> Vec<str> needs { gpu.Driver
 ```blood
 /// Programs the learned bank can need, including effects that have not played. This makes no card resources or steps.
 /// Hosts put these codes into their loading inventory. A bank kept on the processor needs none.
-pub fn programs<S: fx.Playable>(stage: S, format: gpu.Format = .Rgba16Float, models: bool = false, depth: gpu.Format = .Depth32) -> Vec<gpu.PipelineCode>
+/// Pass the device's packed-float-target support so weighted blending prepares the same core fallback as drawing.
+pub fn programs<S: fx.Playable>(stage: S, format: gpu.Format = .Rgba16Float, models: bool = false, depth: gpu.Format = .Depth32, packed_float_targets: bool = true) -> Vec<gpu.PipelineCode>
 ```
 
 ## `seen.blood`: What the cameras saw of the scene in the last picture, for particles that bounce off it: the force `fx.scene`
