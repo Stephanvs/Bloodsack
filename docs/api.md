@@ -1359,9 +1359,11 @@ pub struct Camera3 {
 pub fn Id.key(e: Id) -> u64
 
 /// Moves everything that has a velocity by one step.
+/// Try: sack.move2(mut cx, mut w.transform, w.velocity)
 pub fn move2(mut cx: Ctx, mut transform: Store<Transform2>, velocity: Store<Velocity2>)
 
 /// Moves every 3D thing that has a velocity by one step.
+/// Try: sack.move3(mut cx, mut w.transform, w.velocity)
 pub fn move3(mut cx: Ctx, mut transform: Store<Transform3>, velocity: Store<Velocity3>)
 
 /// Draws every entity that has a transform and a sprite.
@@ -2319,6 +2321,8 @@ pub struct Input {
 pub fn Input.held(i: Input, b: Button) -> bool
 
 /// Went down since this hook last ran. Right in `fixed_update` and in `update`.
+/// A mouse click is `.MouseLeft`; its view-pixel position is `input.pointer`.
+/// Try: let clicked = cx.input.pressed(.MouseLeft)
 pub fn Input.pressed(i: Input, b: Button) -> bool
 
 /// Came up since this hook last ran.
@@ -2731,6 +2735,7 @@ pub struct TextStyle {
 }
 
 /// Writes a line of text into the 2D world, with its middle at `pos`.
+/// For a score fixed on the screen, use `cx.scene.ui.text` instead of world text.
 pub fn Scene.text(mut s: Scene, text: str, pos: math.Vec2, how: TextStyle = TextStyle {})
 
 /// How a model is drawn.
@@ -2746,6 +2751,7 @@ pub struct ModelStyle {
 }
 
 /// Draws a model: `scene.model(FOX, sack.Transform3 {})`.
+/// Try: cx.scene.model(sack.BOX, sack.Transform3 {})
 pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyle = ModelStyle {})
 
 /// Bends the model that was drawn last: three rows for each of its joints, as `anim` makes them. `of` is what
@@ -2753,6 +2759,7 @@ pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyl
 pub fn Scene.bend(mut s: Scene, rows: [math.Vec4], of: u64 = 0)
 
 /// Adds a light at a place. A sun, a spot and a panel shine the way the place faces, so `place.look_at(goal)` aims them.
+/// Try: cx.scene.light(sack.Light.lamp(1000.0), sack.Transform3 {})
 pub fn Scene.light(mut s: Scene, light: Light, place: Transform3)
 
 /// Adds a sun that shines this way: `scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))`. The brightest one casts shadows.
@@ -2800,6 +2807,7 @@ pub struct Ui {
 }
 
 /// `ui.text("Score ${score.points}", at: .TopLeft)`.
+/// Try: cx.scene.ui.text("Stars 3")
 pub fn Ui.text(mut u: Ui, text: str, how: UiStyle = UiStyle {})
 ```
 
@@ -2815,6 +2823,7 @@ pub fn Light.moonlight(lux: f32 = 0.25) -> Light
 
 /// A lamp by the number on its box: `Light.lamp(1500.0)`. A dim bulb has 400 lumens, an ordinary one 800, and a
 /// bright one 1500.
+/// Try: let lamp = sack.Light.lamp(1000.0)
 pub fn Light.lamp(lumens: f32 = 800.0, color: Color = WARM) -> Light
 pub fn Light.candle() -> Light
 
@@ -3027,9 +3036,15 @@ pub fn draw_marks(marks: [DebugMark], mut scene: Scene)
 ```blood
 /// A file of a known kind. Declare assets as constants: a misspelled name does not compile, and a
 /// sound does not fit where an image goes.
+/// A picture from a file is `sack.Image { path: "hero.png" }`; drawing its sprite loads it through the host.
+/// `Image.load` belongs to saved-state decoding. File names need the struct above.
+/// Try: let hero = sack.Image { path: "hero.png" }
 @derive(Eq, Show, Dump)
 pub struct Image { pub path: str }
 
+/// A sound file, or one of `sack.CLICK`, `COIN`, `JUMP`, `HIT`, `BOOM` and `CHIME`.
+/// Name a file with `Sound { path: "catch.wav" }` and play it through `cx.audio`, rather than calling `Sound.load`.
+/// Try: cx.audio.play(sack.COIN)
 @derive(Eq, Show, Dump)
 pub struct Sound {
     pub path: str
@@ -3038,11 +3053,14 @@ pub struct Sound {
 }
 
 /// A glTF file, with its materials.
+/// Name it with a `path`; the host loads the file when `scene.model` or `sack.draw_meshes` draws it.
+/// Try: let hero = sack.Model { path: "models/hero.glb" }
 @derive(Eq, Show, Dump)
 pub struct Model { pub path: str }
 
 /// Any other file, such as a level, a table or a text: `const LEVEL: sack.Asset = sack.Asset { path: "first.level" }`.
 /// `cx.files.read(LEVEL)` brings it, and `sack check` looks whether it is there.
+/// Try: let level = sack.Asset { path: "first.level" }
 @derive(Eq, Show, Dump)
 pub struct Asset {
     pub path: str
@@ -3081,6 +3099,7 @@ pub struct Audio {
 /// Plays a short WAV or FLAC file of the asset folder once: `cx.audio.play(HIT, volume: 0.5)`. Music is for `engine/sound`:
 /// `w.sound.mixer.load(mut cx, SONG)`. Without a file there are six sounds that every
 /// game has: `cx.audio.play(sack.COIN)`, and `CLICK`, `JUMP`, `HIT`, `BOOM` and `CHIME`.
+/// Try: cx.audio.play(sack.COIN)
 pub fn Audio.play(mut a: Audio, sound: Sound, how: CueHow = CueHow {})
 
 /// Adds the finished sound of one fixed step: 800 frames of interleaved stereo, left first. Call it
@@ -3126,6 +3145,7 @@ pub struct Save {
 }
 
 /// The saved value, or `.None` when the key is missing: `cx.save.read<Profile>("profile") ?? Profile {}`.
+/// Try: let best = cx.save.read<u64>("best") ?? 0
 ///
 /// A save from an older version of the game is read as far as the type goes. A field that is new gets its default, a
 /// field that is gone is passed over, and a number may have grown. A value that does not fit, such as a variant that is
@@ -3141,6 +3161,7 @@ pub struct Save {
 pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
 
 /// Saves a value. The host stores it after the frame.
+/// Try: cx.save.write("points", points)
 ///
 /// When the save that is there has something that `T` does not read, a copy of it stays as `profile/old`, and the next one
 /// as `profile/old2`, up to five. `read` reads them like any other key. The first one stays for ever, and of the others the
@@ -3149,10 +3170,13 @@ pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
 pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T)
 
 /// Keeps the smaller typed value, or the first value when the key is absent. Returns true only for a new record.
+/// Try: let record = cx.save.keep_min("best-seconds", seconds)
 /// Equal or worse values write nothing. Uses the same old-save handling as `read` and `write`; call outside `draw`.
 pub fn Save.keep_min<T: std.Json + std.Ord>(mut s: Save, key: str, value: T) -> bool
 
 /// Keeps the larger typed value, or the first value when the key is absent. Returns true only for a new record.
+/// A high score is kept across runs and versions in the save data.
+/// Try: let record = cx.save.keep_max("best-points", points)
 /// Equal or worse values write nothing. Uses the same old-save handling as `read` and `write`; call outside `draw`.
 pub fn Save.keep_max<T: std.Json + std.Ord>(mut s: Save, key: str, value: T) -> bool
 

@@ -837,15 +837,18 @@ pub fn Ground.sampled(half: f32, side: u32, height: (f32, f32) -> f32) -> Ground
 
 ```blood
 /// Every effect of the library. Those whose comment begins with `2D.` are flat, and the others fill space.
+/// Try: let effects = fx.library()
 pub fn library() -> Vec<Effect>
 
 /// A small wood fire with flames, embers, smoke and the light it casts.
+/// Try: let fire = stage.learn(fx.campfire())
 pub fn campfire() -> Effect
 
 /// A shower of hot metal that bounces over the floor.
 pub fn sparks() -> Effect
 
 /// Thick smoke that rises and leans with the wind, written into a fog grid.
+/// Try: let smoke = stage.learn(fx.smoke_column())
 pub fn smoke_column() -> Effect
 
 /// Rain with splashes and rings on the world-Y=0 floor. Its cloud is already six metres up. The effect's root

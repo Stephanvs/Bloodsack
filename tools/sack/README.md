@@ -7,6 +7,7 @@ sack new my_game
 cd my_game
 sack run
 sack check
+sack find chase
 sack pack
 sack build --web
 ```
@@ -19,7 +20,11 @@ The first command that needs missing Blood packages fetches the versions in `pac
 
 `sack build --web` makes `build/web/NAME`, a folder for any static HTTP server. It discovers the game's world and writes the browser exports in a copied workspace. Game source stays unchanged. `sack build examples/swarm --web --out build/site` selects an example and another output folder. Browser support is copied from the engine when needed. The engine's 2D painter and shaders run through the shared WebGPU driver; see [browser support and its proof](../web/README.md).
 
-`sack add path/to/my-game liquid fx` accepts a project folder as `sack run` does, including a path with spaces. It changes that project's engine copy and manifest; the calling terminal stays where it was. Without a folder, `sack add liquid fx` uses the current project. `sack add --help` explains both forms without changing files.
+Commands about a project accept its root as their first argument: `sack shot path/to/my-game --replay play.txt`, `sack check path/to/my-game`, `sack pack path/to/my-game release`, `sack profile path/to/my-game`, `sack design path/to/my-game` and `sack build path/to/my-game --web`. The same rule covers `run`, `add`, `test`, `play`, `bake`, `terrain` and `shaders`. Quote paths with spaces. Relative assets, recordings and output paths belong to that project; the calling terminal stays in place. A package folder inside the current workspace still works where a command already takes one. `sack shaders install` keeps its SDK-install meaning.
+
+`sack add path/to/my-game liquid fx` changes that project's engine copy and manifest. Without a folder, `sack add liquid fx` uses the current project. `sack add --help` explains both forms without changing files.
+
+`sack find smoke`, `sack find chase`, `sack find save` and `sack find button` search public names and explanations by purpose. Results begin with a name, one line of explanation and a short code example when the source has one. `blood show NAME` then gives the full signature. The command reads the copied API and the small generated `docs/find.md`; it compiles nothing, changes no files and needs no network. The index includes examples for optional packages, so discovery works before `sack add PACKAGE` and when the original engine folder is gone. Engine-name failures printed by `sack` keep Blood's diagnostic and add a separate `Bloodsack lookup` hint.
 
 ## Is the game in order?
 

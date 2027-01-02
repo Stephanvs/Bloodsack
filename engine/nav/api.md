@@ -827,6 +827,8 @@ pub fn plan(p: math.Vec3) -> math.Vec2
 pub fn ground(p: math.Vec2) -> math.Vec3
 
 /// Straight at the target at full speed.
+/// For an enemy that chases without pathfinding: set its velocity to this wish, then move it in `fixed_update`.
+/// Try: let velocity = nav.seek(at, target, 3.0)
 pub fn seek(pos: math.Vec2, target: math.Vec2, speed: f32) -> math.Vec2
 
 /// Straight away from the threat at full speed.

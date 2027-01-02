@@ -1440,6 +1440,8 @@ pub struct Button {
 }
 
 /// A button. `msg` is sent when it is pressed.
+/// Build it on the `gui.View` lent by `ui.show`, and handle the returned message in `update`.
+/// Try: v.button("Play", .Play)
 pub fn View.button<Msg>(mut v: View<Msg>, name: str, move msg: Msg, how: Button = Button {})
 
 /// A button with anything inside: a picture, two lines, a price. `name` is what a screen reader says, and the
