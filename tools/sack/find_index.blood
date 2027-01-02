@@ -1,0 +1,132 @@
+/// Ranking the offline corpus by word coverage, rarity and the names an author can call.
+namespace sack_tool
+
+@derive(std.Json)
+priv struct FindEntry {
+    name: str, line: str, text: str, signature: str, code: str
+    words: Vec<str>, named: Vec<str>, literal: Vec<str>, task_words: Vec<str>, dimension: u8
+    task: bool, used: bool, recipe: bool
+}
+
+@derive(std.Json)
+priv struct FindIndex { version: u64, groups: Vec<Vec<str>>, ignored: Vec<str>, entries: Vec<FindEntry> }
+
+// Used both when building the local corpus and when reading a query.
+priv fn find_stem(word: str) -> str {
+    let out = word.clone()
+    if out.len() > 4 && out.ends_with("ies") { out = "${out[0..out.len() - 3]}y" }
+    else if out.len() > 3 && out.ends_with("s") && !out.ends_with("ss") { out = out[0..out.len() - 1].clone() }
+    for ending in ["ing", "ed"] {
+        if out.len() > ending.len() + 2 && out.ends_with(ending) {
+            out = out[0..out.len() - ending.len()].clone()
+            if out.len() > 2 && out.byte(out.len() - 1) == out.byte(out.len() - 2) { out = out[0..out.len() - 1].clone() }
+            break
+        }
+    }
+    if out.len() > 3 && out.ends_with("e") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn find_term(word: str, index: FindIndex) -> str {
+    let stem = find_stem(word)
+    for group in index.groups { if group.contains(stem) { return group[0].clone() } }
+    stem
+}
+
+/// Prefixes still begin at a word boundary. Exact normalized words count more than a prefix.
+priv fn find_grade(words: Vec<str>, needle: str) -> u64 {
+    let grade: u64 = 0
+    for word in words {
+        if word == needle || word == "${needle}2" || word == "${needle}3" { return 3 }
+        if word.starts_with(needle) { grade = 1 }
+    }
+    grade
+}
+
+priv fn rank_find_index(index: FindIndex, query: str) -> Vec<NameHit> {
+    let needles: Vec<str> = []
+    let original: Vec<str> = []
+    let dimension: u8 = 0
+    for word in move find_words(query) {
+        if word == "2d" { dimension = 2; continue }
+        if word == "3d" { dimension = 3; continue }
+        if index.ignored.contains(word) { continue }
+        let term = find_term(word, index)
+        if !needles.contains(term) { needles.push(move term); original.push(find_stem(word)) }
+    }
+    if needles.is_empty() && dimension == 0 { return [] }
+    let weights: Vec<u64> = []
+    let total: u64 = 0
+    for needle in needles {
+        let count: u64 = 0
+        for entry in index.entries { if find_grade(entry.words, needle) > 0 { count += 1 } }
+        let ratio = index.entries.len() / (count + 1)
+        let weight: u64 = 1
+        while ratio > 1 { weight += 1; ratio /= 2 }
+        weights.push(weight)
+        total += weight
+    }
+    let hits: Vec<NameHit> = []
+    let lower = std.text.ascii_lower_str(query)
+    for entry in index.entries {
+        if dimension != 0 && (entry.dimension != 0 && entry.dimension != dimension || needles.is_empty() && entry.dimension == 0) { continue }
+        let covered: u64 = 0
+        let named: u64 = 0
+        let literal: u64 = 0
+        for i in 0..needles.len() {
+            if find_grade(entry.words, needles[i]) > 0 { covered += weights[i] }
+            named += weights[i] * find_grade(entry.named, needles[i])
+            literal += weights[i] * find_grade(entry.literal, original[i])
+        }
+        if total > 0 && covered * 3 < total * 2 { continue }
+        let score: u64 = if total == 0 { 10000 } else { covered * 10000 / total + named * 3000 / total + literal * 1500 / total }
+        let task_match = entry.task
+        for word in original { if find_grade(entry.task_words, word) == 0 { task_match = false; break } }
+        if task_match { score += 20000 }
+        if entry.signature.starts_with("pub fn ") { score += 5000 }
+        else if needles.len() == 1 && !entry.recipe && !entry.signature.starts_with("pub struct ") && !entry.signature.starts_with("pub enum ") && !entry.signature.starts_with("pub type ") && !entry.signature.starts_with("pub trait ") {
+            // Fields and constants remain searchable; natural tasks normally need a call or a recipe.
+            score -= std.num.min(score, 6000)
+        }
+        if entry.used { score += 800 }
+        if entry.recipe && !entry.name.starts_with("examples/") { score += 6000 }
+        if entry.name.starts_with("examples/") { score -= std.num.min(score, 3000) }
+        if !entry.code.is_empty() && !entry.recipe { score += 700 }
+        let length = entry.words.len()
+        while length > 1 { score -= std.num.min(score, 500); length /= 2 }
+        if std.text.ascii_lower_str(entry.name) == lower { score = 100000 }
+        else if entry.name.ends_with(".$query") { score += 5000 }
+        if !query.contains(".") {
+            for backend in ["render.", "gpu.", "wgpu.", "vulkan.", "platform.", "detail.", "assets.", "web.", "net.", "screen."] {
+                if entry.name.starts_with(backend) { score = score - std.num.min(score, 12000); break }
+            }
+        }
+        let line = entry.line.clone()
+        // A whole comment or recipe matched; show the matching line, not an unrelated opening sentence.
+        let best: u64 = 0
+        let nearby = false
+        for row in entry.text.lines() {
+            if row.len() > 350 || row.trim().is_empty() { continue }
+            let tokens: Vec<str> = []
+            for word in find_words(row) { if !index.ignored.contains(word) { tokens.push(find_term(word, index)) } }
+            let value: u64 = 0
+            for i in 0..needles.len() { if find_grade(tokens, needles[i]) > 0 { value += weights[i] } }
+            if needles.len() > 1 {
+                for start in 0..tokens.len() {
+                    let at = start
+                    let found: u64 = 0
+                    while at < tokens.len() && at < start + needles.len() + 3 && found < needles.len() {
+                        if tokens[at] == needles[found] { found += 1 }
+                        at += 1
+                    }
+                    if found == needles.len() { nearby = true; break }
+                }
+            }
+            if value > best { best = value; line = row.trim().clone() }
+        }
+        if nearby { score += 5000 }
+        if total > 0 && needles.len() > 1 && best == total { score += 5000 }
+        hits.push(NameHit { name: entry.name.clone(), line, code: entry.code.clone(), rank: 0, score })
+    }
+    hits
+}

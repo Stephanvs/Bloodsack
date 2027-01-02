@@ -17,6 +17,7 @@ import pathlib
 import re
 import sys
 
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # The order in which to read the files of a package, and what each holds. A package or a file that is not here is listed

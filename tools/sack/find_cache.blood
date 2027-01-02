@@ -1,0 +1,282 @@
+/// A disposable local search corpus, rebuilt when its inputs change.
+namespace sack_tool
+
+const FIND_CACHE: str = "build/sack-find.json"
+
+@derive(std.Json)
+priv struct FindVocabulary { groups: Vec<Vec<str>>, ignored: Vec<str> }
+@derive(std.Json)
+priv struct FindCache { stamp: str, index: FindIndex }
+priv struct FindTask { name: str, line: str, words: str, code: str, dimension: u8 }
+
+priv fn find_inputs(home: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let paths: Vec<str> = []
+    for path in ["docs/api.md", "docs/find.md", "docs/find-vocabulary.json", "docs/guide.md", "tools/sack/find_cache.blood", "tools/sack/find_index.blood", "tools/sack/find.blood"] {
+        if std.sys.Fs.exists("$home/$path") ?? false { paths.push(path.clone()) }
+    }
+    if std.sys.Fs.exists("$home/docs/guide") ?? false {
+        for path in files_below("$home/docs/guide")? { if path.ends_with(".md") { paths.push("docs/guide/$path") } }
+    }
+    for root in ["engine", "examples"] {
+        for package in std.sys.Fs.list("$home/$root") ?? [] {
+            if package.kind != .Dir { continue }
+            for file in std.sys.Fs.list("$home/$root/${package.name}") ?? [] {
+                if file.kind != .File { continue }
+                if root == "engine" && file.name == "api.md" || file.name.ends_with(".blood") && file.name != "package.blood" && !file.name.ends_with("_tests.blood") && !file.name.ends_with("_bench.blood") {
+                    paths.push("$root/${package.name}/${file.name}")
+                }
+            }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+priv fn find_stamp(home: str, paths: Vec<str>) -> str needs { std.sys.Fs } fails { Stop } {
+    let out = "native-find-1\n"
+    for path in paths {
+        let stat = std.sys.Fs.stat("$home/$path") catch { e => fail cannot("read metadata of $path", e) }
+        out.push("$path\t${stat.len}\t${stat.modified.ns}\n")
+    }
+    out
+}
+
+priv fn load_find_index(home: str) -> FindIndex needs { std.sys.Fs } fails { Stop } {
+    let paths = find_inputs(home)?
+    let stamp = find_stamp(home, paths)?
+    let text = std.sys.Fs.read_text("$home/$FIND_CACHE") ?? ""
+    if !text.is_empty() {
+        if (try std.json.decode<FindCache>(text)) is .Ok(cache) && cache.stamp == stamp && cache.index.version == 1 { return cache.index.clone() }
+    }
+    let index = build_find_index(home, paths)?
+    // The cache is disposable. A read-only project can still search its inputs.
+    let _ = try put_text("$home/$FIND_CACHE", std.json.encode(FindCache { stamp, index: index.clone() }))
+    index
+}
+
+priv fn find_tokens(text: str, index: FindIndex) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in find_words(text) {
+        if index.ignored.contains(word) { continue }
+        // Corpus aliases keep the former generator's last-group precedence. Query normalization
+        // stays in find_term, so moving the corpus to a cache does not retune the measured method.
+        let stem = find_stem(word)
+        let term = stem.clone()
+        for group in index.groups { if group.contains(stem) { term = group[0].clone() } }
+        if !out.contains(term) { out.push(term) }
+    }
+    out.sort()
+    out
+}
+
+priv fn find_forms(text: str, ignored: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in find_words(text) {
+        if ignored.contains(word) { continue }
+        let stem = find_stem(word)
+        if !out.contains(stem) { out.push(stem) }
+    }
+    out.sort()
+    out
+}
+
+priv fn find_tasks(text: str) -> Vec<FindTask> {
+    let tasks: Vec<FindTask> = []
+    let scope = "sack"
+    let (line, words, code) = ("", "", "")
+    let dimension: u8 = 0
+    for row in text.lines() {
+        if row.starts_with("namespace ") { scope = row[10..row.len()].trim().clone(); continue }
+        if row.starts_with("///") {
+            let body = row[3..row.len()].trim()
+            if body.starts_with("Find:") { words = body[5..body.len()].trim().clone() }
+            else if body.starts_with("Try:") { code = body[4..body.len()].trim().clone() }
+            else if body.starts_with("Dimension:") { dimension = if body.ends_with("2D") { 2 } else if body.ends_with("3D") { 3 } else { 0 } }
+            else if line.is_empty() { line = body.clone() }
+            continue
+        }
+        if row.starts_with("@") { continue }
+        let name = api_name(row)
+        if !name.is_empty() && !words.is_empty() { tasks.push(FindTask { name: "$scope.$name", line, words, code, dimension }) }
+        line = ""
+        words = ""
+        code = ""
+        dimension = 0
+    }
+    tasks
+}
+
+priv fn add_find_entry(mut index: FindIndex, name: str, title: str, text: str, signature: str, code: str, dimension: u8, guide: str, tasks: Vec<FindTask>, named: str = "") {
+    let (line, body, example) = (title.clone(), text.clone(), code.clone())
+    let which = dimension
+    let task_words: Vec<str> = []
+    let task = false
+    for t in tasks {
+        if t.name != name { continue }
+        task = true
+        line = t.line.clone()
+        body = "${t.line}\n${t.words}\n$text"
+        example = t.code.clone()
+        task_words = find_forms(t.words, [])
+        if t.dimension != 0 { which = t.dimension }
+        break
+    }
+    if which == 0 {
+        let dims = find_words(line)
+        if dims.contains("2d") && !dims.contains("3d") { which = 2 }
+        if dims.contains("3d") && !dims.contains("2d") { which = 3 }
+    }
+    let parts = name.split(".")
+    let first = parts[0]
+    let own = if !named.is_empty() { named.clone() } else if first.len() < name.len() { name[first.len() + 1..name.len()].clone() } else { name.clone() }
+    let words = find_tokens("$name $body $signature", index)
+    let named_words = find_tokens(own, index)
+    let literal = find_forms(own, index.ignored)
+    index.entries.push(FindEntry { name: name.clone(), line, text: body, signature: signature.clone(), code: example, words, named: named_words, literal, task_words, dimension: which, task, used: guide.contains(name), recipe: name.starts_with("docs/") || name.starts_with("examples/") })
+}
+
+priv fn add_find_api(mut index: FindIndex, text: str, space: str, guide: str, tasks: Vec<FindTask>, source_docs: Map<str, Vec<str>>) {
+    let rows = text.lines()
+    let doc: Vec<str> = []
+    let at: u64 = 0
+    while at < rows.len() {
+        let row = rows[at]
+        if row.starts_with("///") { doc.push(row[3..row.len()].trim().clone()); at += 1; continue }
+        if row.starts_with("@") { at += 1; continue }
+        let short = api_name(row)
+        if short.is_empty() { doc = []; at += 1; continue }
+        let name = "$space.$short"
+        if source_docs.lookup(name) is .Some(current) { doc = current.clone() }
+        let declaration = row.clone()
+        at += 1
+        let block = !row.starts_with("pub fn ") && row.contains("{") && !row.trim().ends_with("}")
+        if block {
+            while at < rows.len() {
+                declaration.push("\n${rows[at]}")
+                let last = rows[at] == "}"
+                at += 1
+                if last { break }
+            }
+        } else if !row.starts_with("pub const ") && !row.starts_with("pub type ") && !row.trim().ends_with("}") {
+            while at < rows.len() && (rows[at].starts_with(" ") || rows[at].starts_with(")") || rows[at].starts_with("needs ") || rows[at].starts_with("fails ") || rows[at] == "}") {
+                declaration.push("\n${rows[at]}")
+                let last = rows[at] == "}"
+                at += 1
+                if last { break }
+            }
+        }
+        let code = ""
+        for d in doc { if d.starts_with("Try:") { code = d[4..d.len()].trim().clone(); break } }
+        let dimension: u8 = if space == "phys2" { 2 } else if space == "phys3" { 3 } else { 0 }
+        add_find_entry(mut index, name, if doc.is_empty() { row } else { doc[0] }, std.text.join(doc, "\n"), declaration, code, dimension, guide, tasks)
+        let field_doc: Vec<str> = []
+        let lines = declaration.lines()
+        for i in 1..lines.len() {
+            let field = lines[i]
+            if field.starts_with("    ///") { field_doc.push(field[7..field.len()].trim().clone()); continue }
+            if field.starts_with("    pub ") {
+                let part = field[8..field.len()]
+                let colon = part.find(":") ?? part.len()
+                let field_name = part[0..colon].trim()
+                if !field_name.is_empty() && colon < part.len() {
+                    let title = if field_doc.is_empty() { field.trim().clone() } else { field_doc[0].clone() }
+                    let signature = field.trim().clone()
+                    add_find_entry(mut index, "$name.$field_name", title, std.text.join(field_doc, "\n"), signature, "", dimension, guide, [])
+                }
+            }
+            field_doc = []
+        }
+        doc = []
+    }
+}
+
+priv fn find_heading(row: str) -> str {
+    let at: u64 = 0
+    while at < row.len() && row.byte(at) == '#' { at += 1 }
+    if at == 0 || at > 4 || at >= row.len() || row.byte(at) != ' ' { return "" }
+    row[at + 1..row.len()].clone().replace("`", "").replace("*", "")
+}
+
+priv fn find_slug(title: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(title).chars() {
+        if c == ' ' { out.push("-") }
+        else if c < 128 {
+            let b = c.to_u8()
+            if b < 128 && (std.text.is_ascii_alnum(b) || b == '_' || b == '-') { std.text.push_ascii(mut out, b) }
+        }
+    }
+    out
+}
+
+priv fn add_find_page(mut index: FindIndex, path: str, text: str, guide: str) {
+    let (title, body) = ("", "")
+    for row in text.lines() {
+        let heading = find_heading(row)
+        if !heading.is_empty() {
+            if !title.is_empty() && !body.trim().is_empty() {
+                let name = "$path#${find_slug(title)}"
+                add_find_entry(mut index, name, title, body, "", "Read: $name", 0, guide, [], title)
+            }
+            title = heading
+            body = "\n"
+        } else { body.push("$row\n") }
+    }
+    if !title.is_empty() && !body.trim().is_empty() {
+        let name = "$path#${find_slug(title)}"
+        add_find_entry(mut index, name, title, body, "", "Read: $name", 0, guide, [], title)
+    }
+}
+
+priv fn build_find_index(home: str, paths: Vec<str>) -> FindIndex needs { std.sys.Fs } fails { Stop } {
+    let vocabulary = std.json.decode<FindVocabulary>(text_of("$home/docs/find-vocabulary.json")?) catch { _ => fail Stop { code: FAILED, why: "docs/find-vocabulary.json is damaged; copy it from the engine again" } }
+    let groups: Vec<Vec<str>> = []
+    for group in vocabulary.groups {
+        let forms: Vec<str> = []
+        for word in group { let stem = find_stem(word); if !forms.contains(stem) { forms.push(stem) } }
+        groups.push(move forms)
+    }
+    let index = FindIndex { version: 1, groups, ignored: vocabulary.ignored.clone(), entries: [] }
+    index.ignored.sort()
+    let guide = ""
+    let source_docs: Map<str, Vec<str>> = Map.new()
+    let examples: Map<str, Vec<str>> = Map.new()
+    for path in paths {
+        let text = text_of("$home/$path")?
+        if path.starts_with("docs/guide") && path.ends_with(".md") { guide.push("$text\n") }
+        if path.starts_with("engine/") && path.ends_with(".blood") {
+            let space = path.split("/")[1]
+            let doc: Vec<str> = []
+            for row in text.lines() {
+                if row.starts_with("///") { doc.push(row[3..row.len()].trim().clone()); continue }
+                if row.starts_with("@") { continue }
+                let name = api_name(row)
+                if !name.is_empty() { source_docs.insert("$space.$name", doc.clone()) }
+                doc = []
+            }
+        }
+        if path.starts_with("examples/") {
+            let name = path.split("/")[1]
+            let comments = examples.lookup(name) ?? []
+            for row in text.lines() { if row.starts_with("/// ") { comments.push(row[4..row.len()].clone()) } }
+            examples.insert(name.clone(), move comments)
+        }
+    }
+    let tasks = find_tasks(std.sys.Fs.read_text("$home/docs/find.md") ?? "")
+    for path in paths {
+        if path == "docs/api.md" || path.starts_with("engine/") && path.ends_with("/api.md") {
+            let space = if path == "docs/api.md" { "sack" } else { path.split("/")[1].clone() }
+            add_find_api(mut index, text_of("$home/$path")?, space, guide, tasks, source_docs)
+        }
+    }
+    for path in paths { if path.starts_with("docs/guide") && path.ends_with(".md") { add_find_page(mut index, path, text_of("$home/$path")?, guide) } }
+    let names = examples.keys_view().to_vec()
+    names.sort()
+    for example in names {
+        let comments = examples.lookup(example) ?? []
+        let title = if comments.is_empty() { "The $example example game" } else { comments[0].clone() }
+        let name = "examples/$example"
+        add_find_entry(mut index, name, title, std.text.join(comments, "\n"), "", "Read: $name", 0, guide, [], "$example $title")
+    }
+    index
+}
