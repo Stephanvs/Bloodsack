@@ -1870,7 +1870,41 @@ Open water is a saved `liquid.Sea { level: 0.0, wind: 6.0 }`, lent with `liquid.
 
 A camera from `cine` needs a `cine.Subject` on the keeper and a `cine.Cam3` on another entity. Run `cine.step3` after physics, and `cine.show3` in `draw`. For walls use the two halves `cine.aim3` and `cine.System_for_settle3`, with the ray or ball answers between them as the public API shows. `Cam3.orbit()` turns only when the game calls `cam.turn`; `View3.ahead()` and `View3.right()` give movement relative to it.
 
-Smoke from `fx` needs `fx.step3` in the fixed step, `stage.move_to_card()` when the stage is made, and `stage.hand_over()` once per `update`. Provide `scenery.Scenery` and lend the stage with `scenery.show` in the same closure. Two texts at `.TopLeft` lie on top of each other: put them inside `v.col(at: .TopLeft) { ... }` to read them one below the other.
+`fx.library()` lists the built-in effects. `fx.smoke_column()` is rising volume smoke, and `fx.campfire()` includes flames, embers, smoke and light. Learn each description once with `stage.learn`. For something that moves, give its entity `fx.Playing { effect: smoke, offset: ... }` beside its `Transform3`; `fx.step3` follows that transform and keeps older smoke behind it.
+
+For GPU smoke, call `fx.step3` in `fixed_update` after movement, `stage.move_to_card()` when the stage is made, and `stage.hand_over()` once per `update`. Provide `scenery.Scenery` in `main` and lend `scenery.show(scenery.Shown { effects: .Some(w.fx.stage) })` in the same `platform.play_with` closure as the other drawing layers. The small test below exercises the names, attachment and handover without a graphics card.
+
+<!-- program: moving_smoke -->
+```blood
+namespace guide.moving_smoke
+
+test "the smoke library attaches exhaust to a moving thing and hands its steps to drawing" {
+    assert (fx.library().any { e => e.name == "smoke_column" })
+    assert (fx.library().any { e => e.name == "campfire" })
+    let effects = fx.Part {}
+    let smoke = effects.stage.learn(fx.smoke_column())
+    let _ = effects.stage.learn(fx.campfire())
+    effects.stage.move_to_card()
+    let ids = sack.Entities.new()
+    let transforms: sack.Store<sack.Transform3> = sack.Store.new()
+    let boat = ids.spawn()
+    transforms.add(boat, sack.Transform3 {})
+    effects.playing.add(boat, fx.Playing { effect: smoke, offset: math.Vec3.new(0.0, 1.5, -1.0) })
+    let cx = sack.Ctx {}
+    cx.time.dt = 1.0 / 60.0
+    fx.step3(mut effects, transforms, mut cx)
+    transforms.edit(boat) { mut at => at.pos.x = 2.0 }
+    fx.step3(mut effects, transforms, mut cx)
+    assert effects.stage.playing() == 1
+    assert effects.stage.run(0).place.pos == math.Vec3.new(2.0, 1.5, -1.0)
+    effects.stage.hand_over()
+    assert !effects.stage.handed_over().list.is_empty()
+    assert effects.stage.is_on_card()
+    assert effects.problems().is_empty()
+}
+```
+
+Two texts at `.TopLeft` lie on top of each other: put them inside `v.col(at: .TopLeft) { ... }` to read them one below the other.
 
 Flat `fx.rain()` already contains its cloud height. Its root can follow a player in X and Z; keep Y=0, no turn and scale 1. A wrong height, rotation or scale is refused by name in `fx.Stage.problems`, which `fx.step3` passes to `cx.problems`. For hills and water, use one line in place of `fx.rain()`: `fx.rain_on(fx.Ground.sampled(16.0, 65) { x, z => highest_surface(x, z) })`. Here `highest_surface` is the game's height function, returning the highest of terrain, pond and sea at world X,Z. For this sampled version keep the root at `sack.Transform3 {}`: moving it would carry the hills along too, so X/Z movement is refused. Its cloud covers the entire sampled square without following the player, and drops keep their splash and death behavior on its surface. There is no floor-replacement loop. Sampling happens once when the description is made; learn it anew after changing those surfaces.
 
