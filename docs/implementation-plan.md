@@ -27,12 +27,12 @@ A game in 2D or 3D runs in a window on Windows and Linux, and without a window o
 | Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Ropes, springs, motors that go to a place, joints that break and a hand that carries and throws. Cloth, ropes and soft bodies. Pools, streams that fill them, a sea with waves, and things that float on all of them. A player, a crate and a car stand on ground that is read in parts | Water that overturns or fills caves. Soft bodies on the graphics card |
 | Effects | 15 finished effects, and a game's own, which change in the inspector while one watches, a million particles on the graphics card, rain and sparks that bounce off whatever stands there | Nothing may stop the game when it shows for the first time. Games prepare their programs behind the loading page, in the browser and on the desktop; sky, water and the other optional layers too |
 | Sound | A mixer in 2D and 3D space, effects, adaptive music, songs from a file with one line, six small sounds without a file, walls that muffle | A test with real speakers |
-| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Digging in worlds larger than the memory |
+| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Nothing that we know of |
 | Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end. Larger letters, stronger contrast, less motion and mono for whoever wishes them, a voice that reads the menus on Windows, and captions for sounds. Text through the input method of the computer or the phone, and Chinese, Japanese and Korean with a font that the game brings along | A voice on Linux and macOS. Trials with people who need these |
 | Cameras | Follow, orbit, first person, rails, framing, everybody in one picture, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |
-| Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, terrain larger than the memory that one can walk and drive on, generated layouts, things that stream | Tiles that stream in pieces |
-| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly. A stopped game lets one move, turn and scale what stands in it, and writes that back to the level's file | Placing, copying and removing things in the stopped game |
+| Worlds | Levels as text, tile maps, terrain with four painted materials that one can dig, terrain larger than the memory that one can walk and drive on and dig, and what was dug is saved, generated layouts, things that stream. A tile map is solid with one line | Tile maps larger than the memory |
+| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly. A stopped game lets one place, copy, remove, move, turn and scale things, paint tiles, and writes that back to the level's file | Shaping the ground in the stopped game |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
 | Platforms | Windows and Linux, back to Ubuntu 22.04 and Debian 12. 2D and 3D games with menus, lamps, terrain, the sea, models from files, captions, saves and gamepads in a browser with `sack build --web`; a fresh 3D starter in Edge shows its first 3D picture in 2.29 s cold / 0.38 s warm and its usable Play title in 2.41 / 0.47 s (2027-01-02, [paired immediate-close measurements](design/research/browser-startup-layers.md)). An unsigned Mac application, which draws the same pictures as Linux on a machine of GitHub, without a window | A trial of a browser game on a phone. A window and sound on a Mac that a person has seen. Xbox, PlayStation, Switch |
 
@@ -44,10 +44,12 @@ Done since the evening of 2026-12-31: the engine's own renderer in the browser w
 
 These are under way side by side on 2027-01-02:
 
-1. **A design view that builds a level.** Things can be moved and saved today. Placing, copying and removing them comes next. [`design/research/design-view-step-two.md`](design/research/design-view-step-two.md) says what is there.
-2. **A whole game in the browser with everything at once:** sky, sea, lamps, menus, saves and sound together. Each of them works in a browser by itself.
-3. **What a browser game costs beside the same game on the desktop,** and repairs where it costs the most.
-4. **Sharper ground nearby in a world larger than the memory,** without shimmer while the camera moves.
+1. **Shaping the ground in the stopped game:** raise, lower, flatten, smooth and paint it, kept in a small text file beside the level. [The plan](design/research/design-view-terrain-sculpt-plan.md). Ground that fits in the memory comes first.
+2. **Tile maps larger than the memory:** first reading and drawing them, then walking on them, then digging and saving. [The plan](design/world-pages.md).
+3. **A browser game that shows its title in about three seconds on a first visit.** [`design/research/sea-browser-arrival.md`](design/research/sea-browser-arrival.md) says what it waits for.
+4. **Finding the right name.** The fifth newcomer gave `sack find` 5 out of 10, and everything else 7 to 9: [`design/trials/newcomer-mole.md`](design/trials/newcomer-mole.md).
+
+Done on 2027-01-02: a level built with the tool alone, painting tiles, ground that is dug and saved in worlds larger than the memory, solid tile maps, a guide in pages with a short first one, bodies that keep their support on sharp ground, and controls on a touch screen that answer a quick tap.
 
 Done on 2027-01-01: the first build of a game takes about a minute instead of many and says what it does, `sack` fetches missing packages by itself, pages of a game open paused, a browser game has thumb controls and saves that stay on a phone, [`design/trials/newcomer-repairs.md`](design/trials/newcomer-repairs.md) lists what was repaired for the newcomers, and broad sheen is calmer while the camera moves. Also the walk and the drive across a world larger than the memory, a sea, a car in one line, terrain without painted materials in a browser, captions on a plate, a fire that lights its surroundings from inside a glowing model, mirror images of unseen things in a browser, and the move to Blood 0.0.30.
 
@@ -55,8 +57,7 @@ Native Vulkan is no longer under way: it starts without a Vulkan library, and SD
 
 After them:
 
-- **Digging and tiles in worlds larger than the memory.**
-- **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times.
+- **More newcomers who write a game with the guide alone.** The places where they stop are the list of what to repair. The first four stopped 92 times, and the fifth twelve times and found two faults on touch screens.
 - **Consoles.** They need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
 - **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
 - **Heaps and ragdolls as fast as those of the quickest engine we can compare with.** On 2026-12-31 a heap of 2,000 took 1.8 times as long and 160 people 2.3 times. `engine/phys3/SOLVER.md` says where the time goes. On 2027-01-01 sharing out the joints of a crowd among threads was tried and did not pay.
