@@ -193,3 +193,24 @@ The software `sack shot` picture was much less useful than either GPU host for t
 I used README, the author guide, the API index, tool help, Blood's installed language skill and guide, and selected public definitions through `blood show`. I also used `blood map --sig`, as the author guide and language skill suggest, and read the generated web index to find its mute query. Those two details go beyond the brief's literal short command list, so they are disclosed here. I did not open an engine source file, earlier trials, other design documents or other branches. No problem needed the fifteen-minute source-reading escape rule.
 
 The focused headless voyage test passed before effects were added. Final native GPU replay and browser real-key play both reached the winning end with effects present. Native gamepad movement, both persistence checks, browser pause and Settings, the native timeout path, the software picture and the sea-only reduction were executed. This report does not claim full engine verification. Repository verification remains pending a CI result; no full verification or routine test suite was run for this report-only change.
+
+## What became of it
+
+An engine repair pass followed, starting at `3182ca48`. The observations and marks above describe the original trial and are unchanged.
+
+| Finding | Outcome |
+|---|---|
+| Concurrent compiler ownership stopped a command | Already repaired on the joined branch in `241f7c2d`; queries retry. |
+| Software pictures silently omitted the sea | Already repaired in `d43559f0`; the omitted sea loan is named. |
+| Loading blamed a disk during graphics preparation | `c168d9ef` separates file names and graphics counts in both hosts and recordings. Graphics waits warn after 15 quiet seconds and fall back after 30; file-only waits keep 5/10. |
+| Terrain and file-level recipes duplicated a store | `f45ffe62` adds the missing sentence and a complete tested island, level and grounded-prop program. |
+| Smoke names and moving attachment were hard to find | `53e6be36` names the library, smoke column, campfire and `fx.Playing`, with a tested attachment and handover example. |
+| `sack add` did not accept the project target I expected | `293be645` shares project dispatch with `run`, including paths with spaces, and adds useful help and refusals. |
+| Browser API and shader discovery were quiet | `66cfe6f3` times both phases across short questions, long calls and retries, and reuses the initial package inventory. A real boat build showed the phase messages and completed. |
+| Inspector hand recordings needed an undiscovered header | `e7165327` adds a parsed `opening 1` example beside `--hand` in help and docs, plus the sentence about replacing starter tests. |
+| Terrain placement and structural authoring with effects | Assigned to slice 3; no implementation or completion claim in this repair. |
+| Avoidable game boilerplate | [Seven proposed shorter forms](../research/newcomer-boat-shorter-forms.md) distinguish engine opportunities from author code that can already be removed. No proposed interface was implemented. |
+
+Follow-up checks: 151 pages tests, 16 web tests and 16 desktop preparation tests passed. The sack package had 486 passes and a moved-value refusal in my new recording test; after that test was corrected, both new recording cases passed, giving 487 distinct verified cases. The tool package had 181 passes and one Linux-only skip. After the final phase plumbing, 15 targeted cases passed, overlapping the package run, and one new hand-recording case passed. The two new guide programs each passed a test; the island's window entry compiled too. Marker and generated API checks passed. Native absolute/relative project dispatch, actual package additions to a project with spaces, and the real boat browser build also passed.
+
+The three graphics-wait regressions failed with the old timeout logic. Deliberately omitting graphics serialization, the terrain origin, smoke handover, a shared package inventory or the phase clock each made its relevant new test fail. All were restored before commit. The live browser build checked tool progress against the archived game; the repaired loading grace period was checked with controlled eight-second host answers, not a new measured cold-browser visit. Full platform and repository verification remain for CI.
