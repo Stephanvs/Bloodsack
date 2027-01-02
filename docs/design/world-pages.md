@@ -708,6 +708,73 @@ the normal diagnostics, and `sack check` validates the index and referenced page
 
 ## Bodies, digging and saving
 
+### Writable ground: implementation plan
+
+Plan, 2027-01-02, from `fb346d0a90f71310eb27a399de020006b498101bf5ed6f0a90f61ced67bc8b2d`.
+The three deliveries are A, atomic edits in memory; B, durable desktop overlays; C, the same
+transactions in IndexedDB. This is a plan, not an implemented or measured guarantee.
+
+The four ordinary terrain calls keep their names and brush arguments on `GroundStream`:
+
+```blood
+let stroke = source.edit(x, z, radius, worlds.Brush.Raise(-2.0), 0.5)
+let hole = source.dig_hole(x, z, radius)
+let paint = source.paint(x, z, radius, .Some(2), 0.5)
+let mix = source.paint_weights(x, z, radius, math.Vec4.new(0.2, 0.8, 0.0, 0.0))
+let status = source.edit_status(stroke)
+// fixed_update: ask for strokes before these existing calls.
+w.phys.stand_on_pages(mut w.land, w.transform)
+phys3.step(mut w.phys, mut w.transform, mut cx)
+// A game without physics calls this in fixed_update instead of stand_on_pages:
+w.land.finish_edits(mut cx)
+```
+
+Every call only queues a stroke, even when its pages are resident. Thus a height read directly
+after `edit` still returns the old height. `stand_on_pages` first commits ready edits, then reads
+the new ground and updates collision and riders before stepping. `finish_edits` supplies that
+fixed-step boundary without physics. A call from `update` stays queued until that boundary;
+status polling never applies it. Waiting strokes with no commit call eventually name the missing
+line. No world-derive hook, frame-clock check or new line is needed in a normal physics game.
+
+Use a sixteen-entry FIFO and one active stroke. No later stroke overtakes its head, including a
+disjoint stroke; this deliberately keeps replay ordering simple. A full queue returns a named
+refusal. Each admitted stroke has one opaque saved token. Retain a bounded completion window;
+queries older than it say their result expired instead of claiming success. Invalid coordinates,
+nonfinite brushes, unsupported values, stale tokens and insufficient room are named.
+
+Before changing samples, reserve the entire fine footprint, its canonical shared heights, halos,
+and the child and parent pages needed through the root. Reuse the checked parent reducer. Generate
+new immutable page versions against the old stroke input, so Smooth never reads its own writes.
+Stage all resulting payloads and validate bounds and memory before publishing any of them. A
+pending read, validation failure or refused reservation leaves the whole old terrain intact.
+Geometry and paint revisions are separate: paint changes no collision stamp. Commit updates the
+source field, parent bounds/errors, affected collision chunks, riders, drawing/history and shadow
+identities as one stroke. GPU staging must publish a whole revision group, never half a border.
+
+Resident payloads retain the existing 384-slot ceiling. Queue/results, planning keys, staged
+versions, parent-builder copies, pending host bodies, old GPU versions and checkpoint scratch all
+count under the source's configured limit; a brush too large for those reservations is refused.
+Allocate edit state only on the first real stroke. A has no backing store, so dirty pages cannot
+be evicted: exhausted room is a named refusal, never a reload of the unedited asset. B writes dirty
+versions before eviction and keeps only bounded resident payloads; directory metadata stays
+bounded by the source's existing maximum node count. A game that never digs allocates no edit
+queue, copies or persistence worker, sends no new requests, and retains its unchanged fast paths.
+
+Snapshots include queued strokes, tokens, generations and accepted page versions in A. In B/C
+they identify immutable committed overlay roots and retain bounded resident simulation state.
+Later disk edits cannot overwrite an old checkpoint's root. B writes immutable versions, then
+one atomic commit record per stroke under the save root. C uses one IndexedDB transaction with
+named quota failures. Acknowledging an older write never cleans a newer version; crash injection
+must recover the whole old or whole new stroke. Ordinary key/value saves are not the page store.
+
+Prove A against monolithic Terrain over interiors, edges and four-page corners: exact heights,
+holes/paint, halos, normals, derived parents, collision/riders, pictures and shadows. Include
+waiting/reordered replies, repeated polls, FIFO/full-queue cases, refused growth, paint without
+collision rebuilds, and an update-requested stroke snapshotted before its next fixed tick.
+Inject faults that split a stroke, reuse stale content or omit a parent/halo. Measure repeated
+before/after idle costs and peak accepted-edit work; B/C add failures at each write stage and
+old-root reopen/restore tests. Keep the existing distant-shadow limitations explicit.
+
 Every enabled body's swept bounds and its contact/joint group pin the fine collision it needs,
 including sleeping bodies. Include movers and bodies added directly to `Space`; a camera is not
 the only reason for a page to stay. When required data is late, hold the complete affected group
