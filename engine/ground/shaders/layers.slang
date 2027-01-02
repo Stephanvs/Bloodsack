@@ -1,3 +1,4 @@
+#define GROUND_LAYERS
 #include "ground.slangh"
 
 FRAGMENT_SAMPLED(Sampler2D, color0, 0);
@@ -85,18 +86,22 @@ float2 spin(float2 value, uint turn)
     if (turn == 3) return float2(value.y, -value.x);
     return value;
 }
-float3 scale_levels(float2 dx, float2 dy)
+float3 scale_levels(float2 dx, float2 dy, float2 texels)
 {
-    float footprint = sqrt(max(max(dot(dx, dx), dot(dy, dy)), 1e-16));
-    float level = max(log2(200 * footprint), 0);
-    float whole = floor(level), scale = exp2(whole);
-    return float3(scale, scale * 2, level - whole);
+    float2 a = dx * texels, b = dy * texels;
+    float square = max(max(dot(a,a),dot(b,b)),1e-16);
+    float area = abs(a.x*b.y-a.y*b.x);
+    // Keep fine grain until the anisotropic sampler runs out of its sixteen-to-one footprint.
+    float level = max(0.5 * log2(max(area*area / square,square / 256)),0) / 3;
+    float whole = floor(level), scale = exp2(whole * 3);
+    float t = frac(level); t = t*t*(3-2*t);
+    return float3(scale,scale*8,t);
 }
 // Turn adjacent offset choices as well as shifting them, so small marks cannot form aligned rows.
 // Normal variations turn in their tangent frame; the map's mean remains its base.
 float4 scatter(Sampler2D picture, float2 uv, float2 dx, float2 dy, bool normals = false)
 {
-    float choice = broad_noise(uv * 0.2) * 8, cell = floor(choice), f = frac(choice);
+    float choice = broad_noise(uv * 0.2) * 16, cell = floor(choice), f = frac(choice);
     f = f * f * (3 - 2 * f);
     uint turn_a = uint(hash_cell(float2(cell, 37)) * 4), turn_b = uint(hash_cell(float2(cell + 1, 37)) * 4);
     float4 a = picture.SampleGrad(spin(uv, turn_a) + tile_offset(float2(cell, 17)), spin(dx, turn_a), spin(dy, turn_a));
@@ -108,11 +113,11 @@ float4 scatter(Sampler2D picture, float2 uv, float2 dx, float2 dy, bool normals 
     }
     return saturate(mean + (lerp(a, b, f) - mean) / sqrt(f * f + (1 - f) * (1 - f)));
 }
-// Two adjacent powers share their endpoint sample at every level boundary. Colour stays a
+// Two scales eightfold apart share their endpoint at every boundary. Colour stays a
 // picture at all distances. Normal and height relief weaken with the selected physical size.
-float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy, bool relief = false)
+float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, bool relief = false)
 {
-    float3 levels = scale_levels(dx, dy);
+    float3 levels = scale_levels(dx, dy, texels);
     float4 mean = picture.SampleLevel(float2(0.5, 0.5), 16);
     float4 a = scatter(picture, uv / levels.x, dx / levels.x, dy / levels.x);
     if (relief) a = mean + (a - mean) / levels.x;
@@ -127,9 +132,9 @@ float3 scaled_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float k
     float3 n = data_value(scatter(picture, uv / scale, dx / scale, dy / scale, true).rgb, kind) * 2 - 1;
     return normalize(float3(n.xy / scale, n.z));
 }
-float3 paired_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float kind)
+float3 paired_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, float kind)
 {
-    float3 levels = scale_levels(dx, dy);
+    float3 levels = scale_levels(dx, dy, texels);
     float3 a = scaled_normal(picture, uv, dx, dy, kind, levels.x);
     if (levels.z == 0) return a;
     float3 b = scaled_normal(picture, uv, dx, dy, kind, levels.y);
@@ -140,11 +145,12 @@ void sample_layer(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
                   float2 uv, float2 dx, float2 dy, out float3 rgb, out float3 n, out float h)
 {
     float4 tint = material.tint[k * 2], maps = material.tint[k * 2 + 1];
-    rgb = tint.rgb * (maps.y > 0 ? pair(color, uv, dx, dy).rgb : float3(1, 1, 1));
-    n = maps.z > 0 ? paired_normal(normal, uv, dx, dy, maps.z) : float3(0, 0, 1);
-    if (maps.w > 0) h = data_value(pair(height, uv, dx, dy, true).rgb, maps.w).r;
+    float2 texels = k % 2 == 0 ? sampling.texels[k / 2].xy : sampling.texels[k / 2].zw;
+    rgb = tint.rgb * (maps.y > 0 ? pair(color, uv, dx, dy, texels).rgb : float3(1, 1, 1));
+    n = maps.z > 0 ? paired_normal(normal, uv, dx, dy, texels, maps.z) : float3(0, 0, 1);
+    if (maps.w > 0) h = data_value(pair(height, uv, dx, dy, texels, true).rgb, maps.w).r;
     else {
-        float3 levels = scale_levels(dx, dy);
+        float3 levels = scale_levels(dx, dy, texels);
         float3 mean = tint.rgb * (maps.y > 0 ? color.SampleLevel(float2(0.5, 0.5), 16).rgb : float3(1, 1, 1));
         h = luminance(mean) + (luminance(rgb) - luminance(mean)) * lerp(1 / levels.x, 1 / levels.y, levels.z);
     }

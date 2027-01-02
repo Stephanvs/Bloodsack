@@ -9,6 +9,7 @@ functions of the package, in the namespace `ground`.
 |---|---|
 | `ground` | Terrain entities in the shared frame |
 | `shaders` | `shaders` |
+| `shaders_2` | `shaders_2` |
 | `weights` | `weights` |
 
 ## `ground.blood`: Terrain entities in the shared frame
@@ -122,7 +123,11 @@ pub fn ground_pages_layer_fs() -> gpu.Shader
 
 /// `ground_page_probe_cs` of `shaders/page_probe.slang`.
 pub fn ground_page_probe_cs() -> gpu.Shader
+```
 
+## `shaders_2.blood`: `shaders_2`
+
+```blood
 /// `ground_pages_top_layer_fs` of `shaders/page_top_layers.slang`.
 pub fn ground_pages_top_layer_fs() -> gpu.Shader
 

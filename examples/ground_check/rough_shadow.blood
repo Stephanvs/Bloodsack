@@ -1,0 +1,81 @@
+/// A costly diagnostic reference. Only distant shadow drawing uses this fine region; the game keeps its streamed surface.
+namespace ground_check.rough_replay
+
+service FarMaps { fn looks() -> Vec<render.Look>; }
+fn end_far_maps(move held: std.sync.Shared<std.sync.Mutex<Vec<render.Look>>>) { std.sync.Shared.release_mutex(move held) }
+layer ReadFar: render.Passes,FarMaps needs { render.Passes } {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<render.Look>>> = std.sync.Shared.new_mutex(Vec.new<render.Look>());
+    defer end_far_maps(move held);
+    fn looks() -> Vec<render.Look> { held.with_mutex { mut looks => looks.clone() } }
+    fn run(mut g: gpu.Gpu,mut c: gpu.Commands,mut f: render.Frame) fails { gpu.Error } {
+        render.Passes.run(mut g,mut c,mut f)?
+        if f.name == "ground far shadows" && f.world.looks.any({ look => look.canvas is .Own(_) && look.cleared }) {
+            held.with_mutex { mut looks => looks = f.world.looks.clone() }
+        }
+    }
+    fn prepare(mut p: render.Preparation) { render.Passes.prepare(mut p) }
+    fn list(mut plan: render.Plan) { render.Passes.list(mut plan) }
+    fn draw_loading(mut g: gpu.Gpu,mut c: gpu.Commands,mut f: render.Frame,target: gpu.Texture,clear: [f32; 4]) -> bool fails { gpu.Error } {
+        render.Passes.draw_loading(mut g,mut c,mut f,target,clear)?
+    }
+}
+
+layer FineShadows(terrain: sack.Store<worlds.Terrain>,at: sack.Store<sack.Transform3>,kept: u64): render.Passes
+    needs { render.Passes,gpu.Driver,render.LayerState } {
+    fn run(mut g: gpu.Gpu,mut c: gpu.Commands,mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "ground far shadows" { return render.Passes.run(mut g,mut c,mut f)? }
+        if !f.world.looks.any({ look => look.canvas is .Own(_) && look.cleared }) { return }
+        provide { render.Retained([("ground.Show",kept)]),ground.Show } {
+            ground.show(terrain,at)
+            let name = std.mem.replace(mut f.name,"ground prepare")
+            let ready = try render.Passes.run(mut g,mut c,mut f)
+            f.name = move name; ready?
+            render.Passes.run(mut g,mut c,mut f)?
+        }
+    }
+    ..
+}
+
+fn fine_casters(folder: str,scene: sack.Scene,raise: f32 = 0.0) -> (sack.Store<worlds.Terrain>,sack.Store<sack.Transform3>)
+    needs { std.sys.Fs } fails { std.sys.IoError,assets.BadGround } {
+    let index = assets.GroundIndex.read(std.sys.Fs.read("$folder/valley/rough.ground-index")?)?
+    let root = index.entry(assets.GroundKey { level: (index.build.levels() ?? 1) - 1 }) ?? {
+        fail assets.BadGround { at: "shadow reference",why: "the index has no root" }
+    }
+    let sun = math.Vec3.ZERO
+    for light in scene.lights { if light.light.form == .Sun { sun = light.toward; break } }
+    if sun.y >= -0.01 || index.build.spacing != 1.0 {
+        fail assets.BadGround { at: "shadow reference",why: "the fine reference needs downward sunlight and one-metre cells" }
+    }
+    let spread = math.Vec3.new(-sun.x / -sun.y,0.0,-sun.z / -sun.y).scale(root.high - root.low)
+    let eye = scene.eye.pos
+    let world_end = (index.build.pages * 128).to_f32()
+    let left = std.num.clamp(std.f32.floor((eye.x - 1250.0 + std.num.min(spread.x,0.0)) / 128.0) * 128.0,0.0,world_end - 4096.0)
+    let top = std.num.clamp(std.f32.floor((eye.z - 1250.0 + std.num.min(spread.z,0.0)) / 128.0) * 128.0,0.0,world_end - 4096.0)
+    if left + 4096.0 < std.num.min(world_end,eye.x + 1250.0 + std.num.max(spread.x,0.0)) || top + 4096.0 < std.num.min(world_end,eye.z + 1250.0 + std.num.max(spread.z,0.0)) {
+        fail assets.BadGround { at: "shadow reference",why: "the conservative receiver and caster bounds do not fit the fine 4096-cell region" }
+    }
+    let pages: Vec<assets.GroundPage> = []
+    for z in 0..32i32 { for x in 0..32i32 {
+        let key = assets.GroundKey { x: left.to_i32() / 128 + x,z: top.to_i32() / 128 + z }
+        let entry = index.entry(key) ?? { fail assets.BadGround { at: "shadow reference",why: "a fine entry is absent" } }
+        let page = assets.GroundPage.read(std.sys.Fs.read_regular_bounded("$folder/valley/${entry.path()}",assets.GROUND_PAGE_BYTES)?.into_vec(),index.build,key)?
+        if !index.accepts(page) { fail assets.BadGround { at: "shadow reference",why: "a fine page does not match the immutable index" } }
+        pages.push(move page)
+    } }
+    let t = worlds.Terrain.new(4096,1.0)
+    t.fill { x,z =>
+        let px = std.num.min(x.to_u32() / 128,31); let pz = std.num.min(z.to_u32() / 128,31)
+        (pages[(pz * 32 + px).to_u64()].at(x.to_i32() - px.to_i32() * 128,z.to_i32() - pz.to_i32() * 128) ?? std.f32.NAN) + raise
+    }
+    if !t.heights().all({ height => height.is_finite() }) { fail assets.BadGround { at: "shadow reference",why: "a fine sample could not be read" } }
+    for pz in 0..32u64 { for px in 0..32u64 { for z in 0..128i32 { for x in 0..128i32 {
+        if (pages[pz * 32 + px].cell(x,z) ?? assets.GroundValue {}).open > 0 {
+            t.dig_hole((px * 128).to_f32() + x.to_f32() + 0.5,(pz * 128).to_f32() + z.to_f32() + 0.5,0.25)
+        }
+    } } } }
+    let ids = sack.Entities.new(); let e = ids.spawn()
+    let terrain: sack.Store<worlds.Terrain> = sack.Store.new(); terrain.add(e,move t)
+    let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e,sack.Transform3.at(math.Vec3.new(left,0.0,top)))
+    (terrain,at)
+}

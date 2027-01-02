@@ -82,6 +82,10 @@ def layout_of(code):
 
 
 def bound_for(name, typename, packets):
+    if 'LayeredGround' in typename:
+        return min(packets[k] for k in ('ordinary_layers', 'paged_layers'))
+    if 'LayerSampling' in typename:
+        return packets['sampling']
     if 'InlineGround' in typename:
         return packets['inline']
     if 'PageField' in typename:
@@ -103,7 +107,7 @@ class GroundLayoutTest(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         sample = re.search(r'GROUND_BOUND_BYTES (\[.*\])', run.stdout)
         self.assertIsNotNone(sample, run.stdout)
-        packets = dict(zip(('ordinary_plain', 'ordinary_layers', 'paged_plain', 'paged_layers', 'inline', 'field', 'clip', 'numeric', 'frame'), json.loads(sample[1]), strict=True))
+        packets = dict(zip(('ordinary_plain', 'ordinary_layers', 'paged_plain', 'paged_layers', 'inline', 'field', 'clip', 'numeric', 'frame', 'sampling'), json.loads(sample[1]), strict=True))
         self.assertTrue(all(size > 0 for size in packets.values()), packets)
         source = (ROOT / 'engine/wgpu/web_ground.blood').read_text(encoding='utf-8')
         entries = re.findall(r'^        "([^"]+)" => \(("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*")\)', source, re.M)

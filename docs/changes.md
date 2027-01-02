@@ -5,6 +5,10 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 ## January 2027
 
 - **Outdoors works in browser games.** Explicit `air.Outdoors(air.Options { ... })` keeps its sky and cloud history across generated frame calls. The ordinary sky stays visible while CPU tables and the complete shader family prepare; full atmosphere appears with fresh temporal history. Devices below two writable textures or six storage buffers per stage use a named plain-sky fallback without volumetric fog or clouds. Desktop sampling and native shader bytes stay the same. [Pictures, startup measurements and limits](design/research/outdoors-browser.md).
+- **Ground materials keep resolved grain near the player.** Sampling uses each image's dimensions
+  and the anisotropic footprint instead of assuming 200 texels and enlarging by the longest edge.
+  Distant colour blends scales eightfold apart. Existing material paths and sizes need no change;
+  empty layers keep their plain shader and packets.
 
 - **The inspector keeps moved level placements.** Position and degrees can be typed; Turn works in 3D, and Scale changes uniform 3D size or Sprite picture scale while colliders keep their size. File levels loaded with `worlds.open_file` show their source, review old/new lines and offer guarded Save, Save copy and Reload. Comments, spacing, line endings, siblings and shared prefab definitions are preserved. Copy code stays exact. Recorded quaternion edits replay in ordinary games; source identities are excluded from snapshots and world shape. [Evidence and limits](design/research/design-view-step-two.md).
 - **Walkers' generated character matches Blood 0.0.30.** The stored glTF was regenerated with the unchanged generator. It stays 51,972 bytes with identical JSON, geometry and animation names; 25 inverse-bind and 36 walk-rotation float components change by at most about `1.19e-7`. The independent joint oracle stays within its unchanged limits, and twelve sampled poses render byte-identically before and after. [Measurements](design/research/walkers-0.0.30.json).
@@ -18,6 +22,7 @@ Copy level appears for an unambiguous root placement and gives a pose snippet.
 Physics bodies teleport when play resumes. This step writes no level files and
 adds no code to an ordinary game. 3D Turn and saving placements remain for the
 next step. [Evidence and limits](design/research/design-view-step-one.md).
+
 - **Ground pictures keep their shape on cliffs.** Ordinary and paged terrain blend the two strongest
   projections where the slope needs sides, turning normal maps with them. Cached conservative height
   bounds select the original top-only program for flat ground. Material files and settings stay the same.
