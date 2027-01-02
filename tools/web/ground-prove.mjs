@@ -50,7 +50,7 @@ try{await withEdge(async c=>{
   if(frame===4||frame===8){const key=frame===4?'b':'p';for(const type of ['keyDown','keyUp'])await c.call('Input.dispatchKeyEvent',{type,code:`Key${key.toUpperCase()}`,key,windowsVirtualKeyCode:key.toUpperCase().charCodeAt(0)});}
   await c.evaluate('sack.step();sack.settled()');
   const check=checks.find(x=>x.frame===frame+1);if(!check)continue;
-  const state=await c.evaluate('sack.inspect();sack.rawTexts.at(-1)');assert.equal(state,check.state,`${check.name}: native world differs`);
+  const state=await c.evaluate('sack.inspect();sack.snapshotText');assert.equal(state,check.state,`${check.name}: native world differs`);
   const got=await capture(c,check.name);pictures.set(check.name,got);
   results.push(compare(decodePNG(readFileSync(join(native,`${check.name}.png`))),got,check.name));
   assert.deepEqual(await c.evaluate('sack.problems'),[]);assert.deepEqual(await c.evaluate('sack.renderer.errors'),[]);

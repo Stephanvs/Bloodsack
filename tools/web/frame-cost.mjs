@@ -15,6 +15,8 @@ assert(delivery&&destination&&widthArg&&heightArg,'need delivery, output, width 
 const root=resolve(delivery),output=resolve(destination),width=Number(widthArg),height=Number(heightArg),baseline=process.argv.includes('--baseline'),rays=process.argv.includes('--rays'),play=process.argv.includes('--play');
 const both=process.argv.includes('--both');assert(!both||!play,'playing starters use one short interval before the authored end page');
 const profile=process.argv.includes('--profile');
+const keyAt=process.argv.indexOf('--key'),key=keyAt<0?null:process.argv[keyAt+1];
+assert(key===null||/^[A-Z]$/.test(key),'--key needs one uppercase author button');
 const requireAt=process.argv.indexOf('--require'),required=requireAt<0?[]:process.argv[requireAt+1].split(',');
 mkdirSync(dirname(output),{recursive:true});
 const mime={'.html':'text/html','.mjs':'text/javascript','.wasm':'application/wasm','.json':'application/json','.gltf':'model/gltf+json','.png':'image/png'};
@@ -42,6 +44,12 @@ try{await withEdge(async c=>{
     sack.setQuality('native');document.querySelector('#page-menu').style.visibility='hidden';
     await frameCost.stop();frameCost.prepare(sack);
     return{features:[...sack.renderer.device.features],requests:frameCost.requests,limits:{textures:sack.renderer.device.limits.maxStorageTexturesPerShaderStage,colourBytes:sack.renderer.device.limits.maxColorAttachmentBytesPerSample,buffers:sack.renderer.device.limits.maxStorageBuffersPerShaderStage},report:sack.renderer.deviceReport};
+  })()`);
+  if(key)await c.evaluate(`(async()=>{
+    sack.send({kind:'down',button:${JSON.stringify(key)}});sack.send({kind:'up',button:${JSON.stringify(key)}});
+    const until=performance.now()+150000;
+    do{sack.step(0n);await sack.settled();if(performance.now()>until)throw Error('setup key readiness timeout');await new Promise(r=>setTimeout(r,20));}
+    while(!sack.renderer.lastSubmittedFrame?.basic||[...sack.renderer.pipelineCache.values()].some(t=>t.state==='pending'));
   })()`);
   for(const [wide,tall] of both?[[1280,720],[1920,1080]]:[[width,height]]){
   if(wide!==width||tall!==height){await c.call('Emulation.setDeviceMetricsOverride',{width:wide,height:tall,deviceScaleFactor:1,mobile:false});await c.evaluate('sack.resize()');}
@@ -74,7 +82,7 @@ try{await withEdge(async c=>{
   if(ready.features.includes('timestamp-query')){assert.equal(gpu.gpu.length,60);assert.equal(gpu.gpuSkipped,0,'timestamp ring lost a submission');assert(gpu.submissions.every(n=>n>0),'timestamp ring lost a frame');}
   const hashes=Object.fromEntries(['game.wasm','host.mjs','wgpu.mjs'].map(f=>[f,createHash('sha256').update(readFileSync(join(root,f))).digest('hex')]));
   assert.deepEqual(picture.canvas,[wide,tall]);
-  const result={status:'PASS',source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),hashes,width:wide,height:tall,baseline,ready,cpu,gpu,picture,...(profile?{instrumented:true,attribution}:{}),cpuLoadPercent:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total)),taskMsPerFrame:(after.TaskDuration-before.TaskDuration)*1000/cpu.samples.length,scriptMsPerFrame:(after.ScriptDuration-before.ScriptDuration)*1000/cpu.samples.length,layoutMsPerFrame:((after.LayoutDuration-before.LayoutDuration)+(after.RecalcStyleDuration-before.RecalcStyleDuration))*1000/cpu.samples.length};
+  const result={status:'PASS',source:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),hashes,width:wide,height:tall,baseline,setupKey:key,ready,cpu,gpu,picture,...(profile?{instrumented:true,attribution}:{}),cpuLoadPercent:100*(1-(cpuAfter.idle-cpuBefore.idle)/(cpuAfter.total-cpuBefore.total)),taskMsPerFrame:(after.TaskDuration-before.TaskDuration)*1000/cpu.samples.length,scriptMsPerFrame:(after.ScriptDuration-before.ScriptDuration)*1000/cpu.samples.length,layoutMsPerFrame:((after.LayoutDuration-before.LayoutDuration)+(after.RecalcStyleDuration-before.RecalcStyleDuration))*1000/cpu.samples.length};
   writeFileSync(both?output.replace(/\.json$/,`-${wide}x${tall}.json`):output,JSON.stringify(result,null,2));
   const median=xs=>xs.toSorted((a,b)=>a-b)[Math.floor(xs.length/2)];
   console.log(JSON.stringify({status:'PASS',size:`${wide}x${tall}`,baseline,pageTask:result.taskMsPerFrame,stepMedian:median(cpu.samples.map(s=>s.cpu)),gpuMedian:gpu.gpu.length?median(gpu.gpu):null,guarded:cpu.samples.filter(s=>s.guarded).length}));

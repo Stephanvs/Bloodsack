@@ -115,6 +115,24 @@ float4 scatter(Sampler2D picture, float2 uv, float2 dx, float2 dy, bool normals 
 }
 // Two scales eightfold apart share their endpoint at every boundary. Colour stays a
 // picture at all distances. Normal and height relief weaken with the selected physical size.
+#ifdef SACK_WGSL
+// Keep one sampled-resource call site for the two scales on WebGPU.
+float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, bool relief = false)
+{
+    float3 levels = scale_levels(dx, dy, texels);
+    float4 mean = picture.SampleLevel(float2(0.5, 0.5), 16);
+    float4 choices[2];
+    uint count = levels.z == 0 ? 1 : 2;
+    [loop] for (uint j = 0; j < count; j++) {
+        float scale = levels[j];
+        float4 value = scatter(picture, uv / scale, dx / scale, dy / scale);
+        choices[j] = relief ? mean + (value - mean) / scale : value;
+    }
+    if (count == 1) return choices[0];
+    float t = levels.z;
+    return saturate(mean + (lerp(choices[0], choices[1], t) - mean) / sqrt(t * t + (1 - t) * (1 - t)));
+}
+#else
 float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, bool relief = false)
 {
     float3 levels = scale_levels(dx, dy, texels);
@@ -127,11 +145,25 @@ float4 pair(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, b
     float t = levels.z;
     return saturate(mean + (lerp(a, b, t) - mean) / sqrt(t * t + (1 - t) * (1 - t)));
 }
+#endif
+
 float3 scaled_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float kind, float scale)
 {
     float3 n = data_value(scatter(picture, uv / scale, dx / scale, dy / scale, true).rgb, kind) * 2 - 1;
     return normalize(float3(n.xy / scale, n.z));
 }
+#ifdef SACK_WGSL
+// The normal map uses the same bounded scale loop.
+float3 paired_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, float kind)
+{
+    float3 levels = scale_levels(dx, dy, texels);
+    float3 choices[2];
+    uint count = levels.z == 0 ? 1 : 2;
+    [loop] for (uint j = 0; j < count; j++) choices[j] = scaled_normal(picture, uv, dx, dy, kind, levels[j]);
+    if (count == 1) return choices[0];
+    return normalize(lerp(choices[0], choices[1], levels.z));
+}
+#else
 float3 paired_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 texels, float kind)
 {
     float3 levels = scale_levels(dx, dy, texels);
@@ -140,6 +172,8 @@ float3 paired_normal(Sampler2D picture, float2 uv, float2 dx, float2 dy, float2 
     float3 b = scaled_normal(picture, uv, dx, dy, kind, levels.y);
     return normalize(lerp(a, b, levels.z));
 }
+
+#endif
 
 void sample_layer(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
                   float2 uv, float2 dx, float2 dy, out float3 rgb, out float3 n, out float h)
@@ -186,6 +220,29 @@ float3 wall_normal(float3 mapped, uint axis, float3 n)
     // Numeric maps use green against picture +V, as on the unchanged top projection.
     return normalize(tangent * mapped.x + cross(n, tangent) * mapped.y + n * mapped.z);
 }
+#ifdef SACK_WGSL
+// Keep the two projections in one browser call site; native shaders retain their established form.
+void sample_wall(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
+                 float2 uv, float2 u, float2 v, bool walls,
+                 float3 p, float3 dx, float3 dy, float3 n, uint first, uint second, float share,
+                 out float3 rgb, out float3 mapped, out float h)
+{
+    float3 colors[2], normals[2]; float heights[2];
+    uint count = walls && share > 0.00001 ? 2 : 1;
+    [loop] for (uint j = 0; j < count; j++) {
+        uint axis = j == 0 ? first : second;
+        float2 at = uv, a = u, b = v;
+        if (walls) { at = wall_uv(p, axis, n); a = wall_uv(dx, axis, n); b = wall_uv(dy, axis, n); }
+        sample_layer(k, color, normal, height, at, a, b, colors[j], normals[j], heights[j]);
+        if (walls) normals[j] = wall_normal(normals[j], axis, n);
+    }
+    rgb = colors[0]; mapped = normals[0]; h = heights[0];
+    if (count == 1) return;
+    rgb = lerp(rgb, colors[1], share); h = lerp(h, heights[1], share);
+    mapped = normalize(lerp(mapped, normals[1], share));
+}
+
+#else
 void sample_wall(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
                  float2 uv, float2 u, float2 v, bool walls,
                  float3 p, float3 dx, float3 dy, float3 n, uint first, uint second, float share,
@@ -201,6 +258,8 @@ void sample_wall(uint k, Sampler2D color, Sampler2D normal, Sampler2D height,
     rgb = lerp(rgb, b, share); h = lerp(h, hb, share);
     mapped = normalize(lerp(mapped, wall_normal(nb, second, n), share));
 }
+
+#endif
 
 [shader("fragment")]
 Out ground_layer_fs(Seen i)

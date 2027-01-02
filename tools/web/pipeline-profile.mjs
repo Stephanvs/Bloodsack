@@ -28,12 +28,17 @@ if (mode === 'capture') {
       await cdp.call('Page.addScriptToEvaluateOnNewDocument', { source: `
         window.pipelineSpecs=[];
         GPUDevice.prototype.createShaderModule=function(descriptor){return{...descriptor,getCompilationInfo:async()=>({messages:[]})}};
-        for(const [method,kind] of [['createRenderPipeline','render'],['createComputePipeline','compute']]){
-          GPUDevice.prototype[method]=function(descriptor){pipelineSpecs.push({kind,descriptor:structuredClone({...descriptor,vertex:descriptor.vertex&&{...descriptor.vertex,module:{code:descriptor.vertex.module.code,label:descriptor.vertex.module.label}},fragment:descriptor.fragment&&{...descriptor.fragment,module:{code:descriptor.fragment.module.code,label:descriptor.fragment.module.label}},compute:descriptor.compute&&{...descriptor.compute,module:{code:descriptor.compute.module.code,label:descriptor.compute.module.label}}})});return{}};
+        for(const [method,kind,async] of [['createRenderPipeline','render',false],['createComputePipeline','compute',false],['createRenderPipelineAsync','render',true],['createComputePipelineAsync','compute',true]]){
+          GPUDevice.prototype[method]=function(descriptor){pipelineSpecs.push({kind,descriptor:structuredClone({...descriptor,vertex:descriptor.vertex&&{...descriptor.vertex,module:{code:descriptor.vertex.module.code,label:descriptor.vertex.module.label}},fragment:descriptor.fragment&&{...descriptor.fragment,module:{code:descriptor.fragment.module.code,label:descriptor.fragment.module.label}},compute:descriptor.compute&&{...descriptor.compute,module:{code:descriptor.compute.module.code,label:descriptor.compute.module.label}}})});return async?Promise.resolve({}):{}};
         }` });
       await cdp.call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/?manual&mute&seed=1` });
       await cdp.evaluate('new Promise((resolve,reject)=>{const end=Date.now()+15000;const poll=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error("load timeout")):setTimeout(poll,20);poll()})');
-      await cdp.evaluate('sack.renderer.submit=()=>sack.renderer.keep(8,{state:1,bytes:new Uint8Array()});sack.step();true');
+      await cdp.evaluate('sack.renderer.submit=()=>sack.renderer.keep(8,{state:1,bytes:new Uint8Array()});true');
+      let previous=-1,stable=0;
+      for(let turn=0;turn<300&&stable<8;turn++){
+        const count=await cdp.evaluate('sack.step();pipelineSpecs.length');
+        stable=count===previous?stable+1:0;previous=count;await new Promise(r=>setTimeout(r,0));
+      }
       const requests = await cdp.evaluate('pipelineSpecs');
       assert(requests.length > 0, 'no first-frame pipeline requests were captured');
       writeFileSync(output, JSON.stringify(requests, null, 2));
