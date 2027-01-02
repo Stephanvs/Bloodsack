@@ -17,6 +17,8 @@ def main():
     for package, name in (("worlds", "authored_terrain_tests.blood"), ("inspect", "sculpting_tests.blood")):
         write(generated / "engine" / package / name, (ROOT / "engine" / package / name).read_text(encoding="utf-8"))
     cases = [
+        ("brush rounding", "worlds", "tenth", "worlds/authored_terrain.blood", [
+            ('let rounded = authored_brush_height(t, x, z, height)', 'let rounded = height')]),
         ("changed base", "worlds", "compact authored", "worlds/authored_terrain.blood", [
             ('if base != t.authored[0].base || size != t.size.to_u64() || spacing != t.spacing {', 'if false {')]),
         ("runtime crater", "worlds", "a play crater", "worlds/authored_terrain.blood", [

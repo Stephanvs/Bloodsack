@@ -282,6 +282,13 @@ namespace worlds
 pub fn Grid.cell_at(g: Grid, p: math.Vec2) -> (i32, i32)
 
 namespace worlds
+/// Sculpt a hill, flatten a house site or paint a path while the game stands still; review and save the authored ground.
+/// Find: terrain sculpt sculpting shaping hill hills raise lower flatten smooth paint path landscape ground editor
+/// Dimension: 3D
+/// Try: let land = worlds.Terrain.new(64, 0.5, edits: "yard.edits") See docs/guide/terrain.md#shaping-ground-while-it-stands-still.
+pub fn Terrain.new(size: u32, spacing: f32, source: TerrainSource = TerrainSource {}) -> Terrain
+
+namespace worlds
 /// Build a tile room with separate floor and standing layers; standing layers can cast shadows.
 /// Find: tile tiles tilemap ground layer atlas grid room cave
 /// Dimension: 2D

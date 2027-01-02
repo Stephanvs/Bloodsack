@@ -54,8 +54,11 @@ height 8 12:1.25 13:1.5
 paint 9 12:0,255,0,0
 ```
 
-Coordinates belong to the untransformed local grid. Heights use shortest
-round-trip f32 decimals, without quantising the base. Paint uses four bytes
+Coordinates belong to the untransformed local grid. Brushes round final heights
+to 0.0001 metre before recording, drawing and collision. A result within that
+distance of the base restores its exact original value and removes its record.
+The base itself is never rounded. Height text uses shortest round-trip f32
+decimals, such as `0.8`. Paint uses four bytes
 whose total is at most 255; zero falls back to material rules. Columns and newly
 appended rows are sorted; existing rows keep their place. Duplicate rows or columns, malformed values and non-finite heights
 refuse before applying anything. Comments and unchanged row bytes survive Save.
@@ -97,7 +100,13 @@ GPU submission and upload. It records the first application separately, then
 allocates the mixed-material buffer. The output CSV retains every duration
 and file size. Full repository verification remains pending CI.
 
-## Delivery A results, 2 January 2027
+## Original delivery A results, 2 January 2027
+
+These pictures, browser results and timings describe delivery
+`e36a01fbe33fdd91a867ed9c8f9f3be346b07de85e9908cf36824df5cb74c1fa`,
+before the rebase and tenth-millimetre brush rounding. The retained raw data and
+source fingerprints below belong to that measurement; they are not timings of
+the follow-up.
 
 The starter yard's six tool drags changed 118 heights and 30 material cells in
 a **2,274-byte** file. The hill reaches about 1.96 m; the house's site is flat
@@ -152,3 +161,37 @@ Ordinary browser after 100 fixed steps:
 
 Paged ground, immutable page roots, checkpoints and saved gameplay storage are
 outside this delivery.
+
+## Rounded follow-up, 2 January 2027
+
+Delivery A was rebased onto
+`1d63a02cbc91ff63e98df375cd0b9464baa794985f111af4ca4e0e33f0cd9652`,
+giving `87dcf61a1a3889c9f5ff850ac4ed598ec3325e6f296ac5e9ae82a81ba4a20472`.
+The follow-up rounds brush results before preview and recording; the base and
+directly loaded final values remain unchanged. Two regression cases exercise
+the real brush, Save text and load: noisy candidates become `0.8`, and a return
+within 0.0001 metre of an arbitrary unrounded base restores its exact bits and
+removes the record. An isolated deliberate rounding bypass is caught by
+executed assertions.
+
+The retained native yard proof was regenerated from these sources. Its six
+drags leave **114 heights and 30 material cells in 1,704 bytes**. The saved house
+site contains `0.8`; tiny near-zero records are gone. Stopped collision refresh,
+one Undo per drag, native exclusive Create, existing-file and exact-byte conflict
+checks, ordinary reopening and the rolling ball pass. The native ball moves
+from `(3.9, 3.194, -1)` to `(9.000, -0.054, 0.579)` over 180 steps.
+The ordinary build replays the sculpt packets and restores the inspector
+snapshot's exact world, tick and frame. Its standalone hidden desktop capture
+also passes with no reported problems.
+
+The changed packages pass worlds **161** and inspect **103** tests. Three focused
+sack authored-file cases pass against the joined readiness/slow-motion code.
+The new author task is the first result for `sculpt`, `paint path` and
+`landscape`. Guide block markers and the diff check pass. No full repository
+verification was run; CI remains pending. Browser execution and the 8192-cell
+benchmark were not repeated; their original evidence above remains separate.
+
+[Rounded saved edits](ordinary-sculpt-rounded/yard.edits),
+[reviewed difference](ordinary-sculpt-rounded/edits.diff),
+[rolling trace](ordinary-sculpt-rounded/rolling.csv) and
+[checks and exact source fingerprints](ordinary-sculpt-rounded/result.json).

@@ -8,6 +8,54 @@
 
 If your world also contains `worlds.Part` for levels, use its `worlds.ground` store instead of adding another `Store<worlds.Terrain>`.
 
+### Shaping ground while it stands still
+
+Give an ordinary terrain one extra argument: `worlds.Terrain.new(64, 0.5, edits: "yard.edits")`.
+Finish creating the base heights and materials before its first frame, as above. The derived
+world loads `assets/yard.edits` before gameplay can step. A missing file starts with the base;
+the first Save creates it. Keep the same `ground.show` and `phys.stand_on` calls. No extra
+game hook is needed for sculpting.
+
+Run with `sack run --inspect`, Stop, then choose **Shape ground**. Size is the brush radius in
+metres, Strength controls its rate, and Soft edge fades its rim. Gold shows the outside and
+blue the full-strength centre. Drag, or hold the mouse still while pressing, to apply a brush:
+
+- **Raise** makes a hill; **Lower** digs a dip.
+- **Flatten** takes the height under the pointer at the start of the drag, useful for a house site.
+- **Smooth** softens height changes using neighbouring samples.
+- **Material** paints one of the first four terrain materials, useful for a path.
+
+One drag is one Undo. The stopped picture and terrain collision refresh without stepping the
+game. Brush heights round to 0.0001 metre in the terrain's local grid before they are displayed
+or recorded. Returning within that distance of an original base height restores that exact
+base value and removes its file entry. The base itself is never rounded.
+
+Choose **Review edits**, then **Save edits**. The small text file records final heights and
+material weights, so it can be reviewed in Git. Save compares the original bytes and refuses
+an external change while retaining your draft. Ordinary desktop and browser builds load the
+same asset; the inspector is not needed to play it. **Reload and restart** reads the asset into
+a fresh run and discards the current run's history. A restored snapshot needs that reload
+before it can save authored edits.
+
+An explosion crater or hole made by the game is not an authored edit. A brush refuses a
+32-cell chunk changed during play, including its neighbouring sampling halo, and names the
+chunk. Sculpting elsewhere is still possible. **Go** keeps play's craters and holes and adds
+the accepted sculpting elsewhere. Restarting loads the authored base and edits alone; the
+game can then make its changes again.
+
+Changing the generating code or source height image can invalidate an edits file. The loader
+refuses it rather than moving its edits onto a different base. To keep the old sculpting,
+restore the old generating code or image and choose Reload and restart. To begin on the new
+base, keep the old file, change the argument to a new name such as `edits: "yard-v2.edits"`
+that does not exist in assets, and restart. Sculpt and Save that new file. There is no automatic
+rebase or conversion of the old edits yet.
+
+This tool currently edits resident `worlds.Terrain`, from 32 to 8192 cells per side. One drag
+can change at most 65,536 samples over at most 65,536 brush moves, with an 8 MiB final packet.
+One edits file holds at most 1,048,576 changed samples and 16 MiB. A smaller brush or shorter
+drag resolves a gesture limit. Only the first four materials can be painted. Paged
+`GroundStream` sculpting remains a separate delivery. [Pictures, measurements and file format](../design/research/design-view-ordinary-sculpt.md).
+
 <!-- program: ground_heights -->
 ```blood
 namespace guide.ground_heights
