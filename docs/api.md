@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 211 types and 547 functions, in the namespace `sack`.
+Every game has it. These are its 211 types and 548 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3353,6 +3353,9 @@ pub struct FileHow {
 pub struct Files {
     // private state
 }
+
+/// A fresh store-request generation. It stays outside snapshots, and is used only by an opted-in source.
+pub fn Files.overlay_generation(mut f: Files) -> Option<u64>
 
 /// For a page that covers the game while it loads. Call it in each `update` in which the page is open: with `.Files` while
 /// the game's own files come, and then with `.Picture`. The host takes note of what the picture of the first such frame names
