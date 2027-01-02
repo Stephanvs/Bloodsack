@@ -13,6 +13,7 @@ import time
 parser = argparse.ArgumentParser()
 parser.add_argument('--smoke', action='store_true')
 parser.add_argument('--fixture', type=Path)
+parser.add_argument('--executable', default='comparison-blocks.exe')
 parser.add_argument('--rounds', type=int, default=3)
 parser.add_argument('--mode', choices=['one', 'all', 'both'], default='both')
 parser.add_argument('--out', type=Path, default=Path('.scratch/phys3-block-baseline.json'))
@@ -22,7 +23,7 @@ if not 1 <= args.rounds <= 9:
 args.out.parent.mkdir(parents=True, exist_ok=True)
 root = Path(__file__).resolve().parents[2]
 fixture = (args.fixture or root / '.scratch/phys3-comparison').resolve()
-exe = fixture / 'comparison-blocks.exe'
+exe = fixture / args.executable
 metadata = json.loads((fixture / 'metadata.json').read_text(encoding='utf-8'))
 def physical_masks():
     kernel=ctypes.windll.kernel32
@@ -78,6 +79,14 @@ report = dict(source=metadata['source'], source_dirty=metadata.get('source_dirty
 fingerprints = json.loads((exe.parent / 'input-fingerprints.json').read_text(encoding='utf-8'))
 fingerprints = {key.replace('\\', '/'): value for key, value in fingerprints.items()}
 report['input_trees_sha256'] = {}
+diagnostic = fixture / 'diagnostic-fingerprints.json'
+if diagnostic.exists():
+    report['diagnostic_inputs'] = json.loads(diagnostic.read_text(encoding='utf-8'))
+diagnostic_mode = fixture / 'diagnostic-mode.json'
+if diagnostic_mode.exists():
+    report['diagnostic_mode'] = json.loads(diagnostic_mode.read_text(encoding='utf-8'))
+    if args.mode != 'one':
+        parser.error('Diagnostic thread-cycle attribution requires --mode one')
 for group in ['ours', 'bones']:
     entries = {key: value for key, value in fingerprints.items() if key.startswith(group + '/')}
     if not entries:

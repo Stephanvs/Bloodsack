@@ -14,7 +14,8 @@ not direct comparisons with these Windows wall times.
 Each scene has 240 steps at 1/60 s, sleeping disabled. Both engine worlds remain alive.
 Four 60-step blocks alternate engines, AB then BA; the initial order and scene order
 reverse in round two. There are three rounds. One-thread runs use one pinned physical
-core and `BLOOD_THREADS=1`. All-thread results are pending a separate quiet window.
+core and `BLOOD_THREADS=1`. The later section records the all-thread quiet window
+and its one repeat.
 
 A benchmark-only Windows service samples process and owner-thread cycles and CPU time
 around each complete block. Setup, serialization and quality inspection are outside
@@ -237,5 +238,6 @@ CPU milliseconds are Windows process accounting, not critical-path elapsed time.
 The speed targets remain unmet. Two consecutive attempts on the intended crowd
 workload failed to demonstrate a five-percent cycle gain, so optimization stopped
 as requested. Cross-machine execution and whole-repository verification remain for CI.
-The next piece is a separate reading/counting account of the cycle gap; it changes
-no solver algorithm.
+The separate [cycle/work account](phys3-cycle-attribution.md) locates the gap and
+records the limits of assigning it to quality or avoidable work. It changes no
+solver algorithm.
