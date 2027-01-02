@@ -1,6 +1,6 @@
 #include "pass.slangh"
 #include "water_depth.slangh"
-#include "../../render/shaders/lighting.slangh"
+#include "water_lighting.slangh"
 #include "veil.slangh"
 struct Look {
     float4 floor_level;

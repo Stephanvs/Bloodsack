@@ -16,6 +16,8 @@ Default coastal absorption hides a bed about 8 metres below the mean waterline. 
 
 [`examples/web_sea`](../../examples/web_sea) uses the ordinary browser host under its existing simple sky. Explicit `liquid.Show` retains cards and orders across host calls but still needs fresh loans for each picture. WGSL point-loads liquid depth copies without the optional float32 filtering feature. The [browser checkpoint](../../docs/design/research/sea-browser.md) records matching ordinary and baseline pictures, unchanged floating-body state, a visible sea-hide control and device recovery. It makes no claim about physical phone speed, browser pools or Outdoors.
 
+A live browser prepares the near sea and a small fogged mean horizon first. The detailed horizon and shore wetness prepare later, then fade in over 300 ms of presentation time. This needs no game option and changes neither the saved sea nor game time. Native and exact pictures use the detailed horizon directly. [Startup pairs and held-completion pictures](../../docs/design/research/sea-browser-arrival.md) record the arrival.
+
 ```blood
 // In a world with `ids`, `transform`, `phys: phys3.Part` and `liquid: liquid.Part`:
 let pool = w.ids.spawn()

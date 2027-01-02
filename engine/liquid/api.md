@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 62
+Pools, pours and open sea. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 63
 functions of the package, in the namespace `liquid`.
 
 | File | What it holds |
@@ -377,6 +377,9 @@ pub fn liquid_sea_horizon_vs() -> gpu.Shader
 
 /// `liquid_sea_fs` of `shaders/sea_draw.slang`.
 pub fn liquid_sea_fs() -> gpu.Shader
+
+/// `liquid_sea_mean_fs` of `shaders/sea_draw.slang`.
+pub fn liquid_sea_mean_fs() -> gpu.Shader
 
 /// `liquid_sea_horizon_fs` of `shaders/sea_draw.slang`.
 pub fn liquid_sea_horizon_fs() -> gpu.Shader

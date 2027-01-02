@@ -1,5 +1,5 @@
 #include "pass.slangh"
-#include "../../render/shaders/lighting.slangh"
+#include "water_lighting.slangh"
 #include "veil.slangh"
 #include "sea_waves.slangh"
 #include "sea_detail.slangh"
@@ -107,6 +107,29 @@ float4 liquid_sea_fs(SeaSeen i) : SV_Target
     return sea_color(i.at, normalize(float3(-value.y-detail.x, 1, -value.z-detail.y)), value.w+detail.z, i.pos, i.distance,detail.w,ripple_weight(footprint,sea.ripples[1].z),depth_aa);
 }
 
+float4 sea_mean(float2 uv, float distance)
+{
+    float4 fog = veil_before(air, uv, distance);
+    return float4(min(material.color_rough.rgb * frame.expose.x * fog.a + fog.rgb, 60000), 1);
+}
+
+[shader("fragment")]
+float4 liquid_sea_mean_fs(Cover i) : SV_Target
+{
+    float opaque_depth = WATER_DEPTH(scene_depth, i.uv);
+    float3 ray = world_at(frame, i.uv, 1) - frame.eye.xyz;
+    if (abs(ray.y) < 1e-10) discard;
+    float t = (sea.origin_level.z - frame.eye.y) / ray.y;
+    if (t <= 0) discard;
+    float3 at = frame.eye.xyz + ray * t;
+    float2 local = at.xz - sea.origin_level.xy;
+    if (max(abs(local.x), abs(local.y)) < SEA_REACH) discard;
+    float4 clip = mul(frame.to_clip, float4(at, 1));
+    float depth = clip.z / clip.w;
+    if (depth <= 0 || opaque_depth > depth) discard;
+    return sea_mean(i.uv, clip.w);
+}
+
 [shader("fragment")]
 float4 liquid_sea_horizon_fs(Cover i) : SV_Target
 {
@@ -131,7 +154,12 @@ float4 liquid_sea_horizon_fs(Cover i) : SV_Target
                 mirror=normalize(float3(mirror.x,max(0.01,mirror.y),mirror.z));
                 float3 film_light=light_direct(frame,shadows,shadow,far_map,lights,film,ground,n,distance);
                 film_light+=reflect_around(film,even_light(environment,n),sharp_light(environment,mirror,film.roughness));
+#ifdef SACK_WGSL
+                float4 shown = float4(min((local_light*lerp(1,0.66,wet)+film_light*(wet*0.4*frame.expose.x))*fog.a+fog.rgb,60000),1);
+                return lerp(float4(source,1), shown, sea.origin_level.w);
+#else
                 return float4(min((local_light*lerp(1,0.66,wet)+film_light*(wet*0.4*frame.expose.x))*fog.a+fog.rgb,60000),1);
+#endif
             }
         }
     }
@@ -150,5 +178,10 @@ float4 liquid_sea_horizon_fs(Cover i) : SV_Target
     float variance = 0;
     [loop] for (int k = 0; k < 12; k++) { float4 v = sea.waves[k]; variance += 0.5 * v.z * v.z * dot(v.xy, v.xy) * 0.5025; }
     [unroll] for (int k = 0; k < 2; k++) variance += 0.35 * sea.ripples[k].w * sea.ripples[k].w * 0.65 * 0.65;
+#ifdef SACK_WGSL
+    float4 shown = sea_color(at, float3(0,1,0), variance, float4(i.pos.xy, depth, 1), clip.w,0,0,0.01);
+    return lerp(sea_mean(i.uv, clip.w), shown, sea.origin_level.w);
+#else
     return sea_color(at, float3(0,1,0), variance, float4(i.pos.xy, depth, 1), clip.w,0,0,0.01);
+#endif
 }
