@@ -37,19 +37,15 @@ priv linear struct Display {
     surface: gpu.Surface
     models: u64 = 0
     models_ready: bool = true
-    custom_models: bool = false
     band: u64 = 0
-    jobs: Vec<gpu.PipelineJob> = []
     late: Vec<gpu.PipelineJob> = []
     space: i32 = -1
-    total: u64 = 0
     ready: Vec<gpu.PipelineJob> = []
     first: Vec<gpu.PipelineJob> = []
     ready_total: u64 = 0
     first_total: u64 = 0
     changing_space: bool = false
     picture_ready: bool = false
-    optional: LastPreparation = LastPreparation {}
     awaited: sack.Awaited = sack.Awaited.new()
 }
 
@@ -87,66 +83,28 @@ fn display_close(id: u64) needs { CaptionPainter, gpu.Driver, Drawing } {
     match std.hot.try_box_into_inner<Display>(id) { .None => {}, .Some(p) => display_release(move p) }
 }
 
-priv struct LastPreparation {
-    settled: u64 = 0
-    quiet: u64 = 0
-    frame: u64 = 0
-    running: bool = false
-}
-
-fn queue_late_jobs(mut late: Vec<gpu.PipelineJob>, foreground: Vec<gpu.PipelineJob>, mut optional: Vec<gpu.PipelineJob>, jobs: Vec<gpu.PipelineJob>, g: gpu.Gpu, mut last: LastPreparation) {
+// A program that a live picture actually needs is promoted immediately. Disabled
+// catalogue variants have no background queue and cannot consume an idle frame.
+fn queue_late_jobs(mut late: Vec<gpu.PipelineJob>, foreground: Vec<gpu.PipelineJob>, jobs: Vec<gpu.PipelineJob>, g: gpu.Gpu) {
     for job in jobs {
         if job.is_ready(g) || foreground.any({ old => old.same(job) }) { continue }
-        let front = !optional.is_empty() && optional[0].same(job)
-        optional.retain { old => !old.same(job) }
-        if front { last.running = false }
         if !late.any({ old => old.same(job) }) { late.push(job.clone()) }
     }
 }
 
-fn last_due(p: LastPreparation, now: u64) -> bool {
-    p.settled > 0 && now >= p.settled && now - p.settled >= 2_000_000_000 &&
-    p.quiet > 0 && now >= p.quiet && now - p.quiet >= 1_000_000_000
-}
-
-fn note_last(mut p: LastPreparation, now: u64, active: bool, busy: bool) {
-    if !active { p.settled = 0; p.quiet = 0 }
-    else if p.settled == 0 { p.settled = now; p.quiet = now }
-    if active && busy { p.quiet = now }
-    p.frame = now
-}
-
-fn pause_last(mut p: LastPreparation, now: u64) {
-    if p.frame > 0 && now >= p.frame && now - p.frame > 100_000_000 { p.quiet = now }
-}
-
 // Browser.message 11 brackets preparation; ordinary drawing uses 0 and exact drawing uses 2.
 fn prepare_display_jobs(mut p: Display) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler, Browser } fails { gpu.Error } {
-    if p.jobs.is_empty() && p.late.is_empty() { return 0 }
-    let now = gpu.Driver.now_ns()
-    // A resumed or stalled page first earns another second of quiet drawing.
-    pause_last(mut p.optional, now)
+    if p.first.is_empty() && p.ready.is_empty() && p.late.is_empty() { return 0 }
     Browser.message(11, [1])
     defer Browser.message(11, [0])
-    if p.first.is_empty() && !p.late.is_empty() { return render.prepare_turn(mut p.late, mut p.card)? }
-    prepare_in_order(mut p.first, mut p.ready, mut p.jobs, mut p.card, mut p.optional, now)?
+    prepare_in_order(mut p.first, mut p.ready, mut p.late, mut p.card)?
 }
 
-fn prepare_in_order(mut first: Vec<gpu.PipelineJob>, mut ready: Vec<gpu.PipelineJob>, mut all: Vec<gpu.PipelineJob>, mut g: gpu.Gpu, mut last: LastPreparation, now: u64) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
+fn prepare_in_order(mut first: Vec<gpu.PipelineJob>, mut ready: Vec<gpu.PipelineJob>, mut late: Vec<gpu.PipelineJob>, mut g: gpu.Gpu) -> u64 needs { gpu.Driver, gpu.PipelinePlanning, gpu.PipelineCompiler } fails { gpu.Error } {
     if !first.is_empty() { return render.prepare_turn(mut first, mut g)? }
+    if !late.is_empty() { return render.prepare_turn(mut late, mut g)? }
     if !ready.is_empty() { return render.prepare_turn(mut ready, mut g)? }
-    if !last.running {
-        all.retain { job => !job.is_ready(g) }
-        if all.is_empty() || !last_due(last, now) { return 0 }
-        last.running = true
-    }
-    // Keep the front request while it is pending. Optional work never starts a second request alongside it.
-    if all.is_empty() { last.running = false; return 0 }
-    if !g.prepare_job(all[0]) { return 0 }
-    let _ = try all.remove(0)
-    last.running = false
-    last.quiet = now
-    1
+    0
 }
 
 priv struct Drawn { reading: sack.OnScreen = sack.OnScreen {}, words: Vec<(str, str)> = [], language: str = "en" }
@@ -156,22 +114,17 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
     let drawn=false
     let words: Vec<(str, str)> = []
     let done = try {
-        let begun = gpu.Driver.now_ns()
-        if !p.custom_models && scene.models.any({ model => !p.renderer.has_model(model.path) }) { p.custom_models = true }
         let models_ready = Drawing.models(p.models, scene, mut p.renderer, mut p.card)?
         if models_ready && !p.models_ready { p.space = -1 }
         p.models_ready = models_ready
         let spatial = p.space > 0 || render.has_space(scene)
         if p.space < 0 || (spatial && p.space == 0) {
-            p.optional = LastPreparation {}
             let inventory = p.renderer.preparation_for(scene)
-            p.jobs = inventory.jobs(p.card)
             p.ready = inventory.jobs_through(p.card, .Later)
             p.first = inventory.jobs_through(p.card, .First)
             p.ready_total = p.ready.len()
             p.first_total = p.first.len()
             p.changing_space = p.space == 0 && spatial
-            p.total = p.jobs.len()
             p.space = if spatial { 1 } else { 0 }
             p.renderer.scheduled(spatial, p.first)
         }
@@ -179,8 +132,7 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
         p.ready.retain { job => !job.is_ready(p.card) }
         p.first.retain { job => !job.is_ready(p.card) }
         if p.first.is_empty() { p.changing_space = false }
-        let model_programs = p.custom_models && !p.picture_ready && !p.ready.is_empty()
-        p.card.defer_pipelines(model_programs || ((!p.picture_ready || p.changing_space) && !p.first.is_empty()))
+        p.card.defer_pipelines((!p.picture_ready || p.changing_space) && !p.first.is_empty())
         p.card.count_pipeline_misses(p.picture_ready && !p.changing_space)
         if p.awaited.wants(awaits) { p.awaited.note(p.renderer.named(scene)) }
         let c = p.card.commands()?
@@ -190,7 +142,7 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
             p.renderer.caption_keys = captions.keys()
             p.renderer.read_aloud = reads
             let picture = try {
-                if !models_ready || model_programs { fail gpu.Error { what: "load browser models", why: gpu.PIPELINE_WAIT } }
+                if !models_ready || !p.first.is_empty() { fail gpu.Error { what: "load browser models", why: gpu.PIPELINE_WAIT } }
                 Browser.message(11, [if exact { 2u8 } else { 0u8 }])
                 defer Browser.message(11, [0])
                 let bottom = if scene.wishes.captions { Browser.caption_bottom() } else { 0.0 }
@@ -216,9 +168,7 @@ fn display_draw(id: u64, scene: sack.Scene, captions: sack.Captions = sack.Capti
         } else { Browser.message(15, std.bytes.of_str("a canvas with a nonzero drawing size")) }
         c.submit()?
         let late = p.renderer.take_pipeline_requests()
-        queue_late_jobs(mut p.late, p.ready, mut p.jobs, late, p.card, mut p.optional)
-        let finished = gpu.Driver.now_ns()
-        note_last(mut p.optional, finished, drawn && p.ready.is_empty(), finished - begun > 33_000_000)
+        queue_late_jobs(mut p.late, p.ready, late, p.card)
         let paths = p.renderer.take_wanted()
         if !paths.is_empty() { Browser.message(8, std.bytes.of_str(std.json.encode(paths))) }
         Drawn { reading: p.renderer.take_reading(), words: words.clone(), language: p.renderer.language.clone() }
@@ -241,13 +191,9 @@ fn display_arriving(id: u64) -> sack.Arriving {
 
 fn Display.arriving(p: Display) -> sack.Arriving {
     let out = p.awaited.answer { path => p.renderer.is_coming(path) }
-    // Built-in shapes already have their First drawing family. Optional lighting must
-    // not hold their title behind the loading page as if another model file were coming.
-    if p.custom_models {
-        out.add_programs(p.ready_total - p.ready.len(), p.ready_total)
-    } else {
-        out.add_programs(p.first_total - p.first.len(), p.first_total)
-    }
+    // Loaded-model metadata puts the selected geometry families in First. Optional
+    // lighting and effects must not hold any title, including one with imported models.
+    out.add_programs(p.first_total - p.first.len(), p.first_total)
     out
 }
 

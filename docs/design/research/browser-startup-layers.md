@@ -121,18 +121,46 @@ dated fresh-starter measurements.
 The [source record](last-light-browser/title-starter-source.json) checks the
 unchanged authored files and the one engine-source difference between builds.
 
-## Following repairs
+## Repair 2: selected programs and imported titles
 
-Next, stop preparing dormant/disabled variants and retain demand-driven option
-transitions with a present picture. Then measure and reduce the browser
-terrain material program's compilation cost, preserving both ordinary/paged
-terrain, inline fallback, native shader bytes and full-picture tolerance.
-The existing `web_ground_late` and `web_ground_modes` proofs cover those paths.
-Full repository verification remains pending CI.
+The browser now prepares First, then exact demands from live pictures, then the selected Later inventory. There is no idle Last queue. Imported files wait for their own geometry families and files, without an all-Later title gate. Loaded glass and faded geometry join First. Absent cards, bands, puffs, flat filters and sprite paints stay Last; their drawing sites request the relevant family if it first appears during play. A known scene without supplied or dense surfaces also leaves their shared lighting program Last.
+
+Film holds its previous ready feature and AA choices while the changed choice's selected programs arrive. At most two new requests are pending in that family. The scale and jitter match the AA mode actually being drawn. Numerical look changes and accessibility choices that disable effects apply immediately. A ready choice switches with fresh history; native and exact pictures keep the immediate path.
+
+The [new diagnostic](last-light-browser/startup-selected.json) requests **129 programs cold and warm**, versus 236 before: 95 dormant catalogue requests and 12 unused card/puff and flat blend/paint requests are removed. Last light supplies ground surfaces, so its shared surface-lighting program remains selected. No request begins after the full selected scene is ready. The cold final completion moves from 131.229 s to 18.055 s. The current trace's first 3D picture is 9.625 s cold / 6.537 s warm, its title 10.028 / 6.618 s, and Dynamic appears at 18.157 / 13.982 s. These remain one diagnostic pair, with explicit inspection, rather than a new headline benchmark.
+
+The joined effects implementation now prepares an idle declared bank behind the paused title without advancing or drawing particles. The tool records the bank's completed pipeline requests separately from a visible particle pass. The bank finishes at 15.466 / 11.529 s; an absent active-particle marker is not a preparation timeout.
+
+In the cold observation window nearest first 3D through final quiescence (9.571–22.237 s), Edge's GPU process uses 49.98 CPU seconds, its renderer 4.74 and browser 0.58. The old 9.134–135.246 s window used 96.24, 29.74 and 1.88 respectively. Both windows include drawing and observation, have different lengths and are not pure compiler-CPU measurements. All timing uses the shared card lock; system and driver caches remain intact.
+
+The [imported-model proof](last-light-browser/selected-programs-proof.json) uses original solid, cut-out, mirrored, skinned and glass model files with an ordinary Play title. It requests 53 programs by that title and 82 after six actual N-key changes: full film plus Filter, MSAA, Temporal, low reflections, effects off, then the already cached full-film/Filter choice. Disabled Lens programs are absent before selection. Real asynchronous completions are held during the three choices that need new programs; at least twelve complete game presentations and world updates continue in each hold, with no loading frame, problem or GPU diagnostic. The full selected passes appear only after release. The functional title is 2.865 s in that instrumented visit; it is not compared with the starter's timing.
+
+Focused native simulator regressions also cover First-only built-in/imported glass frames, no synchronous misses, First versus demanded-Later priority, one hundred idle scheduler turns without dormant work, late flat Multiply and Flash arrival, changed Film/AA choices, retry clocks, and the scene-reflection adapter. Full repository verification remains pending CI.
+
+### Immediate-close starter, repeated after repair 2
+
+The same four authored files match the original fresh starter byte for byte; the [source record](last-light-browser/selected-source.json) retains their hashes and the final deliveries. The [final pair data](last-light-browser/title-starter-selected-pairs.json) retains all twelve visits: three alternating before/after rounds, each cold then same-profile warm, closing immediately after a physical Play click is accepted.
+
+| Immediate-close median | Before cold | After cold | Before warm | After warm |
+|---|---:|---:|---:|---:|
+| Loading canvas | 1.141 s | 1.224 s | 0.306 s | 0.340 s |
+| First 3D picture | 2.274 s | 2.292 s | 0.360 s | 0.377 s |
+| Usable Play title | 3.173 s | 2.411 s | 0.475 s | 0.468 s |
+| Physical click accepted | 3.272 s | 2.519 s | 0.566 s | 0.570 s |
+
+Every visit now has zero pending pipeline requests at the click, including cold visits. The earlier repair-1 warm regression is absent in this three-pair repeat; the individual visits and their variation remain in the data. This does not claim that closing a device cancels browser compiler work.
+
+An [intermediate dataset](last-light-browser/title-starter-selected-one-pending.json) is retained too: with one unused surface-lighting request still pending on every cold close, warm title readiness was 0.840 s after versus 0.450 s before. Excluding that family from known scenes without supplied surfaces gives the final zero-pending result above. Dense and supplied surfaces still prepare their lighting First.
+
+[The interactive comparison](last-light-browser/startup-selected.html) shows the request counts and the final paired startup distributions. The implementation plan now names the final dated immediate-close values.
+
+## Following repair
+
+Next, measure and reduce the browser terrain material program's compilation cost, preserving ordinary/paged terrain, inline fallback, native shader bytes and full-picture tolerance. The existing `web_ground_late` and `web_ground_modes` proofs cover those paths. First-picture ground compilation remains the main startup delay in Last light.
 
 Reproduce the timeline with `node tools/web/last-light-startup.mjs DELIVERY
 GENERATED_REGISTRY.blood REPORT.json` under the card lock. `--no-catalogue`
-omits the long dormant-program observation. `title-startup-pairs.mjs BEFORE
+omits the quiescence observation. Without it, an idle effect bank may still be preparing when a sample ends. `title-startup-pairs.mjs BEFORE
 AFTER REPORT.json` runs three alternating pairs; `--settle-close` selects the
 completed-cache protocol. The Edge helper exposes its existing browser-level
 CDP connection only to these test callbacks for isolated process CPU counters.

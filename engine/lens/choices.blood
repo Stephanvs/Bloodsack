@@ -1,0 +1,105 @@
+/// A browser keeps the present film while programs for a changed choice arrive.
+namespace lens
+
+@derive(Copy, Eq)
+priv struct Choice {
+    focus: bool = false
+    motion: bool = false
+    glow: bool = false
+    reflections: bool = false
+    quality: ReflectionQuality = .High
+    edges: Antialiasing = .Off
+    far_shadows: bool = false
+}
+
+priv struct ChoiceWork {
+    models: u64
+    replaced: u64
+    mirrored: bool
+    jobs: Vec<gpu.PipelineJob>
+}
+
+fn choice_of(s: Shot) -> Choice {
+    Choice {
+        focus: s.look.aperture > 0.0, motion: s.look.shutter > 0.0, glow: s.look.glow > 0.0
+        reflections: s.look.reflections > 0.0 && !(s.player.antialiasing is .Multisampled(_))
+        quality: s.player.reflection_quality, edges: s.player.antialiasing, far_shadows: s.player.far_shadows
+    }
+}
+
+// Numerical look changes need no new programs. Accessibility choices that turn an effect off apply at once.
+fn Choice.apply(c: Choice, mut s: Shot) {
+    if !c.focus { s.look.aperture = 0.0 }
+    if !c.motion { s.look.shutter = 0.0 }
+    if !c.glow { s.look.glow = 0.0 }
+    if !c.reflections { s.look.reflections = 0.0 }
+    s.player.reflection_quality = c.quality
+    s.player.antialiasing = c.edges
+    s.player.far_shadows = s.player.far_shadows && c.far_shadows
+    if !c.edges.is_temporal() { s.player.hold = 0.0 }
+}
+
+fn Choice.shot(c: Choice) -> Shot {
+    Shot {
+        look: Look { aperture: if c.focus { 1.0 } else { 0.0 }, shutter: if c.motion { 1.0 } else { 0.0 }, glow: if c.glow { 1.0 } else { 0.0 }, reflections: if c.reflections { 1.0 } else { 0.0 } }
+        player: Player { antialiasing: c.edges, reflection_quality: c.quality, far_shadows: c.far_shadows }
+    }
+}
+
+fn Memory.choose(mut m: Memory, view: u64, device: u64, wanted: Choice, deferred: bool) -> (bool, bool) {
+    let i = m.find(view)
+    let v = m.views[i]
+    // The host has prepared this device's selected First inventory before its first draw.
+    if v.device != device || !deferred { v.choice = wanted }
+    if v.device != device || v.wanted != wanted { let _ = m.programs.remove(view) }
+    v.device = device
+    v.wanted = wanted
+    v.deferred = deferred
+    let cut = v.choice_cut
+    v.choice_cut = false
+    m.views[i] = v
+    (deferred && v.choice != wanted, cut)
+}
+
+fn prepare_choice(held: std.sync.Shared<std.sync.Mutex<Memory>>, mut g: gpu.Gpu, mut f: render.Frame) needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let mirrored = f.world.mirrored > 0
+    let (wanted, rebuild) = held.with_mutex { mut m =>
+        let i = m.find(f.view.number)
+        let old = m.programs.get_view(f.view.number)
+        (m.views[i].wanted, !(old is .Some(w) && w.models == f.world.models() && w.replaced == f.world.replaced.len() && w.mirrored == mirrored))
+    }
+    if rebuild {
+        let caps = g.caps()
+        let shot = wanted.shot()
+        let samples: Vec<u32> = []
+        for n in [2u32,4,8] { if g.takes_samples(.Rgba16Float, n) { samples.push(n) } }
+        let p = render.Preparation {
+            space: true, samples, output: f.texture("picture").format
+            storage_textures: caps.storage_textures, storage_buffers: caps.storage_buffers, waits: caps.waits
+            color_bytes_per_sample: caps.color_bytes_per_sample
+            packed_float_targets: g.supports(.Rg11b10Float, gpu.TextureUse { target: true })
+            models_known: true, solid_first: f.world.solid_kinds(mirrored).to_vec()
+            bends: f.world.has_bending(), dense: f.world.has_dense(), panes: f.world.has_panes(), transparent: f.world.has_transparency(), mirrored
+            cards: false, bands: false, puffs: f.cards.puff_count() > 0
+            flat_blends: [], paint_blends: []
+            far_shadows: shot.player.far_shadows
+        }
+        if shot.player.antialiasing is .Multisampled(n) { p.active_samples = most_like(n, p.samples) }
+        render.Passes.prepare(mut p)
+        prepare_lens(mut p, shot)
+        let work = ChoiceWork { models: f.world.models(), replaced: f.world.replaced.len(), mirrored, jobs: p.jobs_through(g, .First) }
+        held.with_mutex { mut m => m.programs.insert(f.view.number, work.clone()) }
+    }
+    let prepared: Result<bool, gpu.Error> = held.with_mutex { mut m =>
+        let .Some(work) = m.programs.get_view(f.view.number) else { return .Ok(false) }
+        try f.pipelines_when_ready(mut g, "lens choice", work.jobs)
+    }
+    if prepared? {
+        held.with_mutex { mut m =>
+            let i = m.find(f.view.number)
+            m.views[i].choice = wanted
+            m.views[i].choice_cut = true
+            let _ = m.programs.remove(f.view.number)
+        }
+    }
+}

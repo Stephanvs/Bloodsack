@@ -367,7 +367,7 @@ pub fn Look.grade(l: Look, peak: f32 = 1.0) -> Grade
 pub bundle Film = { Held, Lens }
 
 /// Draws the passes of this package. It needs a `Camera`, which `Film` brings.
-pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera }
+pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera, render.LayerState }
 ```
 
 ## `scene_rays.blood`: The optional adapter from Film to the scene shared by ray queries

@@ -92,14 +92,19 @@ try{await withEdge(async(c,browser)=>{
     const sampleCPU=async()=>{if(sampling)return;sampling=true;try{const p=await browser.call('SystemInfo.getProcessInfo');processCPU.push({epoch:Date.now(),processes:p.processInfo});}finally{sampling=false;}};
     await sampleCPU();const timer=setInterval(()=>{void sampleCPU();},500);
     await c.call('Page.navigate',{url:`http://127.0.0.1:${server.address().port}/?mute&seed=4`});
-    const end=Date.now()+120000;let inspected=false,lastInspection=0;
-    while(!await c.evaluate('Boolean(window.startupTimeline?.firstAir&&startupTimeline.firstDynamic&&startupTimeline.firstSea&&startupTimeline.firstScenery&&startupTimeline.firstTitle)')){
+    const end=Date.now()+120000;let inspected=false,lastInspection=0,lastProgress=0;
+    while(!await c.evaluate('Boolean(window.startupTimeline?.firstAir&&startupTimeline.firstDynamic&&startupTimeline.firstSea&&startupTimeline.firstTitle)')){
       const state=await c.evaluate('({ready:window.sack?.ready,problems:window.sack?.problems||[],gpu:window.sack?.renderer?.errors||[]})');assert.deepEqual(state.problems,[]);assert.deepEqual(state.gpu,[]);
       if(state.ready&&Date.now()-lastInspection>400){await c.evaluate("sack.setQuality('native');sack.inspect();true");lastInspection=Date.now();inspected=true;}
-      assert(Date.now()<end,'startup timeline timeout');await new Promise(r=>setTimeout(r,50));
+      if(Date.now()-lastProgress>5000){
+        const progress=await c.evaluate('(()=>{const t=window.startupTimeline;return t?{firstGame:t.firstGame,firstTitle:t.firstTitle,firstAir:t.firstAir,firstDynamic:t.firstDynamic,firstSea:t.firstSea,firstScenery:t.firstScenery,requests:t.pipelines.length,pending:[...(window.sack?.renderer?.pipelineCache?.values()||[])].filter(p=>p.state==="pending").length,entries:t.pictures.at(-1)?.entries}:{};})()');
+        console.log(JSON.stringify({cache,progress}));lastProgress=Date.now();
+      }
+      if(Date.now()>=end){writeFileSync(destination.replace(/\.json$/,'')+'-failed.json',JSON.stringify(await c.evaluate('({...startupTimeline,problems:sack.problems,gpu:sack.renderer.errors})')));assert.fail('startup timeline timeout');}
+      await new Promise(r=>setTimeout(r,50));
     }
     let catalogue;
-    if(cache==='cold'&&!process.argv.includes('--no-catalogue')){
+    if(!process.argv.includes('--no-catalogue')){
       const end=Date.now()+170000;let stable=Date.now(),programs=-1;
       do{
         catalogue=await c.evaluate('({at:performance.now(),programs:startupTimeline.pipelines.length,pending:[...sack.renderer.pipelineCache.values()].filter(p=>p.state==="pending").length})');
@@ -108,11 +113,14 @@ try{await withEdge(async(c,browser)=>{
         await new Promise(r=>setTimeout(r,100));
       }while(Date.now()-stable<4000);
     }
+    // A paused title may declare an idle effect bank without advancing or drawing its particles.
+    // Bounded demand requests continue over successive frames, so only quiescence proves the whole bank finished.
+    await c.evaluate('(()=>{const t=startupTimeline,rows=t.pipelines.filter(p=>p.families.includes("vfx"));if(rows.length&&rows.every(p=>p.finished&&!p.error))t.firstSceneryPrepared=Math.max(...rows.map(p=>p.finished));true;})()');
     await sampleCPU();clearInterval(timer);
     const row=await c.evaluate('({...startupTimeline,timeOrigin:performance.timeOrigin,paint:performance.getEntriesByType("paint").map(p=>({name:p.name,at:p.startTime})),resources:performance.getEntriesByType("resource").map(r=>({name:new URL(r.name).pathname,start:r.startTime,end:r.responseEnd,transfer:r.transferSize,body:r.encodedBodySize})),problems:sack.problems,gpu:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
     samples.push({cache,inspected,catalogue,processCPU:processCPU.map(p=>({...p,at:p.epoch-row.timeOrigin})),...row});writeFileSync(destination,JSON.stringify({status:'INCOMPLETE',samples},null,2));
     const stem=destination.replace(/\.json$/,'')+'-'+cache;writeFileSync(stem+'.png',Buffer.from((await c.call('Page.captureScreenshot',{format:'png'})).data,'base64'));
-    console.log(JSON.stringify({cache,firstCanvas:row.firstCanvas,firstLoadingCanvas:row.firstLoadingCanvas,firstTitle:row.firstTitle,firstGame:row.firstGame,firstDynamic:row.firstDynamic,firstAir:row.firstAir,firstSea:row.firstSea,firstScenery:row.firstScenery}));
+    console.log(JSON.stringify({cache,firstCanvas:row.firstCanvas,firstLoadingCanvas:row.firstLoadingCanvas,firstTitle:row.firstTitle,firstGame:row.firstGame,firstDynamic:row.firstDynamic,firstAir:row.firstAir,firstSea:row.firstSea,firstScenery:row.firstScenery,firstSceneryPrepared:row.firstSceneryPrepared,catalogue}));
     assert.deepEqual(c.errors,[]);await c.evaluate('sack.close()');
   }
 });writeFileSync(destination,JSON.stringify({status:'PASS',method:'Diagnostic live 720p cold/warm timeline. Native scene quality, isolated muted Edge, retained system/driver caches. GPU completion marks canvas pictures. WASM exports are wrapped without changing arguments; module/pipeline calls retain original descriptors and results. Explicit inspection every 400ms identifies painted title buttons and adds diagnostic work; use the separate uninstrumented pairs for headline startup numbers. Screenshots are taken only after all requested families and the title appear.',samples},null,2));

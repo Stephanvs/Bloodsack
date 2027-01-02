@@ -13,90 +13,46 @@ priv layer WaitingFirst: gpu.Driver needs { gpu.Driver } {
     ..
 }
 
-test "browser loading waits for First then Later and leaves Last outside foreground work" {
+test "browser loading prepares First and active Later but never the dormant catalogue" {
     provide { gpu.Sim, WaitingFirst } {
-        let g = gpu.simulated()
-        defer g.close()
+        let g = gpu.simulated(); defer g.close()
         let p = render.Preparation {}
         p.draw("first", render.cover_spec(render.show_fs(), [.Rgba8Srgb]), .First)
         p.draw("later", render.cover_spec(render.show_fs(), [.Rgba8]), .Later)
-        p.draw("last", render.cover_spec(render.show_fs(), [.Bgra8]), .Last)
+        p.draw("dormant", render.cover_spec(render.show_fs(), [.Bgra8]), .Last)
         let first = p.jobs_through(g, .First)
         let ready = p.jobs_through(g, .Later)
-        let all = p.jobs(g)
-        let last = LastPreparation {}
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 0)? == 0
-        assert gpu.SimCounts.pipelines() == [0,0] && ready.len() == 2 && all.len() == 3
-        let _ = prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 0)?
-        assert first.is_empty() && gpu.SimCounts.pipelines() == [1,0] && ready.len() == 2
-        let _ = prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 0)?
-        assert ready.is_empty() && gpu.SimCounts.pipelines() == [2,0] && all.len() == 3
-        for now in [99u64, 3_000_000_000] {
-            assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, now)? == 0
-            assert gpu.SimCounts.pipelines() == [2,0]
+        let late: Vec<gpu.PipelineJob> = []
+        let dormant = g.pipeline_job(.Drawing(render.cover_spec(render.show_fs(), [.Bgra8])))
+        assert prepare_in_order(mut first, mut ready, mut late, mut g)? == 0
+        assert gpu.SimCounts.pipelines() == [0,0]
+        let _ = prepare_in_order(mut first, mut ready, mut late, mut g)?
+        assert first.is_empty() && gpu.SimCounts.pipelines() == [1,0]
+        let _ = prepare_in_order(mut first, mut ready, mut late, mut g)?
+        assert ready.is_empty() && gpu.SimCounts.pipelines() == [2,0]
+        for _ in 0..100 {
+            assert prepare_in_order(mut first, mut ready, mut late, mut g)? == 0
+            assert !dormant.is_ready(g)
         }
-        note_last(mut last, 100, true, false)
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 2_000_000_099)? == 0
-        let _ = prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 2_000_000_100)?
-        assert all.is_empty() && gpu.SimCounts.pipelines() == [3,0]
+        // A live picture can request the formerly dormant variant without starting its neighbours.
+        queue_late_jobs(mut late, ready, [dormant.clone()], g)
+        assert prepare_in_order(mut first, mut ready, mut late, mut g)? == 1
+        assert dormant.is_ready(g) && late.is_empty() && gpu.SimCounts.pipelines() == [3,0]
     }
 }
 
-priv service OptionalControl {
-    fn release();
-    fn request() -> bool;
-    fn attempts() -> u64;
-}
-priv struct OptionalState { released: bool = false, attempts: u64 = 0 }
-priv fn release_optional(move held: std.sync.Shared<std.sync.Mutex<OptionalState>>) { std.sync.Shared.release_mutex(move held) }
-priv layer OptionalRequests: OptionalControl {
-    let held: std.sync.Shared<std.sync.Mutex<OptionalState>> = std.sync.Shared.new_mutex(OptionalState {});
-    defer release_optional(move held);
-    fn release() { held.with_mutex { mut s => s.released = true } }
-    fn request() -> bool { held.with_mutex { mut s => s.attempts += 1; s.released } }
-    fn attempts() -> u64 { held.with_mutex { mut s => s.attempts } }
-}
-priv layer WaitingOptional: gpu.Driver needs { gpu.Driver, OptionalControl } {
-    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
-        if spec.outputs[0].format == .Bgra8 && !OptionalControl.request() { fail gpu.Error { what: "prepare optional", why: gpu.PIPELINE_WAIT } }
-        gpu.Driver.make_pipeline(device, spec)?
-    }
-    ..
-}
-
-test "optional browser work waits for settled play and runs one request with a quiet second between" {
-    provide { gpu.Sim, OptionalRequests, WaitingOptional } {
-        let g = gpu.simulated()
-        defer g.close()
-        let p = render.Preparation {}
-        p.draw("last one", render.cover_spec(render.show_fs(), [.Bgra8]), .Last)
-        p.draw("last two", render.cover_spec(render.show_fs(), [.Rgba16Float]), .Last)
-        let all = p.jobs(g)
+test "a demanded browser program takes priority over remaining active prewarming" {
+    provide { gpu.Sim } {
+        let g = gpu.simulated(); defer g.close()
         let first: Vec<gpu.PipelineJob> = []
-        let ready: Vec<gpu.PipelineJob> = []
-        let last = LastPreparation {}
-        note_last(mut last, 100, true, false)
-        note_last(mut last, 1_500_000_100, true, true)
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 2_000_000_100)? == 0
-        assert OptionalControl.attempts() == 0
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 2_500_000_100)? == 0
-        assert OptionalControl.attempts() == 1 && last.running && all.len() == 2
-        for now in [3_000_000_100u64, 4_000_000_100] {
-            assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, now)? == 0
-            assert gpu.SimCounts.pipelines() == [0,0] && all.len() == 2
-        }
-        OptionalControl.release()
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 4_000_000_200)? == 1
-        assert !last.running && all.len() == 1 && gpu.SimCounts.pipelines() == [1,0]
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 5_000_000_199)? == 0
-        assert prepare_in_order(mut first, mut ready, mut all, mut g, mut last, 5_000_000_200)? == 1
-        assert all.is_empty() && gpu.SimCounts.pipelines() == [2,0]
-        note_last(mut last, 6_000_000_000, true, false)
-        assert last_due(last, 7_000_000_000)
-        pause_last(mut last, 7_000_000_000)
-        assert !last_due(last, 7_000_000_000) && !last_due(last, 7_999_999_999)
-        assert last_due(last, 8_000_000_000)
-        note_last(mut last, 9_000_000_000, false, false)
-        assert !last_due(last, 12_000_000_000)
+        let background = g.pipeline_job(.Drawing(render.cover_spec(render.show_fs(), [.Rgba8])))
+        let wanted = g.pipeline_job(.Drawing(render.cover_spec(render.show_fs(), [.Bgra8])))
+        let ready: Vec<gpu.PipelineJob> = [background.clone()]
+        let late: Vec<gpu.PipelineJob> = []
+        queue_late_jobs(mut late, ready, [wanted.clone(), wanted.clone()], g)
+        assert prepare_in_order(mut first, mut ready, mut late, mut g)? == 1
+        assert wanted.is_ready(g) && !background.is_ready(g) && late.is_empty()
+        assert prepare_in_order(mut first, mut ready, mut late, mut g)? == 1
+        assert background.is_ready(g) && ready.is_empty()
     }
 }

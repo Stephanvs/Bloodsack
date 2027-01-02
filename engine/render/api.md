@@ -1335,11 +1335,18 @@ pub struct Preparation {
     pub panes: bool = false
     /// Loaded models have faded or glass pieces, which need a lighting layer's see-through family.
     pub transparent: bool = false
+    /// The chosen picture has cards, bands or old-style puffs. Unknown inventories keep their usual families.
+    pub cards: bool = true
+    pub bands: bool = true
+    pub puffs: bool = true
+    /// Blend families of the selected flat scene. Plain covering remains ready for menus.
+    pub flat_blends: Vec<sack.Blend> = [.Cover, .Multiply, .Screen]
+    pub paint_blends: Vec<sack.Blend> = [.Cover, .Multiply, .Screen]
     /// A scene instance is mirrored. See-through drawing then needs its mirrored family too.
     pub mirrored: bool = false
     pub samples: Vec<u32> = []
     pub output: gpu.Format = .Rgba8Srgb
-    /// Settings of the first picture, used only to order work. Other choices still prepare afterwards.
+    /// Settings of the first picture. Other choices prepare when a picture asks for them.
     pub wishes: sack.Wishes = sack.Wishes {}
     pub active_samples: u32 = 1
     pub far_shadows: bool = true
