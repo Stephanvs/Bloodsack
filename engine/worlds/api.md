@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 84 types and 199
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 96 types and 241
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -37,6 +37,12 @@ functions of the package, in the namespace `worlds`.
 | `scatter` | Plants and rocks on the ground, by rules, with even gaps between them |
 | `stream` | Streaming: only the part of a level near the viewers is awake, so a world can be larger than a frame allows |
 | `terrain` | Ground as a field of heights: changes while the game runs, holes, rays, normals and materials |
+| `tile_follow` | The one-call update and draw contract of TileStream, including split and film cameras |
+| `tile_format` | Version-one square tile pages |
+| `tile_maker` | Bounded offline tiles, from a pure chunk function or the TilePlan already used by levels |
+| `tile_pages` | The immutable pages of a square tile source, shared by its offline maker and live reader |
+| `tile_residency` | Camera unions and generation-checked page exchange for TileStream |
+| `tile_stream` | Bounded, read-only square tile residency |
 | `tiled` | Reads maps of the Tiled map editor in its open JSON format (`.tmj` and `.tsj`) |
 | `tiles` | Tile sets and tile maps: layers of cells in chunks, animated tiles, and changes while the game runs |
 | `unfold` | Unfolds a level: every prefab is replaced by what it holds, every override lands where its path points, and every placement knows its parent and its place |
@@ -1491,6 +1497,258 @@ pub fn Terrain.shape(mut t: Terrain, h: Hills = Hills {})
 
 /// The middle of the materials that suit hills of a height: sand, grass, rock and snow.
 pub fn plain_materials(height: f32) -> Vec<Material>
+```
+
+## `tile_follow.blood`: The one-call update and draw contract of TileStream, including split and film cameras
+
+```blood
+/// Follows every whole/split camera and exchanges at most one recorded reply per call.
+/// Call once after setting the cameras in update, or after camera/cine work in late_update.
+/// Pass the same TileStyle to follow and draw. Drawing takes Ctx so a missed or misordered call is named.
+pub fn TileStream.follow(mut s: TileStream, mut cx: sack.Ctx, how: TileStyle = TileStyle {})
+
+/// Whether the current complete camera selection has arrived. A ready empty sparse source is ready too.
+pub fn TileStream.ready(s: TileStream) -> bool
+
+/// Draws the resident map with the ordinary TileMap path. The context is the one API difference:
+/// write `map.draw(mut cx, how)` for a stream, rather than `map.draw(mut cx.scene, cx.time.now, how)`.
+/// Missing follow or camera/style changes after follow produce a readable problem instead of a silent empty picture.
+pub fn TileStream.draw(s: TileStream, mut cx: sack.Ctx, how: TileStyle = TileStyle {})
+```
+
+## `tile_format.blood`: Version-one square tile pages
+
+```blood
+/// Bytes in a 128-cell layer page, including its 64-byte header and one-cell halo.
+pub const TILE_PAGE_BYTES: u64 = 64 + 130 * 130 * 4
+
+/// Maximum encoded index, including its bounded metadata and 21,845 sparse page entries.
+pub const TILE_INDEX_BYTES: u64 = 64 + 65536 + 21845 * 32
+
+/// Reserved decoding room for bounded tile metadata, including vector growth and strings.
+pub const TILE_META_ROOM: u64 = 4 * 1024 * 1024
+
+/// The immutable file of a page. Its checksum names its content; a later maker never overwrites it.
+pub fn TilePageKey.path(k: TilePageKey, sum: u64) -> str
+
+/// Checks a definition before encoding or requesting any chunks. Source cells have exact finite coordinates.
+pub fn TileBuild.check(p: TileBuild) fails { BadTiles }
+
+/// One present page. An absent entry inside the finite source bounds means known empty.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct TileEntry { pub key: TilePageKey, pub sum: u64 }
+
+/// A checked finite directory. The private definition map later holds only bounded resident chunks.
+pub struct TileIndex {
+    // private state
+}
+
+/// Starts a directory from metadata only, normalizing its allocations through the bounded encoding.
+pub fn TileIndex.new(p: TileBuild) -> TileIndex fails { BadTiles }
+
+/// The binding shared by every page of this exact grid, bounds, set and layer definition.
+pub fn TileIndex.binding(i: TileIndex) -> u64
+
+/// The present pages, sorted by layer, y and x.
+pub fn TileIndex.entries(i: TileIndex) -> [TileEntry]
+
+/// Whether a page intersects this source's finite bounds and belongs to a layer.
+pub fn TileIndex.contains(i: TileIndex, k: TilePageKey) -> bool
+
+/// Declares one immutable page. The reader still checks its complete payload against this checksum.
+/// An offline maker registers only pages it has built and validated; custom drives may generate them on demand.
+pub fn TileIndex.add(mut i: TileIndex, entry: TileEntry) fails { BadTiles }
+
+/// Finds a present page without scanning the world or its directory.
+pub fn TileIndex.entry(i: TileIndex, key: TilePageKey) -> Option<TileEntry>
+
+/// Encodes this directory. The metadata is immutable even while its private map holds resident cells.
+pub fn TileIndex.bytes(i: TileIndex) -> Vec<u8>
+
+/// Validates the bounded wire envelope before decoding metadata or allocating the page table.
+pub fn TileIndex.read(raw: [u8]) -> TileIndex fails { BadTiles }
+
+/// A validated page owns exactly one bounded payload allocation.
+pub struct TilePage {
+    // private state
+}
+
+/// Generates a page and its halo from global cells. Outside the source bounds is canonical empty.
+pub fn TilePage.generate(i: TileIndex, key: TilePageKey, sample: (i32, i32) -> Cell) -> TilePage fails { BadTiles }
+
+/// Checks identity, checksum and every cell before normalizing the supplied allocation's capacity.
+pub fn TilePage.read(raw: [u8], i: TileIndex, key: TilePageKey) -> TilePage fails { BadTiles }
+
+/// The page's identity, without exposing mutable header fields.
+pub fn TilePage.key(p: TilePage) -> TilePageKey
+
+/// The complete immutable wire bytes, without copying.
+pub fn TilePage.bytes(p: TilePage) -> [u8]
+
+/// The checksum of the cells, used in its immutable name and index entry.
+pub fn TilePage.checksum(p: TilePage) -> u64
+
+/// Whether this validated page is the exact immutable revision declared by the directory.
+pub fn TileIndex.accepts(i: TileIndex, p: TilePage) -> bool
+
+/// A local cell, including the halo at -1 and 128.
+pub fn TilePage.get(p: TilePage, x: i32, y: i32) -> Cell fails { BadTiles }
+```
+
+## `tile_maker.blood`: Bounded offline tiles, from a pure chunk function or the TilePlan already used by levels
+
+```blood
+/// Builds a page from at most 36 chunks, including its neighbour halo. The function receives
+/// global chunk keys; the returned chunk must have that key, 1024 cells and valid tile IDs.
+pub fn TileIndex.make_page(i: TileIndex, key: TilePageKey, make: (TileBuild, u64, sack.TileChunkKey) -> Chunk) -> TilePage fails { BadTiles }
+
+/// Reads one named placement's TilePlan after prefab expansion, without starting a game.
+/// The field is `plan` unless named otherwise. Other components of that placement are left alone.
+pub fn TilePlan.read(level: Level, placement: str, field: str = "plan") -> TilePlan fails { BadTiles }
+
+/// Checks a level plan and makes metadata without building its cells. Empty or ambiguous legends
+/// and overlapping automatic grounds are refused with a remedy rather than changing ordinary paint semantics.
+pub fn TilePlan.source(p: TilePlan, set: TileSet) -> TileBuild fails { BadTiles }
+
+/// Replays just a chunk's neighbourhood, in the same row/paint order as TilePlan.build.
+/// Call source once first to validate the plan and set. Global coordinates keep automatic choices identical.
+pub fn TilePlan.chunk(p: TilePlan, set: TileSet, key: sack.TileChunkKey) -> Chunk
+```
+
+## `tile_pages.blood`: The immutable pages of a square tile source, shared by its offline maker and live reader
+
+```blood
+/// A refused tile source, with the key or file and the line an author should change.
+@derive(Eq, Show, sack.Saved)
+pub struct BadTiles { pub at: str, pub why: str }
+
+/// The complete diagnostic, including the source that needs correction.
+pub fn BadTiles.text(e: BadTiles) -> str
+
+/// A page of one layer, four by four 32-cell chunks. Coordinates may be negative.
+@derive(Copy, Eq, Hash, Show, sack.Saved)
+pub struct TilePageKey { pub layer: u32 = 0, pub x: i32 = 0, pub y: i32 = 0 }
+
+/// A finite source's metadata. The map supplies the grid, set and layer properties, with no chunks.
+/// Bounds are inclusive cell coordinates. The maker requests chunks separately from this definition.
+pub struct TileBuild {
+    pub map: TileMap
+    pub bounds: (i32, i32, i32, i32) = tile_build_bounds()
+}
+
+/// The result of an offline generator entry. Its pure function is asked for only one chunk at a time.
+/// `sack tiles --function mine.source --out assets/mine` calls that entry without starting the game.
+pub struct TileMaker {
+    pub plan: TileBuild
+    pub make: fn(TileBuild, u64, sack.TileChunkKey) -> Chunk
+}
+
+/// Makes one chunk from local cell coordinates 0 through 31. It does not allocate any other chunk.
+/// The offline maker supplies the global chunk key and validates every returned tile against the set.
+pub fn Chunk.make(key: sack.TileChunkKey, sample: (i32, i32) -> Cell) -> Chunk
+
+/// A cell of this chunk, in local coordinates. Outside it is empty.
+pub fn Chunk.get(c: Chunk, x: i32, y: i32) -> Cell
+
+/// Moves a complete chunk into a map and refreshes the same geometry marks that set uses.
+/// Invalid layers, coordinates, lengths or tile IDs refuse before changing the map.
+pub fn TileMap.put_chunk(mut m: TileMap, layer: u64, move chunk: Chunk) fails { BadTiles }
+
+/// Moves a chunk out, releasing its cells when the caller drops it. The moved last chunk keeps a valid index.
+/// Other cells and marks stay unchanged. Drawing already sorts by position, independently of chunk order.
+pub fn TileMap.take_chunk(mut m: TileMap, layer: u64, key: sack.TileChunkKey) -> Option<Chunk>
+```
+
+## `tile_residency.blood`: Camera unions and generation-checked page exchange for TileStream
+
+```blood
+/// Selects complete camera regions without doing I/O. Custom drives use look, take_wants and supply.
+/// A normal game calls follow once after setting all cameras; it also exchanges recorded file input.
+pub fn TileStream.look(mut s: TileStream, cameras: [sack.Camera2], how: TileStyle = TileStyle {}, seconds: f32 = sack.TICK)
+
+/// Hands unsent bounded requests to a custom drive. Each record remains reserved until supply consumes its exact answer.
+pub fn TileStream.take_wants(mut s: TileStream) -> Vec<TileWant>
+
+/// Whether adjacent pages carry identical cells everywhere their cores and halos overlap.
+pub fn TilePage.agrees(a: TilePage, b: TilePage) -> bool
+
+/// Consumes one matching answer. Stale, duplicate and foreign requests change nothing; cancelled replies only release room.
+pub fn TileStream.supply(mut s: TileStream, want: TileWant, raw: [u8], why: str = "") -> bool
+
+/// Retries named failures without dropping resident pages. Sent old attempts keep their room until answered.
+pub fn TileStream.retry(mut s: TileStream)
+```
+
+## `tile_stream.blood`: Bounded, read-only square tile residency
+
+```blood
+/// Default total allowance for source data, pending replies, adoption and checkpoint copies.
+pub const TILE_MEMORY: u64 = 64 * 1024 * 1024
+
+/// The byte limit and the number of page rings outside every camera, from zero through two.
+@derive(Copy, Eq, Show)
+pub struct TileStreamOptions { pub limit: u64 = TILE_MEMORY, pub prefetch: u32 = 1 }
+
+/// An exact request owned by one source and one attempt. Cancelled requests keep their room until answered.
+@derive(Eq, Show, sack.Saved)
+pub struct TileWant {
+    pub id: u64
+    pub generation: u64
+    pub key: Option<TilePageKey>
+    pub path: str
+    pub max_bytes: u64
+    // private state
+}
+
+/// An unread page never becomes an empty tile. Failed includes a bounded source diagnostic.
+@derive(Eq)
+pub enum TileSample { Ready(Cell), Waiting, Outside, Failed(str) }
+
+/// Charged capacities and cross-host admission bounds, including pending replies and checkpoint copies.
+/// Metadata and fixed map tables use conservative envelopes verified against real layouts in tests.
+/// These are source reservations, not the process's resident working set.
+@derive(Copy, Eq, Show)
+pub struct TileMemory {
+    pub resident: u64
+    pub metadata: u64
+    pub tables: u64
+    pub arriving: u64
+    pub checkpoint: u64
+    pub total: u64
+    pub most: u64
+    /// Packed page capacity plus resident chunk capacity, in cells, including halos and duplicate draw cores.
+    pub cells: u64
+}
+
+/// One optional tile source. Follow all cameras once in update or late_update, then draw with the context:
+/// `map.follow(mut cx); map.draw(mut cx)`. Ordinary TileMap.draw continues to take Scene and now.
+pub struct TileStream {
+    // private state
+}
+
+/// Opens a source with the 64 MiB allowance and one prefetch ring, without reading it yet.
+pub fn TileStream.open(path: str) -> TileStream
+
+/// Opens a source with explicit bounded residency. An invalid definition reports a problem and sends no I/O.
+pub fn TileStream.with(path: str, how: TileStreamOptions) -> TileStream
+
+/// Owned source capacities, host/adoption reservations and two checkpoint copies. Atlas images and frame targets stay with the host.
+pub fn TileStream.memory(s: TileStream) -> TileMemory
+
+/// The configured source limit.
+pub fn TileStream.limit(s: TileStream) -> u64
+
+/// Named bounded failures. Gameplay queries use TileSample rather than inspecting this list.
+pub fn TileStream.problems(s: TileStream) -> Vec<str>
+
+/// Resident page count, independent of how many cells the logical source contains.
+pub fn TileStream.loaded(s: TileStream) -> u64
+
+/// Outstanding requests, including cancelled ones whose host allocation is still reserved.
+pub fn TileStream.waiting(s: TileStream) -> u64
+
+/// A fine cell of a layer. Missing directory entries are known empty; unread present entries are Waiting.
+pub fn TileStream.get(s: TileStream, layer: u64, x: i32, y: i32) -> TileSample
 ```
 
 ## `tiled.blood`: Reads maps of the Tiled map editor in its open JSON format (`.tmj` and `.tsj`)

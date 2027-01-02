@@ -1,0 +1,108 @@
+/// The immutable pages of a square tile source, shared by its offline maker and live reader.
+namespace worlds
+
+/// A refused tile source, with the key or file and the line an author should change.
+@derive(Eq, Show, sack.Saved)
+pub struct BadTiles { pub at: str, pub why: str }
+
+/// The complete diagnostic, including the source that needs correction.
+pub fn BadTiles.text(e: BadTiles) -> str { "${e.at}: ${e.why}" }
+
+fn tile_bad(at: str, why: str) -> BadTiles { BadTiles { at: at.clone(), why: why.clone() } }
+
+/// A page of one layer, four by four 32-cell chunks. Coordinates may be negative.
+@derive(Copy, Eq, Hash, Show, sack.Saved)
+pub struct TilePageKey { pub layer: u32 = 0, pub x: i32 = 0, pub y: i32 = 0 }
+
+/// A finite source's metadata. The map supplies the grid, set and layer properties, with no chunks.
+/// Bounds are inclusive cell coordinates. The maker requests chunks separately from this definition.
+pub struct TileBuild {
+    pub map: TileMap
+    pub bounds: (i32, i32, i32, i32) = tile_build_bounds()
+}
+
+fn tile_build_bounds() -> (i32, i32, i32, i32) { (0, 0, 1023, 1023) }
+
+impl sack.Saved for TileBuild {
+    fn save(x: TileBuild, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        tile_save_build(x, mut out)?
+    }
+    fn load(mut from: sack.Loader) -> TileBuild fails { sack.BadSnapshot } { tile_load_build(mut from)? }
+    fn shape(_probe: Option<TileBuild>, mut out: sack.Shapes) {
+        out.put("worlds.TileBuild, version 1, metadata and four signed bounds")
+        sack.Saved.shape<TileMap>(.None, mut out)
+    }
+}
+
+/// The result of an offline generator entry. Its pure function is asked for only one chunk at a time.
+/// `sack tiles --function mine.source --out assets/mine` calls that entry without starting the game.
+pub struct TileMaker {
+    pub plan: TileBuild
+    pub make: fn(TileBuild, u64, sack.TileChunkKey) -> Chunk
+}
+
+/// Makes one chunk from local cell coordinates 0 through 31. It does not allocate any other chunk.
+/// The offline maker supplies the global chunk key and validates every returned tile against the set.
+pub fn Chunk.make(key: sack.TileChunkKey, sample: (i32, i32) -> Cell) -> Chunk {
+    let c = Chunk { x: key.x, y: key.y, cells: Vec.filled(1024, Cell.EMPTY) }
+    for y in 0..CHUNK { for x in 0..CHUNK {
+        let cell = sample(x, y); c.cells[(y * CHUNK + x).to_u64()] = cell
+        if !cell.is_empty() { c.filled += 1 }
+    } }
+    c
+}
+
+/// A cell of this chunk, in local coordinates. Outside it is empty.
+pub fn Chunk.get(c: Chunk, x: i32, y: i32) -> Cell {
+    if x < 0 || y < 0 || x >= CHUNK || y >= CHUNK || c.cells.len() != 1024 { Cell.EMPTY }
+    else { c.cells[(y * CHUNK + x).to_u64()] }
+}
+
+/// Moves a complete chunk into a map and refreshes the same geometry marks that set uses.
+/// Invalid layers, coordinates, lengths or tile IDs refuse before changing the map.
+pub fn TileMap.put_chunk(mut m: TileMap, layer: u64, move chunk: Chunk) fails { BadTiles } {
+    if layer >= m.layers.len() { fail tile_bad("tile chunk", "its layer is not in the map") }
+    if chunk.x < -262144 || chunk.x > 262143 || chunk.y < -262144 || chunk.y > 262143 {
+        fail tile_bad("tile chunk", "its cell coordinates exceed the exact square tile range")
+    }
+    if chunk.cells.len() != 1024 { fail tile_bad("tile chunk", "a 32-cell chunk needs exactly 1024 cells") }
+    chunk.mark = 0; chunk.rim_marks = [0; 8]; chunk.filled = 0
+    for y in 0..CHUNK { for x in 0..CHUNK {
+        let cell = chunk.cells[(y * CHUNK + x).to_u64()]
+        if cell.tile() is .Some(tile) {
+            if tile.to_u64() >= m.set.tiles.len() { fail tile_bad("tile chunk", "a cell names a tile outside its set") }
+            chunk.filled += 1
+            let sum = cell_hash(chunk.x * CHUNK + x, chunk.y * CHUNK + y, cell.bits.to_u64())
+            chunk.mark = chunk.mark.wrapping_add(sum)
+            for (n, on) in [(0u64, y == 31), (1, x == 31), (2, y == 0), (3, x == 0), (4, x == 31 && y == 31), (5, x == 31 && y == 0), (6, x == 0 && y == 0), (7, x == 0 && y == 31)] {
+                if on { chunk.rim_marks[n] = chunk.rim_marks[n].wrapping_add(sum) }
+            }
+        }
+    } }
+    let key = (chunk.x, chunk.y)
+    if m.layers[layer].index.lookup(key) is .Some(n) {
+        if m.layers[layer].chunks[n.to_u64()].version == std.u64.MAX { fail tile_bad("tile chunk", "its revision is exhausted; start a new source revision") }
+        chunk.version = m.layers[layer].chunks[n.to_u64()].version + 1
+        m.layers[layer].chunks[n.to_u64()] = move chunk
+    }
+    else {
+        let n = m.layers[layer].chunks.len().to_u32()
+        m.layers[layer].chunks.push(move chunk); m.layers[layer].index.insert(key, n)
+    }
+}
+
+/// Moves a chunk out, releasing its cells when the caller drops it. The moved last chunk keeps a valid index.
+/// Other cells and marks stay unchanged. Drawing already sorts by position, independently of chunk order.
+pub fn TileMap.take_chunk(mut m: TileMap, layer: u64, key: sack.TileChunkKey) -> Option<Chunk> {
+    if layer >= m.layers.len() { return .None }
+    let .Some(n) = m.layers[layer].index.lookup((key.x, key.y)) else { return .None }
+    let last = m.layers[layer].chunks.len() - 1
+    m.layers[layer].chunks.swap(n.to_u64(), last)
+    let chunk = m.layers[layer].chunks.pop() ?? { return .None }
+    let _ = m.layers[layer].index.remove((key.x, key.y))
+    if n.to_u64() < m.layers[layer].chunks.len() {
+        let c = m.layers[layer].chunks[n.to_u64()]
+        m.layers[layer].index.insert((c.x, c.y), n)
+    }
+    .Some(move chunk)
+}

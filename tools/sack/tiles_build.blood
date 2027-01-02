@@ -1,0 +1,94 @@
+/// Offline square tile pages. No window, renderer or sound is involved.
+namespace sack_tool
+
+const TILE_INDEX: str = "mine.tile-index"
+const TILE_OWNER: str = "sack-tiles.txt"
+const TILE_MARK: str = "Bloodsack read-only square tile pages, version 1\n"
+
+fn tiles_stop(e: worlds.BadTiles) -> Stop { Stop { code: FAILED, why: e.text() } }
+
+/// Writes a finite source from a pure per-chunk function, with at most 36 chunks and one page
+/// being made at once. Immutable old pages remain. The checked index is published last.
+pub fn bake_tiles(out: str, plan: worlds.TileBuild, make: (worlds.TileBuild, u64, sack.TileChunkKey) -> worlds.Chunk) -> worlds.TileIndex needs { std.sys.Fs } fails { Stop } {
+    let index = worlds.TileIndex.new(plan) catch { e => fail tiles_stop(e) }
+    let b = plan.bounds
+    let count = ((b.2 >> 7).to_i64() - (b.0 >> 7).to_i64() + 1).to_u64() * ((b.3 >> 7).to_i64() - (b.1 >> 7).to_i64() + 1).to_u64() * plan.map.layers.len()
+    if count > 21845 { fail Stop { code: USAGE, why: "this tile source needs $count layer pages; version one allows 21845. Split it into sources" } }
+    if out.trim().is_empty() || !is_empty_folder(out) && (std.sys.Fs.read_text("$out/$TILE_OWNER") ?? "") != TILE_MARK {
+        fail Stop { code: FOLDER, why: "tiles needs an empty output folder, or one made by sack tiles" }
+    }
+    put_text("$out/$TILE_OWNER", TILE_MARK)?
+    for layer in 0..plan.map.layers.len() { for y in (b.1 >> 7)..=(b.3 >> 7) { for x in (b.0 >> 7)..=(b.2 >> 7) {
+        let key = worlds.TilePageKey { layer: layer.to_u32(), x, y }
+        let page = index.make_page(key, make) catch { e => fail tiles_stop(e) }
+        index.add(worlds.TileEntry { key, sum: page.checksum() }) catch { e => fail tiles_stop(e) }
+        let relative = key.path(page.checksum()); let path = "$out/$relative"
+        if real_place(path)? != "${real_place(out)?}/$relative" { fail Stop { code: FOLDER, why: "`$path` links outside the tile folder; choose a folder without page links" } }
+        if std.sys.Fs.exists(path) ?? false {
+            let old = std.sys.Fs.read_regular_bounded(path, worlds.TILE_PAGE_BYTES) catch { e => fail cannot("read $path", e) }
+            if old.view_of() != page.bytes() { fail Stop { code: FOLDER, why: "`$path` holds different bytes. Nothing was overwritten" } }
+        } else { put(path, page.bytes().to_vec())? }
+    } } }
+    check_tile_pages(out, index)?
+    put("$out/$TILE_INDEX", index.bytes())?
+    index
+}
+
+/// Builds the TilePlan already held in one named placement of a level, without starting its game.
+/// Set metadata comes from the game's pure set function. Its name must match the plan.
+pub fn bake_tile_plan(out: str, level: worlds.Level, placement: str, set: worlds.TileSet, field: str = "plan") -> worlds.TileIndex needs { std.sys.Fs } fails { Stop } {
+    let p = worlds.TilePlan.read(level, placement, field) catch { e => fail tiles_stop(e) }
+    let plan = p.source(set) catch { e => fail tiles_stop(e) }
+    bake_tiles(out, plan) { _, _, key => p.chunk(set, key) }?
+}
+
+fn read_tile_page(folder: str, index: worlds.TileIndex, e: worlds.TileEntry) -> worlds.TilePage needs { std.sys.Fs } fails { Stop } {
+    let path = "$folder/${e.key.path(e.sum)}"
+    let raw = std.sys.Fs.read_regular_bounded(path, worlds.TILE_PAGE_BYTES) catch { err => fail cannot("read $path", err) }
+    let p = worlds.TilePage.read(raw.view_of(), index, e.key) catch { err => fail Stop { code: FAILED, why: "$path: ${err.why}" } }
+    if !index.accepts(p) { fail Stop { code: FAILED, why: "`$path` differs from its immutable index; remake it with sack tiles" } }
+    p
+}
+
+fn check_tile_pages(folder: str, index: worlds.TileIndex) needs { std.sys.Fs } fails { Stop } {
+    for e in index.entries() {
+        let a = read_tile_page(folder, index, e)?
+        for dy in -1..2i32 { for dx in -1..2i32 {
+            if dx == 0 && dy == 0 { continue }
+            let key = worlds.TilePageKey { layer: e.key.layer, x: e.key.x + dx, y: e.key.y + dy }
+            if index.entry(key) is .Some(next) {
+                if dy < 0 || dy == 0 && dx < 0 { continue }
+                let b = read_tile_page(folder, index, next)?
+                if !a.agrees(b) { fail Stop { code: FAILED, why: "`${e.key.path(e.sum)}` has a different neighbour halo; correct the pure chunk function and remake the source" } }
+            } else {
+                // An absent page means empty, including the neighbour cells retained in a halo.
+                for y in -1..129i32 { for x in -1..129i32 {
+                    if x >> 7 == dx && y >> 7 == dy && !(a.get(x, y) catch { err => fail tiles_stop(err) }).is_empty() { fail Stop { code: FAILED, why: "`${e.key.path(e.sum)}` has a nonempty halo beside an absent page; remake the source" } }
+                } }
+            }
+        } }
+    }
+}
+
+/// Validates one index and its pages with bounded neighbour reads. Returns the number of pages.
+pub fn check_tiles(path: str) -> u64 needs { std.sys.Fs } fails { Stop } {
+    let raw = std.sys.Fs.read_regular_bounded(path, worlds.TILE_INDEX_BYTES) catch { e => fail cannot("read $path", e) }
+    let index = worlds.TileIndex.read(raw.view_of()) catch { e => fail Stop { code: FAILED, why: "$path: ${e.why}" } }
+    let slash = path.rfind("/") ?? { fail Stop { code: USAGE, why: "name the tile index with its folder" } }
+    check_tile_pages(path[0..slash].clone(), index)?
+    index.entries().len()
+}
+
+/// Problems in tile sources, one index at a time without retaining complete worlds in assets.
+pub fn tile_problems(folders: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let roots: Vec<str> = []; let out: Vec<str> = []
+    for folder in folders { for root in ["$folder/assets", if folder == "game" { "assets" } else { "$folder/assets" }] {
+        if !roots.contains(root) && (std.sys.Fs.exists(root) ?? false) { roots.push(root.clone()) }
+    } }
+    for root in roots { for path in files_below(root)? {
+        if path.ends_with(".tile-index") && (try check_tiles("$root/$path")) is .Err(e) { out.push(e.why.clone()) }
+    } }
+    out
+}
+
+fn is_tile_file(path: str) -> bool { path.ends_with(".tile-index") || path.ends_with(".tile-page") }

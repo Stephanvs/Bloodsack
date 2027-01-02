@@ -1,0 +1,174 @@
+/// Synthetic drive packets are generated only on request. Every picture goes through the real frame loop and D3D12.
+namespace tile_walk_proof
+
+const FOLDER: str = ".scratch/tile-walk"
+const WIDE: math.Vec2 = math.Vec2 { x: 480.0, y: 270.0 }
+
+@derive(sack.World)
+struct Tour {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub map: worlds.TileStream = worlds.TileStream.open("mine/mine.tile-index")
+    pub at: math.Vec2 = math.Vec2.ZERO
+    pub other: math.Vec2 = math.Vec2.ZERO
+}
+impl sack.Game for Tour {
+    fn start(mut cx: sack.Ctx) -> Tour {
+        cx.camera.zoom = 24.0
+        cx.views.split([sack.Player { number: 0 }, sack.Player { number: 1 }])
+        Tour {}
+    }
+    fn update(mut w: Tour, mut cx: sack.Ctx) {
+        cx.views.edit(sack.Player { number: 0 }) { mut c => c.pos = w.at; c.target = w.at }
+        cx.views.edit(sack.Player { number: 1 }) { mut c => c.pos = w.other; c.target = w.other }
+    }
+    fn late_update(mut w: Tour, mut cx: sack.Ctx) { w.map.follow(mut cx) }
+    fn draw(w: Tour, mut cx: sack.Ctx) { cx.scene.pixel_art = true; w.map.draw(mut cx) }
+}
+
+fn bad(why: str) -> gpu.Error { gpu.Error { what: "tile stream proof", why: why.clone() } }
+fn directory() -> worlds.TileIndex fails { gpu.Error } {
+    let i = worlds.TileIndex.new(tile_walk.source().plan) catch { e => fail bad(e.text()) }
+    let sums: Vec<u64> = []
+    for y in [-64i32, 0, 63] { for x in [-64i32, 0, 63] { sums.push((worlds.TilePage.generate(i, worlds.TilePageKey { x, y }, tile_walk.cell) catch { e => fail bad(e.text()) }).checksum()) } }
+    for y in -64..64i32 { for x in -64..64i32 {
+        let a: u64 = if x == -64 { 0 } else if x == 63 { 2 } else { 1 }
+        let b: u64 = if y == -64 { 0 } else if y == 63 { 2 } else { 1 }
+        i.add(worlds.TileEntry { key: worlds.TilePageKey { x, y }, sum: sums[b * 3 + a] }) catch { e => fail bad(e.text()) }
+    } }
+    i
+}
+
+fn answers(wants: [sack.FileWant], index: worlds.TileIndex) -> Vec<sack.File> fails { gpu.Error } {
+    let out: Vec<sack.File> = []
+    for want in wants {
+        let bytes = if want.path.ends_with(".tile-index") { index.bytes() }
+        else {
+            let parts = want.path.split("/"); if parts.len() != 3 { fail bad("unexpected tile path") }
+            let words = parts[2].split("_"); if words.len() != 3 { fail bad("unexpected tile key") }
+            let x = std.num.parse_i32(words[0]) catch { _ => fail bad("bad page x") }
+            let y = std.num.parse_i32(words[1]) catch { _ => fail bad("bad page y") }
+            let layer = std.num.parse_u32(parts[1]) catch { _ => fail bad("bad page layer") }
+            (worlds.TilePage.generate(index, worlds.TilePageKey { layer, x, y }, tile_walk.cell) catch { e => fail bad(e.text()) }).bytes().to_vec()
+        }
+        out.push(sack.File { path: want.path.clone(), bytes })
+    }
+    out
+}
+
+fn frame(mut t: sack.Sim<Tour>, mut wants: Vec<sack.FileWant>, i: worlds.TileIndex) fails { gpu.Error } {
+    let files = answers(wants, i)?; wants.clear()
+    t.cx.recycle(mut t.scene)
+    let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { files, view: WIDE })
+    if !out.problems.is_empty() { fail bad(std.text.join([p.line.clone() for p in out.problems], "\n")) }
+    wants = out.wants; t.scene = out.scene
+}
+
+fn draw(mut g: gpu.Gpu, mut r: render.Renderer, scene: sack.Scene, target: gpu.Texture) needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    r.time = scene.now.to_f32()
+    let c = g.commands()?; let rendered = try r.draw_flat(mut g, mut c, scene, target)
+    c.submit_and_wait(g)?; rendered?
+}
+fn picture(mut g: gpu.Gpu, target: gpu.Texture, name: str) needs { std.sys.Fs, gpu.Driver, render.Passes } fails { gpu.Error } {
+    let bytes = image.png_encode(image.Image { w: 480, h: 270, pixels: g.read_texture(target)? }) catch { _ => fail bad("could not encode $name") }
+    std.sys.Fs.write("$FOLDER/$name.png", bytes) catch { _ => fail bad("could not write $name") }
+}
+
+@derive(std.Json)
+struct Reading { pub frame: u64, pub x: f32, pub pages: u64, pub charged: u64, pub cells: u64, pub frame_ns: u64 }
+@derive(std.Json)
+struct Result {
+    pub logical_cells: u64 = 268435456
+    pub frames: u64 = 3840
+    pub metres_per_view: u64 = 30720
+    pub most_cells: u64 = 0
+    pub most_charged: u64 = 0
+    pub longest_ns: u64 = 0
+    pub missing_frames: u64 = 0
+    pub equal_bytes: u64 = 0
+    pub readings: Vec<Reading> = []
+}
+
+fn long_walk(mut g: gpu.Gpu, mut r: render.Renderer, target: gpu.Texture) -> Result needs { std.sys.Fs, gpu.Driver, render.Passes } fails { gpu.Error } {
+    let i = directory()?; let t = sack.headless<Tour>(); let wants: Vec<sack.FileWant> = []
+    let result = Result {}
+    t.world.at = math.Vec2.new(-7680.0, 64.0); t.world.other = math.Vec2.new(7680.0, 3456.0)
+    for _ in 0..48 { frame(mut t, mut wants, i)?; draw(mut g, mut r, t.scene, target)? }
+    if !t.world.map.ready() { fail bad("the initial view did not arrive") }
+    picture(mut g, target, "begin")?
+    for n in 0..result.frames {
+        let x = if n < 1920 { -7680.0 + n.to_f32() * 8.0 } else { 7680.0 - (n - 1920).to_f32() * 8.0 }
+        t.world.at.x = x; t.world.other.x = -x
+        let start = std.perf.now_ns()
+        frame(mut t, mut wants, i)?; draw(mut g, mut r, t.scene, target)?
+        let ns = std.perf.now_ns() - start
+        let m = t.world.map.memory()
+        result.longest_ns = std.num.max(result.longest_ns, ns)
+        result.most_cells = std.num.max(result.most_cells, m.cells); result.most_charged = std.num.max(result.most_charged, m.most)
+        if !t.world.map.ready() { result.missing_frames += 1 }
+        if m.total > t.world.map.limit() { fail bad("the source exceeded its memory limit") }
+        for at in [t.world.at, t.world.other] {
+            if t.world.map.get(0, at.x.to_i32(), at.y.to_i32()) != .Ready(tile_walk.cell(at.x.to_i32(), at.y.to_i32())) { fail bad("a visible camera cell did not arrive") }
+        }
+        if n % 120 == 0 { result.readings.push(Reading { frame: n, x, pages: t.world.map.loaded(), charged: m.total, cells: m.cells, frame_ns: ns }) }
+        if n == 960 { picture(mut g, target, "middle")? }
+        if n == 1920 { picture(mut g, target, "turn")? }
+    }
+    picture(mut g, target, "end")?
+    if result.logical_cells < result.most_cells * 100 { fail bad("the logical world is not one hundred times the resident cells") }
+    result
+}
+
+fn small_pair(mut g: gpu.Gpu, mut r: render.Renderer, target: gpu.Texture) -> u64 needs { std.sys.Fs, gpu.Driver, render.Passes } fails { gpu.Error } {
+    let p = tile_walk.source().plan; p.bounds = (-140, -140, 140, 140)
+    p.map.layers[0].casts = true
+    let back = p.map.add_layer("parallax"); p.map.layers[back].parallax = math.Vec2.splat(0.75); p.map.layers[back].offset = math.Vec2.new(1.0, -0.5); p.map.layers[back].opacity = 0.3
+    let i = worlds.TileIndex.new(p) catch { e => fail bad(e.text()) }
+    for layer in 0..2u32 { for y in -2..2i32 { for x in -2..2i32 {
+        let key = worlds.TilePageKey { layer, x, y }
+        let page = worlds.TilePage.generate(i, key, tile_walk.cell) catch { e => fail bad(e.text()) }
+        i.add(worlds.TileEntry { key, sum: page.checksum() }) catch { e => fail bad(e.text()) }
+    } } }
+    let t = sack.headless<Tour>(); let wants: Vec<sack.FileWant> = []
+    t.world.at = math.Vec2.new(-0.5, 0.5); t.world.other = math.Vec2.new(128.0, -127.0)
+    for _ in 0..80 { frame(mut t, mut wants, i)? }
+    if !t.world.map.ready() { fail bad("small source did not arrive") }
+    // Both maps are rendered at exactly the same cameras, animation time and layer settings.
+    t.scene.ui.labels.clear(); draw(mut g, mut r, t.scene, target)?
+    let streamed = g.read_texture(target)?; picture(mut g, target, "streamed")?
+    let ordinary = p.map.clone()
+    for layer in 0..2u64 { for y in -140..141i32 { for x in -140..141i32 { ordinary.set(layer, x, y, tile_walk.cell(x, y)) } } }
+    let scene = sack.Scene.new(); scene.camera = t.scene.camera; scene.views = t.scene.views.clone(); scene.now = t.scene.now; scene.pixel_art = true
+    ordinary.draw(mut scene, t.cx.time.now)
+    draw(mut g, mut r, scene, target)?
+    let plain = g.read_texture(target)?; picture(mut g, target, "ordinary")?
+    if plain != streamed { fail bad("ordinary and streamed tile pixels differ") }
+    plain.len()
+}
+
+fn proof() needs { gpu.Driver, render.Passes, platform.Plain, std.sys.Fs, std.sys.Env } fails { gpu.Error } {
+    let p = platform.start(video: true) catch { _ => fail bad("SDL video did not start") }
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: .Direct3d12) catch { _ => fail bad("D3D12 did not open") }
+    defer g.close()
+    let r = render.Renderer.open_flat(mut g)?; defer r.close(g); r.exact = true
+    let target = g.texture(gpu.TextureSpec { width: 480, height: 270, uses: gpu.TextureUse { sampled: true, target: true } })?
+    std.sys.Fs.make_dir_all(FOLDER) catch { _ => fail bad("could not make the proof folder") }
+    let bytes = std.sys.Fs.read("examples/tile_walk/assets/tiles.png") catch { _ => fail bad("missing tile atlas") }
+    let atlas = image.png_decode(bytes, image.Caps.default(), .Libpng) catch { _ => fail bad("could not decode the tile atlas") }
+    r.add_image(mut g, "tiles.png", atlas.w, atlas.h, atlas.pixels)?
+    let result = long_walk(mut g, mut r, target)?
+    result.equal_bytes = small_pair(mut g, mut r, target)?
+    if !r.problems().is_empty() { fail bad(std.text.join(r.problems(), "\n")) }
+    let args = std.os.args(); let name = if args.len() > 0 { args[0].clone() } else { "run" }
+    std.sys.write_text("$FOLDER/$name.json", std.json.encode(result)) catch { _ => fail bad("could not write proof results") }
+}
+
+/// Writes reference PNGs and a JSON reading. No window and no audio device are opened.
+pub fn main() -> u8 {
+    provide { std.sys.Host, platform.Native } {
+        match try proof() {
+            .Ok(_) => { std.sys.Stdio.write_out("PASS bounded split tile walk and equal ordinary/stream pixels\n") ?? {}; 0 }
+            .Err(e) => { std.sys.Stdio.write_out(e.text()) ?? {}; 1 }
+        }
+    }
+}

@@ -1,0 +1,257 @@
+/// Camera unions and generation-checked page exchange for TileStream.
+namespace worlds
+
+struct TileSelection { keys: [TilePageKey; 64] = [TilePageKey {}; 64], count: u64 = 0 }
+
+fn tile_select_add(mut out: TileSelection, key: TilePageKey) -> bool {
+    for n in 0..out.count { if out.keys[n] == key { return true } }
+    if out.count == TILE_SLOTS { return false }
+    out.keys[out.count] = key; out.count += 1; true
+}
+
+fn tile_select_region(index: TileIndex, layer: u32, span: (i32, i32, i32, i32), radius: u32, mut out: TileSelection) -> bool {
+    let b = index.plan.bounds
+    let (x0, y0) = (std.num.max(b.0 >> 7, (span.0 >> 7) - radius.to_i32()), std.num.max(b.1 >> 7, (span.1 >> 7) - radius.to_i32()))
+    let (x1, y1) = (std.num.min(b.2 >> 7, (span.2 >> 7) + radius.to_i32()), std.num.min(b.3 >> 7, (span.3 >> 7) + radius.to_i32()))
+    if x0 > x1 || y0 > y1 { return true }
+    let area = (x1.to_i64() - x0.to_i64() + 1).to_u64() * (y1.to_i64() - y0.to_i64() + 1).to_u64()
+    if area <= TILE_SLOTS {
+        for y in y0..=y1 { for x in x0..=x1 {
+            let key = TilePageKey { layer, x, y }
+            if index.entry(key).is_some() && !tile_select_add(mut out, key) { return false }
+        } }
+    } else {
+        // Never walk a huge mostly empty coordinate rectangle. The bounded sparse directory is sorted.
+        for e in index.pages {
+            if e.key.layer > layer { break }
+            if e.key.layer != layer || e.key.y < y0 { continue }
+            if e.key.y > y1 { break }
+            if e.key.x >= x0 && e.key.x <= x1 && !tile_select_add(mut out, e.key) { return false }
+        }
+    }
+    true
+}
+
+struct TileViews { cameras: [sack.Camera2; 6] = [sack.Camera2 {}; 6], count: u64 = 0 }
+
+fn tile_projected_views(c: sack.Camera2, seconds: f32) -> TileViews {
+    let out = TileViews {}
+    let next = c.ahead(seconds)
+    for original in [c, next, sack.Camera2 { pos: c.target, ..c }] { for nudged in [false, true] {
+        let camera = original
+        if nudged && good_point(c.nudge.by) && c.nudge.zoom > 0.0 && c.nudge.zoom.is_finite() && c.zoom > 0.0 {
+            camera.pos = original.pos.add(c.nudge.by.scale(c.view.y / original.zoom)); camera.zoom *= c.nudge.zoom
+        }
+        let present = false
+        for n in 0..out.count { if out.cameras[n].pos == camera.pos && out.cameras[n].zoom == camera.zoom { present = true } }
+        if !present { out.cameras[out.count] = camera; out.count += 1 }
+    } }
+    out
+}
+
+fn tile_selection(index: TileIndex, cameras: [sack.Camera2], how: TileStyle, radius: u32, seconds: f32) -> Option<TileSelection> {
+    let out = TileSelection {}; let (sn, cs) = (std.f32.sin(how.place.rotation), std.f32.cos(how.place.rotation))
+    // The engine advances pos toward target after update. Both are selected as separate regions,
+    // with an intermediate predicted position for a long smoothed cut, never their huge bounding rectangle.
+    for number in 0..index.plan.map.layers.len() {
+        let l = index.plan.map.layers[number]
+        if !l.visible || l.opacity == 0.0 { continue }
+        let centres = tile_projected_views(cameras[0], seconds)
+        for centre_n in 0..centres.count {
+            let centre = centres.cameras[centre_n].pos
+            let local = unplaced(centre, how, sn, cs)
+            let shift = l.offset.add(math.Vec2.new(local.x * (1.0 - l.parallax.x), local.y * (1.0 - l.parallax.y)))
+            for c in cameras {
+                let views = tile_projected_views(c, seconds)
+                for n in 0..views.count {
+                    let camera = views.cameras[n]
+                    let span = cells_in_view(index.plan.map.grid, [camera], how, shift, sn, cs, true)
+                    if !tile_select_region(index, number.to_u32(), span, radius, mut out) { return .None }
+                }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Selects complete camera regions without doing I/O. Custom drives use look, take_wants and supply.
+/// A normal game calls follow once after setting all cameras; it also exchanges recorded file input.
+pub fn TileStream.look(mut s: TileStream, cameras: [sack.Camera2], how: TileStyle = TileStyle {}, seconds: f32 = sack.TICK) {
+    s.blocked = ""
+    if !seconds.is_finite() || seconds < 0.0 { s.block_tile_view("tile follow needs a finite nonnegative frame duration"); return }
+    if cameras.is_empty() || cameras.len() > TILE_CAMERAS || cameras.any({ c => !good_camera(c) || !good_point(c.target) || !c.smoothing.is_finite() }) {
+        s.block_tile_view("tile follow needs 1 through 16 finite cameras with positive views and nonzero zoom; set the cameras before map.follow")
+        return
+    }
+    if !good_point(how.place.pos) || !how.place.rotation.is_finite() || !good_scale(how.scale) { s.block_tile_view("tile follow needs a finite TileStyle with nonzero scale"); return }
+    if s.path.is_empty() || !s.path.ends_with(".tile-index") || sack.path_fault(s.path).is_some() || s.radius > 2 || s.limit < tile_index_admission() { return }
+    if s.slots.is_empty() {
+        s.slots = Vec.filled(TILE_SLOTS, TileResident {})
+        s.reads = Vec.filled(TILE_READS, TilePending {})
+        s.goals = Vec.with_capacity(TILE_SLOTS); s.cameras = Vec.with_capacity(TILE_CAMERAS)
+    }
+    s.cameras.clear()
+    for c in cameras { let next = c.ahead(seconds); s.cameras.push(TileCamera { pos: c.pos, target: c.target, view: c.view, zoom: c.zoom, smoothing: c.smoothing, next_pos: next.pos, next_zoom: next.zoom }) }
+    s.style_place = how.place; s.style_scale = how.scale; s.style_layer = how.layer
+    let .Some(index) = s.directory else {
+        if !s.index_failed && !s.reads.any({ r => r.id != 0 && r.key.is_none() }) { s.start_tile_read(.None, 0) }
+        s.record_room(); return
+    }
+    let .Some(selection) = tile_selection(index, cameras, how, s.radius, seconds) else {
+        s.block_tile_view("tile cameras and layers need more than 64 resident pages; zoom in, reduce separated views or layer extents, or use fewer prefetch rings. The previous selection is retained")
+        return
+    }
+    let owned = s.memory()
+    let needed = owned.metadata + owned.tables + selection.count * (TILE_PAGE_BYTES + 16 * (4096 + 512))
+    if needed * 3 + TILE_READS * tile_read_room(.Some(TilePageKey {})) > s.limit {
+        s.block_tile_view("the complete tile camera union exceeds TileStreamOptions.limit; raise it, zoom in or reduce prefetch. The previous selection is retained")
+        return
+    }
+    s.selected = true; s.turn += 1; s.goals.clear()
+    for n in 0..selection.count { s.goals.push(selection.keys[n]) }
+    // Canonical key order also fixes adoption and request order across directory layouts and hosts.
+    s.goals.sort_by { a, b => (a.layer, a.y, a.x).cmp((b.layer, b.y, b.x)) }
+    for r in mut s.slots {
+        r.wanted = r.key is .Some(key) && s.goals.contains(key)
+        if r.wanted { r.used = s.turn }
+    }
+    for n in 0..s.reads.len() {
+        if s.reads[n].id == 0 || s.reads[n].key.is_none() { continue }
+        if !s.slots[s.reads[n].slot].wanted {
+            if s.reads[n].sent { s.reads[n].cancelled = true }
+            else { s.evict(s.reads[n].slot); s.reads[n] = TilePending {} }
+        }
+    }
+    for goal in 0..s.goals.len() {
+        let key = s.goals[goal]
+        if s.slot(key).is_some() { continue }
+        if !s.reads.any({ r => r.id == 0 }) { break }
+        let .Some(slot) = s.free_tile_slot() else { break }
+        s.start_tile_read(.Some(key), slot)
+    }
+    s.record_room()
+}
+
+fn TileStream.free_tile_slot(mut s: TileStream) -> Option<u64> {
+    for n in 0..s.slots.len() { if s.slots[n].key.is_none() { return .Some(n) } }
+    let old: Option<u64> = .None
+    for n in 0..s.slots.len() {
+        if s.slots[n].wanted || s.reads.any({ r => r.id != 0 && r.key.is_some() && r.slot == n }) { continue }
+        if old.is_none() || s.slots[n].used < s.slots[old ?? 0].used { old = .Some(n) }
+    }
+    if old is .Some(n) { s.evict(n) }
+    old
+}
+
+fn TileStream.start_tile_read(mut s: TileStream, key: Option<TilePageKey>, slot: u64) {
+    let .Some(n) = s.reads.find_index({ r => r.id == 0 }) else { return }
+    let room = tile_read_room(key)
+    while s.memory().total + room > s.limit {
+        let old: Option<u64> = .None
+        for k in 0..s.slots.len() {
+            if s.slots[k].wanted || s.slots[k].page.is_none() || s.reads.any({ r => r.id != 0 && r.key.is_some() && r.slot == k }) { continue }
+            if old.is_none() || s.slots[k].used < s.slots[old ?? 0].used { old = .Some(k) }
+        }
+        let .Some(k) = old else { s.note("tile pages wait for their reserved memory; raise TileStreamOptions.limit or reduce the camera union"); return }
+        s.evict(k)
+    }
+    s.serial += 1
+    s.reads[n] = TilePending { id: s.serial, generation: s.generation, key, slot }
+    if key is .Some(k) { s.slots[slot] = TileResident { key: .Some(k), wanted: true, used: s.turn } }
+    s.record_room()
+}
+
+fn TileStream.tile_request(s: TileStream, r: TilePending) -> TileWant {
+    let path = if r.key is .Some(key) && s.directory is .Some(i) && i.entry(key) is .Some(e) {
+        let slash = s.path.rfind("/") ?? std.u64.MAX
+        let folder = if slash < std.u64.MAX { s.path[0..slash + 1].clone() } else { "" }
+        "$folder${key.path(e.sum)}"
+    } else { s.path.clone() }
+    TileWant { id: r.id, generation: r.generation, key: r.key, path, max_bytes: if r.key.is_some() { TILE_PAGE_BYTES } else { TILE_INDEX_BYTES }, owner: s.owner }
+}
+
+/// Hands unsent bounded requests to a custom drive. Each record remains reserved until supply consumes its exact answer.
+pub fn TileStream.take_wants(mut s: TileStream) -> Vec<TileWant> {
+    let out: Vec<TileWant> = []
+    for n in 0..s.reads.len() { if s.reads[n].id != 0 && !s.reads[n].sent { out.push(s.tile_request(s.reads[n])); s.reads[n].sent = true } }
+    out
+}
+
+/// Whether adjacent pages carry identical cells everywhere their cores and halos overlap.
+pub fn TilePage.agrees(a: TilePage, b: TilePage) -> bool {
+    if a.key.layer != b.key.layer { return true }
+    let (dx, dy) = (b.key.x - a.key.x, b.key.y - a.key.y)
+    if dx.abs() > 1 || dy.abs() > 1 { return true }
+    let (x0, y0) = (std.num.max(-1, dx * 128 - 1), std.num.max(-1, dy * 128 - 1))
+    let (x1, y1) = (std.num.min(128, dx * 128 + 128), std.num.min(128, dy * 128 + 128))
+    for y in y0..=y1 { for x in x0..=x1 {
+        if (a.get(x, y) ?? Cell.EMPTY) != (b.get(x - dx * 128, y - dy * 128) ?? Cell.EMPTY) { return false }
+    } }
+    true
+}
+
+fn TileStream.install_tile_page(mut s: TileStream, page: TilePage, slot: u64) fails { BadTiles } {
+    for r in s.slots { if r.page is .Some(other) && !page.agrees(other) { fail tile_bad("tile page", "neighbour halos disagree; remake this source with sack tiles") } }
+    match move std.mem.take(mut s.directory) {
+        .Some(i) => {
+            let result = try {
+                for y in 0..4i32 { for x in 0..4i32 {
+                    let key = sack.TileChunkKey { x: page.key.x * 4 + x, y: page.key.y * 4 + y }
+                    let chunk = Chunk.make(key) { u, v => page.get(x * 32 + u, y * 32 + v) ?? Cell.EMPTY }
+                    i.plan.map.put_chunk(page.key.layer.to_u64(), move chunk)?
+                } }
+            }
+            s.directory = .Some(move i)
+            result?
+        }
+        .None => fail tile_bad("tile page", "its directory is not available")
+    }
+    s.slots[slot].page = .Some(page.clone()); s.slots[slot].failed = ""
+}
+
+/// Consumes one matching answer. Stale, duplicate and foreign requests change nothing; cancelled replies only release room.
+pub fn TileStream.supply(mut s: TileStream, want: TileWant, raw: [u8], why: str = "") -> bool {
+    if want.owner != s.owner { return false }
+    let .Some(n) = s.reads.find_index({ r => r.id == want.id && r.generation == want.generation }) else { return false }
+    let r = s.reads[n]
+    if s.tile_request(r) != want || !r.sent { return false }
+    if r.cancelled {
+        if r.key.is_some() { s.evict(r.slot) }
+        s.reads[n] = TilePending {}; s.record_room(); return true
+    }
+    let result: Result<(), BadTiles> = try {
+        if !why.is_empty() { fail tile_bad(want.path, why[0..why.floor_char_boundary(std.num.min(why.len(), 512))].clone()) }
+        if raw.len() > want.max_bytes { fail tile_bad(want.path, "the answer exceeds the reserved byte bound") }
+        if r.key is .Some(key) {
+            let .Some(i) = s.directory else { fail tile_bad(want.path, "the source directory disappeared") }
+            let page = TilePage.read(raw, i, key)?
+            if !i.accepts(page) { fail tile_bad(want.path, "its content differs from the immutable index") }
+            s.install_tile_page(page, r.slot)?
+        } else {
+            let i = TileIndex.read(raw)?
+            if 3 * (TILE_TABLE_ROOM + TILE_METADATA_ROOM + i.plan.map.layers.len() * TILE_LAYER_TABLE_ROOM) > s.limit { fail tile_bad(want.path, "its metadata and fixed map tables exceed TileStreamOptions.limit; raise the limit") }
+            for l in mut i.plan.map.layers { l.chunks = Vec.with_capacity(TILE_CHUNKS_PER_LAYER); l.index = Map.with_capacity(TILE_CHUNKS_PER_LAYER) }
+            s.directory = .Some(move i); s.selected = false; s.index_failed = false
+        }
+    }
+    s.reads[n] = TilePending {}
+    if result is .Err(e) {
+        let line = e.text(); let bounded = line[0..line.floor_char_boundary(std.num.min(512, line.len()))].clone()
+        s.note(bounded)
+        if r.key.is_some() { s.slots[r.slot].failed = bounded } else { s.index_failed = true }
+    }
+    s.record_room(); true
+}
+
+/// Retries named failures without dropping resident pages. Sent old attempts keep their room until answered.
+pub fn TileStream.retry(mut s: TileStream) {
+    s.generation += 1; s.index_failed = false; s.notes.clear()
+    for n in 0..s.reads.len() {
+        if s.reads[n].id == 0 { continue }
+        if s.reads[n].sent { s.reads[n].cancelled = true }
+        else { if s.reads[n].key.is_some() { s.evict(s.reads[n].slot) }; s.reads[n] = TilePending {} }
+    }
+    for n in 0..s.slots.len() { if !s.slots[n].failed.is_empty() { s.evict(n) } }
+}
+
+fn TileStream.block_tile_view(mut s: TileStream, line: str) { s.blocked = line.clone(); s.note(line) }

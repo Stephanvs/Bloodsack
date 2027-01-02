@@ -1,0 +1,226 @@
+/// Version-one square tile pages. All lengths, identities and cell IDs are checked before adoption.
+namespace worlds
+
+/// Bytes in a 128-cell layer page, including its 64-byte header and one-cell halo.
+pub const TILE_PAGE_BYTES: u64 = 64 + 130 * 130 * 4
+/// Maximum encoded index, including its bounded metadata and 21,845 sparse page entries.
+pub const TILE_INDEX_BYTES: u64 = 64 + 65536 + 21845 * 32
+/// Reserved decoding room for bounded tile metadata, including vector growth and strings.
+pub const TILE_META_ROOM: u64 = 4 * 1024 * 1024
+const TILE_PAGE_MAGIC: u64 = 0x3145474150544b53
+const TILE_INDEX_MAGIC: u64 = 0x3158444e49544b53
+
+/// The immutable file of a page. Its checksum names its content; a later maker never overwrites it.
+pub fn TilePageKey.path(k: TilePageKey, sum: u64) -> str { "${k.layer}/${k.x}_${k.y}_$sum.tile-page" }
+
+/// Checks a definition before encoding or requesting any chunks. Source cells have exact finite coordinates.
+pub fn TileBuild.check(p: TileBuild) fails { BadTiles } {
+    if p.map.grid.kind != .Square { fail tile_bad("tile index", "streamed tiles need a square grid; ordinary TileMap supports the other grids") }
+    if !good_size(p.map.grid.cell) { fail tile_bad("tile index", "its square cell size must be positive and finite") }
+    let b = p.bounds
+    if b.0 > b.2 || b.1 > b.3 || b.0 < -8388608 || b.1 < -8388608 || b.2 > 8388607 || b.3 > 8388607 {
+        fail tile_bad("tile index", "give inclusive finite cell bounds within -8388608 through 8388607")
+    }
+    if p.map.layers.is_empty() || p.map.layers.len() > 16 { fail tile_bad("tile index", "a source needs 1 through 16 layers") }
+    if p.map.set.tiles.is_empty() || p.map.set.tiles.len() > 4096 || p.map.set.autos.len() > 256 { fail tile_bad("tile index", "a source needs 1 through 4096 tiles and at most 256 automatic grounds") }
+    if p.map.set.name.len() > 384 || p.map.set.image.len() > 384 || p.map.set.columns == 0 || sack.path_fault(p.map.set.image).is_some() {
+        fail tile_bad("tile index", "give its set an asset image path, positive columns and names of at most 384 bytes")
+    }
+    let units: u64 = 0
+    let rows = if p.map.set.rows > 0 { p.map.set.rows.to_u64() } else { (p.map.set.tiles.len() + p.map.set.columns.to_u64() - 1) / p.map.set.columns.to_u64() }
+    let pictures = p.map.set.columns.to_u64() * rows
+    for t in p.map.set.tiles {
+        if t.name.len() > 384 || t.frames.len() > 256 || t.properties.len() > 128 { fail tile_bad("tile index", "a tile name, animation or property list exceeds its metadata bound") }
+        units += t.name.len() + 32 + t.frames.len() * 16
+        for f in t.frames { if f.tile.to_u64() >= pictures || !f.seconds.is_finite() { fail tile_bad("tile index", "animation frames need valid atlas picture IDs and finite durations") } }
+        if t.solid is .Shape(points) {
+            if points.len() < 3 || points.len() > 32 { fail tile_bad("tile index", "a tile outline needs 3 through 32 corners") }
+            for v in points { if !good_point(v) || v.x < 0.0 || v.y < 0.0 || v.x > 1.0 || v.y > 1.0 { fail tile_bad("tile index", "tile outline corners must be finite and inside their cell") } }
+            units += points.len() * 16
+        }
+        units += tile_property_units(t.properties)?
+        if units > 65536 { fail tile_bad("tile index", "its set metadata exceeds the bounded index; use fewer tiles, frames or properties") }
+    }
+    for a in p.map.set.autos {
+        if a.name.len() > 384 || a.also.len() > 4096 { fail tile_bad("tile index", "an automatic ground exceeds its metadata bound") }
+        units += a.name.len() + 32 + a.also.len() * 8
+        for t in a.also { if t.to_u64() >= p.map.set.tiles.len() { fail tile_bad("tile index", "an automatic ground names an absent tile") } }
+        if a.kind is .Rules(rules) {
+            if rules.len() > 256 { fail tile_bad("tile index", "an automatic ground has more than 256 rules") }
+            for r in rules {
+                if r.tiles.is_empty() || r.tiles.len() > 4096 { fail tile_bad("tile index", "an automatic rule needs a bounded nonempty tile list") }
+                for t in r.tiles { if t.to_u64() >= p.map.set.tiles.len() { fail tile_bad("tile index", "an automatic rule names an absent tile") } }
+                units += 64 + r.tiles.len() * 8
+            }
+        } else if a.first.to_u64() + auto_len(a).to_u64() > p.map.set.tiles.len() { fail tile_bad("tile index", "an automatic ground extends past its tile set") }
+        if units > 65536 { fail tile_bad("tile index", "its automatic-ground metadata exceeds the bounded index") }
+    }
+    for l in p.map.layers {
+        if !l.chunks.is_empty() || !l.index.is_empty() { fail tile_bad("tile index", "the definition map holds metadata only; supply cells through the chunk function") }
+        if l.name.len() > 384 || l.properties.len() > 128 || !l.opacity.is_finite() || l.opacity < 0.0 || l.opacity > 1.0 || !good_point(l.offset) || !good_point(l.parallax) { fail tile_bad("tile index", "a layer has invalid or oversized drawing metadata") }
+        units += l.name.len() + 128 + tile_property_units(l.properties)?
+    }
+    if units > 65536 { fail tile_bad("tile index", "its metadata exceeds the bounded index") }
+}
+
+fn tile_property_units(xs: [Property]) -> u64 fails { BadTiles } {
+    let units: u64 = 0
+    for p in xs {
+        if p.name.len() > 384 { fail tile_bad("tile index", "a property name exceeds 384 bytes") }
+        units += p.name.len() + 32
+        match p.value {
+            .Number(n) => if !n.is_finite() { fail tile_bad("tile index", "a property number is not finite") }
+            .Text(s) => { if s.len() > 4096 { fail tile_bad("tile index", "a property text exceeds 4096 bytes") }; units += s.len() }
+            .Flag(_) => {}
+        }
+    }
+    units
+}
+
+/// One present page. An absent entry inside the finite source bounds means known empty.
+@derive(Copy, Eq, Show, sack.Saved)
+pub struct TileEntry { pub key: TilePageKey, pub sum: u64 }
+
+/// A checked finite directory. The private definition map later holds only bounded resident chunks.
+pub struct TileIndex {
+    priv plan: TileBuild
+    priv metadata: str
+    priv binding: u64
+    priv pages: Vec<TileEntry> = []
+}
+
+/// Starts a directory from metadata only, normalizing its allocations through the bounded encoding.
+pub fn TileIndex.new(p: TileBuild) -> TileIndex fails { BadTiles } {
+    p.check()?
+    let metadata = sack.saved_text(p) catch { e => fail tile_bad("tile index", e.text()) }
+    if metadata.len() > 65536 { fail tile_bad("tile index", "its encoded metadata exceeds 65536 bytes") }
+    let plan = sack.saved_value<TileBuild>(metadata) catch { e => fail tile_bad("tile index", e.text()) }
+    TileIndex { plan, binding: std.hash.xxh64(metadata, 0), metadata }
+}
+
+/// The binding shared by every page of this exact grid, bounds, set and layer definition.
+pub fn TileIndex.binding(i: TileIndex) -> u64 { i.binding }
+/// The present pages, sorted by layer, y and x.
+pub fn TileIndex.entries(i: TileIndex) -> [TileEntry] { i.pages }
+/// Whether a page intersects this source's finite bounds and belongs to a layer.
+pub fn TileIndex.contains(i: TileIndex, k: TilePageKey) -> bool {
+    let b = i.plan.bounds
+    k.layer.to_u64() < i.plan.map.layers.len() && k.x >= (b.0 >> 7) && k.x <= (b.2 >> 7) && k.y >= (b.1 >> 7) && k.y <= (b.3 >> 7)
+}
+
+fn tile_entry_order(a: TileEntry, b: TileEntry) -> Ordering { (a.key.layer, a.key.y, a.key.x).cmp((b.key.layer, b.key.y, b.key.x)) }
+
+/// Declares one immutable page. The reader still checks its complete payload against this checksum.
+/// An offline maker registers only pages it has built and validated; custom drives may generate them on demand.
+pub fn TileIndex.add(mut i: TileIndex, entry: TileEntry) fails { BadTiles } {
+    if !i.contains(entry.key) { fail tile_bad("tile index", "a page entry lies outside its layer or bounds") }
+    if i.pages.len() == 21845 { fail tile_bad("tile index", "a source has at most 21845 present layer pages") }
+    if !i.pages.is_empty() && tile_entry_order(i.pages[i.pages.len() - 1], entry) == .Less { i.pages.push(entry); return }
+    let found = try std.slice.binary_search_by(i.pages.view_of(), { e => tile_entry_order(e, entry) })
+    if found.is_ok() { fail tile_bad("tile index", "a page key is repeated") }
+    i.pages.push(entry); i.pages.sort_by { a, b => tile_entry_order(a, b) }
+}
+
+/// Finds a present page without scanning the world or its directory.
+pub fn TileIndex.entry(i: TileIndex, key: TilePageKey) -> Option<TileEntry> {
+    let n = std.slice.binary_search_by(i.pages.view_of(), { e => (e.key.layer, e.key.y, e.key.x).cmp((key.layer, key.y, key.x)) }) catch { _ => return .None }
+    .Some(i.pages[n])
+}
+
+/// Encodes this directory. The metadata is immutable even while its private map holds resident cells.
+pub fn TileIndex.bytes(i: TileIndex) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(i.metadata.len() + i.pages.len() * 32)
+    body.push_str(i.metadata)
+    for e in i.pages {
+        body.push_u32_le(e.key.layer); body.push_u32_le(e.key.x.to_u32()); body.push_u32_le(e.key.y.to_u32()); body.push_u32_le(0)
+        body.push_u64_le(e.sum); body.push_u64_le(TILE_PAGE_BYTES)
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + body.len())
+    out.push_u64_le(TILE_INDEX_MAGIC); out.push_u32_le(1); out.push_u32_le(i.metadata.len().to_u32())
+    out.push_u32_le(i.pages.len().to_u32()); out.push_u32_le(TILE_PAGE_BYTES.to_u32())
+    out.push_u64_le(i.binding); out.push_u64_le(std.hash.xxh64(body.view_of(), 0))
+    out.push_u64_le(0); out.push_u64_le(0); out.push_u64_le(0); out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Validates the bounded wire envelope before decoding metadata or allocating the page table.
+pub fn TileIndex.read(raw: [u8]) -> TileIndex fails { BadTiles } {
+    if raw.len() < 64 || raw.len() > TILE_INDEX_BYTES { fail tile_bad("tile index", "its byte length is outside the version-one bound") }
+    if std.bytes.load_u64_le(raw, 0) != TILE_INDEX_MAGIC || std.bytes.load_u32_le(raw, 8) != 1 { fail tile_bad("tile index", "is not a version-one tile index; remake it with sack tiles") }
+    let bytes = std.bytes.load_u32_le(raw, 12).to_u64(); let count = std.bytes.load_u32_le(raw, 16).to_u64()
+    if bytes == 0 || bytes > 65536 || count > 21845 || raw.len() != 64 + bytes + count * 32 || std.bytes.load_u32_le(raw, 20).to_u64() != TILE_PAGE_BYTES { fail tile_bad("tile index", "its metadata or entry lengths are invalid") }
+    if std.bytes.load_u64_le(raw, 40) != 0 || std.bytes.load_u64_le(raw, 48) != 0 || std.bytes.load_u64_le(raw, 56) != 0 { fail tile_bad("tile index", "its reserved header fields are nonzero") }
+    if std.hash.xxh64(raw[64..], 0) != std.bytes.load_u64_le(raw, 32) { fail tile_bad("tile index", "its content checksum is wrong") }
+    let metadata = std.bytes.to_str(raw[64..64 + bytes]) catch { _ => fail tile_bad("tile index", "its metadata is not UTF-8") }
+    if std.hash.xxh64(metadata, 0) != std.bytes.load_u64_le(raw, 24) { fail tile_bad("tile index", "its metadata binding is wrong") }
+    let plan = sack.saved_value<TileBuild>(metadata) catch { e => fail tile_bad("tile index", e.text()) }
+    plan.check()?
+    let i = TileIndex { plan, metadata, binding: std.bytes.load_u64_le(raw, 24), pages: Vec.with_capacity(count) }
+    for n in 0..count {
+        let at = 64 + bytes + n * 32
+        let e = TileEntry { key: TilePageKey { layer: std.bytes.load_u32_le(raw, at), x: std.bytes.load_u32_le(raw, at + 4).to_i32(), y: std.bytes.load_u32_le(raw, at + 8).to_i32() }, sum: std.bytes.load_u64_le(raw, at + 16) }
+        if !i.contains(e.key) || std.bytes.load_u32_le(raw, at + 12) != 0 || std.bytes.load_u64_le(raw, at + 24) != TILE_PAGE_BYTES { fail tile_bad("tile index", "an entry has invalid bounds, layer, length or reserved bytes") }
+        if n > 0 && tile_entry_order(i.pages[n - 1], e) != .Less { fail tile_bad("tile index", "page keys must be sorted and unique") }
+        i.pages.push(e)
+    }
+    i
+}
+
+/// A validated page owns exactly one bounded payload allocation.
+pub struct TilePage { priv key: TilePageKey, priv data: Vec<u8> }
+
+/// Generates a page and its halo from global cells. Outside the source bounds is canonical empty.
+pub fn TilePage.generate(i: TileIndex, key: TilePageKey, sample: (i32, i32) -> Cell) -> TilePage fails { BadTiles } {
+    if !i.contains(key) { fail tile_bad("tile page", "the page key is outside its source") }
+    let payload = std.bytes.Bytes.with_capacity(TILE_PAGE_BYTES - 64); let b = i.plan.bounds
+    for y in -1..129i32 { for x in -1..129i32 {
+        let (u, v) = (key.x * 128 + x, key.y * 128 + y)
+        let c = if u < b.0 || u > b.2 || v < b.1 || v > b.3 { Cell.EMPTY } else { sample(u, v) }
+        if c.tile() is .Some(tile) && tile.to_u64() >= i.plan.map.set.tiles.len() { fail tile_bad("tile page", "a generated cell names an absent tile") }
+        payload.push_u32_le(c.bits)
+    } }
+    let out = tile_page_header(key, i.binding, std.hash.xxh64(payload.view_of(), 0)); out.push_bytes(payload.view_of())
+    TilePage { key, data: out.into_vec() }
+}
+
+fn tile_page_header(key: TilePageKey, binding: u64, sum: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(TILE_PAGE_BYTES)
+    out.push_u64_le(TILE_PAGE_MAGIC); out.push_u32_le(1); out.push_u32_le(key.layer)
+    out.push_u32_le(key.x.to_u32()); out.push_u32_le(key.y.to_u32()); out.push_u64_le(binding)
+    out.push_u64_le(TILE_PAGE_BYTES); out.push_u64_le(sum); out.push_u64_le(0); out.push_u64_le(0)
+    out
+}
+
+/// Checks identity, checksum and every cell before normalizing the supplied allocation's capacity.
+pub fn TilePage.read(raw: [u8], i: TileIndex, key: TilePageKey) -> TilePage fails { BadTiles } {
+    if !i.contains(key) || raw.len() != TILE_PAGE_BYTES { fail tile_bad("tile page", "its key or byte length is invalid") }
+    if std.bytes.load_u64_le(raw, 0) != TILE_PAGE_MAGIC || std.bytes.load_u32_le(raw, 8) != 1 || std.bytes.load_u32_le(raw, 12) != key.layer || std.bytes.load_u32_le(raw, 16).to_i32() != key.x || std.bytes.load_u32_le(raw, 20).to_i32() != key.y { fail tile_bad("tile page", "is not this version-one layer page") }
+    if std.bytes.load_u64_le(raw, 24) != i.binding || std.bytes.load_u64_le(raw, 32) != TILE_PAGE_BYTES || std.bytes.load_u64_le(raw, 48) != 0 || std.bytes.load_u64_le(raw, 56) != 0 { fail tile_bad("tile page", "its source binding, length or reserved bytes differ") }
+    let sum = std.hash.xxh64(raw[64..], 0)
+    if sum != std.bytes.load_u64_le(raw, 40) { fail tile_bad("tile page", "its cell checksum is wrong") }
+    for n in 0..16900u64 {
+        let cell = Cell { bits: std.bytes.load_u32_le(raw, 64 + n * 4) }
+        if cell.tile() is .Some(t) && t.to_u64() >= i.plan.map.set.tiles.len() { fail tile_bad("tile page", "a cell names an absent tile") }
+        let (x, y) = (key.x * 128 + (n % 130).to_i32() - 1, key.y * 128 + (n / 130).to_i32() - 1)
+        let b = i.plan.bounds
+        if (x < b.0 || x > b.2 || y < b.1 || y > b.3) && cell.bits != 0 { fail tile_bad("tile page", "cells outside the finite source bounds must be empty") }
+    }
+    let data = Vec.filled(TILE_PAGE_BYTES, 0u8); for n in 0..TILE_PAGE_BYTES { data[n] = raw[n] }
+    TilePage { key, data }
+}
+
+/// The page's identity, without exposing mutable header fields.
+pub fn TilePage.key(p: TilePage) -> TilePageKey { p.key }
+/// The complete immutable wire bytes, without copying.
+pub fn TilePage.bytes(p: TilePage) -> [u8] { p.data }
+/// The checksum of the cells, used in its immutable name and index entry.
+pub fn TilePage.checksum(p: TilePage) -> u64 { std.bytes.load_u64_le(p.data, 40) }
+/// Whether this validated page is the exact immutable revision declared by the directory.
+pub fn TileIndex.accepts(i: TileIndex, p: TilePage) -> bool {
+    i.entry(p.key) is .Some(e) && e.sum == p.checksum() && std.bytes.load_u64_le(p.data, 24) == i.binding
+}
+/// A local cell, including the halo at -1 and 128.
+pub fn TilePage.get(p: TilePage, x: i32, y: i32) -> Cell fails { BadTiles } {
+    if x < -1 || x > 128 || y < -1 || y > 128 { fail tile_bad("tile page", "local cell coordinates must include only -1 through 128") }
+    Cell { bits: std.bytes.load_u32_le(p.data, 64 + ((y + 1) * 130 + x + 1).to_u64() * 4) }
+}

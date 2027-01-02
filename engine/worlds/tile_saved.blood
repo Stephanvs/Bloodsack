@@ -1,0 +1,138 @@
+/// Bounded tile checkpoints. Derived draw chunks are rebuilt from immutable resident pages.
+namespace worlds
+
+fn tile_snapshot_bad(why: str) -> sack.BadSnapshot { sack.BadSnapshot { at: "tile source", why: why.clone() } }
+
+fn tile_saved_text(mut from: sack.Loader, most: u64) -> str fails { sack.BadSnapshot } {
+    if from.peek_u64()? > most { fail tile_snapshot_bad("a saved text exceeds its bounded length") }
+    from.text()?
+}
+
+fn tile_saved_rows<T: sack.Saved>(mut from: sack.Loader, most: u64) -> Vec<T> fails { sack.BadSnapshot } {
+    let n = from.small(most)?; let out: Vec<T> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(sack.Saved.load<T>(mut from)?) }
+    out
+}
+
+impl sack.Saved for TilePage {
+    fn save(x: TilePage, mut out: sack.Saver) fails { sack.BadSnapshot } { out.bytes(x.data) }
+    fn load(mut from: sack.Loader) -> TilePage fails { sack.BadSnapshot } {
+        if from.peek_u64()? != TILE_PAGE_BYTES { fail tile_snapshot_bad("a saved tile page has the wrong length") }
+        let data = from.bytes()?
+        if std.bytes.load_u64_le(data, 0) != TILE_PAGE_MAGIC || std.bytes.load_u32_le(data, 8) != 1 || std.bytes.load_u64_le(data, 32) != TILE_PAGE_BYTES || std.bytes.load_u64_le(data, 48) != 0 || std.bytes.load_u64_le(data, 56) != 0 { fail tile_snapshot_bad("a saved tile page has an invalid header") }
+        let key = TilePageKey { layer: std.bytes.load_u32_le(data, 12), x: std.bytes.load_u32_le(data, 16).to_i32(), y: std.bytes.load_u32_le(data, 20).to_i32() }
+        if key.layer >= 16 || key.x < -65536 || key.x > 65535 || key.y < -65536 || key.y > 65535 || std.hash.xxh64(data.view_of()[64..], 0) != std.bytes.load_u64_le(data, 40) { fail tile_snapshot_bad("a saved tile page has an invalid key or checksum") }
+        for n in 0..16900u64 { let cell = Cell { bits: std.bytes.load_u32_le(data, 64 + n * 4) }; if cell.tile() is .Some(t) && t >= 4096 { fail tile_snapshot_bad("a saved tile page has an invalid cell") } }
+        TilePage { key, data }
+    }
+    fn shape(_probe: Option<TilePage>, mut out: sack.Shapes) { out.put("worlds.TilePage, version 1, exact immutable payload") }
+}
+
+impl sack.Saved for TileIndex {
+    fn save(x: TileIndex, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        out.text(x.metadata); out.u64(x.pages.len())
+        for e in x.pages { sack.Saved.save(e, mut out)? }
+    }
+    fn load(mut from: sack.Loader) -> TileIndex fails { sack.BadSnapshot } {
+        let metadata = tile_saved_text(mut from, 65536)?
+        let plan = sack.saved_value<TileBuild>(metadata)?
+        plan.check() catch { e => fail tile_snapshot_bad(e.text()) }
+        let pages = tile_saved_rows<TileEntry>(mut from, 21845)?
+        let i = TileIndex { plan, metadata, pages, binding: 0 }
+        i.binding = std.hash.xxh64(i.metadata, 0)
+        for n in 0..i.pages.len() {
+            if !i.contains(i.pages[n].key) || n > 0 && tile_entry_order(i.pages[n - 1], i.pages[n]) != .Less { fail tile_snapshot_bad("saved tile page keys must be in bounds, sorted and unique") }
+        }
+        i
+    }
+    fn shape(_probe: Option<TileIndex>, mut out: sack.Shapes) { out.put("worlds.TileIndex, version 1, canonical metadata and sparse immutable entries") }
+}
+
+impl sack.Saved for TileResident {
+    fn save(x: TileResident, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        sack.Saved.save(x.key, mut out)?; sack.Saved.save(x.page, mut out)?
+        sack.Saved.save(x.wanted, mut out)?; out.u64(x.used); out.text(x.failed)
+    }
+    fn load(mut from: sack.Loader) -> TileResident fails { sack.BadSnapshot } {
+        let key: Option<TilePageKey> = sack.Saved.load(mut from)?; let page: Option<TilePage> = sack.Saved.load(mut from)?
+        let wanted: bool = sack.Saved.load(mut from)?; let used = from.u64()?; let failed = tile_saved_text(mut from, 512)?
+        TileResident { key, page, wanted, used, failed }
+    }
+    fn shape(_probe: Option<TileResident>, mut out: sack.Shapes) { out.put("worlds.TileResident, version 1") }
+}
+
+impl sack.Saved for TileStream {
+    fn save(x: TileStream, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        out.text(x.path); out.u64(x.owner); out.u64(x.limit); sack.Saved.save(x.radius, mut out)?
+        sack.Saved.save(x.directory, mut out)?; sack.Saved.save(x.slots, mut out)?; sack.Saved.save(x.reads, mut out)?
+        sack.Saved.save(x.goals, mut out)?; sack.Saved.save(x.cameras, mut out)?; sack.Saved.save(x.followed, mut out)?
+        sack.Dump.save(x.style_place, mut out)?; sack.Saved.save(x.style_scale, mut out)?; sack.Saved.save(x.style_layer, mut out)?
+        out.u64(x.serial); out.u64(x.generation); out.u64(x.turn); out.u64(x.peak)
+        sack.Saved.save(x.selected, mut out)?; out.text(x.blocked); sack.Saved.save(x.index_failed, mut out)?; sack.Saved.save(x.notes, mut out)?
+    }
+    fn load(mut from: sack.Loader) -> TileStream fails { sack.BadSnapshot } {
+        let path = tile_saved_text(mut from, 384)?; let owner = from.u64()?; let limit = from.u64()?
+        let radius: u32 = sack.Saved.load(mut from)?
+        if !path.ends_with(".tile-index") || sack.path_fault(path).is_some() || owner != std.hash.xxh64(path, 0) || limit < tile_index_admission() || radius > 2 { fail tile_snapshot_bad("saved source path, owner, limit or prefetch is invalid") }
+        let s = TileStream { path, owner, limit, radius }
+        s.directory = sack.Saved.load(mut from)?
+        s.slots = tile_saved_rows<TileResident>(mut from, TILE_SLOTS)?; s.reads = tile_saved_rows<TilePending>(mut from, TILE_READS)?
+        s.goals = tile_saved_rows<TilePageKey>(mut from, TILE_SLOTS)?; s.cameras = tile_saved_rows<TileCamera>(mut from, TILE_CAMERAS)?
+        s.followed = sack.Saved.load(mut from)?; s.style_place = sack.Dump.load(mut from)?
+        s.style_scale = sack.Saved.load(mut from)?; s.style_layer = sack.Saved.load(mut from)?
+        s.serial = from.u64()?; s.generation = from.u64()?; s.turn = from.u64()?; s.peak = from.u64()?
+        s.selected = sack.Saved.load(mut from)?; s.blocked = tile_saved_text(mut from, 512)?; s.index_failed = sack.Saved.load(mut from)?
+        let notes = from.small(32)?; for _ in 0..notes { s.notes.push(tile_saved_text(mut from, 512)?) }
+        if (!s.slots.is_empty() && s.slots.len() != TILE_SLOTS) || (!s.reads.is_empty() && s.reads.len() != TILE_READS) || s.slots.is_empty() != s.reads.is_empty() { fail tile_snapshot_bad("saved fixed tables have the wrong size") }
+        if s.directory.is_some() && s.slots.len() != TILE_SLOTS { fail tile_snapshot_bad("a saved directory has no resident tables") }
+        if s.generation == 0 || s.generation == std.u64.MAX || s.serial == std.u64.MAX || s.turn == std.u64.MAX || s.peak > s.limit || !good_point(s.style_place.pos) || !s.style_place.rotation.is_finite() || !good_scale(s.style_scale) { fail tile_snapshot_bad("saved counters or map style are invalid") }
+        for c in s.cameras { if !good_point(c.pos) || !good_point(c.next_pos) || !c.next_zoom.is_finite() || c.next_zoom == 0.0 || !good_point(c.target) || !good_size(c.view) || !c.zoom.is_finite() || c.zoom == 0.0 || !c.smoothing.is_finite() { fail tile_snapshot_bad("a saved camera is invalid") } }
+        for n in 0..s.reads.len() {
+            let r = s.reads[n]; if r.id == 0 { continue }
+            if r.id > s.serial || r.generation == 0 || r.generation > s.generation || r.generation < s.generation && !r.cancelled || r.slot >= s.slots.len() { fail tile_snapshot_bad("a saved request identity is invalid") }
+            for k in 0..n { if s.reads[k].id == r.id { fail tile_snapshot_bad("a saved request identity is repeated") } }
+            if r.key.is_some() && (s.slots[r.slot].key != r.key || s.slots[r.slot].page.is_some()) { fail tile_snapshot_bad("a saved request does not own its reserved slot") }
+        }
+        if s.memory().total > s.limit { fail tile_snapshot_bad("the saved source exceeds its complete memory allowance") }
+        if s.directory is .Some(i) {
+            for key in s.goals { if i.entry(key).is_none() { fail tile_snapshot_bad("a saved selection names an absent page") } }
+            for n in 0..s.slots.len() {
+                let r = s.slots[n]
+                if r.page.is_some() && !r.failed.is_empty() { fail tile_snapshot_bad("a saved page is both ready and failed") }
+                if r.used > s.turn { fail tile_snapshot_bad("a saved cache age is in the future") }
+                if r.key is .Some(key) {
+                    if i.entry(key).is_none() { fail tile_snapshot_bad("a saved resident names an absent page") }
+                    for k in 0..n { if s.slots[k].key == .Some(key) { fail tile_snapshot_bad("a saved resident key is repeated") } }
+                    if r.page is .Some(p) { let checked = TilePage.read(p.bytes(), i, key) catch { e => fail tile_snapshot_bad(e.text()) }; if !i.accepts(checked) { fail tile_snapshot_bad("a saved page differs from its immutable directory") } }
+                } else if r.page.is_some() || !r.failed.is_empty() { fail tile_snapshot_bad("an unnamed saved cache slot holds data") }
+            }
+        } else {
+            if s.selected || !s.goals.is_empty() || s.slots.any({ r => r.key.is_some() || r.page.is_some() }) || s.reads.any({ r => r.id != 0 && r.key.is_some() }) { fail tile_snapshot_bad("saved fine pages have no directory") }
+        }
+        match move std.mem.take(mut s.directory) {
+            .Some(i) => {
+                for l in mut i.plan.map.layers { l.chunks = Vec.with_capacity(TILE_CHUNKS_PER_LAYER); l.index = Map.with_capacity(TILE_CHUNKS_PER_LAYER) }
+                s.directory = .Some(move i)
+                for n in 0..s.slots.len() {
+                    match move std.mem.take(mut s.slots[n].page) {
+                        .Some(page) => s.install_tile_page(page, n) catch { e => fail tile_snapshot_bad(e.text()) }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        s
+    }
+    fn shape(_probe: Option<TileStream>, mut out: sack.Shapes) { out.put("worlds.TileStream, version 1, bounded read-only square source") }
+}
+
+impl sack.Dump for TileStream {
+    fn dump(x: TileStream, mut out: str) { out.push("{\"source\":"); sack.Dump.dump(x.path, mut out); out.push(",\"loaded\":${x.loaded()},\"waiting\":${x.waiting()}}") }
+    fn save(x: TileStream, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        if x.memory().total > x.limit { fail tile_snapshot_bad("this source exceeds its reserved snapshot room") }
+        sack.Saved.save(x, mut out)?
+    }
+    fn load(mut from: sack.Loader) -> TileStream fails { sack.BadSnapshot } { sack.Saved.load(mut from)? }
+    fn shape(probe: Option<TileStream>, mut out: sack.Shapes) { sack.Saved.shape<TileStream>(.None, mut out) }
+}

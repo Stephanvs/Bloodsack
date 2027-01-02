@@ -1,0 +1,94 @@
+/// `sack tiles`: one level plan or a pure chunk generator, without running a game.
+namespace sack_tool
+
+const TILES_HELP: str = "sack tiles --function NAMESPACE.SOURCE [--out DIR]
+sack tiles --level FILE --entity NAME --set NAMESPACE.TILES [--field plan] [--out DIR]
+
+  --function NAME  pure () -> worlds.TileMaker; its make function receives
+                   (TileBuild, layer, global chunk key) and returns one Chunk
+  --level FILE     a UTF-8 .level file; prefab overrides are expanded
+  --entity NAME    exactly one named placement holding a TilePlan
+  --set NAME       pure () -> worlds.TileSet matching the plan's set name
+  --field NAME     its TilePlan field (plan)
+  --out DIR        output folder of its own (assets/mine)
+
+The maker retains at most 36 chunks and one 128-cell page while generating cells.
+It checks neighbour halos, keeps old immutable pages and publishes mine.tile-index last.
+Bounds, grids, set metadata and page counts are checked before writing. Square grids only.
+`sack check` and `sack bake` validate every .tile-index in assets without preloading the world.
+"
+
+/// Exactly one offline tile source. Function and set names are validated before generating code.
+@derive(Eq, Show)
+pub struct TilesCommand {
+    pub function: str = ""
+    pub level: str = ""
+    pub entity: str = ""
+    pub set: str = ""
+    pub field: str = "plan"
+    pub out: str = "assets/mine"
+}
+
+/// Refuses unknown, repeated, conflicting or incomplete tile options before any file is written.
+pub fn tiles_words(words: Vec<str>) -> TilesCommand fails { Stop } {
+    let c = TilesCommand {}; let seen: Vec<str> = []; let n: u64 = 0
+    while n < words.len() {
+        let word = words[n]
+        if seen.contains(word) || n + 1 == words.len() || words[n + 1].starts_with("--") { fail Stop { code: USAGE, why: "tiles needs one value for `$word`, given once; use sack tiles --help" } }
+        seen.push(word.clone()); let value = words[n + 1]
+        match word {
+            "--function" => c.function = value.clone()
+            "--level" => c.level = value.clone()
+            "--entity" => c.entity = value.clone()
+            "--set" => c.set = value.clone()
+            "--field" => c.field = value.clone()
+            "--out" => c.out = value.clone()
+            _ => fail Stop { code: USAGE, why: "tiles has no option `$word`; use sack tiles --help" }
+        }
+        n += 2
+    }
+    if c.function.is_empty() == c.level.is_empty() { fail Stop { code: USAGE, why: "tiles needs exactly one --function NAME or --level FILE" } }
+    if !c.function.is_empty() {
+        if !valid_ground_function(c.function) || !c.entity.is_empty() || !c.set.is_empty() || seen.contains("--field") { fail Stop { code: USAGE, why: "--function needs only a public dotted function name and optional --out" } }
+    } else if c.entity.is_empty() || !valid_ground_function(c.set) || c.field.is_empty() || !c.level.ends_with(".level") {
+        fail Stop { code: USAGE, why: "--level FILE.level needs --entity NAME and --set namespace.tiles, optionally --field plan" }
+    }
+    if c.out.trim().is_empty() { fail Stop { code: USAGE, why: "tiles needs an output folder of its own" } }
+    c
+}
+
+fn tiles_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    if words.contains("--help") || words.contains("-h") { say(TILES_HELP); return DONE }
+    tiles_from_source(tiles_words(words)?)?; DONE
+}
+
+/// A checked builder entry which calls only the requested pure definition, never the game's main.
+pub fn tiles_entry(c: TilesCommand) -> str fails { Stop } {
+    let source = if c.function.is_empty() { c.set.clone() } else { c.function.clone() }
+    if !valid_ground_function(source) { fail Stop { code: USAGE, why: "tiles needs a public dotted source function" } }
+    let call = if c.function.is_empty() {
+        "let raw = std.sys.Fs.read_regular_bounded(${glaze_quote(c.level)}, 32 * 1024 * 1024) catch { _ => fail sack_tool.Stop { code: 1, why: \"could not read the bounded .level source\" } }\n        let text = std.bytes.to_str(raw.view_of()) catch { _ => fail sack_tool.Stop { code: 1, why: \"save the .level as UTF-8\" } }\n        let level = worlds.parse(text, ${glaze_quote(c.level)}) catch { e => fail sack_tool.Stop { code: 1, why: e.text() } }\n        let built = sack_tool.bake_tile_plan(${glaze_quote(c.out)}, level, ${glaze_quote(c.entity)}, $source(), ${glaze_quote(c.field)})?"
+    } else {
+        "let maker = $source()\n        let make = maker.make\n        let built = sack_tool.bake_tiles(${glaze_quote(c.out)}, maker.plan) { plan, layer, key => make(plan, layer, key).clone() }?"
+    }
+    "namespace sack_tiles_builder\n\npub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {\n    let done = try {\n        $call\n        std.sys.Stdio.write_out(\"$${built.entries().len()} tile pages in the requested output folder\\n\") catch { _ => fail sack_tool.Stop { code: 1, why: \"could not print the tile result\" } }\n    }\n    match done { .Ok(_) => 0, .Err(e) => { std.sys.Stdio.eprintln(\"tiles: $${e.why}\"); 1 } }\n}\n"
+}
+
+fn tiles_from_source(c: TilesCommand) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let packages = Packages {}; let first = (if c.function.is_empty() { c.set } else { c.function }).split(".")[0].clone()
+    let source = packages.named(first)? ?? { fail Stop { code: USAGE, why: "the function namespace `$first` must name a package of this workspace" } }
+    let tool = packages.named("sack_tool")? ?? { fail Stop { code: MISSING, why: "this project needs tools/sack for the offline tile maker" } }
+    let folders = [p.folder.clone() for p in packages.below([source.clone(), tool], "", { _ => true })?]
+    let copy = Copied.Tiles; copy_project(.None, source, folders, copy)?
+    let place = copy.folder(source.name); let members = folders.clone(); members.push("tools/tiles_builder")
+    put_text("$place/$WORKSPACE", with_members(text_of("$place/$WORKSPACE")?, members))?
+    let caps: Vec<str> = [".Fs", ".Stdio", ".Env", ".Process"]
+    for cap in source.caps { if !caps.contains(".$cap") { caps.push(".$cap") } }
+    let all = std.text.join(caps, ", ")
+    put_text("$place/tools/tiles_builder/package.blood", "Package { name: \"sack_tiles_builder\", entry: \"sack_tiles_builder.main\", caps: [$all], deps: [Dep { name: ${glaze_quote(source.name)}, allow_ffi: true, caps: [$all] }, Dep { name: \"sack_tool\", caps: [.Fs, .Stdio, .Env, .Process] }, Dep { name: \"worlds\" }] }\n")?
+    put_text("$place/tools/tiles_builder/main.blood", tiles_entry(c)?)?
+    let program = "build/${source.name}-tiles${if std.os.windows() { ".exe" } else { "" }}"
+    build_copy(copy, source.name, "sack_tiles_builder.main", program)?
+    let run = std.sys.command(std.sys.Fs.resolve(program) ?? program.clone()); run.stdout = .Inherit; run.stderr = .Inherit
+    if !went_well(start(run)?) { fail Stop { code: FAILED, why: "the author's tile maker failed; the lines above name its source, chunk or page" } }
+}

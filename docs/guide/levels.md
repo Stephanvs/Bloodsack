@@ -150,4 +150,6 @@ test "the door opens for walking and light while the carpet stays on the floor" 
 
 ## What next
 
+For a tile world larger than memory, continue with [Walking through a large tile world](tile-streams.md).
+
 [Back to the first hour](../guide.md), or continue with [Ground, islands and large terrain](terrain.md).

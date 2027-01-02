@@ -1,0 +1,110 @@
+/// Bounded offline tiles, from a pure chunk function or the TilePlan already used by levels.
+namespace worlds
+
+/// Builds a page from at most 36 chunks, including its neighbour halo. The function receives
+/// global chunk keys; the returned chunk must have that key, 1024 cells and valid tile IDs.
+pub fn TileIndex.make_page(i: TileIndex, key: TilePageKey, make: (TileBuild, u64, sack.TileChunkKey) -> Chunk) -> TilePage fails { BadTiles } {
+    if !i.contains(key) { fail tile_bad("tile maker", "the page lies outside the source") }
+    let chunks: Vec<Chunk> = Vec.with_capacity(36)
+    for y in -1..5i32 { for x in -1..5i32 {
+        let k = sack.TileChunkKey { x: key.x * 4 + x, y: key.y * 4 + y }
+        let b = i.plan.bounds
+        if k.x * 32 + 31 < b.0 || k.x * 32 > b.2 || k.y * 32 + 31 < b.1 || k.y * 32 > b.3 { continue }
+        let c = make(i.plan, key.layer.to_u64(), k)
+        if c.x != k.x || c.y != k.y || c.cells.len() != 1024 { fail tile_bad("tile maker", "the chunk function must return the requested key and exactly 1024 cells; use Chunk.make(key)") }
+        for cell in c.cells { if cell.tile() is .Some(t) && t.to_u64() >= i.plan.map.set.tiles.len() { fail tile_bad("tile maker", "the chunk function returned a tile outside its set") } }
+        // Normalize capacity before retaining a chunk from an author's function.
+        chunks.push(Chunk { x: k.x, y: k.y, cells: c.cells.view_of().to_vec() })
+    } }
+    TilePage.generate(i, key) { x, y =>
+        let found = chunks.find_index { c => c.x == x >> 5 && c.y == y >> 5 }
+        if found is .Some(n) { chunks[n].get(x & 31, y & 31) } else { Cell.EMPTY }
+    }?
+}
+
+/// Reads one named placement's TilePlan after prefab expansion, without starting a game.
+/// The field is `plan` unless named otherwise. Other components of that placement are left alone.
+pub fn TilePlan.read(level: Level, placement: str, field: str = "plan") -> TilePlan fails { BadTiles } {
+    let u = unfold(level)
+    if !u.problems.is_empty() { fail tile_bad(level.file, "${u.problems[0].what}. ${u.problems[0].fix}") }
+    let matches = u.items.filter { x => x.name == placement }
+    if placement.is_empty() || matches.len() != 1 { fail tile_bad(level.file, "name exactly one TilePlan placement with --entity NAME") }
+    let body = matches[0].body
+    if entry(u.tree, body, field) == 0 { fail tile_bad(level.file, "placement `$placement` has no `$field`; choose its TilePlan field with --field") }
+    let p = new_pass(.Read); p.tree = u.tree.clone(); p.kind = matches[0].kind.clone()
+    p.frames.push(Frame { node: body, strict: true })
+    p.open(field, "set,grid,cell,legend,bottom,rows", true, true)
+    let out = TilePlan { set: "" }
+    leaf(mut out.set, mut p, "set", true)
+    let grid = p.variant("grid", "Square", "Square,Isometric,HexPointy,HexFlat", false, "")
+    if grid != "Square" { fail tile_bad(level.file, "streamed tiles need grid: Square; ordinary TileMap supports the other grids") }
+    p.end_variant("")
+    leaf(mut out.cell, mut p, "cell", false); leaf(mut out.bottom, mut p, "bottom", false)
+    if p.list("legend", 0, false, "") {
+        for n in 0..p.count(0) {
+            p.item(n); p.open("", "sign,tile", true, true)
+            let sign = Sign { sign: "", tile: "" }
+            leaf(mut sign.sign, mut p, "sign", true); leaf(mut sign.tile, mut p, "tile", true)
+            p.close("sign,tile"); out.legend.push(move sign)
+        }
+        p.end()
+    }
+    if p.list("rows", 0, false, "") {
+        for n in 0..p.count(0) { p.item(n); let row = ""; leaf(mut row, mut p, "", true); out.rows.push(move row) }
+        p.end()
+    }
+    p.close("set,grid,cell,legend,bottom,rows")
+    if !p.problems.is_empty() { fail tile_bad("${level.file}:${p.problems[0].line}", "${p.problems[0].what}. ${p.problems[0].fix}") }
+    out
+}
+
+/// Checks a level plan and makes metadata without building its cells. Empty or ambiguous legends
+/// and overlapping automatic grounds are refused with a remedy rather than changing ordinary paint semantics.
+pub fn TilePlan.source(p: TilePlan, set: TileSet) -> TileBuild fails { BadTiles } {
+    for f in faults_of(p, [set.clone()], "Return the level's TileSet from --set namespace.tiles.") { fail tile_bad("tile plan ${f.key}", "${f.what}. ${f.fix}") }
+    for n in 0..p.legend.len() {
+        for k in 0..n { if p.legend[n].sign == p.legend[k].sign { fail tile_bad("tile plan legend", "each sign must occur once") } }
+    }
+    // The local replay below needs stable ground membership. A custom chunk function remains
+    // available for sets whose automatic grounds share tiles.
+    for tile in 0..set.tiles.len() {
+        let count: u64 = 0
+        for a in set.autos { if in_auto(a, Cell.of(tile.to_u32())) { count += 1 } }
+        if count > 1 { fail tile_bad("tile plan", "automatic grounds share tiles; give them separate tiles or use --function with a pure chunk generator") }
+    }
+    let width: u64 = 0
+    for row in p.rows { let n: u64 = 0; for _ in row.chars() { n += 1 }; width = std.num.max(width, n) }
+    if width == 0 || p.rows.is_empty() || width > 8388608 || p.rows.len() > 16777216 || p.bottom.to_i64() + p.rows.len().to_i64() - 1 > 8388607 { fail tile_bad("tile plan", "give nonempty rows within the finite tile source coordinate range") }
+    let plan = TileBuild { map: TileMap.new(Grid { kind: p.grid, cell: p.cell }, set.clone()), bounds: (0, p.bottom, (width - 1).to_i32(), (p.bottom.to_i64() + p.rows.len().to_i64() - 1).to_i32()) }
+    plan.check()?; plan
+}
+
+/// Replays just a chunk's neighbourhood, in the same row/paint order as TilePlan.build.
+/// Call source once first to validate the plan and set. Global coordinates keep automatic choices identical.
+pub fn TilePlan.chunk(p: TilePlan, set: TileSet, key: sack.TileChunkKey) -> Chunk {
+    let map = TileMap.new(Grid { kind: p.grid, cell: p.cell }, set.clone())
+    let (left, bottom) = (key.x * 32, key.y * 32)
+    let paints: Vec<(i32, i32, u64)> = []
+    // Read each needed Unicode row once, without re-scanning its prefix for every cell.
+    for down in 0..36i32 {
+        let y = bottom + 33 - down
+        let row = p.bottom.to_i64() + p.rows.len().to_i64() - 1 - y.to_i64()
+        if row < 0 || row >= p.rows.len().to_i64() { continue }
+        let x: i32 = 0
+        for c in p.rows[row.to_u64()].chars() {
+            if x >= left + 34 { break }
+            if x >= left - 2 && c != ' ' {
+                let sign = ""; sign.push_char(c)
+                for l in p.legend { if l.sign == sign {
+                    if set.auto(l.tile) is .Some(a) {
+                        if x >= left - 1 && x < left + 33 && y >= bottom - 1 && y < bottom + 33 { paints.push((x, y, a)) }
+                    } else if set.find(l.tile) is .Some(t) { map.set(0, x, y, Cell.of(t)) }
+                } }
+            }
+            x += 1
+        }
+    }
+    // Top to bottom and left to right, exactly as build. Only an adjacent paint can fit a core cell.
+    for (x, y, a) in paints { map.paint(0, x, y, a) }
+    Chunk.make(key) { x, y => map.get(0, left + x, bottom + y) }
+}

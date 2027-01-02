@@ -1,0 +1,72 @@
+namespace worlds
+
+fn tile_test_camera(x: f32) -> sack.Camera2 { sack.Camera2 { pos: math.Vec2.new(x, 64.0), target: math.Vec2.new(x, 64.0), view: math.Vec2.splat(8.0), zoom: 1.0 } }
+fn tile_test_cell(x: i32, y: i32) -> Cell { if (x + y) % 3 == 0 { Cell.of(1).turned() } else { Cell.of(0).flip_x() } }
+
+fn tile_stream_fixture() -> TileIndex fails { BadTiles } {
+    let p = tile_test_build(); p.bounds = (0, 0, 1023, 255)
+    let i = TileIndex.new(p)?
+    for y in 0..2i32 { for x in 0..8i32 {
+        let key = TilePageKey { x, y }; let page = TilePage.generate(i, key, tile_test_cell)?
+        i.add(TileEntry { key, sum: page.checksum() })?
+    } }
+    i
+}
+
+fn tile_test_supply(mut s: TileStream, i: TileIndex, cameras: [sack.Camera2]) fails { BadTiles } {
+    for _ in 0..12 {
+        s.look(cameras)
+        let wants = s.take_wants()
+        if wants.is_empty() { return }
+        for want in wants {
+            let bytes = if want.key is .Some(key) { TilePage.generate(i, key, tile_test_cell)?.bytes().to_vec() } else { i.bytes() }
+            assert s.supply(want, bytes)
+        }
+    }
+    assert false
+}
+
+test "tile residency draws from real decoded cores and never treats unread present cells as empty" {
+    let i = tile_stream_fixture()?; let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })
+    assert s.get(0, 127, 64) == .Waiting
+    tile_test_supply(mut s, i, [tile_test_camera(127.0)])?
+    assert s.ready() && s.loaded() >= 2 && s.memory().total <= s.limit()
+    for y in 40..89i32 { for x in 100..150i32 { assert s.get(0, x, y) == .Ready(tile_test_cell(x, y)) } }
+    let .Some(slot) = s.slot(TilePageKey { x: 0, y: 0 }) else { assert false; return }
+    s.evict(slot)
+    assert s.get(0, 127, 64) == .Waiting
+    assert s.get(0, 128, 64) == .Ready(tile_test_cell(128, 64))
+    assert s.get(0, -1, 64) == .Outside
+}
+
+test "cancelled tile requests keep room until answered and stale duplicates do not change the cache" {
+    let i = tile_stream_fixture()?; let s = TileStream.with("mine.tile-index", TileStreamOptions { prefetch: 0 })
+    s.look([tile_test_camera(64.0)]); let first = s.take_wants(); assert first.len() == 1
+    assert s.supply(first[0], i.bytes())
+    s.look([tile_test_camera(64.0)]); let old = s.take_wants(); assert !old.is_empty()
+    let reserved = s.memory().arriving
+    s.look([tile_test_camera(960.0)]); let next = s.take_wants(); assert !next.is_empty()
+    assert s.memory().arriving >= reserved && s.waiting() >= 2
+    let key = old[0].key ?? TilePageKey {}
+    let page = TilePage.generate(i, key, tile_test_cell)?
+    assert s.supply(old[0], page.bytes()) && s.get(0, 64, 64) == .Waiting
+    let waiting = s.waiting(); let memory = s.memory().total
+    assert !s.supply(old[0], page.bytes()) && s.waiting() == waiting && s.memory().total == memory
+    let wrong = next[0].clone(); wrong.id += 100
+    assert !s.supply(wrong, page.bytes())
+    let huge = Vec.filled(TILE_PAGE_BYTES + 1, 0u8)
+    assert s.supply(next[0], huge)
+    assert s.memory().total <= s.limit() && !s.problems().is_empty()
+}
+
+test "tile draw names missing follow and cameras changed after follow also on paused frames" {
+    let s = TileStream.open("mine.tile-index"); let cx = sack.Ctx {}; cx.time.frame = 1; cx.camera = tile_test_camera(64.0)
+    s.draw(mut cx)
+    assert !cx.scene.ui.labels.is_empty()
+    s.follow(mut cx); cx.camera.target.x += 400.0; cx.scene.ui.labels.clear()
+    s.draw(mut cx)
+    assert cx.scene.ui.labels.any({ x => x.text.contains("changed after follow") })
+    cx.time.frame += 1; cx.time.dt = 0.0; cx.scene.ui.labels.clear()
+    s.draw(mut cx)
+    assert cx.scene.ui.labels.any({ x => x.text.contains("without follow in this frame") })
+}

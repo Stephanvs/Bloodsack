@@ -173,6 +173,7 @@ Seven rules of Blood are enough to begin.
 | [Bodies, hands and cars](guide/physics.md) | Things that fall, carry, break and float, a hand that grabs, and a car |
 | [Ground, islands and large terrain](guide/terrain.md) | Hills, painted materials, digging, and worlds larger than the memory |
 | [Characters and animation from files](guide/characters.md) | A person from a glTF file who walks, turns and stands on slopes |
+| [Large tile worlds](guide/tile-streams.md) | Bounded square pages, an offline maker and a walking camera |
 | [Levels and tile rooms](guide/levels.md) | Levels as text, rooms of tiles that are solid, and building them in the running game |
 | [Running a game in a browser](guide/browser.md) | Hosting, loading, phones, saves, and what a small graphics chip can do |
 | [Tests, pictures and finding mistakes](guide/testing.md) | Playing a game in a test, recordings, pictures without a window, the inspector and the profiler |

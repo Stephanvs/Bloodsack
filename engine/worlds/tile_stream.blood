@@ -1,0 +1,174 @@
+/// Bounded, read-only square tile residency. Ordinary TileMap has no stream state or extra work.
+namespace worlds
+
+/// Default total allowance for source data, pending replies, adoption and checkpoint copies.
+pub const TILE_MEMORY: u64 = 64 * 1024 * 1024
+const TILE_SLOTS: u64 = 64
+const TILE_READS: u64 = 4
+const TILE_CAMERAS: u64 = 16
+const TILE_CHUNKS_PER_LAYER: u64 = 1024
+const TILE_METADATA_ROOM: u64 = TILE_META_ROOM + 32768 * 32
+const TILE_TABLE_ROOM: u64 = 65536
+const TILE_LAYER_TABLE_ROOM: u64 = TILE_CHUNKS_PER_LAYER * (160 + 128)
+
+/// The byte limit and the number of page rings outside every camera, from zero through two.
+@derive(Copy, Eq, Show)
+pub struct TileStreamOptions { pub limit: u64 = TILE_MEMORY, pub prefetch: u32 = 1 }
+
+/// An exact request owned by one source and one attempt. Cancelled requests keep their room until answered.
+@derive(Eq, Show, sack.Saved)
+pub struct TileWant {
+    pub id: u64
+    pub generation: u64
+    pub key: Option<TilePageKey>
+    pub path: str
+    pub max_bytes: u64
+    priv owner: u64
+}
+
+struct TileResident {
+    key: Option<TilePageKey> = .None
+    page: Option<TilePage> = .None
+    wanted: bool = false
+    used: u64 = 0
+    failed: str = ""
+}
+
+@derive(sack.Saved)
+struct TilePending {
+    id: u64 = 0
+    generation: u64 = 0
+    key: Option<TilePageKey> = .None
+    slot: u64 = 0
+    sent: bool = false
+    cancelled: bool = false
+}
+
+@derive(Copy, sack.Saved)
+struct TileCamera { pos: math.Vec2, target: math.Vec2, view: math.Vec2, zoom: f32, smoothing: f32, next_pos: math.Vec2, next_zoom: f32 }
+
+/// An unread page never becomes an empty tile. Failed includes a bounded source diagnostic.
+@derive(Eq)
+pub enum TileSample { Ready(Cell), Waiting, Outside, Failed(str) }
+
+/// Charged capacities and cross-host admission bounds, including pending replies and checkpoint copies.
+/// Metadata and fixed map tables use conservative envelopes verified against real layouts in tests.
+/// These are source reservations, not the process's resident working set.
+@derive(Copy, Eq, Show)
+pub struct TileMemory {
+    pub resident: u64
+    pub metadata: u64
+    pub tables: u64
+    pub arriving: u64
+    pub checkpoint: u64
+    pub total: u64
+    pub most: u64
+    /// Packed page capacity plus resident chunk capacity, in cells, including halos and duplicate draw cores.
+    pub cells: u64
+}
+
+/// One optional tile source. Follow all cameras once in update or late_update, then draw with the context:
+/// `map.follow(mut cx); map.draw(mut cx)`. Ordinary TileMap.draw continues to take Scene and now.
+pub struct TileStream {
+    priv path: str
+    priv owner: u64
+    priv limit: u64
+    priv radius: u32
+    priv directory: Option<TileIndex> = .None
+    priv slots: Vec<TileResident> = []
+    priv reads: Vec<TilePending> = []
+    priv goals: Vec<TilePageKey> = []
+    priv cameras: Vec<TileCamera> = []
+    priv followed: Option<u64> = .None
+    priv style_place: sack.Transform2 = sack.Transform2 {}
+    priv style_scale: math.Vec2 = math.Vec2.ONE
+    priv style_layer: i32 = 0
+    priv serial: u64 = 0
+    priv generation: u64 = 1
+    priv turn: u64 = 0
+    priv peak: u64 = 0
+    priv selected: bool = false
+    priv blocked: str = ""
+    priv index_failed: bool = false
+    priv notes: Vec<str> = []
+}
+
+impl sack.Component for TileStream {}
+
+/// Opens a source with the 64 MiB allowance and one prefetch ring, without reading it yet.
+pub fn TileStream.open(path: str) -> TileStream { TileStream.with(path, TileStreamOptions {}) }
+
+/// Opens a source with explicit bounded residency. An invalid definition reports a problem and sends no I/O.
+pub fn TileStream.with(path: str, how: TileStreamOptions) -> TileStream {
+    let s = TileStream { path: if path.len() <= 384 { path.clone() } else { "" }, owner: std.hash.xxh64(path, 0), limit: how.limit, radius: how.prefetch }
+    if path.len() > 384 || !path.ends_with(".tile-index") || sack.path_fault(path).is_some() { s.note("a tile source needs an asset path ending in .tile-index, at most 384 bytes") }
+    if how.prefetch > 2 { s.note("tile prefetch must be 0 through 2 page rings") }
+    if how.limit < tile_index_admission() { s.note("tile memory needs at least ${tile_index_admission()} bytes to read and validate an index; raise TileStreamOptions.limit") }
+    s.record_room(); s
+}
+
+fn tile_index_admission() -> u64 { 3 * TILE_META_ROOM + 3 * TILE_INDEX_BYTES + 3 * TILE_TABLE_ROOM }
+fn tile_read_room(key: Option<TilePageKey>) -> u64 {
+    if key.is_none() { 3 * TILE_META_ROOM + 3 * TILE_INDEX_BYTES }
+    else { 3 * (TILE_PAGE_BYTES + 16 * (4096 + 512)) }
+}
+
+/// Owned source capacities, host/adoption reservations and two checkpoint copies. Atlas images and frame targets stay with the host.
+pub fn TileStream.memory(s: TileStream) -> TileMemory {
+    // Capacities are normalized or fixed before adoption. Admission must not observe ABI sizes,
+    // allocator growth or native pointers: the same inputs must also agree in a 32-bit browser.
+    let count = s.loaded()
+    let resident = count * (TILE_PAGE_BYTES + 16 * 1024 * 4)
+    let cells = count * (TILE_PAGE_BYTES / 4 + 16 * 1024)
+    let metadata: u64 = 0; let tables = TILE_TABLE_ROOM
+    if s.directory is .Some(i) {
+        metadata = TILE_METADATA_ROOM
+        tables += i.plan.map.layers.len() * TILE_LAYER_TABLE_ROOM
+    }
+    let arriving: u64 = 0; for r in s.reads { if r.id != 0 { arriving += tile_read_room(r.key) } }
+    let checkpoint = 2 * (resident + metadata + tables)
+    TileMemory { resident, metadata, tables, arriving, checkpoint, total: resident + metadata + tables + arriving + checkpoint, most: s.peak, cells }
+}
+
+fn TileStream.record_room(mut s: TileStream) { s.peak = std.num.max(s.peak, s.memory().total) }
+fn TileStream.note(mut s: TileStream, line: str) {
+    let short = line[0..line.floor_char_boundary(std.num.min(512, line.len()))].clone()
+    if s.notes.len() < 32 && !s.notes.contains(short) { s.notes.push(short) }
+}
+
+/// The configured source limit.
+pub fn TileStream.limit(s: TileStream) -> u64 { s.limit }
+/// Named bounded failures. Gameplay queries use TileSample rather than inspecting this list.
+pub fn TileStream.problems(s: TileStream) -> Vec<str> { s.notes.clone() }
+/// Resident page count, independent of how many cells the logical source contains.
+pub fn TileStream.loaded(s: TileStream) -> u64 { let n: u64 = 0; for r in s.slots { if r.page.is_some() { n += 1 } }; n }
+/// Outstanding requests, including cancelled ones whose host allocation is still reserved.
+pub fn TileStream.waiting(s: TileStream) -> u64 { let n: u64 = 0; for r in s.reads { if r.id != 0 { n += 1 } }; n }
+
+fn TileStream.slot(s: TileStream, key: TilePageKey) -> Option<u64> { s.slots.find_index { r => r.key == .Some(key) } }
+
+/// A fine cell of a layer. Missing directory entries are known empty; unread present entries are Waiting.
+pub fn TileStream.get(s: TileStream, layer: u64, x: i32, y: i32) -> TileSample {
+    let .Some(i) = s.directory else { return if s.index_failed { .Failed("the tile index was refused; read map.problems()") } else { .Waiting } }
+    let b = i.plan.bounds
+    if layer >= i.plan.map.layers.len() || x < b.0 || x > b.2 || y < b.1 || y > b.3 { return .Outside }
+    let key = TilePageKey { layer: layer.to_u32(), x: x >> 7, y: y >> 7 }
+    if i.entry(key).is_none() { return .Ready(Cell.EMPTY) }
+    let .Some(n) = s.slot(key) else { return .Waiting }
+    if !s.slots[n].failed.is_empty() { return .Failed(s.slots[n].failed.clone()) }
+    let .Some(_) = s.slots[n].page else { return .Waiting }
+    .Ready(i.plan.map.get(layer, x, y))
+}
+
+fn TileStream.evict(mut s: TileStream, n: u64) {
+    if s.slots[n].page.is_some() && s.slots[n].key is .Some(k) {
+        match move std.mem.take(mut s.directory) {
+            .Some(i) => {
+                for y in 0..4i32 { for x in 0..4i32 { let _ = i.plan.map.take_chunk(k.layer.to_u64(), sack.TileChunkKey { x: k.x * 4 + x, y: k.y * 4 + y }) } }
+                s.directory = .Some(move i)
+            }
+            .None => {}
+        }
+    }
+    s.slots[n] = TileResident {}
+}

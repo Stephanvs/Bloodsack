@@ -841,13 +841,20 @@ map.follow(mut cx, how) // update, after setting the cameras
 let stroke = map.set(0, 5, -2, worlds.Cell.of(rock))
 let area = map.fill(0, 8, -4, 12, -1, worlds.Cell.of(rock))
 let fitted = map.paint(0, 6, -2, ground)
-map.draw(mut cx.scene, cx.time.now, how)
+map.draw(mut cx, how)
 ```
 
-For a map stored in `w.worlds.tile_map`, keep the existing fixed-update call:
-`w.phys.stand_on_tiles(mut w.worlds.tile_map, w.transform, layer: 0)`, before `phys2.step`.
-Without physics, `map.finish_edits(mut cx)` commits ready edits. Stream edits return tickets;
+A stream lives in its own resource or an author-owned `Store<TileStream>`. `worlds.Part.tile_map`
+continues to hold ordinary maps. The collision delivery extends the existing generic
+`stand_on_tiles` adapter, before `phys2.step`, for the author-owned stream store.
+Without physics, `map.finish_edits(mut cx)` commits ready edits. Stream edits return ordinary scalar tickets that an author may ignore in a plain statement;
 queries distinguish `Ready(Cell)`, `Waiting`, `Outside` and `Failed`.
+
+**The maker.** Deliver `sack tiles` with the reader, following `sack terrain`: either a named
+`.level` TilePlan plus its pure set function, or a pure `TileMaker` definition whose function
+receives one global 32-cell chunk key at a time. Build bounded page neighbourhoods and validate
+neighbour halos before publishing the new index; keep old immutable files. The guide starts
+from an empty project and ends with a walking camera over more cells than memory can hold.
 
 **Reading and drawing.** Keep 32x32-cell chunks. Bundle 4x4 chunks in each 128-cell layer-page:
 130x130 packed u32 cells including a one-cell halo, 67,600 payload bytes plus a bounded header.
@@ -860,7 +867,8 @@ grids, bad cells and incompatible indices. No whole-world cell scan or allocatio
 
 Own a bounded resident `TileMap`; move chunks in/out, release their cells and repair layer indices.
 Reuse its drawing and lighting. `follow` reads the whole/split cameras from `Ctx` in one call.
-Union every camera's requirements with each layer's offset/parallax
+Call follow after cameras in update or late_update, and draw with Ctx so missing or early
+follow produces a visible, actionable problem. Union every camera's requirements with each layer's offset/parallax
 and the existing standing-tile caster margin. Adopt replies in fixed order with fixed work counts.
 Until the collision delivery, streamed collision is refused.
 
@@ -872,7 +880,7 @@ Waiting data holds the whole affected group before solving, preserving its old c
 velocity and joints. Resume without accumulated impulses. Name missing follow, wrong layers or
 transforms, failures and refused reservations. There is one tile collision adapter.
 
-**Budgets.** Default source allowance: 64 MiB. Count actual retained cell/halo/index capacities,
+**Budgets.** Default source allowance: 64 MiB. Use conservative fixed cross-host charges verified against actual retained cell/halo/index capacities,
 replies, host buffers, collision reservations, queued/staged versions and checkpoint scratch.
 Bound resident chunks/pages, requests, dirty keys and metadata explicitly. Refuse admission before
 allocation if the complete required union cannot fit; never evict a pinned or unacknowledged page.

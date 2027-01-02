@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 217 types and 555 functions, in the namespace `sack`.
+Every game has it. These are its 217 types and 556 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3354,6 +3354,10 @@ pub fn Camera2.to_world(c: Camera2, pixel: math.Vec2) -> math.Vec2
 
 /// From the world to pixels of the window.
 pub fn Camera2.to_view(c: Camera2, world: math.Vec2) -> math.Vec2
+
+/// Predicts the next frame's camera movement, including smoothing, hold and stay_in, without changing it.
+/// Page readers use this alongside the current camera to reserve everything the next picture can show.
+pub fn Camera2.ahead(c: Camera2, seconds: f32 = TICK) -> Camera2
 ```
 
 ## `files.blood`: Files read while the game runs
