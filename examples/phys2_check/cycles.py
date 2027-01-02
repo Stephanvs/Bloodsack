@@ -16,11 +16,21 @@ step that allocates.
 import argparse, ctypes, os, re, subprocess, sys
 
 # From step, to step, bodies.
-LOADS = {"pile": (200, 300, 6000), "boxes": (40, 140, 10000), "stacks": (40, 140, 10000), "roam": (20, 120, 10000), "asleep": (2000, 42000, 1000)}
+LOADS = {"pile": (200, 300, 6000), "boxes": (40, 140, 10000), "stacks": (40, 140, 10000), "roam": (20, 120, 10000), "asleep": (2000, 42000, 1000), "tiles200": (50, 250, 200), "tiles1000": (50, 250, 1000), "tiles4000": (50, 250, 4000)}
 
 
 def run(command):
     child = subprocess.Popen([os.path.abspath(command[0])] + command[1:], stdout=subprocess.PIPE, text=True)
+    if run.one_core:
+        if sys.platform == "win32":
+            mask, system = ctypes.c_size_t(), ctypes.c_size_t()
+            handle = ctypes.c_void_p(int(child._handle))
+            if not ctypes.windll.kernel32.GetProcessAffinityMask(handle, ctypes.byref(mask), ctypes.byref(system)):
+                sys.exit("cycles: Windows gave no affinity mask")
+            if not ctypes.windll.kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(mask.value & -mask.value)):
+                sys.exit("cycles: Windows refused one core")
+        else:
+            os.sched_setaffinity(child.pid, {min(os.sched_getaffinity(child.pid))})
     out = child.communicate()[0]
     if child.returncode != 0:
         sys.exit(f"cycles: {command} failed with {child.returncode}")
@@ -37,6 +47,7 @@ def run(command):
 
 
 run.before = 0
+run.one_core = False
 
 
 def main():
@@ -47,7 +58,9 @@ def main():
     ask.add_argument("--max-cycles", type=int, default=0)
     ask.add_argument("--long", action="store_true", help="longer boxes and asleep intervals, to reduce startup noise")
     ask.add_argument("--samples", action="store_true", help="print every paired cycle sample")
+    ask.add_argument("--one-core", action="store_true", help="pin each child to its first allowed logical processor")
     how = ask.parse_args()
+    run.one_core = how.one_core
     if how.long:
         LOADS.update({"boxes": (200, 800, 10000), "asleep": (2000, 4200000, 1000)})
     for name in how.load.split(","):
