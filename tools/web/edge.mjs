@@ -24,7 +24,7 @@ export async function withEdge(use,{software=false}={}) {
     const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     cdp = await CDP.connect(targets.find(x => x.type === 'page').webSocketDebuggerUrl);
     await cdp.call('Runtime.enable'); await cdp.call('Page.enable');
-    return await use(cdp);
+    return await use(cdp, browserCdp);
   } finally {
     cdp?.ws.close();
     if (browserCdp) { try { await browserCdp.call('Browser.close'); } catch {} browserCdp.ws.close(); }
