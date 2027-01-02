@@ -463,6 +463,27 @@ A number that changes by itself says nothing. At the moment that matters, write 
 
 The owner can listen with `blood run aloud.main`. It reads a page, moves the focus three times and shows a toast. This command makes sound and is for the owner to run.
 
+## Choose the window size
+
+Find: change resolution, resize the window, set a display size.
+
+Request a desktop window size through `cx.window`. These are window points; the host's pixel density is `window.scale`, and the camera's pixel size is `camera.view`. A browser follows its canvas and page layout instead of resizing the browser window. Fit the camera to the play area when the visible area should stay the same.
+
+<!-- program: window_size -->
+```blood
+namespace guide.window_size
+
+fn resolution(mut window: sack.Window) {
+    window.size = math.Vec2.new(960.0, 540.0)
+}
+
+test "the window request carries the chosen logical size" {
+    let window = sack.Window.new()
+    resolution(mut window)
+    assert window.size == math.Vec2.new(960.0, 540.0)
+}
+```
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Records, saved runs and updates](saving.md).

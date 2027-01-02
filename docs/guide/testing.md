@@ -312,6 +312,67 @@ If you replace the starter game, replace its `game/game_tests.blood` too: those 
 
 [`tools/sack/README.md`](../../tools/sack/README.md) says more about each. The linked topic pages show one thing at a time, in complete programs checked as tests.
 
+## Go back in a recording
+
+Find: rewind a recording, seek an earlier frame, inspect recorded gameplay.
+
+`sack shot --replay play.txt --at 2.5` shows one earlier moment without changing the file. `sack add replay` brings `replay.Playback` for a tool that needs the world: `seek_frame` and `seek` go in either direction by rebuilding from the recording's seed, saves and files. Pass the same asset bytes when opening a run that used files.
+
+<!-- program: rewind_recording -->
+```blood
+namespace guide.rewind_recording
+
+@derive(sack.World)
+pub struct Counter { pub ids: sack.Entities = sack.Entities.new(), pub steps: u64 = 0 }
+impl sack.Game for Counter {
+    fn start(mut cx: sack.Ctx) -> Counter { Counter {} }
+    fn fixed_update(mut w: Counter, mut cx: sack.Ctx) { w.steps += 1 }
+}
+
+fn rewind(mut playback: replay.Playback<Counter>) fails { sack.BadRecording } {
+    playback.seek_frame(0)?
+}
+
+test "seeking backward restores the earlier world" {
+    let t = sack.headless<Counter>()
+    t.record()
+    t.step(3)
+    let playback = replay.open<Counter>(sack.Recording.parse(t.recording())?)?
+    playback.seek_frame(3)?
+    assert playback.world.steps == 3
+    rewind(mut playback)?
+    assert playback.world.steps == 0
+}
+```
+
+## Measure a frame
+
+Find: track frame time, profile a frame, find the slow system.
+
+Run the same input when comparing frame costs:
+
+```sh
+sack profile --replay play.txt --frames 600 --profile build/frame-costs.txt
+```
+
+The tool makes a measuring build, plays it without a window and prints the table. `build/frame-costs.txt` keeps its numbers. Repeat a comparison; the least frame cost is less affected by other programs than one slow frame. These are CPU costs; the GPU pass clock is not implemented. Keep clocks out of game hooks. `sack add profile` brings the parser for your own tests or tools. A tool can read the saved numbers with this three-line helper:
+
+<!-- program: frame_costs -->
+```blood
+namespace guide.frame_costs
+
+fn longest_frame(text: str) -> u64 fails { profile.BadFile } {
+    profile.parse(text)?.longest_ns
+}
+
+test "the report keeps the longest frame rather than the sum" {
+    let measured = profile.Profile.new()
+    measured.add([], 2_000_000)
+    measured.add([], 1_000_000)
+    assert longest_frame(measured.text())? == 2_000_000
+}
+```
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Components and systems](components.md).

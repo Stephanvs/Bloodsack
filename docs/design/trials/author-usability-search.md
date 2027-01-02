@@ -144,3 +144,24 @@ Each timing sample is the whole built native command on Windows, including proce
 | Unchanged inputs, cached | 0.181 s | 0.224 s | 0.323 s | under 0.5 s |
 
 Storage validation: 207 `sack_tool` tests pass, one platform-specific skip. Three additional deliberate breaks are caught: ignoring the source stamp, truncating declarations at blank lines, and accepting an obsolete cache format. The API check and guide marker/link check pass. The guide programs are unchanged, so their earlier full result is reused.
+
+## Recipes after the evaluation
+
+The thirty questions are spent. Ten misses describe existing capabilities that now have short checked guide recipes with author-worded `Find:` lines:
+
+| Task | Guide page |
+|---|---|
+| Patrol a repeated route | [Components](../../guide/components.md#patrol-a-route) |
+| Shoot an ordinary bullet entity | [Components](../../guide/components.md#shoot-a-bullet) |
+| Switch an animation clip with gameplay | [Characters](../../guide/characters.md#switch-the-animation-with-gameplay) |
+| Draw a weapon at an animated hand | [Characters](../../guide/characters.md#a-weapon-in-a-hand) |
+| Face a target | [3D](../../guide/3d.md#face-a-target) |
+| Paint a terrain material | [Terrain](../../guide/terrain.md#paint-a-terrain-material) |
+| Request a window size | [Menus](../../guide/menus.md#choose-the-window-size) |
+| Keep and resume a full-run checkpoint | [Saving](../../guide/saving.md#9-save-the-whole-run-and-go-on-later) |
+| Go backward in a recording | [Testing](../../guide/testing.md#go-back-in-a-recording) |
+| Read CPU frame measurements | [Testing](../../guide/testing.md#measure-a-frame) |
+
+A single speed setting for the whole game clock, fixed steps, physics, effects and animation is absent from this tree. That global slow-motion capability is separate work, and is not implemented here. Per-system time steps and animation speeds already exist. GPU pass timing is also not implemented; the frame recipe explicitly reports CPU costs.
+
+The ten affected guide programs compile and pass 12 tests. One batched mutation run broke each recipe's essential operation; all ten changes produced their intended assertion failure. This documentation work was not followed by another search-scoring round.

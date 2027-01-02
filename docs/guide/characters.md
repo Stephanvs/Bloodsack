@@ -215,6 +215,56 @@ impl sack.Game for Matching {
 ```
 <!-- /motion-matching-program -->
 
+## Switch the animation with gameplay
+
+Find: switch animation state, idle to walk, change the clip.
+
+For `figure`, choose the named clip before `figure.step`. Use names from `people.clips(model.path)`; a missing name is a problem, not an invented animation. Calling this every step keeps the current clip going. Set `once` and call `again()` for a fresh one-shot action.
+
+<!-- program: switch_animation -->
+```blood
+namespace guide.switch_animation
+
+fn choose(mut person: figure.Figure, moving: bool) {
+    person.clip = if moving { "Walk" } else { "Idle" }
+    person.once = false
+}
+
+test "movement chooses a looping walk and stopping chooses idle" {
+    let person = figure.Figure {}
+    choose(mut person, true)
+    assert person.clip == "Walk" && !person.once
+    choose(mut person, false)
+    assert person.clip == "Idle"
+}
+```
+
+## A weapon in a hand
+
+Find: attach a weapon, hand socket, hold a sword on an animated joint.
+
+`sack add anim` brings the pose-level functions. Find the hand once with `rig.skeleton.joint("Hand")`, or `people.joint(model.path, "Hand")` after the file arrives. After animation has advanced, its pose gives the hand in model space. Compose that with the character's place. This draws an unskinned prop at the hand; the prop's authored origin is its grip. The joint's scale becomes the prop's stretch.
+
+<!-- program: hand_weapon -->
+```blood
+namespace guide.hand_weapon
+
+fn weapon(mut scene: sack.Scene, actor: anim.Transform, skeleton: anim.Skeleton, pose: anim.Pose, hand: u32) {
+    let grip = actor.mul(skeleton.place(pose, hand))
+    let place = sack.Transform3 { pos: grip.pos, rotation: grip.rotation }
+    scene.model(sack.BOX, place, stretch: grip.scale)
+}
+
+test "the prop follows the animated hand through the character's place" {
+    let skeleton = anim.Skeleton.build([anim.Joint { name: "Hand", rest: anim.Transform.at(math.Vec3.X) }])?
+    let scene = sack.Scene.new()
+    weapon(mut scene, anim.Transform.at(math.Vec3.new(10.0, 0.0, 0.0)), skeleton, skeleton.rest().to_owned(), 0)
+    assert scene.draws3.len() == 1 && scene.draws3[0].pos == math.Vec3.new(11.0, 0.0, 0.0)
+}
+```
+
+Replace `sack.BOX` with the weapon's model. Use the character's shown transform when drawing, and its true transform for a weapon's gameplay collider.
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Models, lamps and effects in 3D](3d.md).

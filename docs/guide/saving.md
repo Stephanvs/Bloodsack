@@ -22,6 +22,8 @@ test "a kept score survives a worse result" {
 
 ## 9. Save the whole run and go on later
 
+Find: checkpoint the game, save and continue, resume the complete run.
+
 `sack.snapshot` turns the world and the context into bytes. `sack.restore` reads them back, and the run goes on as if it had never stopped. A snapshot from another build of the game is refused, and the message names the field that changed.
 
 <!-- program: saving -->
@@ -72,6 +74,26 @@ test "a run that is read back rolls the same numbers" {
     // Bytes that are not a snapshot change nothing, and the error says why.
     let went = try sack.restore(mut later.world, mut later.cx, [1, 2, 3])
     assert went is .Err(e) && e.text().contains("not a snapshot") && later.dump() == t.dump()
+}
+
+fn checkpoint(mut save: sack.Save) {
+    save.keep_run("checkpoint")
+}
+
+fn continue_run(mut save: sack.Save) {
+    save.resume_run("checkpoint")
+}
+
+test "a checkpoint resumes the saved world after another frame" {
+    let t = sack.headless<Table>(seed: 5)
+    t.step(60)
+    checkpoint(mut t.cx.save)
+    t.step(1)
+    let sum = t.world.sum
+    t.step(60)
+    continue_run(mut t.cx.save)
+    t.step(1)
+    assert t.world.sum == sum
 }
 
 test "Table holds together" { assert sack.try_game<Table>() == "" }

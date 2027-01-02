@@ -423,6 +423,28 @@ cancel writes. Hiding the page asks for a flush once without waiting; closing it
 transaction. Use `flush()` and wait for `saved()` for Save and quit.
 [Storage proof and limits](../design/research/ground-saving.md).
 
+### Paint a terrain material
+
+Find: paint ground textures, paint terrain materials, blend the ground surface.
+
+`sack add worlds` brings the terrain source. Its four material slots are numbered 0 through 3. Queue a soft brush in source-local metres, keep its ticket, and poll it. `None` erases the override toward automatic placement. For a four-way blend use `paint_weights`. The existing `stand_on_pages`, or `finish_edits` without physics, commits it in `fixed_update`; follow the source in `update` so missing pages can arrive.
+
+<!-- program: paint_ground -->
+```blood
+namespace guide.paint_ground
+
+fn paint(mut source: worlds.GroundStream, at: math.Vec2, material: u32) -> worlds.GroundEdit {
+    source.paint(at.x, at.y, 2.0, .Some(material))
+}
+
+test "a paint request waits for the source and polling does not commit it twice" {
+    let source = worlds.GroundStream.open("land.ground-index")
+    let ticket = paint(mut source, math.Vec2.ZERO, 1)
+    assert source.edit_status(ticket) is .Waiting && source.edit_version() == 0
+    assert source.edit_status(ticket) is .Waiting && source.edit_version() == 0
+}
+```
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Levels and tile rooms](levels.md).

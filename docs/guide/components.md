@@ -787,6 +787,55 @@ test "a blow holds everything for an instant, and then it goes on" {
 test "Blow holds together" { assert sack.try_game<Blow>() == "" }
 ```
 
+## Patrol a route
+
+Find: enemy patrol, repeated route, waypoints.
+
+`sack add nav` brings the steering functions. Keep the next waypoint in the enemy's component. Call this in `fixed_update`, put the returned wish in its velocity, and let movement or physics move it. This direct route needs clear ground; a route around walls uses `nav.Walker.go` and the navigation systems instead.
+
+<!-- program: patrol_route -->
+```blood
+namespace guide.patrol_route
+
+fn patrol(at: math.Vec2, points: [math.Vec2], mut next: u64) -> math.Vec2 {
+    if points.is_empty() { return math.Vec2.ZERO }
+    if at.distance(points[next % points.len()]) < 0.2 { next = (next + 1) % points.len() }
+    nav.seek(at, points[next % points.len()], 3.0)
+}
+
+test "the route advances and wraps without a separate timer" {
+    let next: u64 = 0
+    assert patrol(math.Vec2.ZERO, [math.Vec2.ZERO, math.Vec2.X], mut next).x > 0.0 && next == 1
+    assert patrol(math.Vec2.X, [math.Vec2.ZERO, math.Vec2.X], mut next).x < 0.0 && next == 0
+    assert patrol(math.Vec2.ZERO, [], mut next) == math.Vec2.ZERO
+}
+```
+
+## Shoot a bullet
+
+Find: shoot a bullet, fire a projectile, spawn ammunition.
+
+A bullet is an ordinary entity. Put `sack.Spawns<Bullet>` and stores for its components in your world. Queue it when the action is pressed, then call `sack.move2` in `fixed_update`. Draw the bullet as a shape or give it a sprite; add a collider and your game's damage rule when it needs to hit things.
+
+<!-- program: shoot_bullet -->
+```blood
+namespace guide.shoot_bullet
+
+@derive(sack.Entity)
+pub struct Bullet { pub transform: sack.Transform2, pub velocity: sack.Velocity2 }
+
+fn shoot(mut shots: sack.Spawns<Bullet>, at: math.Vec2, aim: math.Vec2) {
+    let velocity = sack.Velocity2 { linear: aim.normalize_or_zero().scale(10.0) }
+    shots.add(Bullet { transform: sack.Transform2.at(at), velocity })
+}
+
+test "pressing fire queues one ordinary moving entity" {
+    let shots: sack.Spawns<Bullet> = sack.Spawns.new()
+    shoot(mut shots, math.Vec2.ZERO, math.Vec2.X)
+    assert shots.len() == 1
+}
+```
+
 ## What next
 
 [Back to the first hour](../guide.md), or continue with [Levels and tile rooms](levels.md).
