@@ -18,10 +18,10 @@ namespace fx
 pub fn slash_hit() -> Effect
 
 namespace fx
-/// Burst a small flat effect: learn an effect, burst2 with a scale in Params, then step2 and draw_discs.
+/// Burst a small flat effect: use Transform3.scale for the whole run, then step2 and draw_discs. Params.size changes particle size alone.
 /// Find: dust puff effect effects particle particles burst smoke spark landing
 /// Dimension: 2D
-/// Try: stage.burst2(kind, at, fx.Params { scale: 0.1 }); use fx.Part, fx.step2 and fx.draw_discs. See docs/guide/levels.md.
+/// Try: stage.burst(kind, sack.Transform3 { pos: math.Vec3.new(at.x, at.y, 0.0), scale: 0.1 }); use fx.Part, fx.step2 and fx.draw_discs. See docs/guide/levels.md.
 pub fn Stage.burst2(mut s: Stage, kind: Kind, pos: math.Vec2, params: Params = Params {})
 
 namespace fx

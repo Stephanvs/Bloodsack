@@ -46,7 +46,11 @@ def workspace(folder, files, manifest=None, engine=("sack",)):
     os.makedirs(f"{folder}/guide")
     if manifest is None:
         named = {n for text in files.values() for n in re.findall(r"\b([a-z]\w*)\.\w", text) if os.path.isfile(f"{ROOT}/engine/{n}/package.blood")}
-        manifest = PACKAGE.replace("DEPS", ", ".join(f'Dep {{ name: "{n}" }}' for n in sorted(named | {"sack"})))
+        manifest = PACKAGE.replace("DEPS", ", ".join(f'Dep {{ name: "{n}" }}' for n in sorted((named | {"sack"}) - {"headless"})))
+        if "headless" in named:
+            # File-backed examples live in *_tests.blood. Host permissions belong to their tests.
+            caps = ".Fs, .Stdio, .Env, .Scheduler"
+            manifest = manifest.replace("    caps: []\n", f'    caps: []\n    test_caps: [{caps}]\n    test_deps: [Dep {{ name: "headless", caps: [{caps}] }}]\n')
         engine = sorted({d for n in named | {"sack"} for d in with_deps(n)})
     for name in engine:
         shutil.copytree(f"{ROOT}/engine/{name}", f"{folder}/{name}", ignore=shutil.ignore_patterns("*_tests.blood"))

@@ -2,8 +2,9 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from guide import read_blocks
+from guide import read_blocks, workspace
 from guide_pages import guide_paths, page_for
 
 
@@ -80,6 +81,23 @@ class GuidePages(unittest.TestCase):
         self.assertEqual(read_blocks(self.root)[3], [])
         self.write("docs/guide.md", '# Start\n\n![Lost](guide/pictures/missing.png)\n')
         self.assertTrue(any("missing guide file" in line for line in read_blocks(self.root)[3]))
+
+    def test_file_backed_examples_grant_headless_only_to_tests(self):
+        self.write("workspace.blood", 'Workspace { toolchain: "0.0.30" }')
+        self.write("package.lock", "a test lock")
+        for name in ("sack", "headless"):
+            self.write(f"engine/{name}/package.blood", f'Package {{ name: "{name}", deps: [] }}')
+        with patch("guide.ROOT", str(self.root)):
+            folder = self.root / "file-program"
+            workspace(folder, {"files_tests": 'namespace guide.files\ntest "files" { headless.files()? }'})
+            manifest = (folder / "guide/package.blood").read_text(encoding="utf-8")
+            self.assertIn("    caps: []\n", manifest)
+            self.assertIn("test_caps: [.Fs, .Stdio, .Env, .Scheduler]", manifest)
+            self.assertIn('test_deps: [Dep { name: "headless", caps:', manifest)
+            self.assertNotRegex(manifest, r'(?m)^    deps: \[[^\n]*name: "headless"')
+            pure = self.root / "pure-program"
+            workspace(pure, {"pure_tests": 'namespace guide.pure\ntest "pure" { assert true }'})
+            self.assertNotIn("test_caps:", (pure / "guide/package.blood").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -165,3 +165,5 @@ The thirty questions are spent. Ten misses describe existing capabilities that n
 A single speed setting for the whole game clock, fixed steps, physics, effects and animation is absent from this tree. That global slow-motion capability is separate work, and is not implemented here. Per-system time steps and animation speeds already exist. GPU pass timing is also not implemented; the frame recipe explicitly reports CPU costs.
 
 The ten affected guide programs compile and pass 12 tests. One batched mutation run broke each recipe's essential operation; all ten changes produced their intended assertion failure. This documentation work was not followed by another search-scoring round.
+
+The remaining numbered repairs and their final validation are recorded in [the repair handover](author-usability-repairs.md).

@@ -108,6 +108,8 @@ The engine refreshes the map immediately. The cave's `w.phys.stand_on_tiles(mut 
 
 A tile map can also be made in code, without physics or a level file. `sack add worlds` brings it. This room uses an atlas of four 16 by 16 pixel pictures in one row: floor, wall, carpet and door. Each cell is one metre. Ground and standing walls have separate layers, so opening the door leaves the floor beneath it.
 
+`TileMap.fill` includes both ends: filling from `(0, 0)` through `(6, 4)` paints 7 by 5 cells.
+
 In `draw`, one line shows the map: `map.draw(mut cx.scene, cx.time.now)`. It loads the atlas through the host, takes tile pixels from the image and the set's columns and rows, selects animation frames, and visits only chunks near the cameras. The grid sets the world size; square, isometric and both hexagonal grids work. `map.draw(mut cx.scene, cx.time.now, place: t, scale: math.Vec2.splat(2.0))` moves, turns and scales the whole map. Cell flips and turns stay inside each cell. `Layer.order` puts layers before or after other sprites; invisible layers are left out. A standing layer sets `casts = true`; a tile's `casts: .Some(false)` can leave a doorway open to light. No layer number is special. In the dark, nearby offscreen standing tiles remain as shadow casters. `sack shot` uses the same atlas rectangles. The test below resolves a known 64 by 16 pixel atlas to inspect them without loading a file. `worlds.build` is needed for `TilePlan` entities, not for maps made directly like this one.
 
 <!-- program: tile_room -->
@@ -147,6 +149,69 @@ test "the door opens for walking and light while the carpet stays on the floor" 
     assert scene.draws2.len() == 39 && scene.draws2.filter({ d => d.casts }).len() == 4
 }
 ```
+
+### A small 2D cave
+
+Find: 2D cave, lamp and darkness, dig a tile, small scaled effect.
+
+`sack add worlds fx` brings these two packages. One cell is one metre; this passage fits a small character such as the Hero above. Solid-colour tiles need no atlas. The standing layer casts shadows, low ambient light makes the cave dark, and a lamp follows the place you pass to `picture`. Digging opens one tile and bursts a flat impact effect at one tenth of its authored size. `Transform3.scale` scales the whole effect; `fx.Params.size` changes its particle sizes alone.
+
+<!-- program: cave_2d -->
+```blood
+namespace guide.cave_2d
+
+fn cave() -> worlds.TileMap {
+    let set = worlds.TileSet { name: "cave", tiles: [worlds.Tile { name: "stone", solid: .Full, color: .Some(sack.Color.rgb(0.3, 0.22, 0.15)) }] }
+    let map = worlds.TileMap.new(worlds.Grid.square(1.0), set)
+    map.layers[0].casts = true
+    map.fill(0, 0, 0, 5, 3, worlds.Cell.of(0))
+    map.fill(0, 1, 1, 2, 1, worlds.Cell.EMPTY)
+    map.erase(0, 4, 1)
+    map
+}
+
+fn dig(mut map: worlds.TileMap, mut stage: fx.Stage, kind: fx.Kind, at: math.Vec2) {
+    let (x, y) = map.grid.cell_at(at)
+    map.erase(0, x, y)
+    stage.burst(kind, sack.Transform3 { pos: math.Vec3.new(at.x, at.y, 0.0), scale: 0.1 })
+}
+
+fn picture(map: worlds.TileMap, stage: fx.Stage, mut cx: sack.Ctx, lamp: math.Vec2) {
+    cx.scene.ambient = sack.Color.rgb(0.02, 0.02, 0.03)
+    map.draw_boxes(mut cx.scene)
+    cx.scene.light2(sack.Light.lamp(800.0), sack.Transform2.at(lamp))
+    fx.draw_discs(mut cx, stage)
+}
+
+test "digging opens walking and shadows, with a small flat effect in the dark" {
+    let map = cave()
+    let at = map.grid.center(3, 1)
+    assert map.is_solid(0, map.grid.center(0, 0)) && map.is_solid(0, map.grid.center(5, 3))
+    assert map.is_solid(0, at)
+    let stage = fx.Stage.new()
+    let hit = stage.learn(fx.slash_hit())
+    dig(mut map, mut stage, hit, at)
+    stage.step()
+    assert !map.is_solid(0, at)
+    let normal = fx.Stage.new()
+    let full = normal.learn(fx.slash_hit())
+    normal.burst2(full, at)
+    normal.step()
+    let small = stage.picture()
+    let large = normal.picture()
+    assert small.cards.len() > 0 && small.cards.len() == large.cards.len()
+    assert small.cards[0].size > 0.0 && (small.cards[0].size - large.cards[0].size * 0.1).abs() < 0.0001
+    let cx = sack.Ctx {}
+    picture(map, stage, mut cx, math.Vec2.new(1.5, 1.5))
+    assert cx.scene.ambient.r < 0.1 && cx.scene.lamps2.len() == 1
+    assert cx.scene.draws2.any({ d => d.casts })
+    for draw in cx.scene.draws2 {
+        if draw.casts && draw.look is .Shape(box) { assert !box.touches(sack.Shape2.circle(at, 0.01)) }
+    }
+}
+```
+
+In a game, keep the map and an `fx.Part` in the world. Learn the effect once, call `dig` from `fixed_update`, call `fx.step2` once per fixed step, and call `picture` from `draw`. With tile physics, refresh `w.phys.stand_on_tiles(mut w.worlds.tile_map, w.transform, layer: 0)` after the edit and before `phys2.step`, as in Hop. Fit the camera to the cave in `start`.
 
 ## What next
 

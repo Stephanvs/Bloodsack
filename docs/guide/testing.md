@@ -12,6 +12,8 @@ sack shot --replay play.txt --at 12.5      # a moment of a recording
 
 A new game stands still behind its title until somebody presses a button, so `sack shot` shows the title. `sack shot --replay play.txt` presses Play first. A recording can be written by hand: `down D`, `step 60`, `up D`. For a game with pages, put `opening 1` after its `seed` line, as the current `play.txt` does. That chooses the order in which the first page holds gameplay. Old recordings must be made again. `sack shot --help` lists the other switches.
 
+`--replay` starts with the save entries stored in the recording, including the scores and settings present when it began.
+
 2D and menus look as they do in a window. 3D is a sketch: everything stands in its place and has its size, its colour, its light and its shadow. There are no reflections, no fog and no smooth edges. A line on the console names what is missing, such as `not drawn: 3 cards, fog`, menus that it did not find, and a picture in which nothing shows. A pink square stands in for a file that is not there.
 
 A test can keep such a picture, and then it notices when the game looks different. This is one, with its game:
@@ -66,6 +68,42 @@ assert shot.of(t, t.world.front.ui).check("game/shots/play.png") == ""
 ```
 
 Both `headless.files` and `shot` read the disk, so these lines stand in `provide { std.sys.Host } { .. }`. `blood test --show-output` prints a long answer whole.
+
+### A helper for tests that load files
+
+Find: test with assets, load files in a test, file-loading helper.
+
+`sack add headless` brings the file collector. It belongs in `test_deps`, with `.Fs`, `.Stdio`, `.Env` and `.Scheduler` in both its dependency grant and `test_caps`; a new game's first test already has this setup. This helper gives a simulation the asset folder under the same relative names as a real run. Call it inside `provide { std.sys.Host }` in a disk-backed test. The complete example below uses an in-memory folder, so the guide itself needs no external file.
+
+<!-- program: files_for_test -->
+```blood
+namespace guide.files_for_test
+
+const NOTE: sack.Asset = sack.Asset { path: "note.txt" }
+
+@derive(sack.World)
+pub struct Reader { pub ids: sack.Entities = sack.Entities.new(), pub note: str = "" }
+impl sack.Game for Reader {
+    fn start(mut cx: sack.Ctx) -> Reader { Reader {} }
+    fn update(mut w: Reader, mut cx: sack.Ctx) {
+        if cx.files.read(NOTE) is .Some(file) { w.note = file.text() }
+    }
+}
+
+fn from_assets<G: sack.Game + sack.World>() -> sack.Sim<G> needs { std.sys.Fs } fails { headless.Error } {
+    sack.headless<G>(files: headless.files()?)
+}
+
+test "a test loads the same named file as the game" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.write_text("assets/note.txt", "the door is open")?
+        let t = from_assets<Reader>()?
+        t.step(3)
+        assert t.world.note == "the door is open" && t.problem_text() == ""
+    }
+}
+```
 
 ## The checks of a game
 
@@ -374,6 +412,20 @@ test "the report keeps the longest frame rather than the sum" {
     assert longest_frame(measured.text())? == 2_000_000
 }
 ```
+
+## Bring a game to a newer engine
+
+Find: update the engine, upgrade a copied game, newer Bloodsack version.
+
+A game made by `sack new` keeps local copies of `engine/`, `tools/` and the guide. There is currently no engine-update command. `sack add` fills missing packages and does not replace existing ones. Use a fresh project to review an update:
+
+1. Keep the existing game in version control and back up its save files. Read the new engine's `docs/changes.md`.
+2. Obtain the desired engine checkout and build its tool with the Blood version pinned in that checkout's `workspace.blood`.
+3. From that checkout, make a fresh neighbouring project with its tool. If you use `BLOODSACK`, point it at that checkout too. Add the optional packages the old game uses with the new tool.
+4. Bring over the game's authored source, tests and assets. Merge the game's name, entry, dependencies and capabilities into the fresh `game/package.blood`; keep the fresh engine/tool manifests and workspace compiler pin. Leave the old copied engine and tools behind.
+5. Run `sack check`, repair the named migrations and repeat the game's recordings. A changed world shape needs new recordings and full-run saves; typed progress and scores use the save-migration rules in [Saving](saving.md).
+
+A future `sack update --from ENGINE` could stage the new copied engine, tools, guide and compiler pin, show their changes, and refresh files whose old copies are unmodified. It should report local engine edits for review, preserve game code, assets and save files, and check the staged project before replacing the copied files. That command is a proposal; it is not implemented.
 
 ## What next
 

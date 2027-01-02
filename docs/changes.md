@@ -11,6 +11,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 - **Slow motion for the whole game.** `cx.time.slow(0.0, 0.08)` is a hit stop and `cx.time.slow(0.2, 1.5)` a slow moment; both count real time and end by themselves. `cx.time.speed` stays as it is set, from 0 to 4. Steps come less or more often, so physics, effects, animation and timers follow together, and recordings play the same. `cx.time.dt` in `update` is the time that the game lives through and `cx.time.real_dt` the length of the frame.
 
+- **The guide joins a small cave together.** One checked 2D recipe combines dark ambient light, a lamp, a tile opened for walking and shadows, and a flat effect at one tenth of its authored size. Whole-effect scale belongs on `Transform3`; `fx.Params.size` changes particle size alone. The guide also shows a file-loading test helper, inclusive fill bounds, replay's starting saves and the current manual engine-update path. An update command is proposed, not implemented.
+
 - **Browser deliveries know their asset files.** `sack build --web` writes `files.json` from the exact list it copies. The host reads it before opening the game and tries a preferred baked asset only when that file was delivered. Raw-only builds no longer make speculative `.color.baked` requests. A listed bake that a server lost can still fall back to its raw source.
 
 - **A check says what follows its tests.** `sack check` announces terrain, determinism, system reachability, asset and inspector work before each phase starts. Status goes to stderr; compiler answers and the final result keep their output. A failed proof still lets the later checks name their own problems.
