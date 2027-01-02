@@ -10,6 +10,14 @@ The actual device exposes eight storage buffers, four writable textures and
 32 colour bytes per sample. Enabled features contain only Edge's core marker.
 This is an actual core device, without an ABI limit override.
 
+The picture proof uses the host's manual, exact-picture path. A separate live
+startup run exposed a preparation gap: Scenery opened card resources while a
+declared pipeline was still pending. The layer now waits for its complete
+retained family through the renderer's existing two-request scheduler. Browser
+inventory stays Last until requested; native preparation stays Later. Pending
+frames retain their orders and draw the ordinary scene. The focused regression
+checks this wait, bounded requests and arrival without a pipeline cache miss.
+
 ## Pictures, preparation and recovery
 
 After the inactive learned bank and full sky prepare, each effect plays for
