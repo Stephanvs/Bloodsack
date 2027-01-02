@@ -24,3 +24,8 @@ bytes per sample. Without the switch it uses the host's ordinary device
 request. `web_scenery.pictures.main` writes the native reference pictures;
 `web_scenery.budgets.main` writes the native count oracle with `--native`.
 Both native helpers open no visible window or audio device.
+
+[The measured report](../../docs/design/research/scenery-browser.md) records
+the actual core-device pictures, package checks, optional payload and live
+startup. The learned bank prepares before its first burst; its cold sprite
+preparation can still cause a one-time CPU hitch.

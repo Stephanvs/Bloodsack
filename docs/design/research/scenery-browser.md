@@ -66,6 +66,44 @@ uses the CPU stage when it needs particle facts; `Vfx.read` and `counts` are
 test/tool readbacks. All [108 native shader payloads](scenery-browser/native.json)
 remain byte-identical through the shader repairs.
 
+## Payload and live startup
+
+The final effects WASM is 4,192,794 bytes. The same game, stage data and yard
+without the generated Scenery provider/loan or its 53 reachable Vfx WGSL entries
+is 3,650,147 bytes: **542,647 optional bytes**. Deterministic gzip sizes differ
+by 130,991 bytes; the proof's static server serves uncompressed files.
+[Payload records](scenery-browser/payload.json) include hashes and both sizes.
+
+The no-effects `web_air` game is byte-identical with joined `f2c9c471` and final
+effects engine sources: 3,440,211 WASM bytes with the same SHA256. Its selected
+shader registry stays unchanged. The shared array-mip host repair adds **364
+JavaScript bytes to every delivery**, including games without effects. Thus
+optional effects add no WASM to that control, but the complete shared host is
+not byte-identical. [The no-effects comparison](scenery-browser/no-effects-payload.json)
+records the source swap and exact binary hashes.
+
+Three paired live startup rounds alternate control/effects order. Each mode
+gets a fresh muted Edge profile followed by a same-profile warm HTTP-cache
+visit, on the actual 8/4/32 device with no optional features. System and driver
+caches are not cleared. Runs hold the shared graphics timing lock and make no
+screenshots or GPU readbacks. Values below are medians from navigation:
+
+| Milestone | Control cold | Effects cold | Control warm | Effects warm |
+|---|---:|---:|---:|---:|
+| First game picture | 2.222 s | 2.223 s | 0.637 s | 0.533 s |
+| Full atmosphere | 6.293 s | 6.542 s | 1.974 s | 1.979 s |
+| Full atmosphere and prepared effects bank | 6.293 s | 8.175 s | 1.974 s | 1.979 s |
+
+Readiness observes the prepared bank's first `open_frame_cs` dispatch and its
+presented full atmosphere, rather than merely an empty browser pipeline queue.
+A real fire key follows readiness. No synchronous pipeline is created after
+that point. Two internal array-blit pipelines compile earlier, while the bank's
+sprites prepare. That work has a visible limit: the worst cold CPU turn is
+250.6 ms, and the worst warm turn is 43.6 ms. Preparation is not hitch-free.
+The worst paired first-picture increase is 367 ms. These measurements do not
+describe steady 720p frame cost. [All startup samples](scenery-browser/startup.json)
+retain the CPU spans and synchronous calls.
+
 ## Repairs exercised by the proof
 
 The retained Scenery row preserves the bank, pending orders and card state
@@ -88,6 +126,10 @@ references above.
 
 ```text
 blood run sack_tool.main -- build examples/web_scenery --web
+blood build web_scenery.pictures.main --release -o native-pictures.exe
+native-pictures.exe native-pictures
+blood build web_scenery.budgets.main --release -o native-budgets.exe
+native-budgets.exe native-budgets.json --native
 node tools/web/scenery-prove.mjs build/web/web_scenery proof native-pictures native-budgets.json --baseline
 node tools/web/array-mips-prove.mjs array-mips.json
 ```
@@ -95,5 +137,9 @@ node tools/web/array-mips-prove.mjs array-mips.json
 `web_scenery.pictures.main` writes the native pictures, and
 `web_scenery.budgets.main` writes the count oracle with `--native`. Those
 helpers use a hidden native window and open no audio device. Focused retained
-state, registry, preparation, uniform and host regressions pass. Full
-repository verification remains pending CI.
+state, registry, preparation, uniform and host regressions pass. The explicitly
+requested package results are [recorded with counts](scenery-browser/tests.json):
+fx 76, vfx 10, scenery 16, fx_check 17, vfx_check 41, wgpu_check 11,
+web_scenery 1 and tools/sack 171, with one additional Linux-only case skipped
+on Windows. No checked-in package depends on the executable web_scenery example.
+Full repository verification remains pending CI.
