@@ -1,0 +1,294 @@
+/// Source drafts are separate from gameplay and from the undo list of a stopped session.
+namespace inspect
+
+@derive(std.Json)
+struct LevelSite {
+    entity: str, file: str, revision: u64, node: u32, root: u32, key: str
+    dims: u32, transform: str, parent: str, why: str
+    picture: str = ""
+}
+@derive(std.Json)
+struct LevelChange { entity: str, what: str, value: Vec<f32> }
+@derive(std.Json)
+struct LevelText { file: str, revision: u64, before: str, after: str }
+
+/// A stopped source draft and its changed lines, as the panel presents them.
+pub struct LevelsBoard {
+    pub file: str = ""
+    pub why: str = ""
+    pub changed: u64 = 0
+    pub reviewed: bool = false
+    pub pending: bool = false
+    pub stopped: bool = false
+    pub difference: str = ""
+    pub dirty: bool = false
+}
+
+struct LevelOwner { path: str, site: LevelSite }
+struct LevelDrafts {
+    paths: Vec<str> = []
+    sites: Map<str, LevelOwner> = Map.new()
+    kept: Vec<sack.Edit> = []
+    saved: Map<str, str> = Map.new()
+    files: Vec<LevelText> = []
+    reviewed: bool = false
+    signature: str = ""
+    difference: str = ""
+    why: str = ""
+    pending: Option<LevelRequest> = .None
+    requests: Vec<LevelRequest> = []
+    number: u64 = 0
+    wrote: bool = false
+    historical: bool = false
+    copy: Option<LevelText> = .None
+}
+
+fn levels_ask(mut i: Inspector, ask: Ask) -> bool {
+    match ask {
+        .LevelPreview => {
+            i.levels.reviewed = !i.levels.files.is_empty()
+            i.levels.difference = ""
+            for file in i.levels.files { i.levels.difference.push(level_difference(file.file, file.before, file.after)) }
+        }
+        .LevelSave => {
+            if !i.board.held || i.levels.historical || i.levels.pending.is_some() { return true }
+            if !i.placing.drafts.is_empty() { i.board.said = "Apply or discard the typed numbers before saving."; return true }
+            if !i.levels.reviewed { i.board.said = "Review the changed lines before saving."; return true }
+            let file = i.board.levels.file.clone()
+            let .Some(n) = i.levels.files.find_index { f => f.file == file } else { return true }
+            let draft = i.levels.files[n]
+            levels_request(mut i.levels, .Save, draft.file, std.bytes.of_str(draft.before), std.bytes.of_str(draft.after))
+        }
+        .LevelCopy => {
+            if i.levels.pending.is_some() { return true }
+            let file = i.board.levels.file.clone()
+            if i.levels.files.find_index({ f => f.file == file }) is .Some(n) { i.levels.copy = .Some(i.levels.files[n].clone()) }
+        }
+        .LevelReload => {
+            if i.levels.pending.is_some() { return true }
+            let file = i.board.levels.file.clone()
+            if file.is_empty() { return true }
+            if i.levels.files.any({ f => f.file != file }) { i.board.said = "Save or discard changes to the other level before restarting."; return true }
+            levels_request(mut i.levels, .Read, file, [], [])
+        }
+        _ => return false
+    }
+    true
+}
+
+fn levels_request(mut levels: LevelDrafts, operation: LevelOperation, file: str, before: Vec<u8>, after: Vec<u8>) {
+    levels.number += 1
+    let request = LevelRequest { number: levels.number, operation, file: file.clone(), before: before.clone(), after: after.clone() }
+    levels.pending = .Some(request.clone())
+    levels.requests.push(request)
+    levels.why = ""
+}
+
+fn levels_accept(mut i: Inspector, edits: Vec<sack.Edit>) {
+    let authored = edits.filter { e => e.resource.is_empty() && placement_edit(i.docs, e) && i.levels.sites.contains(e.entity.label()) }
+    placement_queue(mut i.levels.kept, authored)
+}
+
+fn levels_changes(i: Inspector, edits: Vec<sack.Edit>, path: str) -> Vec<LevelChange> {
+    let out: Vec<LevelChange> = []
+    for edit in edits {
+        let .Some(home) = i.levels.sites.lookup(edit.entity.label()) else { continue }
+        if home.path != path { continue }
+        let parts = edit.what.split(".")
+        if parts.len() < 2 { continue }
+        let what = parts[parts.len() - 1].clone()
+        let component = std.text.join(parts.slice(0, parts.len() - 1), ".")
+        let kind = inspector_path(i, component)
+        let local = !home.site.parent.is_empty()
+        let transform = if local { kind is "sack.Offset2" | "sack.Offset3" } else { kind is "sack.Transform2" | "sack.Transform3" }
+        if kind == "sack.Sprite" && what == "scale" { out.push(LevelChange { entity: edit.entity.label(), what: "picture", value: numbers(edit.value) }); continue }
+        if !transform || !(what is "pos" | "rotation" | "scale") { continue }
+        let value = numbers(edit.value)
+        out.push(LevelChange { entity: edit.entity.label(), what, value })
+    }
+    out
+}
+
+fn levels_look<G: sack.World>(mut i: Inspector, mut world: G) {
+    i.board.levels = LevelsBoard { stopped: i.board.held }
+    if i.levels.paths.is_empty() { return }
+    let previous = i.levels.sites.clone()
+    i.levels.sites.clear()
+    for path in i.levels.paths {
+        let q = sack.Inspection { resource: path.clone() }
+        sack.World.inspect(mut world, mut q)
+        if !q.handled || q.kind != "levels" { continue }
+        let sites = std.json.decode<Vec<LevelSite>>(q.data) ?? []
+        for site in sites { i.levels.sites.insert(site.entity.clone(), LevelOwner { path: path.clone(), site: site.clone() }) }
+    }
+    let stale: Vec<str> = []
+    for label in previous.keys_view() {
+        let .Some(old) = previous.lookup(label) else { continue }
+        let .Some(now) = i.levels.sites.lookup(label) else { continue }
+        if old.site.file != now.site.file || old.site.revision != now.site.revision || old.site.node != now.site.node || old.site.root != now.site.root || old.site.key != now.site.key {
+            if !stale.contains(old.site.file) { stale.push(old.site.file.clone()) }
+        }
+    }
+    if !stale.is_empty() {
+        i.levels.kept.retain { e => if previous.lookup(e.entity.label()) is .Some(owner) { !stale.contains(owner.site.file) } else { false } }
+        for file in stale { let _ = i.levels.saved.remove(file) }
+    }
+    let edits = i.levels.kept.clone()
+    placement_queue(mut edits, i.late.edits)
+    let files: Vec<LevelText> = []
+    let copies: Map<str, str> = Map.new()
+    let why = ""
+    if !i.levels.historical {
+        for path in i.levels.paths {
+            let changes = levels_changes(i, edits, path)
+            let q = sack.Inspection { resource: path.clone(), what: "draft", value: std.json.encode(changes) }
+            sack.World.inspect(mut world, mut q)
+            if !q.why.is_empty() { why = q.why.clone(); continue }
+            for draft in (std.json.decode<Vec<LevelText>>(q.data) ?? []) {
+                copies.insert(draft.file.clone(), draft.after.clone())
+                let expected = i.levels.saved.lookup(draft.file) ?? draft.before.clone()
+                if draft.after != expected { files.push(LevelText { before: expected, ..draft.clone() }) }
+            }
+        }
+    }
+    let signature = std.json.encode(files)
+    if signature != i.levels.signature { i.levels.reviewed = false; i.levels.difference = "" }
+    i.levels.signature = signature
+    i.levels.files = files
+    let home: Option<LevelOwner> = if i.picked is .Some(e) { i.levels.sites.lookup(e.label()) } else { .None }
+    if home is .Some(owner) {
+        i.board.levels.file = owner.site.file.clone()
+        i.board.levels.why = owner.site.why.clone()
+        i.board.placement.why = owner.site.why.clone()
+        i.board.placement.level = copies.contains(owner.site.file)
+        i.board.placement.source = true
+        if std.mem.take(mut i.placing.copy) == .Some(true) {
+            if copies.lookup(owner.site.file) is .Some(text) {
+                i.clipboard = .Some(text.clone())
+                i.board.said = "The complete level file is copied, with your changes. Paste it into a .level file."
+            } else { i.board.said = owner.site.why.clone() }
+        }
+    }
+    if i.levels.historical { i.board.levels.why = "This view uses an earlier version of the level. Reload and restart before saving." }
+    else if !why.is_empty() { i.board.levels.why = why.clone() }
+    if !i.levels.why.is_empty() { i.board.levels.why = i.levels.why.clone() }
+    i.board.levels.changed = i.levels.files.len()
+    i.board.levels.reviewed = i.levels.reviewed
+    i.board.levels.pending = i.levels.pending.is_some()
+    i.board.levels.difference = i.levels.difference.clone()
+    i.board.levels.dirty = i.levels.files.any { f => f.file == i.board.levels.file }
+}
+
+fn levels_panel(b: LevelsBoard, mut v: gui.View<Ask>) {
+    if b.file.is_empty() && b.why.is_empty() { return }
+    v.col(surface: .Sunken, gap: 5.0, pad: .Some(.All(8.0))) { mut v =>
+        if !b.file.is_empty() { v.plain(b.file, tone: .Accent, lines: 2) }
+        if !b.why.is_empty() { v.plain(b.why, tone: .Warn, size: 12.5, lines: 4) }
+        if b.changed > 0 { v.plain("Changes in ${b.changed} ${if b.changed == 1 { "level" } else { "levels" }}. Saving writes only the shown changes.", size: 12.5, lines: 2) }
+        if !b.stopped { v.plain("Stop to review or save the level.", size: 12.5, tone: .Dim); return }
+        v.row(gap: 5.0, wrap: true) { mut v =>
+            if b.changed > 0 {
+                v.button("Review changes", .LevelPreview, off: b.pending)
+                v.button("Save level", .LevelSave, off: !b.reviewed || !b.dirty || b.pending)
+                v.button("Save copy", .LevelCopy, off: !b.dirty || b.pending)
+            }
+            if !b.file.is_empty() { v.button(if b.changed > 0 { "Discard and reload" } else { "Reload and restart" }, .LevelReload, weight: .Quiet, off: b.pending) }
+        }
+        if b.pending { v.plain("Waiting for the file...", size: 12.5, tone: .Dim) }
+        if b.reviewed && !b.difference.is_empty() {
+            v.plain("Old lines begin with -; new lines begin with +.", size: 12.5, tone: .Dim)
+            v.scroll("level changed lines", h: .Px(240.0), gap: 0.0) { mut v =>
+                for line in b.difference.split("\n") { v.plain(line, even: true, size: 12.5, tone: if line.starts_with("+") { gui.Tone.Good } else if line.starts_with("-") { gui.Tone.Bad } else { gui.Tone.Dim }, lines: 8) }
+            }
+        }
+    }
+}
+
+struct LevelLine { op: i32, a: u64, b: u64, text: str }
+
+/// A line review of the exact source transaction. This never supplies bytes to the writer.
+fn level_difference(file: str, before: str, after: str) -> str {
+    let left = before.split("\n")
+    let right = after.split("\n")
+    let v: Map<i64, i64> = Map.new()
+    v.insert(1, 0)
+    let trace: Vec<Map<i64, i64>> = []
+    let distance: u64 = 0
+    let done = false
+    for d in 0..left.len() + right.len() + 1 {
+        for step in 0..d + 1 {
+            let k = -d.to_i64() + 2 * step.to_i64()
+            let x = if k == -d.to_i64() || k != d.to_i64() && (v.lookup(k - 1) ?? 0) < (v.lookup(k + 1) ?? 0) { v.lookup(k + 1) ?? 0 } else { (v.lookup(k - 1) ?? 0) + 1 }
+            let y = x - k
+            while x < left.len().to_i64() && y < right.len().to_i64() && left[x.to_u64()] == right[y.to_u64()] { x += 1; y += 1 }
+            v.insert(k, x)
+            if x >= left.len().to_i64() && y >= right.len().to_i64() { distance = d; done = true; break }
+        }
+        trace.push(v.clone())
+        if done { break }
+    }
+    let reverse: Vec<LevelLine> = []
+    let (x, y) = (left.len().to_i64(), right.len().to_i64())
+    for back in 0..distance {
+        let d = distance - back
+        let prev = trace[d - 1]
+        let k = x - y
+        let from = if k == -d.to_i64() || k != d.to_i64() && (prev.lookup(k - 1) ?? 0) < (prev.lookup(k + 1) ?? 0) { k + 1 } else { k - 1 }
+        let a = prev.lookup(from) ?? 0
+        let b = a - from
+        while x > a && y > b { x -= 1; y -= 1; reverse.push(LevelLine { op: 0, a: x.to_u64(), b: y.to_u64(), text: left[x.to_u64()].clone() }) }
+        if x == a { y -= 1; reverse.push(LevelLine { op: 1, a: x.to_u64(), b: y.to_u64(), text: right[y.to_u64()].clone() }) }
+        else { x -= 1; reverse.push(LevelLine { op: -1, a: x.to_u64(), b: y.to_u64(), text: left[x.to_u64()].clone() }) }
+    }
+    while x > 0 && y > 0 { x -= 1; y -= 1; reverse.push(LevelLine { op: 0, a: x.to_u64(), b: y.to_u64(), text: left[x.to_u64()].clone() }) }
+    let lines = [reverse[reverse.len() - n - 1].clone() for n in 0..reverse.len()]
+    let groups: Vec<(u64, u64)> = []
+    for n in 0..lines.len() {
+        if lines[n].op == 0 { continue }
+        let first = n - std.num.min(n, 3)
+        let last = std.num.min(lines.len(), n + 4)
+        if !groups.is_empty() && groups[groups.len() - 1].1 >= first {
+            let at = groups.len() - 1
+            groups[at] = (groups[at].0, last)
+        } else { groups.push((first, last)) }
+    }
+    let out = "--- $file\n+++ $file\n"
+    for (first, last) in groups {
+        let (old, new) = (0u64, 0u64)
+        for n in first..last { if lines[n].op != 1 { old += 1 }; if lines[n].op != -1 { new += 1 } }
+        out.push("@@ -${lines[first].a + 1},$old +${lines[first].b + 1},$new @@\n")
+        for n in first..last {
+            let line = lines[n]
+            let text = if line.text.ends_with("\r") { line.text[0..line.text.len() - 1].clone() } else { line.text.clone() }
+            out.push("${if line.op == 1 { "+" } else if line.op == -1 { "-" } else { " " }}$text\n")
+        }
+    }
+    out
+}
+
+/// File work awaiting the host. A test can answer it without a window or disk writes.
+pub fn Session.level_requests<G>(mut s: Session<G>) -> Vec<LevelRequest> { std.mem.take(mut s.inspector.levels.requests) }
+
+/// Answers a file request. A successful Reload starts a fresh game and recording history.
+pub fn Session.level_answer<G: sack.Game + sack.World + std.Clone + std.Storable>(mut s: Session<G>, answer: LevelReply) fails { sack.BadRecording } {
+    let .Some(request) = s.inspector.levels.pending.clone() else { return }
+    if answer.number != request.number || answer.file != request.file { return }
+    s.inspector.levels.requests.retain { job => job.number != answer.number }
+    s.inspector.levels.pending = .None
+    if !answer.why.is_empty() { s.inspector.levels.why = answer.why.clone(); return }
+    if request.operation == .Save {
+        if !std.bytes.eq(answer.bytes, request.after) { s.inspector.levels.why = "The file host returned another version. Your changes are still here."; return }
+        s.inspector.levels.saved.insert(request.file.clone(), std.text.from_utf8(answer.bytes) ?? "")
+        s.inspector.levels.wrote = true
+        s.inspector.levels.reviewed = false
+        s.inspector.board.said = "Saved ${request.file}. Restart to begin with the saved placement."
+    } else {
+        let number = s.inspector.levels.number
+        let boot = s.boot.clone()
+        let how = s.how.clone()
+        s = Session.new(How { replay: .None, ends: false, ..how }, boot)?
+        s.inspector.levels.number = number
+        s.reload_files.push(sack.File { path: answer.file.clone(), bytes: answer.bytes.clone() })
+        s.inspector.board.said = "Reloaded ${answer.file}. This run has a new history."
+    }
+}

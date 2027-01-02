@@ -801,7 +801,7 @@ def inspector(program, tmp):
         run = subprocess.run(["blood", *args], cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         if run.returncode != 0:
             return [f"`blood {' '.join(args)}` fails in the copy with the inspector:\n{run.stdout[:3000]}"]
-    if "inspect.run_with<G>" not in read(f"{copy}/engine/platform/begin.blood") or "inspect" in read(f"{folder}/engine/platform/package.blood"):
+    if "inspect.run_with_files<G>" not in read(f"{copy}/engine/platform/begin.blood") or "inspect" in read(f"{folder}/engine/platform/package.blood"):
         return ["the inspector must be in the copy, and not in the project"]
     print("prove: the inspector copy compiles, and inspector and live-effect tests pass")
     return []
