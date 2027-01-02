@@ -88,7 +88,7 @@ def main():
     replay = fixture / "build/design-build-replay.exe"
     subprocess.run(["blood", "build", "design_build_replay.main", "--dev", "-o", str(replay)], cwd=fixture, env=env, check=True)
     subprocess.run([str(replay), str(out)], cwd=fixture, env=env, check=True)
-    diff = subprocess.run(["git", "diff", "--no-index", "--", "before.level", "after.level"], cwd=out, capture_output=True, text=True, encoding="utf-8")
+    diff = subprocess.run(["git", "diff", "--no-index", "--unified=0", "--", "before.level", "after.level"], cwd=out, capture_output=True, text=True, encoding="utf-8")
     if diff.returncode != 1:
         raise RuntimeError(diff.stderr or "Hopper did not change")
     write(out / "hopper.diff", diff.stdout)
