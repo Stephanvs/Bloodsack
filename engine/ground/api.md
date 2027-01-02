@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 24
+Draws terrain entities in the engine's frame, with levels of detail, culled chunks, light and shadows. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 26
 functions of the package, in the namespace `ground`.
 
 | File | What it holds |
@@ -106,6 +106,9 @@ pub fn ground_instances_shadow_vs() -> gpu.Shader
 /// `ground_layer_fs` of `shaders/layers.slang`.
 pub fn ground_layer_fs() -> gpu.Shader
 
+/// `ground_mean_fs` of `shaders/means.slang`.
+pub fn ground_mean_fs() -> gpu.Shader
+
 /// `ground_page_inline_instances_vs` of `shaders/page_inline_instances.slang`.
 pub fn ground_page_inline_instances_vs() -> gpu.Shader
 
@@ -120,6 +123,9 @@ pub fn ground_page_instances_shadow_vs() -> gpu.Shader
 
 /// `ground_pages_layer_fs` of `shaders/page_layers.slang`.
 pub fn ground_pages_layer_fs() -> gpu.Shader
+
+/// `ground_pages_mean_fs` of `shaders/page_means.slang`.
+pub fn ground_pages_mean_fs() -> gpu.Shader
 
 /// `ground_page_probe_cs` of `shaders/page_probe.slang`.
 pub fn ground_page_probe_cs() -> gpu.Shader
