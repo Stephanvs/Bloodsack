@@ -158,7 +158,7 @@ def start_all(work, folder, window):
             f.write("namespace started\n")
             for i, g in enumerate(games):
                 f.write(f'\npub fn window_{i}() -> u8 needs {{ platform.Computer, platform.Plain }} {{ platform.play<{g}>("started") }}\n')
-                f.write(f"pub fn film_{i}(r: sack.Recording) -> bool fails {{ sack.BadRecording }} {{ let film = replay.film<{g}>(r, 60.0)?; film.next().is_some() }}\n")
+                f.write(f"pub fn film_{i}(r: sack.Recording) -> bool fails {{ sack.BadRecording }} {{ let film = replay.film<{g}>(r, 60.0)?; film.next()?.is_some() }}\n")
     wrong = []
     # This package alone. The others have a `main` that asks for more than a dependency may have.
     checked = blood(f"{work}/db", "check", f"{folder}/started", "--all-errors", cwd=work)

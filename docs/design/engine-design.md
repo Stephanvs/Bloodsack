@@ -389,7 +389,7 @@ fn fixed_update(mut w: Swarm, mut cx: sack.Ctx) {
         System_for_next_wave(mut w, mut cx)
         System_for_steer(mut w, mut cx)
         System_for_chase(mut w, mut cx)
-        sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+        sack.move2(mut cx, mut w.transform, w.velocity)
         System_for_stay_in_arena(mut w, mut cx)
         System_for_fire(mut w, mut cx)
         System_for_cull_shots(mut w, mut cx)
