@@ -75,7 +75,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 217 types and 554 functions, in the namespace `sack`.
+Every game has it. These are its 217 types and 555 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2391,6 +2391,10 @@ pub fn Input.axis(i: Input, minus: Button, plus: Button) -> f32
 
 /// True when the last thing touched was a gamepad. Use it for aiming and for button prompts.
 pub fn Input.using_pad(i: Input) -> bool
+
+/// Whether the player uses a touch screen now. The sticks and buttons that a browser draws count as touch too. A game that
+/// draws a button for fingers shows it while this is true.
+pub fn Input.by_touch(i: Input) -> bool
 ```
 
 ## `actions.blood`: Named actions that the player can rebind

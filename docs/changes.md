@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## January 2027
 
+- **Pause stays on a touch screen.** The sticks and buttons that a browser draws speak as a gamepad, and the Pause button for fingers went away as soon as somebody used them. `cx.input.by_touch()` now says whether the player uses a touch screen, until a mouse or a gamepad of their own is used. Show a button for fingers while it is true.
+
 - **A quick tap presses.** A finger that touched and left between two frames was lost, so a short tap on Play did nothing in a browser. Menus hear it now. `cx.input.lifted()` has the fingers that left since the hook last ran, for a game that reads taps itself.
 
 - **Ground contacts no longer depend on bounds-tree traversal.** Doubtful triangle contacts are tested against the original non-doubtful spots before removal, including groups beyond the inline twelve. Doubtful groups cannot remove each other's whole support. A stable geometry order then feeds the existing deepest-and-widest contact reduction; already ordered sets skip sorting. A retained rough-hull witness previously diverged by 1.28 m between two trees; its repaired contact set and all 600 body steps agree. Existing recordings that touch triangle ground can change once with this repair; replay and restore remain deterministic within this version. Convex body pairs use their existing path. [Proof and costs](design/research/ground-contact-order.md).
