@@ -1,5 +1,7 @@
 # Running-picture measurement method
 
+The follow-up [binding and upload repair](browser-frame-repair.md) records counted work, same-device pairs, minimum-device pictures, the loading-arena cap and lifecycle controls. Its read-only telemetry observes different GPU clocks and power states between sizes; it does not establish a cause for any individual inversion in the first table.
+
 The first table is [browser-frame-before.md](browser-frame-before.md). Its JSON records keep the individual samples, CPU-load windows, submitted shader names, actual device requests and delivery hashes. The measured production code is joined base `e196753885e5d5938212237b9555ebf3a5764509afa11b7ab9468a957fae35f9` plus the first-live-water readiness repair `506791a52e1e91102f4eb07e000c8619d7f0e3b0eeb3e0b3e62b1c5a85ff4454`; subsequent fixture and timer commits do not change production performance behavior. The native binaries use the fixture source from `bb9a24ff101b3fdd90400e217438a291f303715b0219cd774491f9a4f13acd27` and the same production code. Blood is 0.0.30.
 
 ## Turns and scenes
