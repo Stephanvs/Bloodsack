@@ -1,0 +1,106 @@
+/// Benchmark-only counters. No clock or host service enters either solver.
+namespace duel
+
+priv extern service CpuCounters {
+    fn process() -> u64 = "GetCurrentProcess";
+    fn thread() -> u64 = "GetCurrentThread";
+    fn process_cycles(process: u64, mut cycles: u64) -> i32 = "QueryProcessCycleTime";
+    fn thread_cycles(thread: u64, mut cycles: u64) -> i32 = "QueryThreadCycleTime";
+    fn process_times(process: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn thread_times(thread: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetThreadTimes";
+}
+
+@derive(Copy, std.Json)
+priv struct CpuSample { process_cycles: u64 = 0, owner_cycles: u64 = 0, process_ns: u64 = 0, owner_ns: u64 = 0 }
+priv fn cpu_sample() -> CpuSample needs { CpuCounters } {
+    let s = CpuSample {}
+    let created: u64 = 0; let exited: u64 = 0; let kernel: u64 = 0; let user: u64 = 0
+    assert CpuCounters.process_cycles(CpuCounters.process(), mut s.process_cycles) != 0
+    assert CpuCounters.thread_cycles(CpuCounters.thread(), mut s.owner_cycles) != 0
+    assert CpuCounters.process_times(CpuCounters.process(), mut created, mut exited, mut kernel, mut user) != 0
+    s.process_ns = (kernel + user) * 100
+    assert CpuCounters.thread_times(CpuCounters.thread(), mut created, mut exited, mut kernel, mut user) != 0
+    s.owner_ns = (kernel + user) * 100
+    s
+}
+priv fn cpu_delta(a: CpuSample, b: CpuSample) -> CpuSample {
+    CpuSample { process_cycles: b.process_cycles - a.process_cycles, owner_cycles: b.owner_cycles - a.owner_cycles, process_ns: b.process_ns - a.process_ns, owner_ns: b.owner_ns - a.owner_ns }
+}
+
+@derive(std.Json)
+priv struct StepBlock { first: u64, steps: u64, cpu: CpuSample }
+@derive(std.Json)
+priv struct RunSample {
+    engine: str, scene: str, count: u64, threads: u64, round: u64
+    times_ns: Vec<u64> = [], stages_ns: Vec<u64> = Vec.filled(6, 0), blocks: Vec<StepBlock> = []
+    digest: u64 = 0, final_joint_gap: f32 = 0.0, overlap: f32 = 0.0, kinetic: f32 = 0.0
+    final_positions: Vec<f32> = [], lost: u64 = 0
+}
+
+/// Same retained starts as play_ours/play_theirs, with four alternating 60-step blocks.
+priv fn paired(scene: str, count: u64, round: u64) needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks, CpuCounters } {
+    let list: Vec<Thing> = if scene == "dolls" { [floor()] } else { list_for(scene, count) }
+    let o = ours(list)
+    let b = theirs(list)
+    if scene == "dolls" {
+        let r = Rng { s: 99 }
+        for i in 0..count {
+            let q = math.Quat.from_xyzw(r.span(-1.0, 1.0), r.span(-1.0, 1.0), r.span(-1.0, 1.0), r.span(-1.0, 1.0)).normalize_or_identity()
+            for id in add_ragdoll(mut o.s, v(r.span(-1.2, 1.2), 1.0 + i.to_f32() * 0.75, r.span(-1.2, 1.2)), q) { o.ids.push(id) }
+        }
+        let r = Rng { s: 99 }
+        for i in 0..count {
+            let q = math.Quat.from_xyzw(r.span(-1.0, 1.0), r.span(-1.0, 1.0), r.span(-1.0, 1.0), r.span(-1.0, 1.0)).normalize_or_identity()
+            let person = b.w.ragdoll(phys.person(v(r.span(-1.2, 1.2), 1.0 + i.to_f32() * 0.75, r.span(-1.2, 1.2)), q, 1.8), phys.RagdollDesc {})
+            for id in person.bodies { b.ids.push(id) }
+        }
+    }
+    let our = RunSample { engine: "ours", scene: scene.clone(), count, round, threads: std.tasks.Tasks.width() }
+    let bones = RunSample { engine: "bones", scene: scene.clone(), count, round, threads: std.tasks.Tasks.width() }
+    for block in 0..4u64 {
+        for order in 0..2u64 {
+            if (block + order + round) % 2 == 0 {
+                let before = cpu_sample()
+                for _ in 0..60 {
+                    let start = std.perf.now_ns(); let lap = start; let phase: u64 = 0
+                    if std.tasks.Tasks.width() == 1 {
+                        o.s.step_watched(DT) { _ =>
+                            let now = std.perf.now_ns(); our.stages_ns[phase] += now - lap; lap = now; phase += 1
+                        }
+                    } else {
+                        o.s.step_on_threads_watched(DT) { _ =>
+                            let now = std.perf.now_ns(); our.stages_ns[phase] += now - lap; lap = now; phase += 1
+                        }
+                    }
+                    our.times_ns.push(std.perf.now_ns() - start)
+                }
+                let after = cpu_sample()
+                our.blocks.push(StepBlock { first: block * 60, steps: 60, cpu: cpu_delta(before, after) })
+            } else {
+                let before = cpu_sample()
+                for _ in 0..60 {
+                    let start = std.perf.now_ns()
+                    b.w.step()
+                    bones.times_ns.push(std.perf.now_ns() - start)
+                }
+                let after = cpu_sample()
+                bones.blocks.push(StepBlock { first: block * 60, steps: 60, cpu: cpu_delta(before, after) })
+            }
+        }
+    }
+    our.digest = o.s.digest()
+    let measure = o.s.measure()
+    our.final_joint_gap = measure.joint_error; our.overlap = measure.overlap; our.kinetic = measure.kinetic
+    for i in 0..o.ids.len() {
+        let at = o.s.pose(o.ids[i]).pos
+        our.final_positions.push(at.x); our.final_positions.push(at.y); our.final_positions.push(at.z)
+        if (i >= list.len() || !list[i].fixed) && (!(at.y >= -0.5) || at.y >= 10000.0) { our.lost += 1 }
+    }
+    for i in 0..b.ids.len() {
+        let at = b.w.position(b.ids[i])
+        bones.final_positions.push(at.x); bones.final_positions.push(at.y); bones.final_positions.push(at.z)
+        if (i >= list.len() || !list[i].fixed) && (!(at.y >= -0.5) || at.y >= 10000.0) { bones.lost += 1 }
+    }
+    std.sys.Stdio.eprintln(std.json.encode(our))
+    std.sys.Stdio.eprintln(std.json.encode(bones))
+}
