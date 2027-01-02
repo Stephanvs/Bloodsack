@@ -40,3 +40,38 @@ test('suspending a tab saves once releases input silences audio and resets the e
   const sound={stop:()=>calls.push('stop')};Host.prototype.silence.call({audioSources:new Set([sound]),audio:{suspend:async()=>calls.push('silent')}});
   assert.deepEqual(calls.slice(-2),['stop','silent']);
 });
+
+test('audio device preparation happens while loading and the first gesture reuses the suspended device',async()=>{
+  const original=globalThis.AudioContext,calls=[];
+  globalThis.AudioContext=class {
+    constructor(){calls.push('open');this.state='running';this.destination={};}
+    createGain(){return {gain:{value:1},connect(){calls.push('connect');}};}
+    async suspend(){calls.push('suspend');this.state='suspended';}
+    async resume(){calls.push('resume');this.state='running';}
+  };
+  try{
+    const host={muted:true,prepareAudio:Host.prototype.prepareAudio,syncWakeLock(){}};
+    await host.prepareAudio();
+    assert.deepEqual(calls,['open','connect','suspend']);assert.equal(host.gain.gain.value,0);
+    await Host.prototype.wake.call(host);
+    assert.deepEqual(calls,['open','connect','suspend','resume']);
+    await Host.prototype.wake.call(host);assert.equal(calls.filter(x=>x==='open').length,1);
+  }finally{if(original===undefined)delete globalThis.AudioContext;else globalThis.AudioContext=original;}
+});
+
+test('automatic continuation waits for idle room and an explicit checkpoint supersedes it',()=>{
+  const original=globalThis.requestIdleCallback,callbacks=[],calls=[];
+  globalThis.requestIdleCallback=fn=>callbacks.push(fn);
+  try{
+    const host={checkpointWanted:true,queueCheckpoint:Host.prototype.queueCheckpoint,checkpoint(){this.checkpointWanted=false;calls.push('snapshot');}};
+    host.queueCheckpoint();host.queueCheckpoint();assert.equal(callbacks.length,1);assert.deepEqual(calls,[]);
+    callbacks.shift()({didTimeout:false,timeRemaining:()=>2});assert.equal(callbacks.length,1);assert.deepEqual(calls,[]);
+    callbacks.shift()({didTimeout:false,timeRemaining:()=>15});assert.deepEqual(calls,['snapshot']);
+    host.checkpointWanted=true;host.queueCheckpoint();host.checkpointDue=performance.now()-1;
+    callbacks.shift()({didTimeout:false,timeRemaining:()=>1});assert.deepEqual(calls,['snapshot','snapshot']);
+    host.checkpointWanted=true;host.queueCheckpoint();host.checkpoint();callbacks.shift()({didTimeout:true,timeRemaining:()=>0});
+    assert.deepEqual(calls,['snapshot','snapshot','snapshot']);
+    host.checkpointWanted=true;host.queueCheckpoint();host.stopped=true;callbacks.shift()({didTimeout:true,timeRemaining:()=>0});
+    assert.deepEqual(calls,['snapshot','snapshot','snapshot']);
+  }finally{if(original===undefined)delete globalThis.requestIdleCallback;else globalThis.requestIdleCallback=original;}
+});

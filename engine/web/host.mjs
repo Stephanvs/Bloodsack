@@ -281,8 +281,10 @@ export class Host {
     const list = await fetch('./images.json', { signal: this.abort.signal });
     if (list.ok) await Promise.all((await list.json()).map(path => this.loadImage(path)));
     this.work=this.renderer.flush().catch(e=>this.beginRecovery(e.message));
+    const sound=this.prepareAudio();
     await this.settled();
     if(resume)this.restoreRun();
+    await sound;
     this.listen(); this.ready = true; return this;
   }
   async readBakedManifest() {
@@ -398,8 +400,22 @@ export class Host {
     }catch(error){this.saveStatus(`The current run could not be saved: ${error.message}`);}
   }
   checkpoint(){
+    this.checkpointWanted=false;
+    this.checkpointDue=undefined;
     if(this.stopped||this.failed||!this.id||!this.exports.sack_web_checkpoint)return false;
     this.runSaved=false;this.persistence=null;this.exports.sack_web_checkpoint(this.id);this.lastCheckpoint=performance.now();return this.persistence||Promise.resolve(false);
+  }
+  queueCheckpoint(){
+    if(this.checkpointQueued||this.stopped||this.failed)return;
+    this.checkpointQueued=true;
+    this.checkpointDue??=performance.now()+1000;
+    const save=deadline=>{
+      this.checkpointQueued=false;
+      if(!this.checkpointWanted||this.stopped||this.failed)return;
+      if(deadline&&!deadline.didTimeout&&performance.now()<this.checkpointDue&&deadline.timeRemaining()<12){this.queueCheckpoint();return;}
+      this.checkpoint();
+    };
+    if(globalThis.requestIdleCallback)requestIdleCallback(save,{timeout:Math.max(1,this.checkpointDue-performance.now())});else setTimeout(save,0);
   }
   restoreRun(){
     if(!this.exports.sack_web_continue)return;
@@ -720,12 +736,20 @@ export class Host {
       }catch{}
     }
   }
+  prepareAudio(suspended=true) {
+    if(!globalThis.AudioContext||this.audio)return;
+    try{
+      this.audio=new AudioContext({sampleRate:48000});
+      this.gain=this.audio.createGain();this.gain.gain.value=this.muted?0:1;this.gain.connect(this.audio.destination);
+      // Opening the sound device can block. Do it behind loading, then keep it quiet until a gesture.
+      if(suspended&&this.audio.state==='running')return this.audio.suspend().catch(()=>{});
+    }catch{this.audioState='unavailable';}
+  }
   async wake() {
     this.wakeRefused=false;void this.syncWakeLock();
     if (!globalThis.AudioContext) return;
     try{
-      this.audio ||= new AudioContext({ sampleRate: 48000 });
-      if (!this.gain) { this.gain = this.audio.createGain(); this.gain.gain.value = this.muted ? 0 : 1; this.gain.connect(this.audio.destination); }
+      this.prepareAudio(false);
       if (this.audio.state === 'suspended') await this.audio.resume();
     }catch{this.audioState='unavailable';}
   }
@@ -772,7 +796,7 @@ export class Host {
       if (!code) throw Error('game handle is invalid');
       const renderer=this.renderer;this.work=renderer.flush().catch(e=>this.beginRecovery(e.message));
       if (code === 2) {this.inspect();this.close();this.onEnd?.();}
-      else if(this.checkpointWanted){this.checkpointWanted=false;this.checkpoint();}
+      else if(this.checkpointWanted)this.queueCheckpoint();
       return code === 1;
     } catch (e) { this.failed = true; this.close(); throw e; }
   }
