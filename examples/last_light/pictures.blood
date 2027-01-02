@@ -1,0 +1,141 @@
+/// Staged visual checks of the real game's world and renderer. No window and no sound device are opened.
+namespace last_light.pictures
+
+@derive(std.Json)
+priv struct FrameFacts { frame: u32, jitter_x: f32, jitter_y: f32, now: f64, tick: u64 }
+
+@derive(std.Json)
+priv struct FrameCost { scene: str, card: str, picture: Vec<u32>, cpu_ms: Vec<f64>, gpu_ms: Vec<f32>, pipeline_misses: u64 }
+
+// A native reference for the browser's documented basic-light path, not a physical core-device claim.
+priv layer CoreLimits(core: bool): gpu.Driver needs { gpu.Driver } {
+    fn caps(device: u64) -> gpu.Caps {
+        let caps = gpu.Driver.caps(device)
+        if core { gpu.Caps { storage_textures: 4, storage_buffers: 8, color_bytes_per_sample: 32, ..caps } } else { caps }
+    }
+    fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool {
+        if core && format == .Rg11b10Float && uses.target { return false }
+        gpu.Driver.supports(device, format, uses)
+    }
+    ..
+}
+
+pub fn main() -> u8 needs { platform.Computer } {
+    let args = std.os.args()
+    let core = args.contains("--baseline")
+    let measuring = args.contains("--measure")
+    let offset: u32 = 0
+    let selected: str = ""
+    for i in 0..args.len() { if i + 1 < args.len() {
+        if args[i] == "--frame-offset" { offset = std.json.decode<u32>(args[i + 1]) ?? 0 }
+        if args[i] == "--case" { selected = args[i + 1].clone() }
+    } }
+    provide { platform.Native, vulkan.Backend, CoreLimits(core), light.Dynamic(light.Options { tier: .Low }), air.Outdoors(air.Options { tier: .Low }), ground.Show, liquid.Show, scenery.Scenery, screen.Screen } {
+        let p = platform.start(video: true, hidden: true) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: if measuring { .NativeVulkan } else { .Any }, or_sdl: !measuring) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+        defer g.close()
+        if measuring {
+            p.expect_backend(g, .NativeVulkan) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+            if !g.caps().timestamps { std.sys.Stdio.eprintln("hardware GPU timestamps required"); return 1 }
+        }
+        let out = if args.len() > 0 { args[0].clone() } else { ".scratch/last-light-browser/game-native" }
+        std.sys.Fs.make_dir_all(out) catch { _ => { std.sys.Stdio.eprintln("could not create pictures"); return 1 } }
+        for (label, phase) in [("day", 0.0f32), ("rain", 30.0), ("dusk", 90.0), ("night", 170.0)] {
+            if !selected.is_empty() && label != selected { continue }
+            let t = sack.headless<last_light.World>(sack.Headless { seed: 4 })
+            t.cx.camera.view = math.Vec2.new(1280.0, 720.0)
+            t.cx.window.size = math.Vec2.new(1280.0, 720.0)
+            t.step(5)
+            t.tap(.Enter)
+            t.step(5)
+            t.world.trip.seconds = phase
+            let .Some(beacon) = t.world.beacons.first() else { return 1 }
+            t.world.beacons.edit(beacon) { mut b => b.fuel = 80.0 }
+            t.step(1)
+            // Both hosts restore this ordinary engine snapshot before preparing a fresh renderer.
+            let saved = sack.snapshot(t.world, t.cx) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+            std.sys.Fs.write("$out/$label.sack", saved) catch { _ => return 1 }
+            let r = render.Renderer.open(mut g) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+            defer r.close(g)
+            r.exact = true
+            r.frame.view.frame = offset
+            let full = g.texture(gpu.TextureSpec { width: 1280, height: 720, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } }) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+            defer g.release_texture(full)
+            let band = screen.CaptionBand.new(); defer band.close(mut g)
+            let captions = sack.Captions.new()
+            let cpu_ms: Vec<f64> = []
+            let gpu_ms: Vec<f32> = []
+            let misses: u64 = 0
+            for frame in 0..(if measuring { 390u64 } else { 210u64 }) {
+                if measuring && frame == 210 { g.count_pipeline_misses(true); misses = g.pipeline_misses() }
+                if measuring && frame == 330 { g.wait(); g.time_groups(true) }
+                let cpu_begin = std.perf.now_ns()
+                let elapsed = if frame < 180 { 0u64 } else { sack.TICK_NS }
+                t.cx.recycle(mut t.scene)
+                let next = sack.advance(mut t.world, mut t.cx, sack.FrameIn { elapsed_ns: elapsed, view: math.Vec2.new(1280.0, 720.0), scale: 1.0, fit_window: true })
+                captions.hear(next, elapsed.to_f32() / 1e9)
+                t.scene = next.scene
+                screen.show(t.world.front.ui)
+                ground.show(t.world.terrain, t.world.transform, ground.Style {
+                    high: 0.65, height_fade: 0.8,
+                    layers: [ground.Layer { color: sack.Color.rgb(0.5, 0.4, 0.25), roughness: 0.98 }, ground.Layer { color: sack.Color.rgb(0.12, 0.25, 0.12), roughness: 0.9 }]
+                })
+                liquid.show(t.world.liquid, t.world.transform)
+                liquid.show_sea(t.world.sea)
+                scenery.show(scenery.Shown { effects: .Some(t.world.fx.stage) })
+                let game = band.prepare(mut g, full, t.scene.wishes, 1.0) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+                r.time = t.scene.now.to_f32()
+                r.caption_keys = captions.keys()
+                let c = g.commands() catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+                if measuring && frame >= 330 { c.group("Last light frame") }
+                let drawn = try {
+                    r.draw(mut g, mut c, t.scene, game)?
+                    if band.fit.is_some() {
+                        let words = r.take_caption_words()
+                        let lines = captions.text(r.language, words, r.caption_ui)
+                        band.draw(mut g, mut c, full, lines, r.language, 1.0)?
+                    }
+                }
+                if measuring && frame >= 330 { c.end_group() }
+                let submitted = try c.submit()
+                let cpu_end = std.perf.now_ns()
+                if drawn is .Err(e) { std.sys.Stdio.eprintln(e.text()); return 1 }
+                if submitted is .Err(e) { std.sys.Stdio.eprintln(e.text()); return 1 }
+                if measuring {
+                    // Queue idle and query readback are outside the measured CPU interval.
+                    g.wait()
+                    if frame >= 210 && frame < 330 { cpu_ms.push((cpu_end - cpu_begin).to_f64() / 1e6) }
+                    if frame >= 330 {
+                        let times = g.group_times()
+                        let found = times.filter { x => x.name == "Last light frame" }
+                        if found.len() != 1 { std.sys.Stdio.eprintln("missing outer hardware timestamp"); return 1 }
+                        gpu_ms.push(found[0].ms)
+                    }
+                }
+            }
+            let notes = r.problems()
+            let unexpected = notes.filter { note => !(core && note.contains("light.Dynamic needs six writable textures per shader stage")) }
+            if !unexpected.is_empty() || !t.problem_text().is_empty() {
+                std.sys.Stdio.eprintln("$label: ${std.text.join(notes, "\n")} ${t.problem_text()}")
+                return 1
+            }
+            if measuring {
+                let report = FrameCost { scene: label.clone(), card: g.caps().card, picture: [1280,720], cpu_ms: move cpu_ms, gpu_ms: move gpu_ms, pipeline_misses: g.pipeline_misses() - misses }
+                std.sys.Fs.write("$out/$label-time.json", std.bytes.of_str(std.json.encode(report))) catch { _ => return 1 }
+                std.sys.Stdio.eprintln("saved $out/$label-time.json")
+                g.time_groups(false)
+                continue
+            }
+            let pixels = g.read_texture(full) catch { e => { std.sys.Stdio.eprintln(e.text()); return 1 } }
+            let facts = FrameFacts { frame: r.frame.view.frame, jitter_x: r.frame.view.jitter.x, jitter_y: r.frame.view.jitter.y, now: t.scene.now, tick: t.cx.time.tick }
+            std.sys.Fs.write("$out/$label-frame.json", std.bytes.of_str(std.json.encode(facts))) catch { _ => return 1 }
+            let numbers: Vec<f32> = []; for x in r.frame.view.numbers() { numbers.push(x) }
+            std.sys.Fs.write("$out/$label-uniform.json", std.bytes.of_str(std.json.encode(numbers))) catch { _ => return 1 }
+            let png = image.png_encode(image.Image { w: 1280, h: 720, pixels }) catch { _ => { std.sys.Stdio.eprintln("could not encode $label"); return 1 } }
+            std.sys.Fs.write("$out/$label.png", png) catch { _ => { std.sys.Stdio.eprintln("could not write $label"); return 1 } }
+            std.sys.Stdio.eprintln("saved $out/$label.png")
+        }
+        0
+    }
+}

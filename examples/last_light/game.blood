@@ -1,0 +1,376 @@
+/// Last light: carry driftwood to three island beacons before night falls.
+namespace last_light
+
+pub const LIFT: sack.Action = sack.Action { name: "lift", buttons: [.E, .MouseLeft, .PadSouth] }
+pub const THROW: sack.Action = sack.Action { name: "throw", buttons: [.Q, .MouseRight, .PadWest] }
+pub const JUMP: sack.Action = sack.Action { name: "jump", buttons: [.Space, .PadNorth] }
+pub const PICKUP: sack.Sound = sack.Sound { path: "sack/click", caption: "wood knocks into your hand" }
+pub const IGNITE: sack.Sound = sack.Sound { path: "sack/boom", caption: "a beacon catches fire" }
+pub const HISS: sack.Sound = sack.Sound { path: "sack/hit", caption: "embers hiss and a beacon fades" }
+pub const TOSS: sack.Sound = sack.Sound { path: "sack/jump", caption: "wood flies through the air" }
+const LIMIT: f32 = 180.0
+const WOOD: math.Vec3 = math.Vec3 { x: 0.85, y: 0.22, z: 0.26 }
+
+@derive(Copy, sack.Component)
+pub struct Supply { pub loose: bool = true }
+
+@derive(Copy, sack.Component)
+pub struct Beacon { pub number: u64, pub fuel: f32 = 0.0 }
+
+@derive(sack.Dump)
+pub struct Trip {
+    pub seconds: f32 = 0.0
+    pub lit: u64 = 0
+    pub rain: bool = false
+    pub wet: bool = false
+    pub facing: math.Vec3 = math.Vec3.NEG_Z
+    pub message: str = "Find driftwood near the shore. Carry it to a beacon."
+    pub message_left: f32 = 8.0
+    pub delivered: u64 = 0
+}
+
+@derive(sack.World)
+pub struct World {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
+    pub supplies: sack.Store<Supply> = sack.Store.new()
+    pub beacons: sack.Store<Beacon> = sack.Store.new()
+    pub terrain: sack.Store<worlds.Terrain> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+    pub liquid: liquid.Part = liquid.Part {}
+    pub sea: liquid.Sea = liquid.Sea { level: -0.75 }
+    pub fx: fx.Part = fx.Part {}
+    pub hand: phys3.Hold = phys3.Hold.new()
+    pub hero: Option<sack.Id> = .None
+    pub rain_cloud: Option<sack.Id> = .None
+    pub signal: fx.Kind = fx.Kind {}
+    pub trip: Trip = Trip {}
+    pub store: assets.Assets = assets.Assets.new()
+    pub front: pages.Front = pages.Front.new()
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: World, mut cx: sack.Ctx) }
+
+/// A broad island, with two hills and a shallow rain pool in the eastern hollow.
+pub fn height(x: f32, z: f32) -> f32 {
+    let shore = std.f32.max(1.0 - (x * x + z * z) / 230.0, 0.0)
+    let west = std.f32.max(1.0 - ((x + 7.0) * (x + 7.0) + (z + 5.0) * (z + 5.0)) / 45.0, 0.0)
+    let east = std.f32.max(1.0 - ((x - 7.0) * (x - 7.0) + (z + 8.0) * (z + 8.0)) / 38.0, 0.0)
+    let pond = std.f32.max(1.0 - ((x - 4.0) * (x - 4.0) + (z - 3.0) * (z - 3.0)) / 3.2, 0.0)
+    -0.9 + shore * 1.35 + west * 2.2 + east * 1.7 - pond * 1.1
+}
+
+/// One box with exactly the same visible and physical dimensions.
+fn box_at(mut w: World, at: math.Vec3, size: math.Vec3, color: sack.Color, loose: bool) -> sack.Id {
+    let e = w.ids.spawn()
+    w.transform.add(e, sack.Transform3.at(at))
+    w.mesh.add(e, sack.Mesh { model: sack.BOX, stretch: size, color })
+    w.phys.body.add(e, if loose { phys3.Body {} } else { phys3.Body.fixed() })
+    w.phys.collider.add(e, phys3.Collider { shape: phys3.Shape.box(size), density: 180.0 })
+    e
+}
+
+/// Green-gold embers spiral upward when a beacon is fed. This is this game's own effect.
+fn signal_effect() -> fx.Effect {
+    fx.Effect {
+        name: "last light / hope"
+        budget: 192
+        emitters: [fx.Emitter {
+            bursts: [fx.burst(72)]
+            shape: .Disc { radius: 0.6, hollow: 0.8 }
+            aim: .Toward(math.Vec3.Y)
+            spread: 0.5
+            life: fx.between(1.0, 2.4)
+            speed: fx.between(1.0, 2.5)
+            size: fx.between(0.03, 0.09)
+            size_over: fx.shrink()
+            tint: fx.tints(sack.Color.rgb(0.35, 1.0, 0.65), sack.Color.rgb(1.0, 0.65, 0.15))
+            color: fx.gradient([(0.0, sack.Color.WHITE), (1.0, sack.Color { r: 0.1, g: 0.3, b: 0.1, a: 0.0 })])
+            sprite: .Star
+            glow: 3.0
+        }]
+    }
+}
+
+/// Highest calm surface at a world place. Weather shares the game's terrain, pond and sea heights.
+fn highest_surface(x: f32, z: f32) -> f32 {
+    let y = std.f32.max(last_light.height(x, z), -0.75)
+    if x >= 2.0 && x <= 6.0 && z >= 1.0 && z <= 5.0 { y = std.f32.max(y, 0.15) }
+    y
+}
+
+fn fresh(move front: pages.Front) -> World {
+    let w = World { front }
+    let land = w.ids.spawn()
+    let hills = worlds.Terrain.new(32, 1.0)
+    hills.fill { x, z => last_light.height(x - 16.0, z - 16.0) }
+    w.transform.add(land, sack.Transform3.at(math.Vec3.new(-16.0, 0.0, -16.0)))
+    w.terrain.add(land, move hills)
+    let hero = w.ids.spawn()
+    w.transform.add(hero, sack.Transform3.at(math.Vec3.new(0.0, height(0.0, 8.0) + 0.9, 8.0)))
+    w.phys.mover.add(hero, phys3.Mover {})
+    w.hero = .Some(hero)
+    let fire = w.fx.stage.learn(fx.campfire())
+    w.signal = w.fx.stage.learn(signal_effect())
+    let rain = w.fx.stage.learn(fx.rain_on(fx.Ground.sampled(16.0, 65) { x, z => highest_surface(x, z) }))
+    w.fx.stage.move_to_card()
+    for (number, x, z) in [(1u64, 0.0f32, 0.0f32), (2, -7.0, -5.0), (3, 7.0, -8.0)] {
+        let e = box_at(mut w, math.Vec3.new(x, height(x, z) + 0.45, z), math.Vec3.new(1.1, 0.9, 1.1), sack.Color.rgb(0.2, 0.23, 0.27), false)
+        w.beacons.add(e, Beacon { number })
+        w.fx.playing.add(e, fx.Playing { effect: fire, offset: math.Vec3.new(0.0, 0.6, 0.0), on: false })
+    }
+    for (x, z) in [(0.0f32, 6.4f32), (-1.6, 7.2), (1.5, 6.8), (-4.0, 0.0), (-8.0, -2.0), (-10.0, -5.0), (7.5, -4.5), (9.0, -7.0), (5.0, -9.0), (2.0, 10.0)] {
+        let e = box_at(mut w, math.Vec3.new(x, height(x, z) + 0.14, z), WOOD, sack.Color.rgb(0.42, 0.23, 0.1), true)
+        w.supplies.add(e, Supply {})
+        w.liquid.floating.add(e, liquid.Float { size: WOOD })
+    }
+    for (x, z) in [(-2.2f32, 3.0f32), (-3.0, 2.3), (6.0, -5.0)] {
+        let e = box_at(mut w, math.Vec3.new(x, height(x, z) + 0.5, z), math.Vec3.new(0.9, 0.9, 0.9), sack.Color.rgb(0.48, 0.32, 0.17), true)
+        w.phys.body.edit(e) { mut b => b.mass = .Some(35.0) }
+    }
+    let pond = w.ids.spawn()
+    w.transform.add(pond, sack.Transform3.at(math.Vec3.new(4.0, -1.0, 3.0)))
+    w.liquid.pool.add(pond, liquid.Pool { size: math.Vec3.new(4.0, 1.5, 4.0), depth: 1.15, cell: 0.25 })
+    let cloud = w.ids.spawn()
+    w.transform.add(cloud, sack.Transform3 {})
+    w.fx.playing.add(cloud, fx.Playing { effect: rain, on: false })
+    w.rain_cloud = .Some(cloud)
+    w
+}
+
+impl sack.Game for World {
+    fn start(mut cx: sack.Ctx) -> World {
+        cx.window.title = "Last light"
+        cx.window.pause_unfocused = true
+        let w = fresh(pages.Front.new())
+        w.front.begin_with(pages.Settings { captions: true, aloud: .Never })
+        w
+    }
+
+    fn fixed_update(mut w: World, mut cx: sack.Ctx) {
+        System_for_weather(mut w, mut cx)
+        System_for_steer(mut w, mut cx)
+        handle_wood(mut w, mut cx)
+        w.phys.stand_on(w.terrain, w.transform)
+        liquid.step_with(mut w.liquid, w.transform, mut w.phys, mut cx, sea: .Some(w.sea))
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+        fx.step3(mut w.fx, w.transform, mut cx)
+        finish(mut w, mut cx)
+    }
+
+    fn update(mut w: World, mut cx: sack.Ctx) {
+        w.store.exchange(mut cx)
+        w.fx.stage.hand_over()
+        show_pages(mut w, mut cx)
+    }
+
+    fn draw(w: World, mut cx: sack.Ctx) {
+        System_for_paint(w, mut cx)
+        sack.draw_meshes(mut cx, w.transform, w.mesh)
+    }
+}
+
+@derive(System)
+fn weather(mut trip: Trip, mut beacons: sack.Store<Beacon>, mut playing: sack.Store<fx.Playing>, rain_cloud: Option<sack.Id>, mut audio: sack.Audio, time: sack.Time) {
+    trip.seconds += time.dt
+    trip.message_left = std.f32.max(trip.message_left - time.dt, 0.0)
+    let cycle = trip.seconds % 42.0
+    let rainy = cycle >= 25.0 && cycle < 36.0
+    if rainy && !trip.rain {
+        trip.message = "Rain is coming. Feed the beacons before their embers fade."
+        trip.message_left = 6.0
+    }
+    trip.rain = rainy
+    if rain_cloud is .Some(e) { playing.edit(e) { mut p => p.on = rainy } }
+    trip.lit = 0
+    sack.each(mut beacons) { e, mut b =>
+        let was = b.fuel > 0.0
+        b.fuel = std.f32.max(b.fuel - time.dt * if rainy { 4.0 } else { 1.0 }, 0.0)
+        if was && b.fuel == 0.0 {
+            audio.play(HISS)
+            trip.message = "Beacon ${b.number} went out. Bring another piece of wood."
+            trip.message_left = 6.0
+        }
+        if b.fuel > 0.0 { trip.lit += 1 }
+        playing.edit(e) { mut p => p.on = b.fuel > 0.0 }
+    }
+}
+
+@derive(System)
+fn steer(mut mover: sack.Store<phys3.Mover>, mut transform: sack.Store<sack.Transform3>, hero: Option<sack.Id>, mut trip: Trip, liquid: liquid.Part, input: sack.Input, time: sack.Time) {
+    let .Some(e) = hero else { return }
+    let at = if transform.get(e) is .Some(t) { t.pos } else { return }
+    let way = input.move_dir()
+    trip.wet = if liquid.height(at) is .Some(y) { at.y - 0.9 < y } else { false }
+    let speed: f32 = if trip.wet { 1.4 } else { 3.6 }
+    if way.length() > 0.05 { trip.facing = math.Vec3.new(way.x, 0.0, -way.y).normalize_or_zero() }
+    mover.edit(e) { mut m =>
+        m.velocity.x = way.x * speed
+        m.velocity.z = -way.y * speed
+        if !m.grounded { m.velocity.y -= 9.81 * time.dt } else if JUMP.pressed(input) { m.velocity.y = 4.2 }
+    }
+    if at.y < -4.0 || at.x.abs() > 15.0 || at.z.abs() > 15.0 {
+        transform.edit(e) { mut t => t.pos = math.Vec3.new(0.0, height(0.0, 8.0) + 1.0, 8.0) }
+        mover.edit(e) { mut m => m.velocity = math.Vec3.ZERO }
+        trip.message = "The tide returns you to the south shore."
+        trip.message_left = 5.0
+    }
+}
+
+/// The physical hand stays in the fixed hook. Feeding consumes one held log near a beacon.
+fn handle_wood(mut w: World, mut cx: sack.Ctx) {
+    let .Some(hero) = w.hero else { return }
+    let at = if w.transform.get(hero) is .Some(t) { t.pos } else { return }
+    let target = at.add(w.trip.facing.scale(0.95)).add(math.Vec3.new(0.0, 0.25, 0.0))
+    if THROW.pressed(cx.input) && w.hand.held().is_some() {
+        w.hand.throw(mut w.phys, w.trip.facing.scale(40.0).add(math.Vec3.Y.scale(15.0)))
+        cx.audio.play(TOSS)
+        w.trip.message = "Thrown. You can lift the wood again."
+        w.trip.message_left = 3.0
+    }
+    if LIFT.pressed(cx.input) {
+        if w.hand.held() is .Some(log) {
+            let near: Option<sack.Id> = .None
+            let reach: f32 = 2.3
+            sack.read2(w.beacons, w.transform) { e, _, t => if at.distance(t.pos) < reach { near = .Some(e) } }
+            if near is .Some(beacon) {
+                w.hand.drop(mut w.phys)
+                cx.kills.add(log)
+                w.beacons.edit(beacon) { mut b => b.fuel = std.f32.min(b.fuel + 85.0, 150.0) }
+                w.fx.playing.edit(beacon) { mut p => p.on = true }
+                let fire_at = if w.transform.get(beacon) is .Some(t) { t.pos.add(math.Vec3.Y.scale(0.7)) } else { at }
+                w.fx.stage.burst(w.signal, sack.Transform3.at(fire_at))
+                cx.audio.play(IGNITE, volume: 0.4)
+                cx.haptics.rumble(high: 0.5, seconds: 0.12)
+                w.trip.delivered += 1
+                w.trip.message = "A light against the dark. Find the next beacon."
+                w.trip.message_left = 5.0
+            } else {
+                w.hand.drop(mut w.phys)
+                w.trip.message = "Set down. Stand beside a stone beacon to feed it."
+                w.trip.message_left = 4.0
+            }
+        } else {
+            let got = w.hand.pick_nearest(mut w.phys, at, target, w.supplies) { item => item.loose }
+            if got.is_some() {
+                cx.audio.play(PICKUP)
+                w.trip.message = "Carrying driftwood. Lift beside a beacon to feed it."
+            } else { w.trip.message = "No driftwood within reach. Look for the pale brown logs." }
+            w.trip.message_left = 5.0
+        }
+    }
+    w.hand.update(mut w.phys, target, cx.time)
+    if w.hand.released() is .Some(reason) && reason != phys3.Release.Dropped && reason != phys3.Release.Thrown {
+        w.trip.message = "The log slipped: ${reason.text()}."
+        w.trip.message_left = 4.0
+    }
+}
+
+fn finish(mut w: World, mut cx: sack.Ctx) {
+    let lit: u64 = 0
+    sack.read(w.beacons) { _, b => if b.fuel > 0.0 { lit += 1 } }
+    w.trip.lit = lit
+    if lit == 3 {
+        let previous = best(cx.save)
+        if previous == 0.0 || w.trip.seconds < previous { cx.save.write("best_time", w.trip.seconds) }
+        w.front.end("All three beacons are burning. The island is safe tonight.")
+    } else if w.trip.seconds >= LIMIT { w.front.end("Night fell before all three beacons could be lit. Try another route.") }
+}
+
+@derive(System)
+fn paint(transform: sack.Store<sack.Transform3>, beacons: sack.Store<Beacon>, hero: Option<sack.Id>, trip: Trip, hand: phys3.Hold, mut scene: sack.Scene) {
+    let at = if hero is .Some(e) && transform.get(e) is .Some(t) { t.pos } else { math.Vec3.new(0.0, 1.0, 8.0) }
+    scene.look(at.add(math.Vec3.new(0.0, 7.5, 10.0)), at.add(math.Vec3.new(0.0, 0.0, -1.7)))
+    scene.day(18.5 + 2.4 * std.f32.min(trip.seconds / LIMIT, 1.0), sack.Almanac { latitude: 35.0, night: 1.0 })
+    scene.sky.clouds = if trip.rain { 0.9 } else { 0.45 }
+    scene.sky.storm = if trip.rain { 0.65 } else { 0.0 }
+    scene.sky.fog = if trip.rain { 0.16 } else { 0.04 }
+    // A raincoat, a head, and two boots, built only from the engine's own shapes.
+    let coat = at.add(math.Vec3.new(0.0, -0.1, 0.0))
+    scene.model(sack.BOX, sack.Transform3.at(coat), stretch: math.Vec3.new(0.55, 0.9, 0.4), color: sack.Color.rgb(0.95, 0.54, 0.08))
+    scene.model(sack.BALL, sack.Transform3.at(at.add(math.Vec3.Y.scale(0.58))), stretch: math.Vec3.new(0.43, 0.43, 0.43), color: sack.Color.rgb(0.65, 0.38, 0.21))
+    for x in [-0.17f32, 0.17] {
+        scene.model(sack.BOX, sack.Transform3.at(at.add(math.Vec3.new(x, -0.68, 0.0))), stretch: math.Vec3.new(0.19, 0.4, 0.3), color: sack.Color.rgb(0.08, 0.09, 0.12))
+    }
+    for side in [-0.3f32, 0.3] {
+        if hand.held().is_some() {
+            let arm = sack.Transform3.at(at.add(math.Vec3.new(side, 0.25, 0.0)).add(trip.facing.scale(0.4)))
+            arm.look_at(arm.pos.add(trip.facing))
+            scene.model(sack.BOX, arm, stretch: math.Vec3.new(0.13, 0.15, 0.75), color: sack.Color.rgb(0.95, 0.54, 0.08))
+            scene.model(sack.BALL, sack.Transform3.at(at.add(math.Vec3.new(side, 0.25, 0.0)).add(trip.facing.scale(0.8))), stretch: math.Vec3.new(0.15, 0.15, 0.15), color: sack.Color.rgb(0.65, 0.38, 0.21))
+        } else {
+            scene.model(sack.BOX, sack.Transform3.at(at.add(math.Vec3.new(side, -0.1, 0.0))), stretch: math.Vec3.new(0.13, 0.65, 0.17), color: sack.Color.rgb(0.95, 0.54, 0.08))
+        }
+    }
+    sack.read2(beacons, transform) { _, b, t =>
+        let flame = t.pos.add(math.Vec3.Y.scale(0.7))
+        scene.model(sack.BOX, sack.Transform3.at(t.pos.add(math.Vec3.new(-0.7, 0.6, 0.0))), stretch: math.Vec3.new(0.08, 2.2, 0.08), color: sack.Color.rgb(0.3, 0.2, 0.12))
+        scene.model(sack.BOX, sack.Transform3.at(t.pos.add(math.Vec3.new(-0.4, 1.4, 0.0))), stretch: math.Vec3.new(0.6, 0.35, 0.05), color: if b.fuel > 0.0 { sack.Color.rgb(0.45, 1.0, 0.55) } else { sack.Color.rgb(0.95, 0.62, 0.16) })
+        for side in [-0.22f32, 0.22] {
+            scene.model(sack.BOX, sack.Transform3.at(t.pos.add(math.Vec3.new(0.0, 0.5, side))), stretch: math.Vec3.new(0.9, 0.16, 0.18), color: sack.Color.rgb(0.2, 0.12, 0.06))
+        }
+        if b.fuel > 0.0 {
+            scene.light(sack.Light.campfire(), sack.Transform3.at(flame))
+            // A visible ember underneath the particles also reads clearly in a CPU sketch.
+            scene.model(sack.BALL, sack.Transform3.at(flame), stretch: math.Vec3.new(0.3, 0.4, 0.3), color: sack.Color.rgb(1.0, 0.35, 0.04))
+        }
+    }
+}
+
+pub fn best(save: sack.Save) -> f32 { save.read<f32>("best_time") ?? 0.0 }
+
+fn show_pages(mut w: World, mut cx: sack.Ctx) {
+    let trip = w.trip
+    let carrying = w.hand.held().is_some()
+    let record = best(cx.save)
+    let note = if record > 0.0 { "Best crossing: ${record.to_u64()} seconds" } else { "Three beacons. One island. Before the last light is gone." }
+    let look = pages.Look {
+        title: "Last light"
+        line: "Carry driftwood to all three stone beacons before night falls. Rain burns through their fuel."
+        note
+        lost: "The beacons of this crossing will be lost."
+        actions: [LIFT, THROW, JUMP]
+        loading: pages.progress(w.store)
+    }
+    let marks: Vec<(u64, f32)> = []
+    sack.read(w.beacons) { _, b => marks.push((b.number, b.fuel)) }
+    let _ = w.front.show<()>(mut cx, look) { mut v =>
+        v.col(at: .TopLeft, gap: 5.0) { mut v =>
+            v.heading("LAST LIGHT")
+            v.text("${trip.lit} / 3 BEACONS    ${std.f32.max(LIMIT - trip.seconds, 0.0).to_u64()} s until night")
+            for (number, fuel) in marks {
+                let name = match number { 1 => "South", 2 => "West hill", _ => "East ridge" }
+                v.text(if fuel > 0.0 { "${name}: burning (${fuel.to_u64()} fuel)" } else { "${name}: dark" })
+            }
+            v.text(if carrying { "CARRYING DRIFTWOOD" } else { "Hands empty" })
+            if trip.wet { v.text("Wading: slower in the pool") }
+            if trip.rain { v.text("RAIN: beacons lose fuel faster") }
+        }
+        v.col(at: .BottomLeft, gap: 4.0) { mut v =>
+            if trip.message_left > 0.0 { v.text(trip.message) }
+            v.text("WASD / arrows / left stick: walk    E / left click / A: lift or feed")
+            v.text("Q / right click / X: throw    Space / Y: jump    Escape / Start: pause")
+        }
+    }
+    if w.front.begins() { w = fresh(w.front.take()) }
+}
+
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, light.Dynamic(light.Options { tier: .Low }), air.Outdoors(air.Options { tier: .Low }), ground.Show, liquid.Show, scenery.Scenery, screen.Screen } {
+        platform.play_with<World>("last_light", platform.DesktopOptions {}) { w =>
+            screen.show(w.front.ui)
+            ground.show(w.terrain, w.transform, ground.Style {
+                high: 0.65, height_fade: 0.8,
+                layers: [
+                    ground.Layer { color: sack.Color.rgb(0.5, 0.4, 0.25), roughness: 0.98 }
+                    ground.Layer { color: sack.Color.rgb(0.12, 0.25, 0.12), roughness: 0.9 }
+                ]
+            })
+            liquid.show(w.liquid, w.transform)
+            liquid.show_sea(w.sea)
+            scenery.show(scenery.Shown { effects: .Some(w.fx.stage) })
+        }
+    }
+}
