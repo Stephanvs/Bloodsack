@@ -16,11 +16,15 @@ parser.add_argument('--base', type=Path, required=True)
 parser.add_argument('--candidate', type=Path, required=True)
 parser.add_argument('--widths', default='1,2,3,all')
 parser.add_argument('--steps', type=int, default=240)
+parser.add_argument('--cases', default='heap:2000,dolls:160')
 parser.add_argument('--out', type=Path, required=True)
 args = parser.parse_args()
 if not 1 <= args.steps <= 2400:
     parser.error('--steps must be between 1 and 2400')
 widths = [os.cpu_count() or 1 if value == 'all' else int(value) for value in args.widths.split(',')]
+cases = [(scene, int(count)) for scene, count in (part.split(':', 1) for part in args.cases.split(','))]
+if not cases or any(scene not in ['heap', 'dolls'] or count < 1 for scene, count in cases):
+    parser.error('--cases must contain positive heap:COUNT or dolls:COUNT pairs')
 if not widths or min(widths) < 1:
     parser.error('--widths must contain positive integers or all')
 executables = [(args.base / 'archive.exe').resolve(), (args.candidate / 'archive.exe').resolve()]
@@ -37,7 +41,7 @@ def read_exact(stream, size):
         size -= len(data)
     return b''.join(chunks)
 
-for scene, count in [('heap', 2000), ('dolls', 160)]:
+for scene, count in cases:
     for width in widths:
         started = time.perf_counter()
         children = [subprocess.Popen([str(exe), scene, str(count), str(args.steps)], cwd=exe.parent,

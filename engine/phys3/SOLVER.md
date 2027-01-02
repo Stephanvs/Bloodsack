@@ -53,19 +53,21 @@ A soft contact gives way by the force on it over the mass it holds and the squar
 
 **What does not help.** Stiffer springs for loaded contacts alone, with the same substeps: every tower rocks, and most fall. More substeps with stiffer springs for all: towers stand, and heaps rock for ever, because each small change of a contact now meets a stiff spring. With 8 substeps 13 of 36 bowls of mixed shapes came to rest, and with 4 it was 35.
 
-**What does.** Each contact remembers how far its load would press it in. When that is 3 mm, the things around it take twice the substeps, and at 10 mm four times. Those are all that touch each other there, directly or through others. They get a block of their own, which shares no body with another one, and up to 1,024 of them can. When there are more, or when the space has joints, the whole space takes more. Only then can a spring be stiff without rocking, and only the contacts that carry much get such a spring, as stiff as their own load asks for. The load counts slowly, and at first only between bodies that hardly move against each other, so that a heap that lands does not ask for help.
+**What does.** Each contact remembers how far its load would press it in. When that is 4.5 mm, the things around it take twice the substeps, and at 15 mm four times. They go back below 2.7 and 9 mm, so a load near a limit does not switch every step. Those are all that touch each other there, directly or through others. They get a block of their own, which shares no body with another one, and up to 1,024 of them can. When there are more, or when the space has joints, the whole space takes more. Only then can a spring be stiff without rocking, and only the contacts that carry much get such a spring, as stiff as their own load asks for. The load counts slowly. A contact moving faster than 0.05 m/s times its load divided by 4.5 mm, or 0.05 m/s if larger, keeps the help it already has instead of asking for more. A very heavy load can therefore ask while moving; a landing heap does not ask merely for its first large impulse.
 
-Twenty-four towers each, 20 seconds, with crates of 300 kg that stand up to a centimetre beside each other, and with no setting:
+Twenty-four starts for each tower, twenty seconds, with metre crates of 300 kg that stand up to a centimetre beside each other, and no setting. Sinking here is the deepest final contact overlap, not the top crate's total sag. These are matched starts measured on 2027-01-02; both rules keep all 120 towers standing.
 
-| Tower | Before: fell | Now: fell | Now: sinks at most, mm |
-|---|---|---|---|
-| 20 crates | 0 of 8, sinks 4.1 mm | 0 | 1.1 |
-| 30 crates | 4 of 8 | 0 | 2.1 |
-| 20 crates under the weight of 10 | 0 of 8, sinks 6.2 mm | 0 | 2.1 |
-| 3 crates under the weight of 100 | 0 of 8, sinks 23.9 mm | 0 | 4.2 |
-| 10 crates under the weight of 100 | 8 of 8 | 0 | 8.0 |
+| Tower | Old 3/10 mm: sinks at most, mm | New 4.5/15 mm: sinks at most, mm |
+|---|---:|---:|
+| 20 crates | 1.136 | 1.159 |
+| 30 crates | 2.109 | 1.774 |
+| 20 crates under the weight of 10 | 2.226 | 1.891 |
+| 3 crates under the weight of 100 | 4.258 | 4.083 |
+| 10 crates under the weight of 100 | 4.608 | 8.089 |
 
-**What it costs.** Nothing for a pile of 300 boxes or for towers of five, which end in the same bits as without it. In a rain of 5,000 boxes the solver does 1.2 percent more. A tower of 20 crates takes 18 microseconds a step where it took 13. A deep heap of 1,000 boxes does carry much: its solver does a little more than twice the work on average. When a strained contact lies between two blocks, or when the space has joints, all of the space goes along.
+**What it costs.** The new limits reduce normal-point solve passes per step from 65,043 to 44,951 in the retained mixed heap of 1,000 bodies (30.9%) and from 147,955 to 133,092 at 2,000 (10.0%). Rain of 5,000 changes from 217,176 to 217,251, and the 20-crate tower from 1,274 to 1,268. These are exact work counts, not clock measurements. Raising the independent-body cap makes the threshold change worse in the larger heap, so the cap stays at 1,024.
+
+The saving accepts up to 3.889 mm more sinking in a matched tower. All 36 mixed bowls still come to rest, and the five unslept towers have 0.461 mm of sway in the final ten seconds of a minute, versus 0.379 mm before. At 6/20 mm, four of the heavy ten-crate towers fall. The focused seed-2 regression guards that limit. The [complete matrix, raw observations and reproduction commands](../../docs/design/research/phys3-finer-steps.md) retain the rejected rules too. Recordings still load, but simulations with loaded contacts can now develop differently.
 
 ## Joints
 
