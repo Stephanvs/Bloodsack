@@ -25,15 +25,19 @@ function observe(){
         Reflect.apply(original,this,[finished,frame]);this.presented.then(()=>{
           trace.firstCanvas??=performance.now();
           if(!frame.basic)trace.firstLoading??=performance.now();
-          if(frame.basic)trace.firstGame??=this.firstGamePictureMs;
-          if(h.widgets?.some(w=>w.label==='Play'&&w.enabled))trace.firstTitle??=performance.now();
+          const entries=()=>[...new Set([...frame.pipelines].flatMap(p=>[p.vs?.entry,p.fs?.entry].filter(Boolean)))];
+          if(frame.basic&&trace.firstGame===undefined){trace.firstGame=this.firstGamePictureMs;trace.firstGameEntries=entries();}
+          if(h.widgets?.some(w=>w.label==='Play'&&w.enabled)&&trace.firstTitle===undefined){
+            trace.firstTitle=performance.now();trace.firstTitleEntries=entries();
+            trace.pendingAtTitle=[...this.pipelineCache].filter(([,p])=>p.state==='pending').map(([key])=>JSON.parse(key)[2].map(s=>s[1]));
+          }
         });
       };}
       return result;
     };
   }});
 }
-const method='Fresh sack new --3d project, authored game unchanged. Three alternating before/after rounds; one fresh muted Edge profile per mode/round, then same-profile warm HTTP-cache visit. System/driver caches retained. 1280x720/native scene quality and ordinary player loop. Explicit widget inspection every 100ms locates Play; GPU-completed presentation marks title readiness, then actual mouse input must enter Play. Run restore is disabled only by the diagnostic so warm visits start the same game. No screenshots/readbacks. All timing through card.py. '+(settleClose?'Before closing each visit, current pending pipeline requests finish; headline picture/title times are already recorded.':'Each visit closes immediately after the Play click is accepted.');
+const method='Same authored game in matched before/after deliveries. Three alternating before/after rounds; one fresh muted Edge profile per mode/round, then same-profile warm HTTP-cache visit. System/driver caches retained. 1280x720/native scene quality and ordinary player loop. Explicit widget inspection every 100ms locates Play; GPU-completed presentation marks title readiness, then actual mouse input must enter Play. Run restore is disabled only by the diagnostic so warm visits start the same game. No screenshots/readbacks. All timing through card.py. '+(settleClose?'Before closing each visit, current pending pipeline requests finish; headline picture/title times are already recorded.':'Each visit closes immediately after the Play click is accepted.');
 try{
   for(let round=1;round<=3;round++)for(const [mode,delivery]of(round%2?[['before',before],['after',after]]:[['after',after],['before',before]])){
     root=resolve(delivery);await withEdge(async c=>{

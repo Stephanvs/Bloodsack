@@ -1,80 +1,8 @@
-#define GROUND_LAYERS
-#include "ground.slangh"
-
-FRAGMENT_SAMPLED(Sampler2D, color0, 0);
-FRAGMENT_SAMPLED(Sampler2D, normal0, 1);
-FRAGMENT_SAMPLED(Sampler2D, height0, 2);
-FRAGMENT_SAMPLED(Sampler2D, color1, 3);
-FRAGMENT_SAMPLED(Sampler2D, normal1, 4);
-FRAGMENT_SAMPLED(Sampler2D, height1, 5);
-FRAGMENT_SAMPLED(Sampler2D, color2, 6);
-FRAGMENT_SAMPLED(Sampler2D, normal2, 7);
-FRAGMENT_SAMPLED(Sampler2D, height2, 8);
-FRAGMENT_SAMPLED(Sampler2D, color3, 9);
-FRAGMENT_SAMPLED(Sampler2D, normal3, 10);
-FRAGMENT_SAMPLED(Sampler2D, height3, 11);
-#ifdef PAGE_LAYERS
-#include "pages.slangh"
-FRAGMENT_STORAGE(StructuredBuffer<uint>, page_raw, 12);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, page_table, 13);
-FRAGMENT_UNIFORM(PageField, page_field, 2);
-#else
-FRAGMENT_STORAGE(StructuredBuffer<float>, painted, 12);
+#include "layer_basis.slangh"
+#ifdef SACK_WGSL
+#include "layer_means.slangh"
 #endif
 
-float4 automatic(float height, float slope)
-{
-    float high = material.layers.x > 1 ? smoothstep(material.ranges.x - material.ranges.y, material.ranges.x + material.ranges.y, height) : 0;
-    float rock = material.layers.x > 2 ? smoothstep(material.ranges.z - material.ranges.w, material.ranges.z + material.ranges.w, slope) : 0;
-    return float4((1 - high) * (1 - rock), high * (1 - rock), rock, 0);
-}
-float4 cell_weights(int2 cell, float4 rules)
-{
-    int n = int(material.grid.x);
-    cell = clamp(cell, 0, n - 1);
-#ifdef PAGE_LAYERS
-    float4 weights = page_paint(page_raw, page_table, page_field, cell);
-#else
-    uint word = asuint(painted[asuint(material.layers.y) + cell.y * n + cell.x]);
-    float4 weights = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255;
-#endif
-    weights *= float4(1, material.layers.x > 1 ? 1 : 0, material.layers.x > 2 ? 1 : 0, material.layers.x > 3 ? 1 : 0);
-    float sum = dot(weights, 1);
-    return weights / max(sum, 1) + rules * (1 - min(sum, 1));
-}
-float4 weights_at(Seen i)
-{
-    float slope = acos(clamp(i.grid.w, -1, 1)) * (180 / PI);
-    float2 metres = i.grid.xy * material.grid.y / 32;
-    float4 rules = automatic(i.grid.z + (broad_noise(metres) - 0.5) * 2, slope + (broad_noise(metres + float2(17, 31)) - 0.5) * 6);
-    float2 at = i.grid.xy - 0.5;
-    int2 cell = int2(floor(at)); float2 f = frac(at);
-    return lerp(lerp(cell_weights(cell, rules), cell_weights(cell + int2(1, 0), rules), f.x),
-                lerp(cell_weights(cell + int2(0, 1), rules), cell_weights(cell + 1, rules), f.x), f.y);
-}
-
-// Host images are sRGB textures. Recover their original numeric bytes for normal and height data.
-float3 data_value(float3 value, float kind)
-{
-    if (kind != 1) return value;
-    return lerp(value * 12.92, 1.055 * pow(max(value, 0), 1 / 2.4) - 0.055, step(0.0031308, value));
-}
-// The CPU in weights.blood uses these same wrapping integer rounds, including negative cells.
-uint2 cell_hash(int2 cell)
-{
-    uint2 v = uint2(cell) * 1664525u + 1013904223u;
-    v.x += v.y * 1664525u; v.y += v.x * 1664525u;
-    v ^= v >> 16u;
-    v.x += v.y * 1664525u; v.y += v.x * 1664525u;
-    return v ^ (v >> 16u);
-}
-float hash_cell(float2 cell) { return float(cell_hash(int2(cell)).x >> 8u) * (1.0 / 16777216.0); }
-float broad_noise(float2 at)
-{
-    float2 cell = floor(at), f = frac(at); f = f * f * (3 - 2 * f);
-    return lerp(lerp(hash_cell(cell), hash_cell(cell + float2(1, 0)), f.x),
-                lerp(hash_cell(cell + float2(0, 1)), hash_cell(cell + 1), f.x), f.y);
-}
 float2 tile_offset(float2 cell)
 {
     return float2(cell_hash(int2(cell)) >> 8u) * (17.0 / 16777216.0);
@@ -322,5 +250,15 @@ Out ground_layer_fs(Seen i)
     }
     o.surface = float4(fold(n), clamp(roughness, 0.045, 1), 1);
     o.albedo = float4(rgb, 0);
+#ifdef SACK_WGSL
+    // Both programs meet at the same per-layer means before fine relief fades in.
+    float arrival = saturate(material.color.r);
+    if (arrival < 1) {
+        Out mean = layer_mean(i);
+        o.albedo.rgb = lerp(mean.albedo.rgb, rgb, arrival);
+        o.surface.xy = fold(normalize(lerp(normalize(i.normal), n, arrival)));
+        o.surface.z = lerp(mean.surface.z, o.surface.z, arrival);
+    }
+#endif
     return o;
 }
