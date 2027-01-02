@@ -74,18 +74,64 @@ sack tiles --level assets/mine.level --entity room.floor --set mine.tiles --out 
 
 The default field is `plan`; use `--field another_name` when needed. Prefabs and overrides are expanded without starting the game. Unicode signs and automatic tiles keep the ordinary map's coordinates and paint order. Shared automatic-ground memberships need a pure chunk function instead. `sack check` and `sack bake` validate tile sources a page at a time. Version one accepts square grids, up to 16 layers and 21,845 layer pages; an unsupported source says how to change it.
 
-For collision, put streams in an author-owned store beside their transforms and use the same call as an ordinary map:
+For collision, put the stream in a store beside its transform and use the same call as for an ordinary map. The map entity needs no Body or Chain:
 
+<!-- program: tile_stream_floor -->
 ```blood
-pub maps: sack.Store<worlds.TileStream> = sack.Store.new()
-pub transform: sack.Store<sack.Transform2> = sack.Store.new()
-pub phys: phys2.Part = phys2.Part {}
-// Give the map entity a Transform2 and a TileStream; no Body or Chain is needed.
-// In update or late_update, after every camera:
-sack.each(mut w.maps) { _, mut map => map.follow(mut cx) }
-// In fixed_update, after adding bodies or changing their places:
-w.phys.stand_on_tiles(mut w.maps, w.transform)
-phys2.step(mut w.phys, mut w.transform, mut cx)
+namespace guide.mine_floor
+
+@derive(sack.Entity)
+pub struct Mine {
+    pub map: worlds.TileStream
+    pub transform: sack.Transform2 = sack.Transform2 {}
+}
+
+@derive(sack.Entity)
+pub struct Miner {
+    pub transform: sack.Transform2
+    pub mover: phys2.Mover = phys2.Mover.of(phys2.Shape.capsule(height: 0.9, radius: 0.35))
+}
+
+@derive(sack.World)
+pub struct Dig {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub maps: sack.Store<worlds.TileStream> = sack.Store.new()
+    pub phys: phys2.Part = phys2.Part {}
+    pub new_mines: sack.Spawns<Mine> = sack.Spawns.new()
+    pub new_miners: sack.Spawns<Miner> = sack.Spawns.new()
+}
+
+impl sack.Game for Dig {
+    fn start(mut cx: sack.Ctx) -> Dig {
+        cx.camera.fit(math.Vec2.new(24.0, 13.5))
+        let w = Dig {}
+        w.new_mines.add(Mine { map: worlds.TileStream.open("mine/mine.tile-index") })
+        w.new_miners.add(Miner { transform: sack.Transform2.at(math.Vec2.new(2.0, 3.0)) })
+        w
+    }
+    fn fixed_update(mut w: Dig, mut cx: sack.Ctx) {
+        sack.each(mut w.phys.mover) { _, mut m =>
+            m.velocity.x = 6.0 * cx.input.move_side()
+            m.velocity.y = if m.grounded { 0.0 } else { m.velocity.y - 28.0 * cx.time.dt }
+        }
+        // After adding bodies or changing their places, and before the step.
+        w.phys.stand_on_tiles(mut w.maps, w.transform)
+        phys2.step(mut w.phys, mut w.transform, mut cx)
+    }
+    fn late_update(mut w: Dig, mut cx: sack.Ctx) {
+        // Once for each picture, after every camera has its place.
+        sack.each(mut w.maps) { _, mut map => map.follow(mut cx) }
+    }
+    fn draw(w: Dig, mut cx: sack.Ctx) { if w.maps.one() is .Some(map) { map.draw(mut cx) } }
+}
+
+test "without its ground the miner waits in the air, and the game says what is missing" {
+    let t = sack.headless<Dig>()
+    t.step(120)
+    assert t.world.transform.get(t.world.phys.mover.first() ?? worlds.nobody()) is .Some(p) && p.pos.y == 3.0
+    assert t.problem_text().contains("mine.tile-index")
+}
 ```
 
 A streamed layer uses its source cell size, layer offset and map entity's `Transform2`. Collision needs parallax `[1, 1]` and scale `[1, 1]`. Use the map entity's `Transform2` as `TileStyle.place` for follow and draw; the defaults match at the origin. A mismatched placement or invalid layer is named. With a custom physics duration, pass the same `seconds` to `stand_on_tiles(..., seconds: seconds)` and `phys2.step_for`. Refresh every collision layer before every step. An ordinary `TileMap` keeps its existing path and call.
