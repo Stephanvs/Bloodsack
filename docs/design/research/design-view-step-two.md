@@ -85,7 +85,7 @@ folder. It preserves those artifacts and its build data for inspection.
 - The inspector package passes 81 cases, with 79 executed and 2 cached. The added
   review-boundary regression then passes with the four source-review cases.
 - Eleven copy-generator cases pass, including source-template isolation and
-  quaternion/source controls in the generated copy.
+  the generated platform startup adapter.
 - Fifteen generated source and native host cases pass, including comments inside
   coordinate lists, multiple missing fields, defaults, prefab instances, local
   children, picture scale, diagnostic filenames and filesystem guards.
@@ -94,6 +94,9 @@ folder. It preserves those artifacts and its build data for inspection.
 - Five isolated intentional breaks fail at their expected assertions, with zero
   compiler refusals: coordinate-byte replacement, one new placement block,
   external-original protection, review-before-Save and metadata shape exclusion.
+- After rebasing onto the joined branch, a fresh generated inspector copy passes
+  its check, inspector tests and live-effect tests. The saved-placement and
+  ordinary-replay witness passes again with the rebased generator.
 
 `python tools/core/design_view.py SACK` generates native 1600 by 900 offscreen
 captures: Hopper's reviewed source diff, the guide yard with a 3D Turn ring and
@@ -107,7 +110,8 @@ One ordinary native `--dev` 3D starter was built before and after replacing only
 data stayed the same. PE sizes were read once for each executable; this is a
 size comparison, with no timing claim. The measured codec change was
 `f79409f2c7539b0db3f2b8f0ae486f44ae5b29bcac0e0c6c50853924296f97e5`
-before its rebase, equivalent to the step-two quaternion codec.
+before its rebase. Its field-codec source blob is identical to the final codec
+commit `994c68e13c1159d3d7b08eadc76598bcb7968497fda76115e4ac0ae194e92e5c`.
 
 | Bytes | Before | After | Change |
 |---|---:|---:|---:|
