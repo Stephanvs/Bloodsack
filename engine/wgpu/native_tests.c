@@ -103,6 +103,53 @@ static void shader_lifetime(uint32_t id) {
     printf("PASS pipeline metadata survives shader handle release\n");
 }
 
+static void array_pixels(uint32_t id) {
+    Card *c = &cards[id];
+    uint32_t errors = c->errors;
+    uint32_t source_spec[] = {16, 8, 2, 1, 3, 5, 1, 3}, target_spec[] = {8, 4, 2, 1, 3, 1, 1, 3};
+    uint32_t source = sack_wgpu_create(id, TEXTURE, source_spec, 8, NULL, 0);
+    uint32_t target = sack_wgpu_create(id, TEXTURE, target_spec, 8, NULL, 0);
+    assert(source && target);
+    const uint8_t colours[3][4] = {{255, 32, 8, 255}, {8, 220, 48, 255}, {20, 40, 240, 255}};
+    uint8_t input[3 * 16 * 8 * 4];
+    uint32_t commands[34], used = 0;
+    for (uint32_t layer = 0; layer < 3; layer++) {
+        for (unsigned i = 0; i < 16 * 8; i++)
+            memcpy(input + (layer * 16 * 8 + i) * 4, colours[layer], 4);
+        uint32_t upload[] = {2, 7, source, 0, layer, 0, 8, layer * 512, 512};
+        memcpy(commands + used, upload, sizeof upload);
+        used += sizeof upload / sizeof *upload;
+    }
+    uint32_t copies[] = {23, 1, source, 24, 2, source, target};
+    memcpy(commands + used, copies, sizeof copies);
+    used += sizeof copies / sizeof *copies;
+    assert(used == sizeof commands / sizeof *commands);
+    await_ticket(id, sack_wgpu_submit(id, commands, used, input, sizeof input));
+    unsigned checked = 0;
+    for (unsigned image = 0; image < 2; image++) {
+        uint32_t texture = image ? target : source;
+        unsigned mips = image ? 1 : 5;
+        for (uint32_t layer = 0; layer < 3; layer++) {
+            for (uint32_t mip = 0; mip < mips; mip++) {
+                uint32_t read[] = {mip, layer};
+                uint32_t ticket = sack_wgpu_read(id, 2, texture, read, 2);
+                await_ticket(id, ticket);
+                uint8_t output[512];
+                int32_t bytes = sack_wgpu_take(id, ticket, output, sizeof output);
+                assert(bytes > 0 && bytes % 4 == 0);
+                for (int32_t i = 0; i < bytes; i++)
+                    assert(abs((int)output[i] - colours[layer][i % 4]) <= 1);
+                checked++;
+            }
+        }
+    }
+    assert(checked == 18 && c->errors == errors);
+    sack_wgpu_drop(id, TEXTURE, source);
+    sack_wgpu_drop(id, TEXTURE, target);
+    assert(!c->live);
+    puts("PASS array mipmaps and resized blit: 3 distinct slices, 18 checked subresources");
+}
+
 static void submissions(uint32_t id) {
     Card *c = &cards[id];
     uint32_t errors = c->errors;
@@ -150,6 +197,7 @@ int main(int argc, char **argv) {
     uint32_t id = ready_card();
     slots(id);
     pixels(id);
+    array_pixels(id);
     shader_lifetime(id);
     if (argc > 1 && strcmp(argv[1], "--stress") == 0)
         submissions(id);

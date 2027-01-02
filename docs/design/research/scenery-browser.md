@@ -118,9 +118,14 @@ collision uniform is fully bound even before a view exists.
 Sprite-array mip generation and resized blits preserve every slice in the
 browser host: three distinct colours across five mips and a smaller array
 produce [18 checked subresources](scenery-browser/array-mips.json), all with
-zero texel error. Native WebGPU still refuses these arrays; its separate
-backend repair follows this browser proof. Native Direct3D12 supplies the
-references above.
+zero texel error. The separate native WebGPU repair now draws each array slice
+through its own 2D views, reusing the existing format pipeline. Its host test
+checks the same 18 subresources within 1/255, with no added validation errors;
+existing mip cache, handles, lifetime and close checks still pass.
+[Native host results](scenery-browser/native-array.txt) and
+[13 native WGSL/Direct3D12 budget cases](scenery-browser/native-budgets.json)
+exercise the actual Vfx sprite-array consumer. Native Direct3D12 supplies the
+pictures above. Volume and cube blits remain unsupported.
 
 ## Reproduce
 

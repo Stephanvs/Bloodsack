@@ -923,8 +923,8 @@ static int groups(Recording *r) {
 }
 // Blits draw a triangle so filtering and colour conversion follow the target format.
 static void stretch(Recording *r, Object *from, Object *to, uint32_t smip, uint32_t dmip) {
-    if (from->n[3] || to->n[3]) {
-        fail(r->c, "WebGPU blit currently needs flat textures");
+    if (from->n[3] > 1 || to->n[3] > 1 || from->n[4] != to->n[4] || from->n[6] != 1 || to->n[6] != 1) {
+        fail(r->c, "WebGPU blit needs flat or array textures with matching layers and one sample");
         return;
     }
     const char *code = "@group(0) @binding(0) var t:texture_2d<f32>; @group(0) @binding(1) var s:sampler; struct "
@@ -966,30 +966,32 @@ static void stretch(Recording *r, Object *from, Object *to, uint32_t smip, uint3
     }
     WGPURenderPipeline pipe = c->blit_pipelines[target_format];
     WGPUSampler sampler = c->blit_sampler;
-    WGPUTextureView a = view(from, smip, 0, 1), b = view(to, dmip, 0, 1);
-    WGPUBindGroupEntry entries[2] = {{.binding = 0, .textureView = a}, {.binding = 1, .sampler = sampler}};
-    WGPUBindGroupLayout layout = c->blit_layouts[target_format];
-    WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    gd.layout = layout;
-    gd.entryCount = 2;
-    gd.entries = entries;
-    WGPUBindGroup set = wgpuDeviceCreateBindGroup(r->c->device, &gd);
-    WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    color.view = b;
-    color.loadOp = WGPULoadOp_Clear;
-    color.storeOp = WGPUStoreOp_Store;
-    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    rd.colorAttachmentCount = 1;
-    rd.colorAttachments = &color;
-    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(r->encoder, &rd);
-    wgpuRenderPassEncoderSetPipeline(pass, pipe);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, set, 0, NULL);
-    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-    wgpuRenderPassEncoderEnd(pass);
-    wgpuRenderPassEncoderRelease(pass);
-    wgpuBindGroupRelease(set);
-    wgpuTextureViewRelease(a);
-    wgpuTextureViewRelease(b);
+    for (uint32_t layer = 0; layer < from->n[4]; layer++) {
+        WGPUTextureView a = view(from, smip, layer, 1), b = view(to, dmip, layer, 1);
+        WGPUBindGroupEntry entries[2] = {{.binding = 0, .textureView = a}, {.binding = 1, .sampler = sampler}};
+        WGPUBindGroupLayout layout = c->blit_layouts[target_format];
+        WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        gd.layout = layout;
+        gd.entryCount = 2;
+        gd.entries = entries;
+        WGPUBindGroup set = wgpuDeviceCreateBindGroup(r->c->device, &gd);
+        WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        color.view = b;
+        color.loadOp = WGPULoadOp_Clear;
+        color.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rd.colorAttachmentCount = 1;
+        rd.colorAttachments = &color;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(r->encoder, &rd);
+        wgpuRenderPassEncoderSetPipeline(pass, pipe);
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, set, 0, NULL);
+        wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(pass);
+        wgpuRenderPassEncoderRelease(pass);
+        wgpuBindGroupRelease(set);
+        wgpuTextureViewRelease(a);
+        wgpuTextureViewRelease(b);
+    }
 }
 // Decode uploads in order, then retain submitted resources through WebGPU references.
 uint32_t sack_wgpu_submit(uint32_t id, const uint32_t *words, size_t count, const uint8_t *data, size_t bytes) {

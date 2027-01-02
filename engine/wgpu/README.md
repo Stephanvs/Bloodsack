@@ -44,7 +44,8 @@ GPU mapping and completion never block in the host. Native Blood polls tickets
 with CPU yields. On a browser, synchronous reads and `submit_and_wait` fail
 with an explanation of the ticket path. `Gpu.wait` returns at once there.
 `gpu.Readback.take` already checks readiness. Hardware rays and wireframe are
-unsupported; mipmaps and blits currently need flat textures. GPU timestamps
+unsupported. Mipmaps and blits support flat textures and 2D arrays with matching
+layer counts and one sample; volume and cube blits remain unsupported. GPU timestamps
 are not implemented.
 
 Shaders are built by `tools/shaders`. The WGSL bodies and compiler diagnostics
@@ -56,7 +57,8 @@ Full verification remains for CI. The experiment's evidence and open gaps are
 in `docs/design/webgpu-fit.md`.
 
 `python engine/wgpu/native_test.py` checks the native host's slot generations,
-readback lifetime, mipmap pixels, blit cache and repeated close. `--stress` adds
+readback lifetime, mipmap pixels, every slice of array mipmaps and resized array
+blits, blit cache and repeated close. `--stress` adds
 three runs of 100000 actual command-buffer submissions and reports the mean
 CPU submission time for the first and last 10000 of each run. Run timing through
 your team's GPU scheduler; this script does not reserve the GPU itself.
