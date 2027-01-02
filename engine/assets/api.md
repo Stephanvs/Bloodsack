@@ -1510,7 +1510,7 @@ pub fn GroundReduction.new() -> GroundReduction
 /// The complete checksum of the last revised page, or None before a page has used this cache.
 pub fn GroundReduction.checksum(r: GroundReduction) -> Option<u64>
 
-/// Retained capacities, including the reduction record. A full parent cache needs less than 16 KiB.
+/// The bytes of its lists, including the reduction record. A full parent cache needs less than 16 KiB.
 pub fn GroundReduction.bytes(r: GroundReduction) -> u64
 
 /// Revises a finest page, copying unchanged bytes and validating only samples in `area`.
