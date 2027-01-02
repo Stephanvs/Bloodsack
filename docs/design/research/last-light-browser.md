@@ -9,6 +9,15 @@ refill. [The completed effects report](scenery-browser.md) supersedes the
 pending effects statements in the investigation notes below. Last light's
 combined game, input and performance proof is still underway.
 
+Explicit browser inspection now requests painted widget descriptions even when
+the game chooses `aloud: .Never`. Ordinary play still requests none. Frames and
+recovery redraws return six title widgets in the Last light regression, with no
+spoken text and an unchanged world/time on redraw. The previous request only
+followed voice/typing, so touch proofs could not locate the visible controls.
+[The speech-disabled inspector result](last-light-browser/widgets-never.json)
+is reproduced with `node tools/web/widgets-prove.mjs DELIVERY REPORT.json`;
+the ten existing focused browser regressions also pass.
+
 ## Confirmed blockers, worst first
 
 1. **Scenery prevented the browser program from building.** On joined `cf244dc5`, the layer table omitted `scenery.Scenery`. The generator reported that omission, copied the ordinary `scenery.show` loan, then the compiler refused it as an undeclared `scenery` dependency in generated `sack_probe.frame` and `redraw`. This happened before any combined picture. The smallest source that triggers the omission is:
