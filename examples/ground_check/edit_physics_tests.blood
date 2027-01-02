@@ -1,0 +1,149 @@
+namespace ground_check
+
+@timeout(ms: 120000)
+test "a queued off camera hill and its hole change actual low sun shadows on both backends" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked, ground.Show } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?; defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?; defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let result: Option<()> = try {
+                let ids = sack.Entities.new(); let e = ids.spawn(); let cx = sack.Ctx {}
+                let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, edit_ground_source()?)
+                let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3.at(math.Vec3.new(-128.0, 0.0, -128.0)))
+                let scene = sack.Scene.new(); scene.camera.view = math.Vec2.new(320.0, 180.0); scene.adapts = false
+                scene.look(math.Vec3.new(0.0, 30.0, 140.0), math.Vec3.ZERO); scene.eye.fov = 8.0
+                scene.sun(math.Vec3.new(-3.5, -1.0, 0.0))
+                let pixel = scene.pixel_of(math.Vec3.ZERO) ?? { assert false; return }
+                let index = (pixel.y.to_u64() * 320 + pixel.x.to_u64()) * 4
+                let image: Vec<u8> = []
+                for _ in 0..6 { ground.show(pages, at); image = r.snapshot(mut g, scene, 320, 180)? }
+                let flat = image[index].to_u32(); let old_mark = r.frame.world.shadow_casters[0].mark
+                pages.edit(e) { mut land => let _ = land.edit(224.0, 128.0, 12.0, .Level(30.0)) }
+                pages.finish_edits(mut cx)
+                // Far maps finish their existing sixteen-picture round and thirty-two-picture glide.
+                for _ in 0..64 { ground.show(pages, at); image = r.snapshot(mut g, scene, 320, 180)? }
+                let raised = image[index].to_u32()
+                assert r.frame.world.shadow_casters[0].mark != old_mark && r.frame.world.shadow_casters[0].max.y >= 30.0
+                if raised + 8 >= flat { dbg("$backend edited hill: flat=$flat shadow=$raised") }
+                assert raised + 8 < flat
+                let hill_mark = r.frame.world.shadow_casters[0].mark
+                pages.edit(e) { mut land => let _ = land.dig_hole(224.0, 128.0, 18.0) }
+                pages.finish_edits(mut cx)
+                for _ in 0..64 { ground.show(pages, at); image = r.snapshot(mut g, scene, 320, 180)? }
+                let opened = image[index].to_u32()
+                if opened + 2 < flat { dbg("$backend edited hole: flat=$flat opened=$opened") }
+                assert opened + 2 >= flat && r.frame.world.shadow_casters[0].mark != hill_mark
+                assert r.problems().is_empty()
+            }
+            r.close(g); assert result.is_some()
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "actual edited page shaders keep border fields and reject old pixels once on both backends" {
+    provide { platform.Plain, vulkan.Backend, gpu.Checked, ground.Show } {
+        for backend in [platform.Backend.Direct3d12, .NativeVulkan] {
+            let p = platform.start(video: true)?; defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?; defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let result: Option<()> = try {
+                let source = pages_source({ _ => false })?.0
+                let cx = sack.Ctx {}
+                let edit = source.edit(128.0, 256.0, 9.0, .Raise(3.0)); let hole = source.dig_hole(128.0, 256.0, 2.0)
+                let paint = source.paint_weights(128.0, 256.0, 8.0, math.Vec4.new(1.0, 1.0, 2.0, 0.0))
+                source.finish_edits(mut cx)
+                assert source.edit_status(edit) == .Done && source.edit_status(hole) == .Done && source.edit_status(paint) == .Done
+                let _ = page_probe(mut g, source, true)?
+                let ids = sack.Entities.new(); let e = ids.spawn()
+                let pages: sack.Store<worlds.GroundStream> = sack.Store.new(); pages.add(e, edit_ground_source()?)
+                let at: sack.Store<sack.Transform3> = sack.Store.new(); at.add(e, sack.Transform3 {})
+                let scene = sack.Scene.new(); scene.camera.view = math.Vec2.new(320.0, 240.0); scene.adapts = false
+                scene.look(math.Vec3.new(128.0, 40.0, 180.0), math.Vec3.new(128.0, 0.0, 128.0))
+                for _ in 0..6 { ground.show(pages, at); let _ = r.snapshot(mut g, scene, 320, 240)? }
+                pages.edit(e) { mut land => let _ = land.edit(128.0, 128.0, 9.0, .Raise(2.0)) }
+                pages.finish_edits(mut cx)
+                let point = math.Vec3.new(128.0, 2.0, 128.0)
+                let pixel = scene.pixel_of(point) ?? { assert false; return }
+                let index = pixel.y.to_u64() * 320 + pixel.x.to_u64()
+                ground.show(pages, at); let _ = r.snapshot(mut g, scene, 320, 240)?
+                let texture = r.texture("motion") ?? { assert false; return }
+                assert motion_half(g.read_texture(texture)?, index) == 0x4800
+                ground.show(pages, at); let _ = r.snapshot(mut g, scene, 320, 240)?
+                assert motion_half(g.read_texture(texture)?, index) & 0x7fff < 0x3c00
+                assert r.problems().is_empty()
+            }
+            r.close(g); assert result.is_some()
+        }
+    }
+}
+
+test "the adapter commits a corner stroke and every live collision chunk before any query then paint rebuilds none" {
+    let (w, ground) = edit_ground_world()?
+    let oracle: sack.Store<worlds.Terrain> = sack.Store.new(); oracle.add(ground, worlds.Terrain.new(256, 1.0))
+    let ordinary = phys3.Part {}
+    let ticket: Vec<worlds.GroundEdit> = []
+    w.land.edit(ground) { mut source => ticket.push(source.edit(128.0, 128.0, 38.0, .Raise(3.0))) }
+    oracle.edit(ground) { mut source => source.edit(128.0, 128.0, 38.0, .Raise(3.0)) }
+    w.phys.stand_on_pages(mut w.land, w.transform); ordinary.stand_on(oracle, w.transform)
+    assert (w.land.get(ground) ?? { assert false; return }).edit_status(ticket[0]) == .Done
+    for z in [97.0f32, 127.5, 128.0, 128.5, 159.0] { for x in [97.0f32, 127.5, 128.0, 128.5, 159.0] {
+        let from = math.Vec3.new(x, 12.0, z); let to = math.Vec3.new(x, -12.0, z)
+        let .Some(a) = w.phys.space.ray(from, to) else { assert false; return }
+        let .Some(b) = ordinary.space.ray(from, to) else { assert false; return }
+        assert (a.distance - b.distance).abs() < 0.00001 && a.normal.distance(b.normal) < 0.00001
+    } }
+    for _ in 0..3 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    let bytes = w.phys.space.to_bytes()
+    w.land.edit(ground) { mut source => let _ = source.paint_weights(128.0, 128.0, 12.0, math.Vec4.new(1.0, 2.0, 1.0, 0.0)) }
+    w.phys.stand_on_pages(mut w.land, w.transform)
+    assert w.phys.space.to_bytes() == bytes
+    let allocations = std.perf.heap_allocs()
+    for _ in 0..8 { w.phys.stand_on_pages(mut w.land, w.transform) }
+    assert std.perf.heap_allocs() == allocations && w.phys.problems().is_empty()
+}
+
+test "replacing an edited source with an equal count branch refreshes actual collision" {
+    let (w, ground) = edit_ground_world()?; let cx = sack.Ctx {}
+    let original = (w.land.get(ground) ?? { assert false; return }).to_owned()
+    for height in [3.0f32, -3.0] {
+        let source = original.clone(); let ticket = source.edit(128.0, 128.0, 6.0, .Raise(height)); source.finish_edits(mut cx)
+        assert source.edit_status(ticket) == .Done
+        w.land.add(ground, move source); w.phys.stand_on_pages(mut w.land, w.transform)
+        let .Some(hit) = w.phys.space.ray(math.Vec3.new(128.0, 10.0, 128.0), math.Vec3.new(128.0, -10.0, 128.0)) else { assert false; return }
+        assert (hit.point.y - height).abs() < 0.00001
+    }
+}
+
+test "a stroke and authored placement move unchanged live chunks in the same call" {
+    let (w, ground) = edit_ground_world()?
+    w.land.edit(ground) { mut source => let _ = source.edit(200.0, 200.0, 6.0, .Raise(2.0)) }
+    w.transform.edit(ground) { mut at => at.pos.y = 5.0 }
+    w.phys.stand_on_pages(mut w.land, w.transform)
+    for (x, z, height) in [(128.0f32, 128.0f32, 5.0f32), (200.0, 200.0, 7.0)] {
+        let .Some(hit) = w.phys.space.ray(math.Vec3.new(x, 12.0, z), math.Vec3.new(x, -12.0, z)) else { assert false; return }
+        assert (hit.point.y - height).abs() < 0.00001
+    }
+}
+
+test "a resting rider crosses a raised four page corner and falls through its later hole" {
+    let (w, ground) = edit_ground_world()?
+    let cx = sack.Ctx {}; cx.time.dt = sack.TICK
+    let rider = w.ids.spawn(); w.transform.add(rider, sack.Transform3.at(math.Vec3.new(128.0, 0.5, 128.0)))
+    w.phys.body.add(rider, phys3.Body {}); w.phys.collider.add(rider, phys3.Collider.of(phys3.Shape.ball(0.5)))
+    for _ in 0..48 { w.phys.stand_on_pages(mut w.land, w.transform); phys3.step(mut w.phys, mut w.transform, mut cx) }
+    let id = w.phys.body_of(rider) ?? { assert false; return }
+    assert (w.phys.space.pose(id).pos.y - 0.5).abs() < 0.05
+    assert !w.phys.waiting_on_pages(rider) && !w.phys.space.pushes(id).is_empty()
+    w.land.edit(ground) { mut source => let _ = source.edit(128.0, 128.0, 12.0, .Raise(2.0)) }
+    w.phys.stand_on_pages(mut w.land, w.transform)
+    assert w.phys.space.pose(id).pos.y > 2.4
+    phys3.step(mut w.phys, mut w.transform, mut cx)
+    assert w.phys.space.pose(id).pos.y > 2.35 && !w.phys.waiting_on_pages(rider)
+    w.land.edit(ground) { mut source => let _ = source.dig_hole(128.0, 128.0, 4.0) }
+    w.phys.stand_on_pages(mut w.land, w.transform)
+    assert w.phys.space.ray(math.Vec3.new(128.0, 10.0, 128.0), math.Vec3.new(128.0, 3.0, 128.0)).is_none()
+    for _ in 0..50 { w.phys.stand_on_pages(mut w.land, w.transform); phys3.step(mut w.phys, mut w.transform, mut cx) }
+    assert w.phys.space.pose(id).pos.y < 0.0 && !w.phys.waiting_on_pages(rider)
+}

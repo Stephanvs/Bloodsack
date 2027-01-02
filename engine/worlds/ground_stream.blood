@@ -117,6 +117,8 @@ pub struct GroundStream {
     priv collision_bytes: u64 = 0
     priv index_failed: bool = false
     priv notes: Vec<str> = []
+    /// Empty until a brush is asked for. At most one bounded editing workspace is retained.
+    priv edits: Vec<GroundEdits> = []
 }
 
 impl sack.Component for GroundStream {}
@@ -133,6 +135,13 @@ impl sack.Dump for GroundStream {
         let s: GroundStream = sack.Saved.load(mut from)?
         if s.pin_count > GROUND_SLOTS || (!s.body_pins.is_empty() && s.body_pins.len() != GROUND_SLOTS) || (s.pin_count > 0 && s.body_pins.is_empty()) || s.collision_bytes > 64 * 1024 * 1024 {
             fail sack.BadSnapshot { at: "ground stream", why: "saved collision pins or their byte reservation have the wrong size" }
+        }
+        if s.edits.len() > 1 { fail sack.BadSnapshot { at: "ground strokes", why: "a source has at most one editing workspace" } }
+        if !s.edits.is_empty() {
+            let e = s.edits[0]
+            if e.queue.len() != GROUND_EDIT_QUEUE || e.results.len() != GROUND_EDIT_RESULTS || e.count > GROUND_EDIT_QUEUE || e.head >= GROUND_EDIT_QUEUE || e.needs.len() > GROUND_SLOTS || e.targets.len() > GROUND_EDIT_PAGES || e.dirty.len() != GROUND_SLOTS || e.sums.len() != GROUND_SLOTS || e.geometry.len() != GROUND_SLOTS * 16 {
+                fail sack.BadSnapshot { at: "ground strokes", why: "the saved editing workspace exceeds its bounded tables" }
+            }
         }
         if !s.body_pins.is_empty() {
             let pins = Vec.filled(GROUND_SLOTS, assets.GroundKey {})
@@ -166,7 +175,7 @@ impl sack.Dump for GroundStream {
     }
     /// A name and no fields: a request number that somebody changes in the inspector would lose its answer. Count the version
     /// up when the saved fields change, so that an older snapshot is refused.
-    fn shape(_probe: Option<GroundStream>, mut out: sack.Shapes) { out.put("worlds.GroundStream, version 4") }
+    fn shape(_probe: Option<GroundStream>, mut out: sack.Shapes) { out.put("worlds.GroundStream, version 5") }
 }
 
 /// Opens a source with the 384 MiB walking defaults, without reading it yet.
@@ -210,6 +219,13 @@ pub fn GroundStream.loaded(s: GroundStream) -> u64 { let n: u64 = 0; for r in s.
 pub fn GroundStream.waiting(s: GroundStream) -> u64 { let n: u64 = 0; for r in s.reads { if r.id != 0 { n += 1 } }; n }
 /// Borrowed directory metadata, without loading any page.
 pub fn GroundStream.index(s: GroundStream) -> Option<view assets.GroundIndex> from { s } { if s.directory is .Some(i) { .Some(i) } else { .None } }
+/// Current page bounds and identity, including committed edits. The source index itself remains immutable.
+pub fn GroundStream.entry(s: GroundStream, key: assets.GroundKey) -> Option<assets.GroundEntry> {
+    if !s.edits.is_empty() && s.resident_slot(key) is .Some(n) && s.edits[0].dirty[n] && s.slots[n].page is .Some(p) {
+        return .Some(assets.GroundEntry { key, low: p.low, high: p.high, error: p.error, sum: s.edits[0].sums[n] })
+    }
+    if s.directory is .Some(index) { index.entry(key) } else { .None }
+}
 /// Borrows a complete page. Pending, failed and absent pages have no payload to borrow.
 pub fn GroundStream.get(s: GroundStream, key: assets.GroundKey) -> Option<view assets.GroundPage> from { s } {
     let .Some(n) = s.resident_slot(key) else { return .None }
@@ -237,7 +253,7 @@ pub fn GroundStream.viewer_places(s: GroundStream) -> [math.Vec3] { s.places.vie
 /// A fixed upper bound on this source's capacities, including outstanding replies. Retained drawing and collision reserve separately.
 pub fn GroundStream.source_bound(s: GroundStream) -> u64 {
     let entries = if s.directory is .Some(index) { index.entries().len() } else { 21845 }
-    std.num.min(s.limit, ground_table_room() + ground_plan_room(entries) + entries * 32 + std.num.min(entries, GROUND_SLOTS) * assets.GROUND_PAGE_BYTES + GROUND_READS * 3 * GROUND_INDEX_BYTES)
+    std.num.min(s.limit, ground_table_room() + ground_plan_room(entries) + entries * 32 + std.num.min(entries, GROUND_SLOTS) * assets.GROUND_PAGE_BYTES + GROUND_READS * 3 * GROUND_INDEX_BYTES + s.edit_room())
 }
 
 /// Updates a presentation copy, cloning only changed immutable pages. The copy sends no requests and is not another live source.
@@ -257,13 +273,19 @@ pub fn GroundStream.copy_for_draw(mut into: GroundStream, source: GroundStream) 
     if into.content == source.content { return }
     for n in 0..source.slots.len() {
         let r = source.slots[n]
-        if into.slots[n].key == r.key && into.slots[n].page.is_some() && r.page.is_some() {
+        if into.slots[n].key == r.key && into.slots[n].page.is_some() && r.page.is_some() && r.key is .Some(key) && into.entry(key) == source.entry(key) {
             into.slots[n].priority = r.priority; into.slots[n].wanted = r.wanted
             into.slots[n].arrived = r.arrived; into.slots[n].used = r.used; into.slots[n].failed = r.failed
             continue
         }
         into.slots[n] = GroundResident { key: r.key, arrived: r.arrived, priority: r.priority, wanted: r.wanted, failed: r.failed, used: r.used }
         if r.page is .Some(page) { into.slots[n].page = .Some(page.clone()) }
+    }
+    into.edits.clear()
+    if !source.edits.is_empty() {
+        let e = source.edits[0]
+        // Drawing needs committed identities and its upload reservation, without editor caches or requests.
+        into.edits.push(GroundEdits { dirty: e.dirty.clone(), sums: e.sums.clone(), geometry: e.geometry.clone(), version: e.version, geometry_version: e.geometry_version, drawing: e.drawing })
     }
     into.content = source.content
     into.reindex()
@@ -274,20 +296,20 @@ pub fn GroundStream.copy_for_draw(mut into: GroundStream, source: GroundStream) 
 pub fn GroundStream.memory(s: GroundStream) -> GroundMemory {
     let resident = s.loaded() * assets.GROUND_PAGE_BYTES
     let directory = if s.directory is .Some(i) { i.entries().len() * 32 } else { 0 }
-    let tables = if s.slots.is_empty() { 512 + s.path.len() + 32 * 1024 } else { ground_table_room() + if s.directory is .Some(i) { ground_plan_room(i.entries().len()) } else { 0 } }
+    let tables = (if s.slots.is_empty() { 512 + s.path.len() + 32 * 1024 } else { ground_table_room() + if s.directory is .Some(i) { ground_plan_room(i.entries().len()) } else { 0 } }) + s.edit_room()
     let arriving: u64 = 0
     for r in s.reads { if r.id != 0 { arriving += 3 * if r.key.is_some() { assets.GROUND_PAGE_BYTES } else { GROUND_INDEX_BYTES } } }
     GroundMemory { resident, directory, tables, arriving, total: resident + directory + tables + arriving, most: s.peak }
 }
 
-priv fn GroundStream.record_room(mut s: GroundStream) { s.peak = std.num.max(s.peak, s.memory().total) }
+fn GroundStream.record_room(mut s: GroundStream) { s.peak = std.num.max(s.peak, s.memory().total) }
 
 /// Selects required pages without doing I/O. Custom hosts use this with `take_wants` and `supply`.
 /// Ordinary games use `follow`, which also exchanges recorded file input.
 pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
     if eyes.len() >= GROUND_SLOTS { s.note("ground follow accepts at most ${GROUND_SLOTS - 1} player places, leaving one slot for its root. Use fewer places; the previous selection is retained"); return }
     if s.slots.is_empty() {
-        if !s.notes.is_empty() { return }
+        if s.path.is_empty() || !s.path.ends_with(".ground-index") || sack.path_fault(s.path).is_some() || s.radius > 3 || s.limit < 3 * GROUND_INDEX_BYTES + ground_table_room() { return }
         s.slots = Vec.filled(GROUND_SLOTS, GroundResident {})
         s.reads = Vec.filled(GROUND_READS, GroundRead {})
         s.goals = Vec.filled(GROUND_SLOTS, GroundGoal {})
@@ -300,9 +322,10 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
     }
     let build = index.build
     let levels = build.levels() ?? 0
+    if !s.edits.is_empty() { s.plan_edit() }
     let extent = (build.pages * 128).to_f32() * build.spacing
     let viewers = eyes.len()
-    if s.pin_count > 0 {
+    if s.pin_count > 0 || !s.edits.is_empty() {
         let next: [assets.GroundKey; 384] = [assets.GroundKey { level: std.u32.MAX }; 384]
         for n in 0..viewers {
             let eye = eyes[n]
@@ -311,8 +334,8 @@ pub fn GroundStream.look(mut s: GroundStream, eyes: [math.Vec3]) {
                 next[n] = assets.GroundKey { x: std.num.min((eye.x / width).to_i32(), build.pages.to_i32() - 1), z: std.num.min((eye.z / width).to_i32(), build.pages.to_i32() - 1) }
             }
         }
-        if !ground_centres_fit(s.body_pins.view_of()[0..s.pin_count], next[0..viewers], assets.GroundKey { level: levels - 1 }) {
-            s.note("ground collision pins and player centres exceed the 384 page slots; the previous selection is retained. Reduce separated bodies or player places")
+        if !s.centres_fit(s.body_pins.view_of()[0..s.pin_count], next[0..viewers], assets.GroundKey { level: levels - 1 }) {
+            s.note("ground collision pins, player centres and retained edits exceed the 384 page slots; the previous selection is retained. Reduce separated bodies or player places")
             return
         }
     }
@@ -406,6 +429,7 @@ priv fn GroundStream.free_slot(mut s: GroundStream) -> Option<u64> {
     for n in 0..s.slots.len() { if s.slots[n].key.is_none() { return .Some(n) } }
     let oldest: Option<u64> = .None
     for n in 0..s.slots.len() {
+        if !s.edits.is_empty() && s.edits[0].dirty[n] { continue }
         if s.slots[n].wanted || s.reads.any({ r => r.id != 0 && r.slot == n && r.key.is_some() }) { continue }
         if oldest is .None || s.slots[n].used < s.slots[oldest ?? 0].used { oldest = .Some(n) }
     }
@@ -421,6 +445,7 @@ priv fn GroundStream.start_read(mut s: GroundStream, key: Option<assets.GroundKe
     while s.memory().total + room > s.limit {
         let old: Option<u64> = .None
         for k in 0..s.slots.len() {
+            if !s.edits.is_empty() && s.edits[0].dirty[k] { continue }
             if !s.slots[k].wanted && s.slots[k].page.is_some() && (old.is_none() || s.slots[k].used < s.slots[old ?? 0].used) { old = .Some(k) }
         }
         let .Some(k) = old else { s.note("ground pages wait for memory; the current viewers and outstanding replies need more than `limit`. Raise the byte limit or reduce the prefetch ring"); return }
@@ -543,6 +568,9 @@ pub fn GroundStream.follow(mut s: GroundStream, mut cx: sack.Ctx, eyes: [math.Ve
     if s.followed == .Some(cx.time.frame) { s.note("call ground follow once in update, with all player places together"); return }
     s.clock_tick = cx.time.tick
     s.followed = .Some(cx.time.frame)
+    if !s.edits.is_empty() && s.edits[0].count > 0 && s.clock_tick > std.num.max(s.edits[0].asked_at, s.edits[0].committed_at) + 2 {
+        s.note("ground strokes are waiting for their fixed-step commit. Write `w.phys.stand_on_pages(mut w.land, w.transform)` before step, or `w.land.finish_edits(mut cx)` in fixed_update without physics")
+    }
     let adopted = false
     for n in 0..s.reads.len() {
         if adopted { break }

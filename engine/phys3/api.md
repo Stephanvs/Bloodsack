@@ -897,7 +897,8 @@ pub fn Space.set_height(s: Space, mut m: Mover, pos: math.Vec3, height: f32) -> 
 pub fn Part.waiting_on_pages(p: Part, e: sack.Id) -> bool
 
 /// Keeps fine paged ground solid before `step` or `begin_step`, through the same Transform3 as `follow` and `ground.show`.
-/// It reserves source pins and collision bytes before allocating, builds at most two chunks per source and holds missing ground safely.
+/// It commits queued strokes first, reserves pins before allocating, and holds missing ground safely.
+/// First-time streaming builds at most two chunks per source; a committed stroke refreshes all changed live chunks together.
 /// Ordinary Terrain keeps `stand_on(land, transform)` and its read-only borrow. Call this once before every fixed physics step.
 /// With `step_for` or `begin_step_for`, pass those same seconds as the third argument. Call after authored moves and before car queries.
 pub fn Part.stand_on_pages<G: sack.PagedGround + std.Storable>(mut p: Part, mut ground: sack.Store<G>, transform: sack.Store<sack.Transform3>, seconds: f32 = sack.TICK)

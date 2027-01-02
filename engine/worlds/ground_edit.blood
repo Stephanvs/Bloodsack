@@ -1,0 +1,174 @@
+/// Atomic brush requests. Asking and observing never changes live page samples.
+namespace worlds
+
+priv const GROUND_EDIT_QUEUE: u64 = 64
+priv const GROUND_EDIT_RESULTS: u64 = 64
+priv const GROUND_EDIT_BOOKKEEPING: u64 = 192 * 1024 + GROUND_SLOTS * 16 * 1024
+priv const GROUND_EDIT_PAGES: u64 = 64
+priv const GROUND_EDIT_WORK: u64 = 128
+
+/// A stroke's opaque ticket. Keep it to ask `source.edit_status(ticket)`; do not ask for the stroke again.
+@derive(Eq, Show, sack.Saved)
+pub struct GroundEdit {
+    priv owner: u64
+    priv number: u64
+    priv why: str = ""
+}
+
+impl sack.Dump for GroundEdit {
+    fn dump(t: GroundEdit, mut out: str) { out.push("{\"stroke\":${t.number}}") }
+    fn save(t: GroundEdit, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(t, mut out)? }
+    fn load(mut from: sack.Loader) -> GroundEdit fails { sack.BadSnapshot } { sack.Saved.load(mut from)? }
+    fn shape(_probe: Option<GroundEdit>, mut out: sack.Shapes) { out.put("worlds.GroundEdit, version 1") }
+}
+
+/// Waiting includes an accepted stroke whose pages are ready but whose fixed-step commit has not run.
+/// Expired means its bounded result window has passed; it never asks for or reapplies the stroke.
+@derive(Eq, Show, sack.Saved)
+pub enum GroundEditStatus { Waiting, Done, Refused(str), Expired }
+
+@derive(Copy, Eq, sack.Saved)
+priv enum GroundChange { Shape(Brush), Hole(bool), Paint(Option<u32>), Weights(math.Vec4) }
+
+@derive(Copy, Eq, sack.Saved)
+priv struct GroundStroke {
+    number: u64 = 0
+    x: f32 = 0.0
+    z: f32 = 0.0
+    radius: f32 = 0.0
+    change: GroundChange = .Shape(.Raise(0.0))
+    strength: f32 = 1.0
+}
+
+@derive(sack.Saved)
+priv struct GroundEditResult { number: u64 = 0, why: str = "" }
+
+@derive(sack.Saved)
+priv struct GroundEdits {
+    serial: u64 = 0
+    queue: Vec<GroundStroke> = []
+    head: u64 = 0
+    count: u64 = 0
+    results: Vec<GroundEditResult> = []
+    finished: u64 = 0
+    needs: Vec<assets.GroundKey> = []
+    targets: Vec<assets.GroundKey> = []
+    planned: bool = false
+    refusal: str = ""
+    reserved: u64 = 0
+    drawing: u64 = 0
+    dirty: Vec<bool> = []
+    sums: Vec<u64> = []
+    geometry: Vec<u64> = []
+    @sack.Saved(skip: "derived block reductions are rebuilt from checked page bytes after restore")
+    reductions: Vec<assets.GroundReduction> = []
+    version: u64 = 0
+    geometry_version: u64 = 0
+    asked_at: u64 = 0
+    committed_at: u64 = 0
+}
+
+fn GroundStream.edit_room(s: GroundStream) -> u64 {
+    if s.edits.is_empty() { 0 } else { GROUND_EDIT_BOOKKEEPING + s.edits[0].reserved + s.edits[0].drawing }
+}
+
+@overflow(wrap)
+fn GroundEdits.geometry_identity(e: GroundEdits) -> u64 {
+    let mark: u64 = 14695981039346656037
+    for word in e.geometry { mark = (mark ^ word) * 1099511628211 }
+    if mark == 0 { 1 } else { mark }
+}
+
+/// Committed brush generation, for presentation. Pending requests leave it unchanged.
+pub fn GroundStream.edit_version(s: GroundStream) -> u64 { if s.edits.is_empty() { 0 } else { s.edits[0].version } }
+
+/// Lazy allowance for one whole-atlas transaction upload and its bounded metadata. Zero before editing.
+pub fn GroundStream.edit_drawing_bound(s: GroundStream) -> u64 { if s.edits.is_empty() { 0 } else { s.edits[0].drawing } }
+
+fn ground_edit_upload(build: assets.GroundBuild) -> u64 {
+    let entries = ((build.pages * build.pages * 4 - 1) / 3).to_u64()
+    std.num.min(entries, GROUND_SLOTS) * ((assets.GROUND_PAGE_BYTES + 511) / 512 * 512) + (entries * 2 + GROUND_SLOTS * 2) * 4
+}
+
+fn GroundStream.refused_edit(mut s: GroundStream, why: str) -> GroundEdit {
+    s.note("ground stroke refused: $why")
+    GroundEdit { owner: s.owner, number: 0, why: why.clone() }
+}
+
+fn GroundStream.queue_edit(mut s: GroundStream, stroke: GroundStroke) -> GroundEdit {
+    if !stroke.x.is_finite() || !stroke.z.is_finite() || !stroke.radius.is_finite() || stroke.radius < 0.0 || !stroke.strength.is_finite() || !(stroke.radius * stroke.radius).is_finite() || !(stroke.x.abs() + stroke.radius).is_finite() || !(stroke.z.abs() + stroke.radius).is_finite() {
+        return s.refused_edit("use finite coordinates, strength and a nonnegative radius")
+    }
+    if stroke.change is .Shape(brush) {
+        let valid = match brush { .Raise(by) => by.is_finite(), .Level(to) => to.is_finite(), .Smooth => true }
+        if !valid { return s.refused_edit("the height brush must be finite") }
+    }
+    if stroke.change is .Paint(material) && material is .Some(k) && k >= 4 {
+        return s.refused_edit("the paged ground format has four materials, numbered 0 through 3")
+    }
+    if s.edits.is_empty() {
+        if s.memory().total + GROUND_EDIT_BOOKKEEPING > s.limit {
+            return s.refused_edit("the bounded brush queue does not fit; raise ground `limit`")
+        }
+        let e = GroundEdits {
+            queue: Vec.filled(GROUND_EDIT_QUEUE, GroundStroke {}), results: Vec.filled(GROUND_EDIT_RESULTS, GroundEditResult {})
+            needs: Vec.with_capacity(GROUND_SLOTS), targets: Vec.with_capacity(GROUND_EDIT_PAGES)
+            dirty: Vec.filled(GROUND_SLOTS, false), sums: Vec.filled(GROUND_SLOTS, 0), geometry: Vec.filled(GROUND_SLOTS * 16, 0)
+            reductions: Vec.filled(GROUND_SLOTS, assets.GroundReduction.new())
+        }
+        s.edits.push(move e)
+    }
+    if s.edits[0].count == GROUND_EDIT_QUEUE { return s.refused_edit("the sixty-four-stroke queue is full; keep its tickets and wait for edit_status before asking again") }
+    if s.edits[0].serial == std.u64.MAX { return s.refused_edit("this source has exhausted its stroke numbers") }
+    let e = std.mem.replace(mut s.edits[0], GroundEdits {})
+    e.serial += 1
+    let at = (e.head + e.count) % GROUND_EDIT_QUEUE
+    e.queue[at] = GroundStroke { number: e.serial, ..stroke }
+    if e.count == 0 { e.asked_at = s.clock_tick }
+    e.count += 1
+    let ticket = GroundEdit { owner: s.owner, number: e.serial }
+    s.edits[0] = move e
+    s.reconsider = true; s.replan = true
+    s.record_room()
+    ticket
+}
+
+/// Queues the ordinary terrain height brush. Reads directly after this call still see the old height.
+/// It applies atomically at the next `stand_on_pages`, or `finish_edits` for a game without physics.
+pub fn GroundStream.edit(mut s: GroundStream, x: f32, z: f32, radius: f32, brush: Brush, strength: f32 = 1.0) -> GroundEdit {
+    s.queue_edit(GroundStroke { x, z, radius, change: .Shape(brush), strength })
+}
+
+/// Queues the ordinary terrain hole brush. The whole old ground remains until its fixed-step commit.
+pub fn GroundStream.dig_hole(mut s: GroundStream, x: f32, z: f32, radius: f32, open: bool = true) -> GroundEdit {
+    s.queue_edit(GroundStroke { x, z, radius, change: .Hole(open) })
+}
+
+/// Queues the ordinary soft material brush. None erases toward automatic placement; polling never paints twice.
+pub fn GroundStream.paint(mut s: GroundStream, x: f32, z: f32, radius: f32, material: Option<u32>, strength: f32 = 1.0) -> GroundEdit {
+    s.queue_edit(GroundStroke { x, z, radius, change: .Paint(material), strength })
+}
+
+/// Queues the ordinary four-weight brush. Values are normalized with Terrain's rules when the stroke commits.
+pub fn GroundStream.paint_weights(mut s: GroundStream, x: f32, z: f32, radius: f32, weights: math.Vec4, strength: f32 = 1.0) -> GroundEdit {
+    s.queue_edit(GroundStroke { x, z, radius, change: .Weights(weights), strength })
+}
+
+/// Reads a ticket without starting work, changing a sample or applying the stroke again.
+pub fn GroundStream.edit_status(s: GroundStream, ticket: GroundEdit) -> GroundEditStatus {
+    if ticket.owner != s.owner { return .Refused("this stroke belongs to another ground source") }
+    if !ticket.why.is_empty() { return .Refused(ticket.why.clone()) }
+    if ticket.number == 0 || s.edits.is_empty() { return .Expired }
+    let e = s.edits[0]
+    for n in 0..e.count { if e.queue[(e.head + n) % GROUND_EDIT_QUEUE].number == ticket.number { return .Waiting } }
+    for result in e.results { if result.number == ticket.number { return if result.why.is_empty() { .Done } else { .Refused(result.why.clone()) } } }
+    .Expired
+}
+
+fn GroundEdits.finish(mut e: GroundEdits, why: str) {
+    let number = e.queue[e.head].number
+    e.results[e.finished % GROUND_EDIT_RESULTS] = GroundEditResult { number, why: why.clone() }
+    e.finished += 1; e.queue[e.head] = GroundStroke {}; e.head = (e.head + 1) % GROUND_EDIT_QUEUE; e.count -= 1
+    e.needs.clear(); e.targets.clear(); e.planned = false; e.reserved = 0
+    e.refusal = ""
+}

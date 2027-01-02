@@ -1,0 +1,250 @@
+namespace worlds
+
+fn edit_test_load(mut s: GroundStream, index: assets.GroundIndex, place: math.Vec3 = math.Vec3.new(128.0, 0.0, 128.0)) fails { assets.BadGround } {
+    for _ in 0..24 {
+        s.look([place])
+        let wants = s.take_wants()
+        if wants.is_empty() { break }
+        while wants.try_pop() is .Some(want) { assert s.supply(want, stream_test_answer(index, want)?) }
+    }
+}
+
+fn edit_test_oracle(t: Terrain, build: assets.GroundBuild) -> Vec<assets.GroundPage> fails { assets.BadGround } {
+    let pages: Vec<assets.GroundPage> = []
+    for z in 0..build.pages { for x in 0..build.pages {
+        pages.push(assets.GroundPage.generate(build, assets.GroundKey { x: x.to_i32(), z: z.to_i32() }) { i, j =>
+            let ci = std.num.min(i, t.size.to_i32() - 1); let cj = std.num.min(j, t.size.to_i32() - 1)
+            let at = (cj * t.size.to_i32() + ci).to_u64()
+            assets.GroundValue { height: t.at(i, j), open: if t.is_open(ci, cj) { 1 } else { 0 }, paint: t.paint[at], weights: if t.mixes.is_empty() { 0 } else { t.mixes[at] } }
+        }?)
+    } }
+    for level in 1..build.levels()? {
+        let side = (build.pages >> level).to_i32()
+        for z in 0..side { for x in 0..side {
+            let children: Vec<assets.GroundPage> = []
+            for page in pages { if page.key.level + 1 == level && page.key.x >= x * 2 - 1 && page.key.x < x * 2 + 3 && page.key.z >= z * 2 - 1 && page.key.z < z * 2 + 3 { children.push(page.clone()) } }
+            pages.push(assets.GroundPage.parent(build, assets.GroundKey { level, x, z }, children)?)
+        } }
+    }
+    pages
+}
+
+test "atomic interior edge and corner brushes match ordinary terrain including halos parents and paint" {
+    let index = stream_test_index(2)?
+    for place in [math.Vec3.new(40.0, 0.0, 50.0), math.Vec3.new(128.0, 0.0, 50.0), math.Vec3.new(128.0, 0.0, 128.0)] {
+        let s = GroundStream.open("land.ground-index"); edit_test_load(mut s, index)?
+        let t = Terrain.new(256, 1.0); t.fill { x, z => x * 0.125 + z * 0.25 }
+        t.paint = Vec.filled(256 * 256, 1); t.mixes = Vec.filled(256 * 256, 255)
+        for brush in [Brush.Raise(-5.0), Brush.Level(12.0), Brush.Smooth] {
+            let before = s.content(); let ticket = s.edit(place.x, place.z, 7.0, brush, 0.7)
+            t.edit(place.x, place.z, 7.0, brush, 0.7)
+            assert s.content() == before && s.edit_status(ticket) == .Waiting
+            edit_test_load(mut s, index)?; s.commit_edit()
+            assert s.edit_status(ticket) == .Done
+            for page in edit_test_oracle(t, index.build)? { assert s.get(page.key) is .Some(actual) && actual.bytes() == page.bytes() }
+            let after = s.content(); for _ in 0..5 { s.commit_edit(); assert s.edit_status(ticket) == .Done }; assert s.content() == after
+        }
+        let hole = s.dig_hole(place.x, place.z, 3.0); t.dig_hole(place.x, place.z, 3.0)
+        s.commit_edit(); assert s.edit_status(hole) == .Done
+        let revision = s.ground_info().revision
+        let paint = s.paint(place.x, place.z, 6.0, .Some(2), 0.6); t.paint(place.x, place.z, 6.0, .Some(2), 0.6)
+        let weights = math.Vec4.new(1.0, 2.0, 3.0, 4.0)
+        let mixed = s.paint_weights(place.x, place.z, 5.0, weights, 0.4); t.paint_weights(place.x, place.z, 5.0, weights, 0.4)
+        s.commit_edit(); assert s.edit_status(paint) == .Done && s.edit_status(mixed) == .Done
+        assert s.ground_info().revision == revision
+        for page in edit_test_oracle(t, index.build)? { assert s.get(page.key) is .Some(actual) && actual.bytes() == page.bytes() }
+    }
+}
+
+test "twenty overlapping craters fit one ready commit and retain the ordinary brush order" {
+    let index = stream_test_index(2)?
+    let s = GroundStream.open("land.ground-index"); edit_test_load(mut s, index)?
+    let t = Terrain.new(256, 1.0); t.fill { x, z => x * 0.125 + z * 0.25 }
+    t.paint = Vec.filled(256 * 256, 1); t.mixes = Vec.filled(256 * 256, 255)
+    let tickets: Vec<GroundEdit> = []
+    for n in 0..20u32 {
+        let x = 126.0 + (n % 4).to_f32(); let z = 126.0 + (n % 5).to_f32()
+        tickets.push(s.edit(x, z, 5.0, .Raise(-0.2)))
+        t.edit(x, z, 5.0, .Raise(-0.2))
+    }
+    let version = s.edit_version()
+    edit_test_load(mut s, index)?; s.commit_edit()
+    for ticket in tickets { assert s.edit_status(ticket) == .Done }
+    assert s.edit_version() == version + 1
+    for z in 120..136i32 { for x in 120..136i32 { assert s.sample(x.to_f32(), z.to_f32()) is .Ready(value) && value.height == t.at(x, z) } }
+    for page in edit_test_oracle(t, index.build)? { assert s.get(page.key) is .Some(actual) && actual.bytes() == page.bytes() }
+}
+
+test "queued smoothing reads preceding whole strokes while parent rectangles remain exact through several levels" {
+    let index = stream_test_index(4)?; let s = GroundStream.open("land.ground-index")
+    edit_test_load(mut s, index, math.Vec3.new(256.0, 0.0, 256.0))?
+    let t = Terrain.new(512, 1.0); t.fill { x, z => x * 0.125 + z * 0.25 }
+    t.paint = Vec.filled(512 * 512, 1); t.mixes = Vec.filled(512 * 512, 255)
+    let rng = sack.Rng.seeded(8711)
+    for batch in 0..8u32 {
+        let x = rng.range(114.0, 390.0); let z = rng.range(114.0, 390.0); let radius = rng.range(5.0, 38.0)
+        let tickets: Vec<GroundEdit> = []
+        tickets.push(s.edit(x, z, radius, .Raise(-3.0))); t.edit(x, z, radius, .Raise(-3.0))
+        tickets.push(s.edit(x + 1.0, z - 1.0, radius, .Smooth, 0.7)); t.edit(x + 1.0, z - 1.0, radius, .Smooth, 0.7)
+        tickets.push(s.edit(x, z, radius, .Level(batch.to_f32() * 4.0), 0.3)); t.edit(x, z, radius, .Level(batch.to_f32() * 4.0), 0.3)
+        tickets.push(s.dig_hole(x, z, radius * 0.3, batch % 2 == 0)); t.dig_hole(x, z, radius * 0.3, batch % 2 == 0)
+        tickets.push(s.paint(x, z, radius, .Some(batch % 4), 0.4)); t.paint(x, z, radius, .Some(batch % 4), 0.4)
+        edit_test_load(mut s, index, math.Vec3.new(x, 0.0, z))?; s.commit_edit()
+        for ticket in tickets { assert s.edit_status(ticket) == .Done }
+        for page in edit_test_oracle(t, index.build)? { if s.get(page.key) is .Some(actual) { assert actual.bytes() == page.bytes() } }
+    }
+}
+
+test "a missing input holds the whole FIFO and a failed input refuses without changing old pages" {
+    let index = stream_test_index(2)?
+    let s = GroundStream.with("land.ground-index", prefetch: 0)
+    edit_test_load(mut s, index, math.Vec3.new(20.0, 0.0, 20.0))?
+    let before = s.sample(20.0, 20.0)
+    let first = s.edit(128.0, 128.0, 5.0, .Raise(-4.0))
+    let later = s.edit(20.0, 20.0, 4.0, .Raise(3.0))
+    s.commit_edit(); assert s.edit_status(first) == .Waiting && s.edit_status(later) == .Waiting && s.sample(20.0, 20.0) == before
+    s.look([math.Vec3.new(20.0, 0.0, 20.0)])
+    let wants = s.take_wants(); assert !wants.is_empty()
+    for want in wants { assert !s.supply(want, [], "injected read failure") }
+    s.commit_edit(); assert s.edit_status(first) is .Refused(_)
+    assert s.sample(128.0, 128.0) is .Failed || s.sample(128.0, 128.0) is .Waiting
+    assert s.sample(20.0, 20.0) == before
+}
+
+test "asking and polling paged brushes never changes a sample and a full queue refuses by name" {
+    let index = stream_test_index(1)?
+    let s = GroundStream.with("land.ground-index", prefetch: 0)
+    for _ in 0..3 {
+        s.look([math.Vec3.new(20.0, 0.0, 20.0)])
+        for want in s.take_wants() { assert s.supply(want, stream_test_answer(index, want)?) }
+    }
+    let before = s.sample(20.0, 20.0)
+    let height = s.edit(20.0, 20.0, 4.0, .Raise(-2.0))
+    let hole = s.dig_hole(20.0, 20.0, 1.0)
+    let paint = s.paint(20.0, 20.0, 2.0, .Some(1))
+    let mix = s.paint_weights(20.0, 20.0, 2.0, math.Vec4.new(0.25, 0.75, 0.0, 0.0))
+    let tickets = [height, hole, paint, mix]
+    for _ in 0..8 { for ticket in tickets { assert s.edit_status(ticket) == .Waiting } }
+    assert s.sample(20.0, 20.0) == before
+    for _ in 0..60 { let ticket = s.edit(20.0, 20.0, 1.0, .Smooth); assert s.edit_status(ticket) == .Waiting }
+    let excess = s.edit(20.0, 20.0, 1.0, .Raise(3.0))
+    assert s.edit_status(excess) is .Refused(why) && why.contains("queue is full")
+    assert s.problems().any { line => line.contains("sixty-four-stroke queue") }
+    assert s.sample(20.0, 20.0) == before
+}
+
+test "two source branches with equal brush counts cannot alias their collision revision" {
+    let index = stream_test_index(2)?; let original = GroundStream.open("land.ground-index"); edit_test_load(mut original, index)?
+    let a = original.clone(); let b = original.clone()
+    let ta = a.edit(128.0, 128.0, 6.0, .Raise(3.0)); let tb = b.edit(128.0, 128.0, 6.0, .Raise(-3.0))
+    a.commit_edit(); b.commit_edit()
+    assert a.edit_status(ta) == .Done && b.edit_status(tb) == .Done && a.edit_version() == b.edit_version()
+    assert a.ground_info().revision != b.ground_info().revision
+}
+
+test "an untouched stream creates no edit workspace or polling allocation" {
+    let s = GroundStream.open("land.ground-index")
+    assert s.edits.is_empty()
+    let ticket = GroundEdit { owner: s.owner, number: 1 }
+    let allocations = std.perf.heap_allocs()
+    for _ in 0..64 { assert s.edit_status(ticket) == .Expired }
+    assert std.perf.heap_allocs() == allocations && s.edits.is_empty()
+}
+
+test "a queued frame brush survives a checkpoint with the same ticket and old samples" {
+    let t = sack.headless<GroundFollowWorld>()
+    let ticket = t.world.land.edit(20.0, 30.0, 4.0, .Raise(-3.0))
+    let before = t.world.land.sample(20.0, 30.0)
+    let saved = sack.snapshot(t.world, t.cx)?
+    let back = sack.headless<GroundFollowWorld>()
+    sack.restore(mut back.world, mut back.cx, saved)?
+    assert back.world.land.edit_status(ticket) == .Waiting
+    assert back.world.land.sample(20.0, 30.0) == before
+    assert back.world.land.edits[0].count == 1
+}
+
+@derive(sack.World)
+pub struct GroundEditWorld {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub land: GroundStream = GroundStream.open("land.ground-index")
+    pub ticket: Option<GroundEdit> = .None
+}
+impl sack.Game for GroundEditWorld {
+    fn start(mut _cx: sack.Ctx) -> GroundEditWorld { GroundEditWorld {} }
+    fn fixed_update(mut w: GroundEditWorld, mut cx: sack.Ctx) { w.land.finish_edits(mut cx) }
+    fn update(mut w: GroundEditWorld, mut cx: sack.Ctx) {
+        if cx.input.pressed(.Space) { w.ticket = .Some(w.land.edit(20.0, 30.0, 4.0, .Raise(-3.0))) }
+        w.land.follow(mut cx, [math.Vec3.new(20.0, 0.0, 30.0)])
+    }
+}
+
+test "an update brush checkpoint before the next tick restores and replays to the same digest" {
+    let index = stream_test_index(1)?
+    let files: Map<str, Vec<u8>> = Map.new(); files.insert("land.ground-index", index.bytes()?)
+    for entry in index.entries() { files.insert(entry.path(), assets.GroundPage.generate(index.build, entry.key, stream_plane)?.bytes().to_vec()) }
+    let t = sack.headless<GroundEditWorld>(files: files.clone()); t.record(); t.step(8)
+    assert t.world.land.sample(20.0, 30.0) is .Ready(v) && v.height == 10.0
+    t.tap(.Space); t.frame(0)
+    let ticket = (t.world.ticket ?? { assert false; return }).clone()
+    assert t.world.land.edit_status(ticket) == .Waiting
+    assert t.world.land.sample(20.0, 30.0) is .Ready(v) && v.height == 10.0
+    let saved = sack.snapshot(t.world, t.cx)?
+    let back = sack.headless<GroundEditWorld>(files: files.clone())
+    sack.restore(mut back.world, mut back.cx, saved)?
+    t.step(5); back.step(5)
+    assert t.world.land.edit_status(ticket) == .Done && back.world.land.edit_status(ticket) == .Done
+    assert t.world.land.sample(20.0, 30.0) is .Ready(v) && v.height == 7.0
+    let digest = std.hash.xxh64(sack.snapshot(t.world, t.cx)?, 0)
+    assert std.hash.xxh64(sack.snapshot(back.world, back.cx)?, 0) == digest
+    let played = sack.replay<GroundEditWorld>(sack.Recording.parse(t.recording())?, files)?
+    assert std.hash.xxh64(sack.snapshot(played.world, played.cx)?, 0) == digest
+    // The old checkpoint still contains the queued request and the old payload.
+    sack.restore(mut back.world, mut back.cx, saved)?
+    assert back.world.land.edit_status(ticket) == .Waiting
+    assert back.world.land.sample(20.0, 30.0) is .Ready(v) && v.height == 10.0
+}
+
+test "a warm editor checkpoint discards only derived reductions and continues queued smoothing exactly" {
+    let index = stream_test_index(1)?
+    let files: Map<str, Vec<u8>> = Map.new(); files.insert("land.ground-index", index.bytes()?)
+    for entry in index.entries() { files.insert(entry.path(), assets.GroundPage.generate(index.build, entry.key, stream_plane)?.bytes().to_vec()) }
+    let t = sack.headless<GroundEditWorld>(files: files.clone()); t.step(8)
+    let first = t.world.land.edit(20.0, 30.0, 6.0, .Raise(-3.0)); t.step(2)
+    assert t.world.land.edit_status(first) == .Done && t.world.land.edits[0].reductions.any({ r => r.bytes() > 1024 })
+    let next = t.world.land.edit(21.0, 31.0, 8.0, .Smooth)
+    let saved = sack.snapshot(t.world, t.cx)?
+    let back = sack.headless<GroundEditWorld>(files: files.clone()); sack.restore(mut back.world, mut back.cx, saved)?
+    assert back.world.land.edits[0].reductions.is_empty()
+    t.step(3); back.step(3)
+    assert t.world.land.edit_status(next) == .Done && back.world.land.edit_status(next) == .Done
+    assert sack.snapshot(t.world, t.cx)? == sack.snapshot(back.world, back.cx)?
+}
+
+test "missing commits are named while a correct waiting source never gets the message" {
+    for correct in [false, true] {
+        let t = sack.headless<GroundFollowWorld>()
+        let ticket = t.world.land.edit(20.0, 30.0, 4.0, .Raise(-3.0))
+        for n in 0..8u64 {
+            if correct { t.world.land.finish_edits(mut t.cx) }
+            t.cx.time.tick = n; t.cx.time.frame = n + 1
+            t.world.land.follow(mut t.cx, [])
+        }
+        assert t.world.land.edit_status(ticket) == .Waiting
+        let lines = t.world.land.problems().filter { line => line.contains("waiting for their fixed-step commit") }
+        assert lines.len() == if correct { 0 } else { 1 }
+        if !correct { assert lines[0].contains("w.land.finish_edits(mut cx)") }
+    }
+}
+
+test "an oversized transaction refuses before samples change and completion results expire without reapplying" {
+    let index = stream_test_index(2)?; let s = GroundStream.open("land.ground-index"); edit_test_load(mut s, index)?
+    let before = s.content(); let old = s.sample(20.0, 20.0)
+    let refused = s.edit(128.0, 128.0, 20.0, .Raise(3.0))
+    s.limit = s.memory().total + 1024; s.commit_edit()
+    assert s.edit_status(refused) is .Refused(why) && why.contains("do not fit")
+    assert s.content() == before && s.sample(20.0, 20.0) == old
+    s.limit = GROUND_MEMORY
+    let first = s.edit(-100.0, -100.0, 0.0, .Raise(3.0)); s.commit_edit(); assert s.edit_status(first) == .Done
+    for _ in 0..64 { let _ = s.edit(-100.0, -100.0, 0.0, .Raise(3.0)); s.commit_edit() }
+    assert s.edit_status(first) == .Expired && s.sample(20.0, 20.0) == old
+}

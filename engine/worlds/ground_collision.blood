@@ -6,6 +6,7 @@ fn GroundStream.checkpoint_bound(s: GroundStream) -> u64 {
     let bytes: u64 = 256 * 1024
     if s.directory is .Some(index) { bytes += index.entries().len() * 64 + 128 }
     for slot in s.slots { if slot.page.is_some() { bytes += assets.GROUND_PAGE_BYTES + 64 } }
+    if !s.edits.is_empty() { bytes += GROUND_EDIT_BOOKKEEPING }
     bytes
 }
 
@@ -39,10 +40,43 @@ fn ground_centres_fit(pins: [assets.GroundKey], viewers: [assets.GroundKey], roo
     true
 }
 
+@inline
+fn GroundStream.centres_fit(s: GroundStream, pins: [assets.GroundKey], viewers: [assets.GroundKey], root: assets.GroundKey) -> bool {
+    if s.edits.is_empty() { return ground_centres_fit(pins, viewers, root) }
+    edited_centres_fit(s, pins, viewers, root)
+}
+
+fn edited_centres_fit(s: GroundStream, pins: [assets.GroundKey], viewers: [assets.GroundKey], root: assets.GroundKey) -> bool {
+    let kept: [assets.GroundKey; 384] = [root; 384]; let count: u64 = 1
+    let e = s.edits[0]
+    for list in [pins, viewers, e.needs.view_of()] { for key in list {
+        if key.level == std.u32.MAX { continue }
+        let known = false; for old in kept[0..count] { if old == key { known = true; break } }
+        if known { continue }
+        if count == GROUND_SLOTS { return false }
+        kept[count] = key; count += 1
+    } }
+    for n in 0..s.slots.len() { if e.dirty[n] && s.slots[n].key is .Some(key) {
+        let known = false; for old in kept[0..count] { if old == key { known = true; break } }
+        if known { continue }
+        if count == GROUND_SLOTS { return false }
+        kept[count] = key; count += 1
+    } }
+    true
+}
+
 impl sack.PagedGround for GroundStream {
+    fn commit_ground(mut s: GroundStream) { if !s.edits.is_empty() { s.commit_edit() } }
+    fn ground_stamp(s: GroundStream, key: sack.GroundChunkKey) -> Option<u64> {
+        if s.edits.is_empty() { return .None }
+        let page = assets.GroundKey { x: (key.x / 4).to_i32(), z: (key.z / 4).to_i32() }
+        let .Some(n) = s.resident_slot(page) else { return .None }
+        let mark = s.edits[0].geometry[n * 16 + ((key.z % 4) * 4 + key.x % 4).to_u64()]
+        if mark != 0 { .Some(mark) } else if s.directory is .Some(index) && index.entry(page) is .Some(entry) { .Some(entry.sum) } else { .None }
+    }
     fn ground_places(s: GroundStream) -> [math.Vec3] { s.viewer_places() }
     fn ground_info(s: GroundStream) -> sack.PagedGroundInfo {
-        let info = sack.PagedGroundInfo { revision: s.revision(), followed: s.followed, room: s.collision_room(), failed: s.index_failed }
+        let info = sack.PagedGroundInfo { revision: s.revision() ^ if s.edits.is_empty() { 0 } else { s.edits[0].geometry_version }, followed: s.followed, room: s.collision_room(), failed: s.index_failed }
         if s.directory is .Some(index) { info.cells = index.build.pages * 128; info.spacing = index.build.spacing }
         info
     }
@@ -64,8 +98,8 @@ impl sack.PagedGround for GroundStream {
                 keys[count] = key; count += 1
             }
             let root = assets.GroundKey { level: (index.build.levels() ?? 1) - 1 }
-            if !ground_centres_fit(keys[0..count], s.viewers.view_of()[0..s.viewer_count], root) {
-                s.note("ground collision pins and player centres exceed the 384 page slots; reduce separated bodies or player places")
+            if !s.centres_fit(keys[0..count], s.viewers.view_of()[0..s.viewer_count], root) {
+                s.note("ground collision pins, player centres and retained edits exceed the 384 page slots; reduce separated bodies or player places")
                 return false
             }
         }
@@ -92,12 +126,17 @@ impl sack.PagedGround for GroundStream {
         let x0 = key.x * 32; let z0 = key.z * 32
         let ax = if x0 > 0 { x0 - 1 } else { 0 }; let az = if z0 > 0 { z0 - 1 } else { 0 }
         let bx = std.num.min(x0 + 33, cells); let bz = std.num.min(z0 + 33, cells)
-        let out = sack.GroundChunk { key, cells, spacing: index.build.spacing, stamp: entry.sum, from_x: ax, from_z: az, width: bx - ax + 1, deep: bz - az + 1 }
+        let out = sack.GroundChunk { key, cells, spacing: index.build.spacing, stamp: sack.PagedGround.ground_stamp(s, key) ?? entry.sum, from_x: ax, from_z: az, width: bx - ax + 1, deep: bz - az + 1 }
         let px = page_key.x * 128; let pz = page_key.z * 128
-        for z in az..=bz { for x in ax..=bx { out.heights[((z - az) * out.width + x - ax).to_u64()] = page.at(x.to_i32() - px, z.to_i32() - pz) ?? { return .Failed } } }
+        // The adopted payload and chunk bounds already validate these row slices. Collision needs no material reads.
+        let bytes = page.bytes()
+        for z in az..=bz { for x in ax..=bx {
+            let at = ((z.to_i32() - pz + 1) * 131 + x.to_i32() - px + 1).to_u64()
+            out.heights[((z - az) * out.width + x - ax).to_u64()] = std.f32.from_bits(std.bytes.load_u32_le(bytes, 64 + at * 4))
+        } }
         for z in az..bz { for x in ax..bx {
-            let cell = page.cell(x.to_i32() - px, z.to_i32() - pz) ?? { return .Failed }
-            out.open[((z - az) * (out.width - 1) + x - ax).to_u64()] = if cell.open != 0 { 1 } else { 0 }
+            let at = ((z.to_i32() - pz + 1) * 130 + x.to_i32() - px + 1).to_u64()
+            out.open[((z - az) * (out.width - 1) + x - ax).to_u64()] = if std.bytes.load_u16_le(bytes, 64 + 131 * 131 * 4 + at * 2) != 0 { 1 } else { 0 }
         } }
         .Ready(out)
     }

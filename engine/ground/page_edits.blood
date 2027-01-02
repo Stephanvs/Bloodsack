@@ -1,0 +1,70 @@
+/// A stroke's pages, parents and halos enter the atlas in one ordered command submission.
+namespace ground
+
+fn PagedLand.entry(land: PagedLand, key: assets.GroundKey) -> Option<assets.GroundEntry> {
+    let .Some(index) = land.source.index() else { return .None }
+    let at = page_address(index.build, key) * 2
+    if at < land.words.len() && land.words[at] > 0 {
+        let n = land.words[at].to_u64() - 1
+        if n < land.published.len() && land.published[n] is .Some(entry) && entry.key == key { return .Some(entry) }
+    }
+    index.entry(key)
+}
+
+fn PagedLand.needs_edit_upload(land: PagedLand) -> bool {
+    if land.source.edit_version() != land.edit_version { return true }
+    if land.edit_version == 0 { return false }
+    let changed = false
+    land.source.visit { slot, page, _, _ =>
+        let n = slot.to_u64()
+        if n < land.keys.len() && land.keys[n] == .Some(page.key) && land.published[n] is .Some(entry) && land.source.entry(page.key) is .Some(current) && entry.sum != current.sum { changed = true }
+    }
+    changed
+}
+
+fn PagedLand.upload_edits(mut land: PagedLand, mut g: gpu.Gpu, mut c: gpu.Commands, exact: bool) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(index) = land.source.index() else { return }
+    let .Some(buffer) = land.buffer else { return }; let .Some(table) = land.table else { return }
+    let build = index.build
+    if land.edit_uploads.is_empty() {
+        let room = std.num.min(page_entries(build), DRAW_SLOTS) * ((PAGE_BYTES + 511) / 512 * 512) + page_table_bytes(build)
+        if room > land.source.edit_drawing_bound() { fail gpu.Error { what: "publish ground stroke", why: "its whole transaction upload was not reserved" } }
+        land.edit_uploads.push(PageUpload { staging: g.staging(room.to_u32())?, fence: gpu.Readback.new() })
+    }
+    if land.edit_uploads[0].state == 1 { land.edit_uploads[0].fence.ask(g, table, 0, 1)?; land.edit_uploads[0].state = 2 }
+    if land.edit_uploads[0].state == 2 {
+        if land.edit_uploads[0].fence.take(g)?.is_none() { return }
+        land.edit_uploads[0].state = 0
+    }
+    if land.published.is_empty() {
+        land.published = Vec.filled(land.keys.len(), .None)
+        for n in 0..land.keys.len() { if land.keys[n] is .Some(key) { land.published[n] = index.entry(key) } }
+    }
+    let uploads = std.mem.replace(mut land.edit_uploads, [])
+    let keys = std.mem.replace(mut land.keys, [])
+    let published = std.mem.replace(mut land.published, [])
+    let ticks = std.mem.replace(mut land.ticks, [])
+    let words = std.mem.replace(mut land.words, [])
+    for word in mut words { word = 0 }
+    for key in mut keys { key = .None }
+    let copied: u64 = 0
+    land.source.visit { slot, page, _, _ =>
+        let n = slot.to_u64()
+        if n >= keys.len() { return }
+        keys[n] = .Some(page.key); ticks[n] = std.u64.MAX
+        let current = land.source.entry(page.key) ?? assets.GroundEntry { key: page.key, low: page.low, high: page.high, error: page.error, sum: page.checksum() }
+        let changed = published[n] != .Some(current)
+        if changed { uploads[0].staging.bytes(g, buffer, (n * PAGE_BYTES).to_u32(), page.bytes()); copied += PAGE_BYTES }
+        published[n] = .Some(current)
+        // The sign marks changed history for this picture; its absolute value is the finished fade.
+        let at = page_address(build, page.key) * 2; words[at] = slot + 1; words[at + 1] = (if changed { -1.0f32 } else { 1.0f32 }).to_bits()
+    }
+    let positions = page_entries(build) * 2
+    for n in 0..land.source.viewer_places().len() { let p = land.source.viewer_places()[n]; words[positions + n * 2] = p.x.to_bits(); words[positions + n * 2 + 1] = p.z.to_bits() }
+    uploads[0].staging.u32s(g, table, 0, words); uploads[0].staging.flush(g, mut c); uploads[0].state = 1
+    land.keys = move keys; land.published = move published; land.ticks = move ticks; land.words = move words; land.edit_uploads = move uploads
+    land.copied = copied + page_table_bytes(build); land.mapping = land.source.content(); land.pending = false
+    land.edit_version = land.source.edit_version(); land.fade_until = 0; land.table_tick = land.source.tick(); land.table_exact = exact
+    land.history_dirty = true
+    land.choose_casters()
+}

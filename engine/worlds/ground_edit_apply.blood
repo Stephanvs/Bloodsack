@@ -1,0 +1,268 @@
+/// Builds every replacement against the same old stroke input, then publishes them together.
+namespace worlds
+
+fn GroundStream.fine_edit_height(s: GroundStream, x: i32, z: i32, build: assets.GroundBuild, staged: [assets.GroundPage]) -> f32 {
+    let end = (build.pages * 128).to_i32()
+    let gx = std.num.clamp(x, 0, end); let gz = std.num.clamp(z, 0, end)
+    let key = assets.GroundKey { x: std.num.min(gx / 128, build.pages.to_i32() - 1), z: std.num.min(gz / 128, build.pages.to_i32() - 1) }
+    for page in staged { if page.key == key { return page.at(gx - key.x * 128, gz - key.z * 128) ?? std.f32.NAN } }
+    let .Some(page) = s.get(key) else { return std.f32.NAN }
+    page.at(gx - key.x * 128, gz - key.z * 128) ?? std.f32.NAN
+}
+
+fn edit_weights(value: assets.GroundValue) -> math.Vec4 {
+    if value.paint > 0 {
+        let coverage = (value.weights & 255).to_f32() / 255.0
+        return math.Vec4.new(if value.paint == 1 { coverage } else { 0.0 }, if value.paint == 2 { coverage } else { 0.0 }, if value.paint == 3 { coverage } else { 0.0 }, if value.paint == 4 { coverage } else { 0.0 })
+    }
+    math.Vec4.new((value.weights & 255).to_f32(), ((value.weights >> 8) & 255).to_f32(), ((value.weights >> 16) & 255).to_f32(), (value.weights >> 24).to_f32()).scale(1.0 / 255.0)
+}
+
+fn edit_target(weights: math.Vec4) -> math.Vec4 {
+    let values = [weights.x, weights.y, weights.z, weights.w]
+    let largest: f32 = 0.0
+    for w in values { if w > largest && w.is_finite() { largest = w } }
+    let clean = [0.0f32, 0.0, 0.0, 0.0]; let sum: f32 = 0.0
+    for k in 0..4 { let w = values[k]; let v = if w > 0.0 && w.is_finite() { w / largest } else { 0.0 }; clean[k] = v; sum += v }
+    if sum > 0.0 { math.Vec4.new(clean[0], clean[1], clean[2], clean[3]).scale(1.0 / sum) } else { math.Vec4.ZERO }
+}
+
+fn GroundStream.edited_value(s: GroundStream, page: assets.GroundPage, stroke: GroundStroke, build: assets.GroundBuild, x: i32, z: i32, staged: [assets.GroundPage]) -> assets.GroundValue {
+    let lx = x - page.key.x * 128; let lz = z - page.key.z * 128
+    let value = page.cell(std.num.clamp(lx, -1, 128), std.num.clamp(lz, -1, 128)) ?? assets.GroundValue { height: std.f32.NAN }
+    value.height = page.at(lx, lz) ?? std.f32.NAN
+    if stroke.change is .Shape(brush) {
+        if !(stroke.radius > 0.0) { return value }
+        let r = stroke.radius / build.spacing; let cu = stroke.x / build.spacing; let cv = stroke.z / build.spacing
+        let du = x.to_f32() - cu; let dv = z.to_f32() - cv
+        let far = std.f32.sqrt(du * du + dv * dv) / r
+        if far >= 1.0 { return value }
+        let k = (1.0 - far * far) * (1.0 - far * far) * std.num.clamp(stroke.strength, 0.0, 1.0)
+        let old = value.height
+        let next = match brush {
+            .Raise(by) => old + by * k
+            .Level(to) => old + (to - old) * k
+            .Smooth => old + ((s.fine_edit_height(x - 1, z, build, staged) + s.fine_edit_height(x + 1, z, build, staged) + s.fine_edit_height(x, z - 1, build, staged) + s.fine_edit_height(x, z + 1, build, staged)) * 0.25 - old) * k
+        }
+        if next.is_finite() { value.height = next }
+        return value
+    }
+    let dx = (x.to_f32() + 0.5) * build.spacing - stroke.x
+    let dz = (z.to_f32() + 0.5) * build.spacing - stroke.z
+    let square = dx * dx + dz * dz; let radius = stroke.radius * stroke.radius
+    if stroke.change is .Hole(open) {
+        if square <= radius { value.open = if open { 1 } else { 0 } }
+        return value
+    }
+    if !(stroke.radius > 0.0 && stroke.strength > 0.0) { return value }
+    let distance = square / radius
+    if distance >= 1.0 { return value }
+    let alpha = (1.0 - distance) * (1.0 - distance) * std.num.min(stroke.strength, 1.0)
+    let target = match stroke.change {
+        .Paint(material) => if material is .Some(k) { math.Vec4.new(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 }, if k == 3 { 1.0 } else { 0.0 }) } else { math.Vec4.ZERO }
+        .Weights(weights) => edit_target(weights)
+        _ => math.Vec4.ZERO
+    }
+    value.weights = mix_word(edit_weights(value).scale(1.0 - alpha).add(target.scale(alpha)))
+    value.paint = 0
+    value
+}
+
+fn GroundStroke.rect(stroke: GroundStroke, key: assets.GroundKey, build: assets.GroundBuild) -> assets.GroundRect {
+    let step = build.step(key)
+    assets.GroundRect {
+        left: std.num.clamp(std.f32.floor((stroke.x - stroke.radius) / step) - (key.x * 128).to_f32() - 1.0, -1.0, 129.0).to_i32()
+        top: std.num.clamp(std.f32.floor((stroke.z - stroke.radius) / step) - (key.z * 128).to_f32() - 1.0, -1.0, 129.0).to_i32()
+        right: std.num.clamp(std.f32.ceil((stroke.x + stroke.radius) / step) - (key.x * 128).to_f32() + 1.0, -1.0, 129.0).to_i32()
+        bottom: std.num.clamp(std.f32.ceil((stroke.z + stroke.radius) / step) - (key.z * 128).to_f32() + 1.0, -1.0, 129.0).to_i32()
+    }
+}
+
+fn GroundStream.stage_parent(s: GroundStream, old: assets.GroundPage, build: assets.GroundBuild, area: assets.GroundRect, staged: [assets.GroundPage], mut reduction: assets.GroundReduction) -> assets.GroundPage fails { assets.BadGround } {
+    let key = old.key; let side = (build.pages >> (key.level - 1)).to_i32()
+    let children: [Option<view assets.GroundPage>; 16] = [.None; 16]
+    for z in 0..4i32 { for x in 0..4i32 {
+        let cx = key.x * 2 + x - 1; let cz = key.z * 2 + z - 1
+        if cx < 0 || cz < 0 || cx >= side || cz >= side { continue }
+        let child = assets.GroundKey { level: key.level - 1, x: cx, z: cz }; let at = (z * 4 + x).to_u64()
+        for page in staged { if page.key == child { children[at] = .Some(page); break } }
+        if children[at].is_none() { children[at] = s.get(child) }
+    } }
+    old.revised_parent(mut reduction, build, area, children)?
+}
+
+priv struct GroundReplacement { key: assets.GroundKey, area: assets.GroundRect, geometry: bool }
+priv struct GroundReady { stroke: GroundStroke, targets: Vec<assets.GroundKey> }
+priv struct GroundBatch { ready: Vec<GroundReady> = [], pages: Vec<GroundReplacement> = [], work: u64 = 0 }
+
+fn GroundBatch.add(mut b: GroundBatch, stroke: GroundStroke, targets: [assets.GroundKey], build: assets.GroundBuild) {
+    for key in targets {
+        let area = stroke.rect(key, build); let geometry = stroke.change is .Shape(_) || stroke.change is .Hole(_)
+        let found = false
+        for r in mut b.pages { if r.key == key {
+            r.area = assets.GroundRect { left: std.num.min(r.area.left, area.left), top: std.num.min(r.area.top, area.top), right: std.num.max(r.area.right, area.right), bottom: std.num.max(r.area.bottom, area.bottom) }
+            r.geometry = r.geometry || geometry; found = true; break
+        } }
+        if !found { b.pages.push(GroundReplacement { key, area, geometry }) }
+    }
+    b.work += targets.len(); b.ready.push(GroundReady { stroke, targets: targets.to_vec() })
+}
+
+fn GroundStream.stage_fine(s: GroundStream, stroke: GroundStroke, key: assets.GroundKey, build: assets.GroundBuild, staged: [assets.GroundPage], mut reduction: assets.GroundReduction) -> assets.GroundPage fails { assets.BadGround } {
+    let area = stroke.rect(key, build)
+    for old in staged { if old.key == key { return old.revised(mut reduction, build, area) { x, z => s.edited_value(old, stroke, build, x, z, staged) }? } }
+    let .Some(old) = s.get(key) else { fail assets.BadGround { at: key.path(), why: "the stroke's fine input is not resident" } }
+    old.revised(mut reduction, build, area) { x, z => s.edited_value(old, stroke, build, x, z, staged) }?
+}
+
+fn GroundStream.stage_edit(s: GroundStream, batch: GroundBatch, build: assets.GroundBuild, reductions: [assets.GroundReduction]) -> (Vec<assets.GroundPage>, Vec<assets.GroundReduction>) fails { assets.BadGround } {
+    let staged: Vec<assets.GroundPage> = Vec.with_capacity(batch.pages.len())
+    let caches: Vec<assets.GroundReduction> = Vec.with_capacity(batch.pages.len())
+    for r in batch.pages {
+        let .Some(n) = s.resident_slot(r.key) else { fail assets.BadGround { at: r.key.path(), why: "the stroke's page slot is not resident" } }
+        caches.push(reductions[n].clone())
+    }
+    for ready in batch.ready {
+        let fresh: Vec<assets.GroundPage> = Vec.with_capacity(ready.targets.len())
+        for key in ready.targets {
+            if key.level != 0 { continue }
+            for i in 0..batch.pages.len() { if batch.pages[i].key == key { fresh.push(s.stage_fine(ready.stroke, key, build, staged, mut caches[i])?); break } }
+        }
+        // Smooth reads the entire immutable input of its own stroke, including preceding strokes.
+        for page in move fresh {
+            let at = staged.len(); for n in 0..staged.len() { if staged[n].key == page.key { at = n; break } }
+            if at == staged.len() { staged.push(move page) } else { staged[at] = move page }
+        }
+    }
+    // The canonical level order regenerates each unioned parent rectangle only once.
+    for i in 0..batch.pages.len() {
+        let r = batch.pages[i]; if r.key.level == 0 { continue }
+        let .Some(old) = s.get(r.key) else { fail assets.BadGround { at: r.key.path(), why: "the stroke's parent input is not resident" } }
+        staged.push(s.stage_parent(old, build, r.area, staged, mut caches[i])?)
+    }
+    (move staged, move caches)
+}
+
+@overflow(wrap)
+fn edited_chunk_mark(page: assets.GroundPage, build: assets.GroundBuild, x: u32, z: u32) -> u64 {
+    let end = (build.pages * 128).to_i32()
+    let px = page.key.x * 128; let pz = page.key.z * 128
+    let ax = std.num.max(px + x.to_i32() * 32 - 1, 0); let az = std.num.max(pz + z.to_i32() * 32 - 1, 0)
+    let bx = std.num.min(px + (x.to_i32() + 1) * 32 + 1, end); let bz = std.num.min(pz + (z.to_i32() + 1) * 32 + 1, end)
+    let mark: u64 = 14695981039346656037
+    let bytes = page.bytes()
+    for j in az..=bz { for i in ax..=bx { mark = (mark ^ std.bytes.load_u32_le(bytes, 64 + ((j - pz + 1) * 131 + i - px + 1).to_u64() * 4).to_u64()) * 1099511628211 } }
+    for j in az..bz { for i in ax..bx { mark = (mark ^ std.bytes.load_u16_le(bytes, 64 + 131 * 131 * 4 + ((j - pz + 1) * 130 + i - px + 1).to_u64() * 2).to_u64()) * 1099511628211 } }
+    if mark == 0 { 1 } else { mark }
+}
+
+/// Called only at a fixed-step boundary, by finish_edits or the paged-physics adapter.
+fn GroundStream.commit_one_edit(mut s: GroundStream, budget: u64) -> u64 {
+    if s.edits.is_empty() || s.edits[0].count == 0 { return 0 }
+    s.plan_edit()
+    let .Some(index) = s.directory else { return 0 }
+    if !s.edits[0].planned { return 0 }
+    let build = index.build
+    let e = std.mem.replace(mut s.edits[0], GroundEdits {})
+    let why = e.refusal.clone()
+    if why.is_empty() { for key in e.needs {
+        let .Some(n) = s.resident_slot(key) else { s.edits[0] = move e; return 0 }
+        if s.slots[n].failed { why = "${key.path()}: a stroke input failed; the whole old terrain is kept"; break }
+        if s.slots[n].page.is_none() { s.edits[0] = move e; return 0 }
+    } }
+    if !why.is_empty() {
+        s.note("ground stroke refused: $why"); e.finish(why); s.edits[0] = move e; s.replan = true; s.reconsider = true
+        return 0
+    }
+    if e.reductions.is_empty() { e.reductions = Vec.filled(GROUND_SLOTS, assets.GroundReduction.new()) }
+    let batch = GroundBatch {}; batch.add(e.queue[e.head], e.targets, build)
+    for next in 1..e.count {
+        let plan = GroundEdits { queue: e.queue.clone(), head: (e.head + next) % GROUND_EDIT_QUEUE, dirty: e.dirty.clone(), needs: Vec.with_capacity(GROUND_SLOTS), targets: Vec.with_capacity(GROUND_EDIT_PAGES) }
+        if !plan.plan(s, build).is_empty() || batch.work + plan.targets.len() > budget { break }
+        let ready = true
+        for key in plan.needs {
+            let .Some(n) = s.resident_slot(key) else { ready = false; break }
+            if s.slots[n].failed || s.slots[n].page.is_none() { ready = false; break }
+        }
+        if !ready { break }
+        let unique = batch.pages.len()
+        for key in plan.targets { if !batch.pages.any({ p => p.key == key }) { unique += 1 } }
+        if unique > GROUND_EDIT_PAGES { break }
+        let reserve = (unique * 2 + 20) * assets.GROUND_PAGE_BYTES + 32 * 1024
+        let drawing = GroundDrawingMemory.of(build) ?? { break }
+        if s.source_bound() + drawing.total + s.collision_bytes + reserve + e.drawing > s.limit { break }
+        e.reserved = reserve
+        batch.add(e.queue[plan.head], plan.targets, build)
+    }
+    batch.pages.sort_by { a, b => if a.key.level != b.key.level { a.key.level.cmp(b.key.level) } else if a.key.z != b.key.z { a.key.z.cmp(b.key.z) } else { a.key.x.cmp(b.key.x) } }
+    // Account the full transaction before allocating even though its workspace is temporarily borrowed out.
+    s.peak = std.num.max(s.peak, s.memory().total + e.reserved + e.drawing)
+    let count = batch.ready.len(); let work = batch.work
+    let (staged, caches) = s.stage_edit(batch, build, e.reductions) catch { error => {
+        s.note("ground stroke refused: ${error.text()}"); for _ in 0..count { e.finish(error.text()) }; s.edits[0] = move e; s.replan = true; s.reconsider = true
+        return work
+    } }
+    // Validate every destination before the first live replacement. No publication can fail after this pass.
+    for page in staged { if s.resident_slot(page.key).is_none() {
+        s.note("ground stroke refused: a reserved page slot disappeared; the whole old terrain is kept")
+        for _ in 0..count { e.finish("a reserved page slot disappeared") }; s.edits[0] = move e; return work
+    } }
+    for i in 0..batch.pages.len() { let n = s.resident_slot(batch.pages[i].key) ?? { assert false; return work }; e.reductions[n] = std.mem.replace(mut caches[i], assets.GroundReduction.new()) }
+    let geometry = false; let changed = false
+    for page in move staged {
+        let n = s.resident_slot(page.key) ?? { assert false; return work }
+        let .Some(old) = s.slots[n].page else { assert false; return work }
+        if old.checksum() == page.checksum() { continue }
+        let target: Option<GroundReplacement> = .None
+        for r in batch.pages { if r.key == page.key { target = .Some(r); break } }
+        let .Some(r) = target else { assert false; return work }
+        if page.key.level == 0 && r.geometry { for z in 0..4u32 { for x in 0..4u32 {
+            let area = r.area
+            if (x + 1).to_i32() * 32 + 1 < area.left || x.to_i32() * 32 - 1 > area.right || (z + 1).to_i32() * 32 + 1 < area.top || z.to_i32() * 32 - 1 > area.bottom { continue }
+            let before = edited_chunk_mark(old, build, x, z); let after = edited_chunk_mark(page, build, x, z)
+            if before != after { e.geometry[n * 16 + (z * 4 + x).to_u64()] = after; geometry = true }
+        } } }
+        e.dirty[n] = true; e.sums[n] = page.checksum(); s.slots[n].page = .Some(move page); changed = true
+    }
+    if changed { e.version += 1 }
+    // Two restored branches can have the same edit count and different fine geometry.
+    if geometry { e.geometry_version = e.geometry_identity() }
+    e.committed_at = s.clock_tick; for _ in 0..count { e.finish("") }
+    s.edits[0] = move e; s.replan = true; s.reconsider = true
+    if changed { s.changed() }
+    s.record_room()
+    work
+}
+
+fn GroundStream.commit_edit(mut s: GroundStream) {
+    if !s.edits.is_empty() { s.edits[0].committed_at = s.clock_tick }
+    let work: u64 = 0
+    for _ in 0..GROUND_EDIT_QUEUE {
+        if s.edits.is_empty() || s.edits[0].count == 0 { break }
+        s.plan_edit()
+        let cost = s.edits[0].targets.len()
+        if work > 0 && work + cost > GROUND_EDIT_WORK { break }
+        let finished = s.edits[0].finished
+        let used = s.commit_one_edit(GROUND_EDIT_WORK - work)
+        if s.edits[0].finished == finished { break }
+        work += used
+    }
+}
+
+/// Commits ready strokes in order in fixed_update, up to 128 page replacements per call. Poll with edit_status.
+/// A physics game needs no extra call: stand_on_pages commits before reading the ground.
+pub fn GroundStream.finish_edits(mut s: GroundStream, mut cx: sack.Ctx) {
+    s.commit_edit()
+    cx.problems.pass_on("worlds", s.problems())
+}
+
+/// The store form for a game without physics. Call once in fixed_update, before reading edited ground.
+pub trait GroundFinish {
+    fn finish_edits(mut land: Self, mut cx: sack.Ctx);
+}
+
+impl GroundFinish for sack.Store<GroundStream> {
+    fn finish_edits(mut land: sack.Store<GroundStream>, mut cx: sack.Ctx) {
+        sack.each(mut land) { _, mut source => source.finish_edits(mut cx) }
+    }
+}

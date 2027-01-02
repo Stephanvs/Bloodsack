@@ -1,0 +1,190 @@
+/// Incremental wire-page edits. Cached reductions belong to an editor, never to an unread page.
+namespace assets
+
+/// Inclusive local sample coordinates. Heights include -1 through 129; cells end at 128.
+/// The rectangle must cover every changed height and cell, including copied halo strips.
+@derive(Copy, Eq)
+pub struct GroundRect { pub left: i32 = -1, pub top: i32 = -1, pub right: i32 = 129, pub bottom: i32 = 129 }
+
+@derive(Copy)
+priv struct GroundBlock {
+    low: f32 = std.f32.INFINITY, high: f32 = std.f32.from_bits(0xff800000)
+    low_at: u32 = std.u32.MAX, high_at: u32 = std.u32.MAX
+    mixed: u32 = 0
+}
+
+/// Lazy, derived 8 by 8 block reductions for one page. Discarding this cache changes no wire bytes.
+/// Keep it beside the edited page; its checksum automatically detects replacement or restore.
+pub struct GroundReduction {
+    priv sum: u64 = 0
+    priv blocks: Vec<GroundBlock> = []
+    priv differences: Vec<f32> = []
+}
+
+/// An empty reduction cache, with no allocation until a page is revised.
+pub fn GroundReduction.new() -> GroundReduction { GroundReduction {} }
+
+/// Retained capacities, including the reduction record. A full parent cache needs less than 16 KiB.
+pub fn GroundReduction.bytes(r: GroundReduction) -> u64 {
+    std.mem.size_of<GroundReduction>() + r.blocks.cap() * std.mem.size_of<GroundBlock>() + r.differences.cap() * 4
+}
+
+@inline
+priv fn revision_at(p: GroundPage, x: i32, z: i32) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(p.data, 64 + ((z + 1) * 131 + x + 1).to_u64() * 4))
+}
+
+@inline
+priv fn revision_height(p: GroundPage, x: f32, z: f32) -> f32 {
+    let i = std.num.min(x.to_i32(), 127); let j = std.num.min(z.to_i32(), 127)
+    let u = x - i.to_f32(); let v = z - j.to_f32()
+    let a = revision_at(p, i, j); let d = revision_at(p, i + 1, j + 1)
+    if u >= v { let b = revision_at(p, i + 1, j); a + (b - a) * u + (d - b) * v }
+    else { let b = revision_at(p, i, j + 1); a + (b - a) * v + (d - b) * u }
+}
+
+priv fn GroundReduction.refresh(mut r: GroundReduction, p: GroundPage, area: GroundRect) {
+    let ax = std.num.clamp(area.left + 1, 0, 130) / 8; let az = std.num.clamp(area.top + 1, 0, 130) / 8
+    let bx = std.num.clamp(area.right + 1, 0, 130) / 8; let bz = std.num.clamp(area.bottom + 1, 0, 130) / 8
+    if area.left > area.right || area.top > area.bottom { return }
+    for z in az..=bz { for x in ax..=bx {
+        let b = GroundBlock {}
+        for j in z * 8..std.num.min(z * 8 + 8, 131) { for i in x * 8..std.num.min(x * 8 + 8, 131) {
+            let at = (j * 131 + i).to_u32(); let h = revision_at(p, i - 1, j - 1)
+            if h < b.low { b.low = h; b.low_at = at }
+            if h > b.high { b.high = h; b.high_at = at }
+            if p.key.level > 0 && i < 130 && j < 130 {
+                let n = (j * 130 + i).to_u64()
+                let open = std.bytes.load_u16_le(p.data, 64 + PAGE_HEIGHTS * 4 + n * 2).to_u32()
+                if open > 0 && open < (1u32 << (p.key.level * 2)) { b.mixed += 1 }
+            }
+        } }
+        r.blocks[(z * 17 + x).to_u64()] = b
+    } }
+}
+
+priv fn GroundReduction.prepare(mut r: GroundReduction, p: GroundPage) {
+    let sum = p.checksum()
+    if r.sum == sum && r.blocks.len() == 17 * 17 { return }
+    r.blocks = Vec.filled(17 * 17, GroundBlock {})
+    r.differences = []
+    r.refresh(p, GroundRect {})
+    r.sum = sum
+}
+
+priv fn revision_header(mut p: GroundPage, low: f32, high: f32, error: f32) -> u64 {
+    p.low = low; p.high = high; p.error = error
+    std.bytes.store_u32_le(mut p.data.items, 48, low.to_bits())
+    std.bytes.store_u32_le(mut p.data.items, 52, high.to_bits())
+    std.bytes.store_u32_le(mut p.data.items, 56, error.to_bits())
+    std.bytes.store_u64_le(mut p.data.items, 40, std.hash.xxh64(p.data.view_of()[64..], 0))
+    p.checksum()
+}
+
+/// Copies unchanged bytes and validates only samples in `area`, then refreshes their cached blocks.
+/// The callback takes clamped finest-grid coordinates, just like `generate`; other samples must be unchanged.
+/// Refusal changes neither the old page nor its reduction cache.
+pub fn GroundPage.revised(p: GroundPage, mut reduction: GroundReduction, plan: GroundBuild, area: GroundRect, sample: (i32, i32) -> GroundValue) -> GroundPage fails { BadGround } {
+    if !plan.contains(p.key) || plan.step(p.key) != p.spacing { fail ground_bad(p.key.path(), "the edited page belongs to another source or spacing") }
+    if area.left < -1 || area.left > 129 || area.top < -1 || area.top > 129 || area.right < -1 || area.right > 129 || area.bottom < -1 || area.bottom > 129 { fail ground_bad(p.key.path(), "an edit rectangle must stay inside the page's one-cell halo") }
+    let next = GroundPage { data: p.data.clone(), mixed: p.mixed, key: p.key, spacing: p.spacing, low: p.low, high: p.high, error: p.error }
+    let step = (1u32 << p.key.level).to_i32(); let end = (plan.pages * 128).to_i32()
+    for z in area.top..=area.bottom { for x in area.left..=area.right {
+        let value = sample(std.num.clamp((p.key.x * 128 + x) * step, 0, end), std.num.clamp((p.key.z * 128 + z) * step, 0, end))
+        if !value.height.is_finite() { fail ground_bad(p.key.path(), "an edited height must be finite") }
+        let h = ((z + 1) * 131 + x + 1).to_u64()
+        std.bytes.store_u32_le(mut next.data.items, 64 + h * 4, value.height.to_bits())
+        if x > 128 || z > 128 { continue }
+        // The last world height is also the preceding clamped cell, as in generate.
+        let cell = sample(std.num.clamp((p.key.x * 128 + x) * step, 0, end - step), std.num.clamp((p.key.z * 128 + z) * step, 0, end - step))
+        if cell.open.to_u32() > (1u32 << (2 * p.key.level)) || cell.paint > 4 || !ground_weights_ok(cell.weights) {
+            fail ground_bad(p.key.path(), "an edited cell needs a valid hole count, material and normalized weights")
+        }
+        let n = ((z + 1) * 130 + x + 1).to_u64()
+        std.bytes.store_u16_le(mut next.data.items, 64 + PAGE_HEIGHTS * 4 + n * 2, cell.open)
+        next.data[64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 2 + n] = cell.paint
+        std.bytes.store_u32_le(mut next.data.items, 64 + PAGE_HEIGHTS * 4 + PAGE_VALUES * 3 + n * 4, cell.weights)
+    } }
+    reduction.prepare(p)
+    reduction.refresh(next, area)
+    let low = GroundBlock {}; let mixed = false
+    for b in reduction.blocks {
+        // min/max keep their first equal operand. Preserve its original row index across blocks.
+        if b.low < low.low || (b.low == low.low && b.low_at < low.low_at) { low.low = b.low; low.low_at = b.low_at }
+        if b.high > low.high || (b.high == low.high && b.high_at < low.high_at) { low.high = b.high; low.high_at = b.high_at }
+        if b.mixed > 0 { mixed = true }
+    }
+    next.mixed = mixed
+    reduction.sum = revision_header(mut next, low.low, low.high, 0.0)
+    next
+}
+
+priv fn revision_children(plan: GroundBuild, key: GroundKey, children: [Option<view GroundPage>]) fails { BadGround } {
+    if key.level == 0 || !plan.contains(key) || children.len() != 16 { fail ground_bad(key.path(), "a revised parent needs sixteen borrowed core and halo slots") }
+    let side = (plan.pages >> (key.level - 1)).to_i32()
+    for z in 0..4i32 { for x in 0..4i32 {
+        let cx = key.x * 2 + x - 1; let cz = key.z * 2 + z - 1
+        let child = children[(z * 4 + x).to_u64()]
+        if cx < 0 || cz < 0 || cx >= side || cz >= side { if child.is_some() { fail ground_bad(key.path(), "an outside parent halo slot must be empty") }; continue }
+        if !(child is .Some(p) && p.key == (GroundKey { level: key.level - 1, x: cx, z: cz }) && p.spacing == plan.step(p.key) && p.low.is_finite() && p.high.is_finite() && p.error >= 0.0 && p.error.is_finite()) {
+            fail ground_bad(key.path(), "a borrowed parent core or halo child is missing or misplaced")
+        }
+    } }
+}
+
+@inline
+priv fn revision_child(plan: GroundBuild, key: GroundKey, children: [Option<view GroundPage>], x: i32, z: i32) -> GroundValue {
+    let step = (1u32 << (key.level - 1)).to_i32(); let side = (plan.pages >> (key.level - 1)).to_i32()
+    let u = x / step; let v = z / step; let px = std.num.min(u / 128, side - 1); let pz = std.num.min(v / 128, side - 1)
+    let .Some(child) = children[((pz - key.z * 2 + 1) * 4 + px - key.x * 2 + 1).to_u64()] else { return GroundValue { height: std.f32.NAN } }
+    child.cell(u - px * 128, v - pz * 128) ?? GroundValue { height: std.f32.NAN }
+}
+
+priv fn revision_value(plan: GroundBuild, key: GroundKey, children: [Option<view GroundPage>], x: i32, z: i32) -> GroundValue {
+    let half = (1u32 << (key.level - 1)).to_i32(); let end = (plan.pages * 128).to_i32()
+    let h = revision_child(plan, key, children, x, z).height
+    let cx = std.num.clamp(x, 0, end - half * 2); let cz = std.num.clamp(z, 0, end - half * 2)
+    let open: u32 = 0; let weights: [u32; 4] = [0; 4]; let votes: [u32; 5] = [0; 5]
+    for dz in [0i32, half] { for dx in [0i32, half] {
+        let v = revision_child(plan, key, children, cx + dx, cz + dz); open += v.open.to_u32(); votes[v.paint.to_u64()] += 1
+        for n in 0..4u32 { weights[n.to_u64()] += (v.weights >> (n * 8)) & 255 }
+    } }
+    let paint: u8 = 0; for n in 1..5u64 { if votes[n] > votes[paint.to_u64()] { paint = n.to_u8() } }
+    let word: u32 = 0; for n in 0..4u32 { word |= (weights[n.to_u64()] / 4) << (n * 8) }
+    GroundValue { height: h, open: open.to_u16(), paint, weights: word }
+}
+
+/// Revises only a parent's changed rectangle. Children are a row-major 4 by 4 borrowed halo grid,
+/// beginning at (2*x-1,2*z-1); outside-world entries are None. No child payload is copied.
+/// The rectangle must also cover changed fine detail when the parent's sampled heights stay equal.
+pub fn GroundPage.revised_parent(p: GroundPage, mut reduction: GroundReduction, plan: GroundBuild, area: GroundRect, children: [Option<view GroundPage>]) -> GroundPage fails { BadGround } {
+    revision_children(plan, p.key, children)?
+    let next = p.revised(mut reduction, plan, area) { x, z => revision_value(plan, p.key, children, x, z) }?
+    let cold = reduction.differences.is_empty()
+    if cold { reduction.differences = Vec.filled(4 * 17 * 17, 0.0) }
+    let low = next.low; let high = next.high; let error: f32 = 0.0
+    for cz in 0..2i32 { for cx in 0..2i32 {
+        let .Some(child) = children[((cz + 1) * 4 + cx + 1).to_u64()] else { assert false; return next }
+        low = std.num.min(low, child.low); high = std.num.max(high, child.high)
+        for bz in 0..17i32 { for bx in 0..17i32 {
+            let ax = bx * 8; let az = bz * 8; let ex = std.num.min(ax + 7, 128); let ez = std.num.min(az + 7, 128)
+            let changed = ex + cx * 128 >= (area.left - 1) * 2 && ax + cx * 128 <= (area.right + 1) * 2 && ez + cz * 128 >= (area.top - 1) * 2 && az + cz * 128 <= (area.bottom + 1) * 2
+            if !cold && !changed { continue }
+            let difference: f32 = 0.0
+            for z in az..=ez { for x in ax..=ex {
+                let u = (cx * 128 + x).to_f32() * 0.5; let v = (cz * 128 + z).to_f32() * 0.5
+                difference = std.num.max(difference, (revision_at(child, x, z) - revision_height(next, u, v)).abs())
+            } }
+            reduction.differences[((cz * 2 + cx) * 17 * 17 + bz * 17 + bx).to_u64()] = difference
+        } }
+        let difference: f32 = 0.0
+        for n in 0..17 * 17u64 { difference = std.num.max(difference, reduction.differences[((cz * 2 + cx) * 17 * 17).to_u64() + n]) }
+        error = std.num.max(error, child.error + difference)
+    } }
+    if !error.is_finite() {
+        reduction = GroundReduction {}
+        fail ground_bad(p.key.path(), "the edited parent's geometric error is not finite")
+    }
+    reduction.sum = revision_header(mut next, low, high, error)
+    next
+}

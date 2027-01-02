@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 80 types and 147
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 82 types and 151
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -28,6 +28,7 @@ functions of the package, in the namespace `assets`.
 | `error` | Errors |
 | `writer` | Writing small glTF files, for tests |
 | `ground_page` | Read-only ground pages |
+| `ground_revision` | Incremental wire-page edits |
 | `link` | How assets hang together: what a loaded one needs, and what changes with it |
 | `load` | The way of one asset from a wish to a value: its files are asked for, compared, read and decoded |
 | `plan` | What a store plans for the graphics card, and what a renderer really takes from it |
@@ -1487,6 +1488,37 @@ pub fn GroundIndex.read(bytes: [u8]) -> GroundIndex fails { BadGround }
 
 /// Checks a page's immutable bytes and bounds against its directory entry.
 pub fn GroundIndex.accepts(i: GroundIndex, p: GroundPage) -> bool
+```
+
+## `ground_revision.blood`: Incremental wire-page edits
+
+```blood
+/// Inclusive local sample coordinates. Heights include -1 through 129; cells end at 128.
+/// The rectangle must cover every changed height and cell, including copied halo strips.
+@derive(Copy, Eq)
+pub struct GroundRect { pub left: i32 = -1, pub top: i32 = -1, pub right: i32 = 129, pub bottom: i32 = 129 }
+
+/// Lazy, derived 8 by 8 block reductions for one page. Discarding this cache changes no wire bytes.
+/// Keep it beside the edited page; its checksum automatically detects replacement or restore.
+pub struct GroundReduction {
+    // private state
+}
+
+/// An empty reduction cache, with no allocation until a page is revised.
+pub fn GroundReduction.new() -> GroundReduction
+
+/// Retained capacities, including the reduction record. A full parent cache needs less than 16 KiB.
+pub fn GroundReduction.bytes(r: GroundReduction) -> u64
+
+/// Copies unchanged bytes and validates only samples in `area`, then refreshes their cached blocks.
+/// The callback takes clamped finest-grid coordinates, just like `generate`; other samples must be unchanged.
+/// Refusal changes neither the old page nor its reduction cache.
+pub fn GroundPage.revised(p: GroundPage, mut reduction: GroundReduction, plan: GroundBuild, area: GroundRect, sample: (i32, i32) -> GroundValue) -> GroundPage fails { BadGround }
+
+/// Revises only a parent's changed rectangle. Children are a row-major 4 by 4 borrowed halo grid,
+/// beginning at (2*x-1,2*z-1); outside-world entries are None. No child payload is copied.
+/// The rectangle must also cover changed fine detail when the parent's sampled heights stay equal.
+pub fn GroundPage.revised_parent(p: GroundPage, mut reduction: GroundReduction, plan: GroundBuild, area: GroundRect, children: [Option<view GroundPage>]) -> GroundPage fails { BadGround }
 ```
 
 ## `link.blood`: How assets hang together: what a loaded one needs, and what changes with it

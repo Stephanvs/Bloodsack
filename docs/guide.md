@@ -1648,7 +1648,7 @@ beside its dynamic body and collider, set throttle and steering, and keep the sa
 calls. After each step, `w.phys.waiting_on_pages(e)` distinguishes a terrain-file hold from a wall
 or a resting body.
 
-Collision builds at most two fine chunks per source per call and reuses bounded local mesh slots.
+Initial collision streaming builds at most two fine chunks per source per call and reuses bounded local mesh slots.
 Its source pins, meshes, metadata, one builder and checkpoint scratch share the source limit.
 Followed player places get room first, then nearby awake bodies and distant sleepers. Bodies whose
 complete ranges do not fit wait individually; a crowded source does not pause a served player.
@@ -1662,8 +1662,8 @@ a temporary copy of the old world's expanded meshes; incremental world checkpoin
 Provide `ground.Show` and lend `ground.show(w.land, w.transform)` in the normal drawing callback.
 One global patch mesh covers the source. Missing areas borrow parents while healthy areas keep
 their own detail. Heights and painted coverage blend near missing edges and fade in over 30 game
-ticks after upload; exact pictures finish fades immediately. Each picture uploads at most one
-page. Drawing reserves its CPU copies, atlas and pending uploads under the same source limit,
+ticks after upload; exact pictures finish fades immediately. Initial streaming uploads at most one
+page per picture. Drawing reserves its CPU copies, atlas and pending uploads under the same source limit,
 and names a budget that is too small. Paged `Detail.near` allows at most eight patch widths;
 reduce it or increase `Detail.patch` when that limit is named.
 
@@ -1691,6 +1691,27 @@ The 16-km rough-landscape proof walks at 8 m/s and drives a real car at 30 m/s, 
 two-second, 8-MiB/s file host. Missing required fine data still holds safely; these are measured
 routes and delivery limits, not a promise for arbitrary speed, disk stalls or terrain.
 [The paging record](design/world-pages.md) has the pictures and measured limits.
+
+### Digging and painting paged ground
+
+`source.edit(x, z, radius, worlds.Brush.Raise(-2.0))` queues the same brush as ordinary terrain;
+`Level(height)` and `Smooth` work too. `dig_hole`, `paint` and `paint_weights` queue holes and
+materials. Coordinates and radius are source-local metres. Each call returns a ticket;
+`source.edit_status(ticket)` answers `Waiting`, `Done`, `Refused(why)` or `Expired`. Keep the
+ticket while waiting. Polling never applies a stroke again.
+
+The existing `w.phys.stand_on_pages(mut w.land, w.transform)` commits ready strokes before
+collision queries and the fixed step. A game without physics calls `w.land.finish_edits(mut cx)`
+in `fixed_update`. Requests may come from `update`; samples stay old until that commit. Ready
+strokes keep their order, and a missing page holds the complete front stroke. A refused brush
+changes nothing. Bounds, halos, parents, collision and riders change together; paint keeps its
+collision meshes. The whole visual change publishes together when its upload can proceed, with
+fresh picture history. Distant sun maps take it in their next normal round.
+
+The queue and retained dirty pages are bounded. A request that cannot fit names the smaller
+brush or larger source limit it needs. Edits and pending tickets survive snapshots and recorded
+replay. This first delivery retains edited pages in the current run; persistent desktop and
+browser overlay files follow separately. [Proof and measured costs](design/research/ground-edits.md).
 
 ### A body that floats
 

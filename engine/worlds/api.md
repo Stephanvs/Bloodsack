@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 76 types and 178
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 79 types and 187
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -17,6 +17,8 @@ functions of the package, in the namespace `worlds`.
 | `erosion` | Rain and landslides that wear ground down |
 | `grid` | The three grids a tile map can have, and the way between cells and places in the world |
 | `ground_budget` | Pure lifetime allowances shared by source admission, drawing and paged collision |
+| `ground_edit` | Atomic brush requests |
+| `ground_edit_apply` | Builds every replacement against the same old stroke input, then publishes them together |
 | `ground_stream` | Read-only ground residency |
 | `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
 | `levels` | The derive that lets a world take levels |
@@ -486,6 +488,56 @@ pub struct GroundDrawingMemory {
 pub fn GroundDrawingMemory.of(build: assets.GroundBuild) -> GroundDrawingMemory fails { assets.BadGround }
 ```
 
+## `ground_edit.blood`: Atomic brush requests
+
+```blood
+/// A stroke's opaque ticket. Keep it to ask `source.edit_status(ticket)`; do not ask for the stroke again.
+@derive(Eq, Show, sack.Saved)
+pub struct GroundEdit {
+    // private state
+}
+
+/// Waiting includes an accepted stroke whose pages are ready but whose fixed-step commit has not run.
+/// Expired means its bounded result window has passed; it never asks for or reapplies the stroke.
+@derive(Eq, Show, sack.Saved)
+pub enum GroundEditStatus { Waiting, Done, Refused(str), Expired }
+
+/// Committed brush generation, for presentation. Pending requests leave it unchanged.
+pub fn GroundStream.edit_version(s: GroundStream) -> u64
+
+/// Lazy allowance for one whole-atlas transaction upload and its bounded metadata. Zero before editing.
+pub fn GroundStream.edit_drawing_bound(s: GroundStream) -> u64
+
+/// Queues the ordinary terrain height brush. Reads directly after this call still see the old height.
+/// It applies atomically at the next `stand_on_pages`, or `finish_edits` for a game without physics.
+pub fn GroundStream.edit(mut s: GroundStream, x: f32, z: f32, radius: f32, brush: Brush, strength: f32 = 1.0) -> GroundEdit
+
+/// Queues the ordinary terrain hole brush. The whole old ground remains until its fixed-step commit.
+pub fn GroundStream.dig_hole(mut s: GroundStream, x: f32, z: f32, radius: f32, open: bool = true) -> GroundEdit
+
+/// Queues the ordinary soft material brush. None erases toward automatic placement; polling never paints twice.
+pub fn GroundStream.paint(mut s: GroundStream, x: f32, z: f32, radius: f32, material: Option<u32>, strength: f32 = 1.0) -> GroundEdit
+
+/// Queues the ordinary four-weight brush. Values are normalized with Terrain's rules when the stroke commits.
+pub fn GroundStream.paint_weights(mut s: GroundStream, x: f32, z: f32, radius: f32, weights: math.Vec4, strength: f32 = 1.0) -> GroundEdit
+
+/// Reads a ticket without starting work, changing a sample or applying the stroke again.
+pub fn GroundStream.edit_status(s: GroundStream, ticket: GroundEdit) -> GroundEditStatus
+```
+
+## `ground_edit_apply.blood`: Builds every replacement against the same old stroke input, then publishes them together
+
+```blood
+/// Commits ready strokes in order in fixed_update, up to 128 page replacements per call. Poll with edit_status.
+/// A physics game needs no extra call: stand_on_pages commits before reading the ground.
+pub fn GroundStream.finish_edits(mut s: GroundStream, mut cx: sack.Ctx)
+
+/// The store form for a game without physics. Call once in fixed_update, before reading edited ground.
+pub trait GroundFinish {
+    fn finish_edits(mut land: Self, mut cx: sack.Ctx);
+}
+```
+
 ## `ground_stream.blood`: Read-only ground residency
 
 ```blood
@@ -552,6 +604,9 @@ pub fn GroundStream.waiting(s: GroundStream) -> u64
 
 /// Borrowed directory metadata, without loading any page.
 pub fn GroundStream.index(s: GroundStream) -> Option<view assets.GroundIndex> from
+
+/// Current page bounds and identity, including committed edits. The source index itself remains immutable.
+pub fn GroundStream.entry(s: GroundStream, key: assets.GroundKey) -> Option<assets.GroundEntry>
 
 /// Borrows a complete page. Pending, failed and absent pages have no payload to borrow.
 pub fn GroundStream.get(s: GroundStream, key: assets.GroundKey) -> Option<view assets.GroundPage> from
@@ -1269,7 +1324,7 @@ pub struct GroundHit {
 pub fn Terrain.ray(t: Terrain, from: math.Vec3, toward: math.Vec3, reach: f32) -> Option<GroundHit>
 
 /// How a brush changes the ground.
-@derive(Copy, Eq)
+@derive(Copy, Eq, sack.Saved)
 pub enum Brush {
     /// Adds this much height in the middle. Below 0 it digs.
     Raise(f32)
