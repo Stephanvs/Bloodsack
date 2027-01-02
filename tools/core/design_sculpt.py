@@ -23,7 +23,7 @@ def customize(fixture):
     pub rolling: Option<sack.Id> = .None""")
     text = text.replace("let w = World { front }", """let w = World { front }
     let land = w.ids.spawn()
-    let t = worlds.Terrain.new(32, 0.5, edits: "yard.edits")
+    let t = worlds.Terrain.with_edits(32, 0.5, "yard.edits")
     t.materials = [worlds.Material { name: "grass" }, worlds.Material { name: "path", weight: 0.0 }]
     w.terrain.add(land, move t)
     w.transform.add(land, sack.Transform3.at(math.Vec3.new(-8.0, 0.0, -8.0)))

@@ -10,7 +10,7 @@ If your world also contains `worlds.Part` for levels, use its `worlds.ground` st
 
 ### Shaping ground while it stands still
 
-Give an ordinary terrain one extra argument: `worlds.Terrain.new(64, 0.5, edits: "yard.edits")`.
+Make an ordinary terrain with the name of a file for its edits: `worlds.Terrain.with_edits(64, 0.5, "yard.edits")`.
 Finish creating the base heights and materials before its first frame, as above. The derived
 world loads `assets/yard.edits` before gameplay can step. A missing file starts with the base;
 the first Save creates it. Keep the same `ground.show` and `phys.stand_on` calls. No extra
@@ -46,7 +46,7 @@ game can then make its changes again.
 Changing the generating code or source height image can invalidate an edits file. The loader
 refuses it rather than moving its edits onto a different base. To keep the old sculpting,
 restore the old generating code or image and choose Reload and restart. To begin on the new
-base, keep the old file, change the argument to a new name such as `edits: "yard-v2.edits"`
+base, keep the old file, change the name to a new one such as `"yard-v2.edits"`
 that does not exist in assets, and restart. Sculpt and Save that new file. There is no automatic
 rebase or conversion of the old edits yet.
 

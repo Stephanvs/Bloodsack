@@ -285,8 +285,8 @@ namespace worlds
 /// Sculpt a hill, flatten a house site or paint a path while the game stands still; review and save the authored ground.
 /// Find: terrain sculpt sculpting shaping hill hills raise lower flatten smooth paint path landscape ground editor
 /// Dimension: 3D
-/// Try: let land = worlds.Terrain.new(64, 0.5, edits: "yard.edits") See docs/guide/terrain.md#shaping-ground-while-it-stands-still.
-pub fn Terrain.new(size: u32, spacing: f32, source: TerrainSource = TerrainSource {}) -> Terrain
+/// Try: let land = worlds.Terrain.with_edits(64, 0.5, "yard.edits") See docs/guide/terrain.md#shaping-ground-while-it-stands-still.
+pub fn Terrain.with_edits(size: u32, spacing: f32, edits: str) -> Terrain
 
 namespace worlds
 /// Build a tile room with separate floor and standing layers; standing layers can cast shadows.

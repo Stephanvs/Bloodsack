@@ -44,7 +44,8 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
 ''')
     # Repository-only inspector fixtures use these optional packages. Ordinary game copies do not take the fixtures.
     for package in dict.fromkeys((*packages, "worlds", "phys3")):
-        if not (fixture / "engine" / package / "package.blood").exists():
+        # A new game has the files of some packages that it does not use, such as worlds for the tile maker.
+        if f'name: "{package}"' not in (fixture / "game/package.blood").read_text(encoding="utf-8"):
             subprocess.run([str(sack), "add", package], cwd=fixture, env=env, check=True)
     # Keep the manifests sack wrote: their test-only dependencies have been removed.
     for dest in (fixture / "engine").iterdir():
@@ -67,6 +68,7 @@ def prepare_engine(sack, fixture, packages=("worlds", "phys2", "play"), three_d=
         customize(fixture)
     generated = fixture / "build/.inspect" / fixture.name
     inputs = [p for p in (fixture / "engine").rglob("*") if p.is_file() and "vendor" not in p.parts and p.suffix in (".blood", ".in", ".slang", ".slangh", ".wgsl")]
+    inputs.append(fixture / "game/package.blood")
     inputs += [p for name in extra_members for p in (fixture / name).rglob("*.blood")]
     if customize:
         inputs += list((fixture / "game").rglob("*.blood"))

@@ -3,7 +3,7 @@
 Bind the authored asset when creating the ground:
 
 ```blood
-let land = worlds.Terrain.new(64, 0.5, edits: "yard.edits")
+let land = worlds.Terrain.with_edits(64, 0.5, "yard.edits")
 // Set up the base's heights and materials here, before the first frame.
 ```
 

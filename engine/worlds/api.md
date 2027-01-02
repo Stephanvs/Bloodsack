@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 100 types and 245
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 99 types and 246
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -114,9 +114,6 @@ pub fn show_problem(stage: Stage, mut ui: sack.Ui, mut problems: sack.Problems)
 ## `authored_terrain.blood`: Ordinary ground keeps authored edits separate from changes made during play
 
 ```blood
-/// Optional authored input, beside the level in the asset folder: `Terrain.new(64, 0.5, edits: "yard.edits")`.
-pub struct TerrainSource { pub edits: str = "" }
-
 /// One final source-local height, not a brush motion.
 @derive(std.Json)
 pub struct GroundHeightSample { pub x: u32, pub z: u32, pub height: f32 }
@@ -1396,9 +1393,13 @@ pub struct Material {
     pub weight: f32 = 1.0
 }
 
+/// `Terrain.new` that one shapes in the stopped game: `worlds.Terrain.with_edits(64, 0.5, "yard.edits")`. The file lies in the asset
+/// folder, and the first Save makes it. Fill in the ground's own heights first; the file's changes come on top of them.
+pub fn Terrain.with_edits(size: u32, spacing: f32, edits: str) -> Terrain
+
 /// Flat ground at height 0. `size` is the number of cells on a side. It is raised to the next power of two
 /// from 32 to 8192, which the levels of detail need.
-pub fn Terrain.new(size: u32, spacing: f32, source: TerrainSource = TerrainSource {}) -> Terrain
+pub fn Terrain.new(size: u32, spacing: f32) -> Terrain
 
 /// Cells on a side.
 pub fn Terrain.size(t: Terrain) -> u32
